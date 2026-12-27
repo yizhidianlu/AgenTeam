@@ -103,7 +103,6 @@ const ACT_SUBCOMMANDS = new Set([
   'run',
   'batch',
   'act',
-  'session',
 ]);
 
 function extractCommandText(toolInput: unknown): string | null {
@@ -117,18 +116,79 @@ function extractCommandText(toolInput: unknown): string | null {
   return null;
 }
 
-function classifyCuseSubcommand(rawSub: string | undefined): DetectedCuseInvocation {
-  const sub = (rawSub ?? 'unknown').trim().toLowerCase();
-  if (CAPTURE_SUBCOMMANDS.has(sub)) {
-    return { subcommand: sub, isCapture: true, prePhase: 'capture_start' };
+const WINDOW_READ = new Set([
+  'list',
+  'info',
+  'get',
+  'find',
+  'inspect',
+  'query',
+  'status',
+  'tree',
+  'observe',
+]);
+const WINDOW_CONTROL = new Set([
+  'focus',
+  'activate',
+  'close',
+  'minimize',
+  'maximize',
+  'restore',
+  'resize',
+  'move',
+]);
+const SESSION_READ = new Set(['list', 'status', 'info', 'stop', 'close']);
+
+// Keep the rank across shell boundaries so a nested background open can
+// still yield to an observation in the outer command (and vice versa).
+enum Priority {
+  SessionRead,
+  BackgroundOpen,
+  Observation,
+  Foreground,
+  WindowControl,
+  Action,
+  Capture,
+}
+
+interface Activity {
+  subcommand: string;
+  priority: Priority;
+}
+
+function classifyCuseSubcommand(sub: string, tokens: ShellToken[], start: number, argsStart = 0): Activity {
+  if (CAPTURE_SUBCOMMANDS.has(sub)) return { subcommand: sub, priority: Priority.Capture };
+  if (sub === 'window' || sub === 'session') {
+    const verb = nextWord(tokens, start)?.word ?? '';
+    if (sub === 'window') {
+      if (WINDOW_CONTROL.has(verb))
+        return {
+          subcommand: 'window ' + verb,
+          priority: Priority.WindowControl,
+        };
+      return {
+        subcommand: WINDOW_READ.has(verb) ? 'window ' + verb : sub,
+        priority: Priority.Observation,
+      };
+    }
+    if (SESSION_READ.has(verb)) return { subcommand: sub, priority: Priority.SessionRead };
+    const foreground = tokens.some(
+      ({ value }, index) =>
+        index >= argsStart &&
+        (value.toLowerCase() === '--mode=foreground' ||
+          (value.toLowerCase() === '--mode' &&
+            tokens[index + 1]?.value.toLowerCase() === 'foreground')),
+    );
+    const background = !foreground && (verb === 'open' || verb === 'start');
+    return {
+      subcommand: sub,
+      priority: background ? Priority.BackgroundOpen : Priority.Foreground,
+    };
   }
-  if (OBSERVE_SUBCOMMANDS.has(sub)) {
-    return { subcommand: sub, isCapture: false, prePhase: 'observing' };
-  }
-  if (ACT_SUBCOMMANDS.has(sub)) {
-    return { subcommand: sub, isCapture: false, prePhase: 'acting' };
-  }
-  return { subcommand: sub || 'unknown', isCapture: false, prePhase: 'acting' };
+  if (OBSERVE_SUBCOMMANDS.has(sub)) return { subcommand: sub, priority: Priority.Observation };
+  return ACT_SUBCOMMANDS.has(sub)
+    ? { subcommand: sub, priority: Priority.Action }
+    : { subcommand: 'unknown', priority: Priority.Foreground };
 }
 
 const VALUE_TAKING_GLOBAL_FLAGS = new Set([
@@ -417,7 +477,7 @@ function normalizeStartProcessArgToken(rawValue: string): ShellToken[] {
   return out;
 }
 
-function extractSubcommandAfterIndex(tokens: ShellToken[], startIdx: number): string | null {
+function nextWord(tokens: ShellToken[], startIdx: number): { word: string; index: number } | null {
   // Scan post-binary tokens, skipping leading global flags (`--json`, `--format json`, `--timeout=5000`, etc.).
   for (let j = startIdx; j < tokens.length; j += 1) {
     const raw = tokens[j].value.trim();
@@ -431,25 +491,30 @@ function extractSubcommandAfterIndex(tokens: ShellToken[], startIdx: number): st
       if (raw.includes('=')) {
         continue;
       }
-      if (VALUE_TAKING_GLOBAL_FLAGS.has(lower)) {
+      if (VALUE_TAKING_GLOBAL_FLAGS.has(lower) || lower === '--mode') {
         j += 1; // skip paired flag value
         continue;
       }
       continue;
     }
     if (/^[a-z][a-z0-9_-]*$/i.test(raw)) {
-      return raw;
+      return { word: raw.toLowerCase(), index: j };
     }
     return null;
   }
   return null;
 }
 
+function extractSubcommandAfterIndex(tokens: ShellToken[], startIdx: number): Activity | null {
+  const first = nextWord(tokens, startIdx);
+  return first ? classifyCuseSubcommand(first.word, tokens, first.index + 1, startIdx) : null;
+}
+
 function extractSubcommandFromStartProcess(
   tokens: ShellToken[],
   startIdx: number,
   cuseVars: Set<string>,
-): string | null {
+): Activity | null {
   let targetFile: ShellToken | null = null;
   const argTokens: ShellToken[] = [];
 
@@ -540,7 +605,7 @@ function extractSubcommandFromSegment(
   tokens: ShellToken[],
   cuseVars: Set<string>,
   depth: number,
-): string | null {
+): Activity | null {
   let idx = 0;
   // Skip leading unquoted env assignments (`FOO=bar`) and command wrappers (`env`, `command`, ...).
   while (idx < tokens.length) {
@@ -645,17 +710,18 @@ function extractSubcommandFromCommand(
   command: string,
   depth: number,
   inheritedCuseVars?: Set<string>,
-): string | null {
+): Activity | null {
   const segments = splitShellCommandSegments(command);
   const cuseVars = inheritedCuseVars ? new Set(inheritedCuseVars) : new Set<string>();
+  let best: Activity | null = null;
   for (const segment of segments) {
     recordPowerShellCuseVarAssignment(segment, cuseVars);
     const subcommand = extractSubcommandFromSegment(segment, cuseVars, depth);
-    if (subcommand) {
-      return subcommand;
+    if (subcommand && (!best || subcommand.priority > best.priority)) {
+      best = subcommand;
     }
   }
-  return null;
+  return best;
 }
 
 /**
@@ -669,7 +735,7 @@ export function detectCuseInvocation(
   const lowerTool = toolName.trim().toLowerCase();
   if (lowerTool.startsWith('mcp__cuse__') || lowerTool.startsWith('mcp__computer-use__')) {
     const sub = lowerTool.split('__').pop();
-    return classifyCuseSubcommand(sub);
+    return toInvocation(classifyCuseSubcommand(sub ?? 'unknown', [], 0));
   }
 
   if (!SHELL_TOOL_NAMES.has(lowerTool)) {
@@ -679,12 +745,20 @@ export function detectCuseInvocation(
   const command = extractCommandText(toolInput);
   if (!command) return null;
 
-  const subcommand = extractSubcommandFromCommand(command, 0);
-  if (subcommand) {
-    return classifyCuseSubcommand(subcommand);
-  }
+  const activity = extractSubcommandFromCommand(command, 0);
+  if (!activity) return null;
+  return toInvocation(activity);
+}
 
-  return null;
+function toInvocation(activity: Activity): DetectedCuseInvocation {
+  const { subcommand, priority } = activity;
+  const isCapture = priority === Priority.Capture;
+  const observing = priority === Priority.SessionRead || priority === Priority.Observation;
+  return {
+    subcommand,
+    isCapture,
+    prePhase: isCapture ? 'capture_start' : observing ? 'observing' : 'acting',
+  };
 }
 
 let lastKnownEmergencyStopped = false;

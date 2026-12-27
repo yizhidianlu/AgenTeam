@@ -1,8 +1,10 @@
 import React from 'react';
-import type { CompanionOverlayMode } from './types';
+import './V1CompanionMascot.css';
+import type { CompanionOverlayMode, CompanionOverlayPhase } from './types';
 
 export interface V1CompanionMascotProps {
   mode: Exclude<CompanionOverlayMode, 'hidden'>;
+  phase?: CompanionOverlayPhase;
   dark?: boolean;
   showBuddies?: boolean;
   className?: string;
@@ -22,25 +24,20 @@ interface HandSpec {
   px: number;
   py: number;
   angle: number;
-  animated?: boolean;
+  animation?: string;
 }
 
 /**
  * Free-floating square block hand (no connecting arm), positioned in body-local
  * coordinates and rotated around its own center.
  */
-function renderBlockHand(
-  hand: HandSpec,
-  side: 'left' | 'right',
-  key: string,
-): React.ReactNode {
+function renderBlockHand(hand: HandSpec, side: 'left' | 'right', key: string): React.ReactNode {
   return (
-    <g
-      key={key}
-      data-v1-hand={side}
-      transform={`translate(${hand.px} ${hand.py}) rotate(${hand.angle})`}
-    >
-      <g className={hand.animated ? 'animate-pulse motion-reduce:animate-none' : undefined}>
+    <g key={key} data-v1-hand={side} transform={`translate(${hand.px} ${hand.py})`}>
+      <g
+        className={hand.animation ? `${hand.animation} motion-reduce:animate-none` : undefined}
+        transform={hand.animation ? undefined : `rotate(${hand.angle})`}
+      >
         <rect
           x={-HAND_SIZE / 2}
           y={-HAND_SIZE / 2}
@@ -79,10 +76,9 @@ function renderEyes(
   ));
 }
 
-function renderV1Mouth(
-  mode: Exclude<CompanionOverlayMode, 'hidden'>,
-  buddy: boolean,
-): React.ReactNode {
+type Pose = 'idle' | 'observing' | 'acting' | 'dodging' | 'paused';
+
+function renderV1Mouth(mode: Pose, buddy: boolean): React.ReactNode {
   const stroke = buddy ? CREAM : INK;
   const strokeWidth = buddy ? 2.8 : 3.4;
   // V1 agile smile arc mouth (no separate eye-cover branch per ISS-038 5A).
@@ -91,7 +87,11 @@ function renderV1Mouth(
       ? 'M44 60.5 Q50 63.2 56 60.5'
       : mode === 'dodging'
         ? 'M45.5 61 Q51 63.6 56 60'
-        : 'M40.5 57.6 Q50 66.4 59.5 57.6';
+        : mode === 'observing'
+          ? 'M45.5 60.2 Q50 62.5 54.5 60.2'
+          : mode === 'acting'
+            ? 'M42 58.6 Q50 65.0 58 58.6'
+            : 'M40.5 57.6 Q50 66.4 59.5 57.6';
 
   return (
     <path
@@ -105,15 +105,17 @@ function renderV1Mouth(
   );
 }
 
-function poseHands(
-  mode: Exclude<CompanionOverlayMode, 'hidden'>,
-): [HandSpec, HandSpec] {
+function poseHands(mode: Pose): [HandSpec, HandSpec] {
   switch (mode) {
-    case 'working':
-      // Two nimble blocks hovering over the keys, pulsing gently.
+    case 'observing':
       return [
-        { px: 22, py: 100, angle: -8, animated: true },
-        { px: 78, py: 100, angle: 8, animated: true },
+        { px: -13, py: 50, angle: 12, animation: 'v1-anim-observe-hand-l' },
+        { px: 113, py: 50, angle: -12, animation: 'v1-anim-observe-hand-r' },
+      ];
+    case 'acting':
+      return [
+        { px: 34, py: 92, angle: -8, animation: 'v1-anim-hand-type-a1' },
+        { px: 110, py: 99, angle: 8, animation: 'v1-anim-hand-click-a1' },
       ];
     case 'dodging':
       // Tucked in and slightly tilted alongside the darting body.
@@ -130,8 +132,8 @@ function poseHands(
     case 'idle':
       // Calm symmetric hover beside the lower body.
       return [
-        { px: -19, py: 74, angle: 0 },
-        { px: 119, py: 74, angle: 0 },
+        { px: -19, py: 74, angle: 0, animation: 'v1-anim-idle-hand' },
+        { px: 119, py: 74, angle: 0, animation: 'v1-anim-idle-hand' },
       ];
   }
 }
@@ -144,6 +146,7 @@ function poseHands(
  */
 export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
   mode,
+  phase,
   dark = false,
   showBuddies = false,
   className,
@@ -152,7 +155,16 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
   const kbFill = dark ? '#2E2A27' : '#FFFFFF';
   const buddyStroke = dark ? BUDDY_STROKE_DARK : BUDDY_STROKE_LIGHT;
   const bodyX = mode === 'dodging' ? 72 : 80;
-  const [leftHand, rightHand] = poseHands(mode);
+  const pose = mode === 'working' ? (phase === 'observing' ? 'observing' : 'acting') : mode;
+  const effectivePhase =
+    pose === 'paused' ? (phase === 'emergency_stopped' ? phase : 'handover') : pose;
+  const acting = pose === 'acting';
+  const [leftHand, rightHand] = poseHands(pose);
+  const bodyAnimation = acting
+    ? 'v1-anim-acting-body'
+    : pose === 'idle'
+      ? 'v1-anim-idle-body'
+      : undefined;
 
   return (
     <svg
@@ -160,7 +172,8 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
       role="img"
       aria-label={`AgenTeam V1 companion (${mode})`}
       data-v1-mascot-mode={mode}
-      className={className}
+      data-v1-mascot-phase={effectivePhase}
+      className={`v1-mascot-svg ${className ?? ''}`}
     >
       {/* Desk baseline */}
       <line
@@ -235,20 +248,28 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
 
       {/* V1 Protagonist: pure front-facing smooth terracotta cube, zero top protrusions */}
       <g transform={`translate(${bodyX} 40)`}>
-        <rect
-          x={0}
-          y={0}
-          width={100}
-          height={90}
-          rx={18}
-          fill={TERRA}
-          stroke={INK}
-          strokeWidth={4.5}
-        />
-        <ellipse cx={14.5} cy={52} rx={6.2} ry={3.4} fill={CHEEK} opacity={0.26} />
-        <ellipse cx={85.5} cy={52} rx={6.2} ry={3.4} fill={CHEEK} opacity={0.26} />
-        {renderEyes(mode, false)}
-        {renderV1Mouth(mode, false)}
+        <g className={bodyAnimation}>
+          <rect
+            x={0}
+            y={0}
+            width={100}
+            height={90}
+            rx={18}
+            fill={TERRA}
+            stroke={INK}
+            strokeWidth={4.5}
+          />
+          <ellipse cx={14.5} cy={52} rx={6.2} ry={3.4} fill={CHEEK} opacity={0.26} />
+          <ellipse cx={85.5} cy={52} rx={6.2} ry={3.4} fill={CHEEK} opacity={0.26} />
+          <g
+            data-v1-eyes="true"
+            className={pose === 'observing' ? 'v1-anim-observe-eyes' : undefined}
+            transform={acting ? 'translate(1.6 3.2)' : undefined}
+          >
+            {renderEyes(mode, false)}
+          </g>
+          {renderV1Mouth(pose, false)}
+        </g>
       </g>
 
       {/* Compact single-protagonist workstation keyboard + mouse (1B) */}
@@ -263,20 +284,55 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
           stroke={deskStroke}
           strokeWidth={2.2}
         />
-        {[0, 1].map((row) =>
-          [0, 1, 2, 3, 4, 5, 6, 7].map((col) => (
-            <rect
-              key={`${row}-${col}`}
-              x={99.5 + col * 7.9}
-              y={144 + row * 5.2}
-              width={5.6}
-              height={3.2}
-              rx={0.8}
-              fill="none"
-              stroke={deskStroke}
-              strokeWidth={1.1}
-            />
-          )),
+        <g data-v1-active-keycaps="true">
+          {[0, 1].map((row) =>
+            [0, 1, 2, 3, 4, 5, 6, 7].map((col) => (
+              <rect
+                key={`${row}-${col}`}
+                x={99.5 + col * 7.9}
+                y={144 + row * 5.2}
+                width={5.6}
+                height={3.2}
+                rx={0.8}
+                fill="none"
+                stroke={deskStroke}
+                strokeWidth={1.1}
+              />
+            )),
+          )}
+          {acting &&
+            (
+              [
+                [0, 1, 'v1-anim-key-a1-1 v1-rm-static-on'],
+                [0, 3, 'v1-anim-key-a1-2'],
+                [1, 2, 'v1-anim-key-a1-2 v1-rm-static-on'],
+              ] as const
+            ).map(([row, col, animation]) => (
+              <rect
+                key={`${row}-${col}`}
+                data-v1-keycap={`${row}-${col}`}
+                className={animation}
+                x={99.5 + col * 7.9}
+                y={144 + row * 5.2}
+                width={5.6}
+                height={3.2}
+                rx={0.8}
+                fill={TERRA}
+                stroke={deskStroke}
+                strokeWidth={1.1}
+                opacity={0}
+              />
+            ))}
+        </g>
+        <rect x={179} y={139} width={18} height={22} rx={9} fill={kbFill} />
+        {acting && (
+          <path
+            data-v1-mouse-lmb="true"
+            className="v1-anim-lmb-a1 v1-rm-static-on"
+            d="M 188 152 L 197 152 A 9 9 0 0 1 188 161 Z"
+            fill={TERRA}
+            opacity={0}
+          />
         )}
         <rect
           x={179}
@@ -284,11 +340,28 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
           width={18}
           height={22}
           rx={9}
-          fill={kbFill}
+          fill="none"
           stroke={deskStroke}
           strokeWidth={2.2}
         />
-        <line x1={188} y1={139} x2={188} y2={147} stroke={deskStroke} strokeWidth={1.6} />
+        <line
+          x1={180}
+          y1={152}
+          x2={196}
+          y2={152}
+          stroke={deskStroke}
+          strokeWidth={1.1}
+          opacity={0.28}
+        />
+        <line
+          data-v1-mouse-split="bottom-forward"
+          x1={188}
+          y1={152}
+          x2={188}
+          y2={161}
+          stroke={deskStroke}
+          strokeWidth={1.6}
+        />
       </g>
 
       {/* Two floating square block hands (no arms), drawn above desk props */}
@@ -296,6 +369,40 @@ export const V1CompanionMascot: React.FC<V1CompanionMascotProps> = ({
         {renderBlockHand(leftHand, 'left', 'left')}
         {renderBlockHand(rightHand, 'right', 'right')}
       </g>
+      {acting && (
+        <g data-v1-mouse-ripple="true" transform="translate(193.5 157.5)">
+          <circle
+            className="v1-anim-ripple-a1-1 v1-rm-static-off"
+            cx={0}
+            cy={0}
+            r={7.6}
+            fill="none"
+            stroke="#E3876A"
+            strokeWidth={1.8}
+            opacity={0}
+          />
+          <circle
+            className="v1-anim-ripple-a1-2 v1-rm-static-off"
+            cx={0}
+            cy={0}
+            r={5.2}
+            fill="none"
+            stroke="#E3876A"
+            strokeWidth={1.5}
+            opacity={0}
+          />
+          <g
+            className="v1-static-rm-ticks"
+            stroke="#E3876A"
+            strokeWidth={2.1}
+            strokeLinecap="round"
+          >
+            <line x1={5.5} y1={1.5} x2={9.5} y2={2.8} />
+            <line x1={3.5} y1={4.8} x2={6.5} y2={8.2} />
+            <line x1={-1.5} y1={5.5} x2={-1.0} y2={9.2} />
+          </g>
+        </g>
+      )}
     </svg>
   );
 };

@@ -224,6 +224,56 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     expect(blockedRes.reason).toContain('急停');
   });
 
+  it.each([
+    [
+      '$cuse="C:\\tools\\cuse.exe"; & $cuse window focus 60010a0; & $cuse session open 60010a0 --mode foreground; & $cuse observe --session s.json; & $cuse act --session s.json --file plan.json; & $cuse session stop --session s.json',
+      'act',
+      'acting',
+    ],
+    [
+      'cuse.exe observe --session s.json && cuse.exe act --session s.json --file plan.json',
+      'act',
+      'acting',
+    ],
+    ['cuse.exe window list --json', 'window list', 'observing'],
+    ['cuse.exe window focus 60010a0', 'window focus', 'acting'],
+    ['cuse.exe window minimize 60010a0', 'window minimize', 'acting'],
+    ['cuse window --json --format json activate hwnd:123', 'window activate', 'acting'],
+    ['cuse window SecretTitle', 'window', 'observing'],
+    ['cuse session list', 'session', 'observing'],
+    ['cuse session info', 'session', 'observing'],
+    ['cuse session status', 'session', 'observing'],
+    ['cuse session stop', 'session', 'observing'],
+    ['cuse --mode foreground session start w1; cuse observe', 'session', 'acting'],
+    ['cuse session start w1; cuse window --json restore w1; cuse observe', 'window restore', 'acting'],
+    ['cuse act; cmd /c "cuse observe && cuse screen"', 'screen', 'capture_start'],
+    ['cuse session open w1', 'session', 'acting'],
+    ['cuse session open w1 --mode foreground; cuse observe', 'session', 'acting'],
+    [
+      'cuse.exe session open 60010a0; cuse.exe observe --session s.json; cuse.exe session stop --session s.json',
+      'observe',
+      'observing',
+    ],
+    ['cuse session open w1; bash -c "cuse observe; cuse session close"', 'observe', 'observing'],
+    [
+      'cuse.exe window focus 60010a0 && cuse.exe act --file plan.json && cuse.exe screenshot --out C:\\temp\\a.png',
+      'screenshot',
+      'capture_start',
+    ],
+    [
+      "powershell -NoProfile -Command \"& 'C:\\tools\\cuse.exe' window list; & 'C:\\tools\\cuse.exe' type 'secret'\"",
+      'type',
+      'acting',
+    ],
+    ["$x='cuse.exe'; & $x observe; $x='other.exe'; & $x act", 'observe', 'observing'],
+  ])('reports only the highest priority safe activity for %s', (command, subcommand, prePhase) => {
+    expect(detectCuseInvocation('PowerShell', { command })).toEqual({
+      subcommand,
+      prePhase,
+      isCapture: prePhase === 'capture_start',
+    });
+  });
+
   it('emits capture_end then idle after screenshot commands and degrades silently without host', async () => {
     const phases: string[] = [];
     const fetchCapture = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
@@ -234,7 +284,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
 
     await reportCusePostToolUse(
       'Bash',
-      { command: 'cuse.exe screenshot' },
+      { command: 'cuse.exe window focus 60010a0 && cuse.exe act --file plan.json && cuse.exe screenshot' },
       { managementPort: '43123', fetchFn: fetchCapture as unknown as typeof fetch, headers: {} },
     );
     expect(phases).toEqual(['capture_end', 'idle']);

@@ -1,0 +1,238 @@
+@keyframes v1-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+@keyframes v1-idle-breathe {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.4px);
+  }
+}
+.v1-anim-idle-body {
+  animation: v1-idle-breathe 3.6s ease-in-out infinite;
+}
+.v1-anim-idle-hand {
+  animation: v1-idle-breathe 3.6s ease-in-out infinite;
+  animation-delay: -0.4s;
+}
+
+/* 2. 观察中：双眼平滑左右巡视屏幕 + 腮旁双手微浮 */
+@keyframes v1-observe-scan {
+  0%,
+  100% {
+    transform: translate(-3px, -1.4px);
+  }
+  36%,
+  52% {
+    transform: translate(3.4px, -1.4px);
+  }
+  82% {
+    transform: translate(-3px, -1.4px);
+  }
+}
+@keyframes v1-observe-hand-float {
+  0%,
+  100% {
+    transform: translate(0, 0) rotate(var(--hand-rot, 12deg));
+  }
+  50% {
+    transform: translate(0, -1.4px) rotate(var(--hand-rot, 12deg));
+  }
+}
+.v1-anim-observe-eyes {
+  animation: v1-observe-scan 2.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-delay: -0.95s;
+}
+.v1-anim-observe-hand-l {
+  --hand-rot: 12deg;
+  animation: v1-observe-hand-float 2.6s ease-in-out infinite;
+}
+.v1-anim-observe-hand-r {
+  --hand-rot: -12deg;
+  animation: v1-observe-hand-float 2.6s ease-in-out infinite;
+}
+
+/* 3A. 操作中（A1 综合键鼠）：本体干劲微律动 + 左手双落点敲键盘 + 右手点按右侧鼠标 */
+@keyframes v1-acting-body {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  20% {
+    transform: translateY(1.1px);
+  }
+  45% {
+    transform: translateY(0);
+  }
+  65% {
+    transform: translateY(1.1px);
+  }
+}
+@keyframes v1-hand-type-a1 {
+  0%,
+  100% {
+    transform: translate(0px, 0px) rotate(-8deg);
+  }
+  18%,
+  26% {
+    transform: translate(-2px, 4.8px) rotate(-13deg);
+  }
+  44% {
+    transform: translate(4px, -1.2px) rotate(-6deg);
+  }
+  62%,
+  70% {
+    transform: translate(9px, 5px) rotate(-4deg);
+  }
+  88% {
+    transform: translate(2px, -0.8px) rotate(-8deg);
+  }
+}
+@keyframes v1-keycap-beat1 {
+  0%,
+  13%,
+  35%,
+  100% {
+    opacity: 0;
+  }
+  16%,
+  30% {
+    opacity: 0.95;
+  }
+}
+@keyframes v1-keycap-beat2 {
+  0%,
+  57%,
+  79%,
+  100% {
+    opacity: 0;
+  }
+  60%,
+  74% {
+    opacity: 0.95;
+  }
+}
+@keyframes v1-hand-click-a1 {
+  0%,
+  16%,
+  56%,
+  100% {
+    transform: translate(0px, 0px) rotate(8deg);
+  }
+  26%,
+  36% {
+    transform: translate(1.5px, 5.2px) rotate(4deg);
+  }
+}
+@keyframes v1-mouse-lmb-a1 {
+  0%,
+  22%,
+  48%,
+  100% {
+    opacity: 0;
+  }
+  25%,
+  39% {
+    opacity: 0.94;
+  }
+}
+@keyframes v1-ripple-a1 {
+  0%,
+  22% {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+  26% {
+    transform: scale(0.65);
+    opacity: 0.95;
+  }
+  38% {
+    transform: scale(1.2);
+    opacity: 0.8;
+  }
+  70%,
+  100% {
+    transform: scale(1.8);
+    opacity: 0;
+  }
+}
+
+.v1-anim-acting-body {
+  animation: v1-acting-body 1.05s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation-delay: -0.21s;
+}
+.v1-anim-hand-type-a1 {
+  animation: v1-hand-type-a1 1.05s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation-delay: -0.21s;
+}
+.v1-anim-key-a1-1 {
+  animation: v1-keycap-beat1 1.05s ease-out infinite;
+  animation-delay: -0.21s;
+}
+.v1-anim-key-a1-2 {
+  animation: v1-keycap-beat2 1.05s ease-out infinite;
+  animation-delay: -0.21s;
+}
+.v1-anim-hand-click-a1 {
+  animation: v1-hand-click-a1 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation-delay: -0.49s;
+}
+.v1-anim-lmb-a1 {
+  animation: v1-mouse-lmb-a1 1.4s ease-out infinite;
+  animation-delay: -0.49s;
+}
+.v1-anim-ripple-a1-1 {
+  animation: v1-ripple-a1 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation-delay: -0.49s;
+}
+.v1-anim-ripple-a1-2 {
+  animation: v1-ripple-a1 1.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation-delay: -0.37s;
+}
+.v1-pill-dot-observing {
+  animation: v1-dot-pulse 1.8s ease-in-out infinite;
+}
+.v1-pill-dot-acting {
+  animation: v1-dot-pulse 1.2s ease-in-out infinite;
+}
+.v1-static-rm-ticks {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v1-mascot-svg *,
+  .v1-pill-dot-acting,
+  .v1-pill-dot-observing {
+    animation: none;
+  }
+  .v1-anim-observe-eyes {
+    transform: translate(2.4px, -1.4px);
+  }
+  .v1-anim-observe-hand-l,
+  .v1-anim-observe-hand-r {
+    transform: rotate(var(--hand-rot));
+  }
+  .v1-anim-hand-type-a1 {
+    transform: translate(1px, 4.2px) rotate(-11deg);
+  }
+  .v1-anim-hand-click-a1 {
+    transform: translate(1.5px, 4.8px) rotate(4deg);
+  }
+  .v1-rm-static-on {
+    opacity: 0.92;
+  }
+  .v1-rm-static-off {
+    display: none;
+  }
+  .v1-static-rm-ticks {
+    display: inline;
+  }
+}
