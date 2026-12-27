@@ -137,6 +137,12 @@
     "dragPopoutRelease": "松手弹出独立窗",
     "dragPopoutKeepDragging": "拖出侧栏弹出"
   },
+  "restoreTabsToast": {
+    "label_one": "上次有 1 个未关闭标签页",
+    "label_other": "上次有 {{count}} 个未关闭标签页",
+    "restore": "恢复",
+    "close": "关闭"
+  },
   "titlebar": {
     "helper": "助理",
     "feedbackTitle": "帮助与反馈",
@@ -145,9 +151,6 @@
     "taskCenterTitle": "任务中心 ({{shortcut}})",
     "settings": "设置",
     "settingsTitle": "设置 ({{shortcut}})",
-    "restorePrevious": "恢复上次标签页",
-    "restoreTitle": "上次有 {{count}} 个标签页未关闭，点击恢复",
-    "dismiss": "忽略",
     "installingUpdate": "正在安装更新…",
     "updateToVersion": "更新到 v{{version}}",
     "newVersionPill": "新版本 v{{version}}",

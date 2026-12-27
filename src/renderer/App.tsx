@@ -64,6 +64,7 @@ import LinkContextMenuProvider from '@/components/LinkContextMenuProvider';
 import { SessionDeletionContext } from '@/context/SessionDeletionContext';
 import type { AdoptMigratedSessionOptions } from '@/context/TabContext';
 import { useToast } from '@/components/Toast';
+import { RestoreTabsToast } from '@/components/RestoreTabsToast';
 import { SessionCompletionToastHost } from '@/components/SessionCompletionToast';
 import type { HelperRequestDetail } from '@/utils/dispatchHelperRequest';
 import { useUpdater } from '@/hooks/useUpdater';
@@ -5514,9 +5515,6 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               onRestartAndUpdate={() => void handleRestartAndUpdate()}
               onSkipVersion={(ver) => void skipUpdateVersion?.(ver)}
               onDismissForSession={(ver) => dismissUpdateForSession?.(ver)}
-              restoreCount={restorePillCount}
-              onRestoreSession={handleRestoreLastSession}
-              onDismissRestore={handleDismissRestore}
             />
 
             {/* Tab content - only Chat views need TabProvider for sidecar communication */}
@@ -5534,6 +5532,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
                   bindings={tabBindings}
                 />
               ))}
+              <RestoreTabsToast
+                count={restorePillCount}
+                activeTabId={activeTabId}
+                activeSessionId={activeChatSessionId}
+                onRestore={handleRestoreLastSession}
+                onDismiss={handleDismissRestore}
+              />
               <SessionCompletionToastHost
                 activeTabId={activeTabId}
                 activeSessionId={activeChatSessionId}
