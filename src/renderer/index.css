@@ -4575,8 +4575,13 @@ html[data-theme-id='court'] {
   --agent-avatar-lead: var(--accent);
 }
 
-html[data-theme-id='court'] .agenteam-wordmark-accent {
-  color: var(--accent);
+html[data-theme-id='court'] .agenteam-wordmark-accent,
+html[data-theme-id='court'] .global-sidebar-brand [data-global-sidebar-brand-name] .agenteam-wordmark-accent {
+  color: var(--brand-mark-lead);
+}
+
+html[data-theme-id='court'] .launcher-slogan-mark {
+  background: linear-gradient(transparent 62%, rgb(74 122 224 / 0.24) 62% 92%, transparent 92%);
 }
 
 html[data-theme-id='court'] .composer-surface:not(.launcher-composer) {
@@ -4584,7 +4589,7 @@ html[data-theme-id='court'] .composer-surface:not(.launcher-composer) {
 }
 
 html[data-theme-id='court'] .composer-surface:not(.launcher-composer):focus-within {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  border-color: color-mix(in srgb, var(--brand-mark-lead) 22%, var(--line));
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] {
