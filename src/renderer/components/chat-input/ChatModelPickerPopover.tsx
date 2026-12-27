@@ -174,6 +174,9 @@ function escapeAttrValue(value: string): string {
 }
 
 function ChatModelPickerContent({
+  open,
+  refreshing,
+  requestSync,
   onClose,
   anchorRef,
   groups: candidates,
@@ -193,7 +196,9 @@ function ChatModelPickerContent({
   onOpenProviderSettings,
   onSetupProvider,
   inlinePreview = false,
-}: Omit<ChatModelPickerPopoverProps, 'open'> & {
+}: ChatModelPickerPopoverProps & {
+  refreshing: boolean;
+  requestSync: (manual?: boolean) => void;
   runtimeMenuOpen: boolean;
   onRuntimeMenuOpenChange: (open: boolean) => void;
 }) {
@@ -263,6 +268,10 @@ function ChatModelPickerContent({
     if (selectedGroupId && groups.some(g => g.id === selectedGroupId)) return selectedGroupId;
     return groups[0]?.id ?? '';
   }, [activeTabId, groups, selectedGroupId]);
+
+  useEffect(() => {
+    if (open && resolvedTabId.startsWith('org:')) requestSync();
+  }, [open, resolvedTabId, requestSync]);
 
   const activeGroup = useMemo(
     () => groups.find(g => g.id === resolvedTabId),
@@ -385,7 +394,13 @@ function ChatModelPickerContent({
   const showRightColumn = useMemo(() => {
     if (!onReasoningEffortChange) return false;
     if (inspectedItem?.hideReasoningEffort === true) return false;
-    if (allItems.some(item => (item.effortChoices?.length ?? 0) > 0)) return true;
+    if (inspectedItem && inspectedItem.groupId !== resolvedTabId) {
+      return activeGroup?.models.some(item =>
+        !item.hideReasoningEffort && (item.effortChoices?.length ?? 0) > 0,
+      ) ?? false;
+    }
+    // Keep the unavailable state for the selected provider in a mixed catalog.
+    if (inspectedItem && allItems.some(item => !item.hideReasoningEffort && (item.effortChoices?.length ?? 0) > 0)) return true;
     if (
       selectedItem
       && selectedItem.effortChoices !== null
@@ -396,7 +411,7 @@ function ChatModelPickerContent({
     }
     if (activeEffortChoices && activeEffortChoices.length > 0) return true;
     return activeEffortChoices !== null && activeEffortChoices !== undefined && reasoningEffort !== REASONING_EFFORT_DEFAULT;
-  }, [activeEffortChoices, allItems, inspectedItem, onReasoningEffortChange, reasoningEffort, selectedItem]);
+  }, [activeEffortChoices, activeGroup, allItems, inspectedItem, onReasoningEffortChange, reasoningEffort, resolvedTabId, selectedItem]);
 
   const handleRuntimeChange = useCallback((nextRuntime: RuntimeType) => {
     setActiveTabId('');
@@ -664,6 +679,7 @@ function ChatModelPickerContent({
           disabled={runtimeControl.runtimeDetecting}
           onClick={(e) => {
             e.stopPropagation();
+            requestSync(true);
             runtimeControl.onRuntimeDetectAgain?.();
           }}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -773,6 +789,7 @@ function ChatModelPickerContent({
                   title={group.name}
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (group.id.startsWith('org:')) requestSync();
                     setActiveTabId(group.id);
                     setKeyboardHighlightKey(null);
                   }}
@@ -875,7 +892,24 @@ function ChatModelPickerContent({
               <span className="truncate text-xs font-semibold text-[var(--ink-muted)]">
                 {activeGroup.name}
               </span>
-              {activeGroup.badge}
+              <div className="flex shrink-0 items-center gap-1">
+                {activeGroup.badge}
+                {activeGroup.id.startsWith('org:') && !runtimeControl?.onRuntimeDetectAgain && (
+                  <button
+                    type="button"
+                    data-model-picker-catalog-refresh
+                    aria-label={t('input.refreshModelCatalog')}
+                    title={t('input.refreshModelCatalog')}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      requestSync(true);
+                    }}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                  >
+                    <RefreshIcon aria-hidden="true" className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1001,8 +1035,29 @@ function ChatModelPickerContent({
   );
 }
 
+let pendingCatalogSync: Promise<void> | undefined;
+
+function useOrgCatalogSync() {
+  const lastRequest = useRef(-Infinity);
+  const [refreshing, setRefreshing] = useState(false);
+  const requestSync = useCallback((manual = false) => {
+    const now = performance.now();
+    if (!manual && now - lastRequest.current < 800) return;
+    lastRequest.current = now;
+    pendingCatalogSync ??= import('@/config/services/hubAccountService')
+      .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(true))
+      .catch(() => {}) // IPC may be unavailable outside Tauri.
+      .finally(() => { pendingCatalogSync = undefined; });
+    setRefreshing(true);
+    void pendingCatalogSync.then(() => setRefreshing(false));
+  }, []);
+
+  return { refreshing, requestSync };
+}
+
 export function ChatModelPickerPopover(props: ChatModelPickerPopoverProps) {
   const { open, onClose, anchorRef, placement = 'top-end', inlinePreview = false } = props;
+  const catalog = useOrgCatalogSync();
   const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false);
   const dismissAndRestoreFocus = useCallback(() => {
     setRuntimeMenuOpen(false);
@@ -1016,6 +1071,7 @@ export function ChatModelPickerPopover(props: ChatModelPickerPopoverProps) {
     return (
       <ChatModelPickerContent
         {...props}
+        {...catalog}
         runtimeMenuOpen={runtimeMenuOpen}
         onRuntimeMenuOpenChange={setRuntimeMenuOpen}
       />
@@ -1035,6 +1091,7 @@ export function ChatModelPickerPopover(props: ChatModelPickerPopoverProps) {
     >
       <ChatModelPickerContent
         {...props}
+        {...catalog}
         runtimeMenuOpen={runtimeMenuOpen}
         onRuntimeMenuOpenChange={setRuntimeMenuOpen}
       />
