@@ -1,3 +1,5 @@
+import { PointsSummary } from './OrgPoints';
+import type { Provider } from '@/config/types';
 /**
  * UsageStatsPanel - Global token usage statistics panel for Settings page
  */
@@ -33,7 +35,7 @@ type LoadedStats = {
 
 type LoadError = 'no-data' | 'request';
 
-export default function UsageStatsPanel() {
+export default function UsageStatsPanel({ providers = [] }: { providers?: Provider[] }) {
     const { t } = useTranslation('app');
     const [loadedStats, setLoadedStats] = useState<LoadedStats | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -133,6 +135,7 @@ export default function UsageStatsPanel() {
                 </div>
             </div>
 
+            <PointsSummary providers={providers} />
             {isLoading && !stats ? (
                 <div className="flex h-48 items-center justify-center gap-2 text-[var(--ink-muted)]" role="status">
                     <LoaderIcon className="h-5 w-5 animate-spin" />

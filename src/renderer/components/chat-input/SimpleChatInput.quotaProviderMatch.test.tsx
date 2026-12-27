@@ -152,6 +152,18 @@ describe('SimpleChatInput subscription quota matches the actually selected provi
     });
   });
 
+  it.each(['chat', 'launcher'] as const)('uses the active builtin provider for points in %s', mode => {
+    const provider: Provider = { ...ORG_PROVIDER, orgQuota: {
+      day: '2026-12-27', currency: 'CNY', exhausted: false, pointsPerCny: 100,
+      memberDailyUsedPoints: 90, memberDailyCapPoints: 100, memberDailyRemainingPoints: 10, memberDailyUsedPct: 90,
+    } };
+    const { unmount } = renderComposer({ mode, provider, activeProviderGroupId: 'codex-sub' });
+    expect(screen.getByRole('button', { name: '组织积分余额' })).toHaveAttribute('data-high', 'true');
+    unmount();
+    renderComposer({ mode, provider: DEEPSEEK_PROVIDER, providers: [provider], activeProviderGroupId: provider.id });
+    expect(screen.queryByRole('button', { name: '组织积分余额' })).toBeNull();
+  });
+
   it.each([
     { label: 'DeepSeek', provider: DEEPSEEK_PROVIDER, group: 'anthropic-sub' },
     { label: 'DeepSeek with stale codex-sub group', provider: DEEPSEEK_PROVIDER, group: 'codex-sub' },

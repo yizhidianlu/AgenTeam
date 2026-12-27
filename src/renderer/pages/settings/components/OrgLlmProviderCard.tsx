@@ -1,3 +1,5 @@
+import { orgPoints, safeLabel } from '../../../../shared/orgPoints';
+import { CompactPoints, PointRefresh } from '@/components/OrgPoints';
 import { useTranslation } from 'react-i18next';
 
 import { ModelVendorIcon, resolveProviderIconHint } from '@/components/ModelVendorIcon';
@@ -10,8 +12,7 @@ import { ProviderCardShell } from './ProviderCardShell';
  * Read-only 4-slot provider card for an organization's model catalogue (`org:<slug>`).
  *
  * The credential and quota live on the Hub; the card only reflects the Rust
- * projection. Intentionally has zero inputs, zero buttons, and zero explanatory
- * copy (`specs/DESIGN.md`).
+ * projection. Refresh is the only action on points-enabled cards.
  */
 export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
   const { t } = useTranslation('settings');
@@ -22,6 +23,7 @@ export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
       (provider.teamId && team.id === provider.teamId) ||
       (orgSlug !== undefined && team.slug === orgSlug),
   );
+  const points = orgPoints(provider);
   const quota = provider.orgQuota;
   const exhausted = quota?.exhausted === true;
   const rawUsedPct = quota?.memberDailyUsedPct;
@@ -29,7 +31,7 @@ export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
   const clampedPercent = hasUsedPct ? Math.max(0, Math.min(100, rawUsedPct)) : null;
   const roundedPercent = clampedPercent !== null ? Math.round(clampedPercent) : null;
   const modelSummary = provider.models
-    .map((model) => model.modelName || model.model)
+    .map((model) => safeLabel(model.modelName || model.model))
     .join(', ');
 
   const statusLabel = exhausted
@@ -57,7 +59,7 @@ export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
           <ModelVendorIcon modelId={singleModelVendorHint} className="h-6 w-6" />
         ) : (
           <OrgEmblem
-            name={provider.name}
+            name={safeLabel(provider.name)}
             slug={orgSlug}
             seed={orgSlug || provider.id}
             teamId={provider.teamId ?? matchedTeam?.id}
@@ -71,12 +73,13 @@ export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
       statusTone={exhausted ? 'warning' : 'success'}
       statusLabel={statusLabel}
       statusDotOrgQuotaState={exhausted ? 'exhausted' : 'available'}
-      title={provider.name}
+      title={safeLabel(provider.name)}
       badge={t('providers.orgQuota')}
       modelsSummary={modelSummary}
       modelCount={provider.models.length}
       modelCountLabel={t('providers.modelCount', { count: provider.models.length })}
-      footer={
+      headerActions={points && <PointRefresh points={points} />}
+      footer={points ? <CompactPoints points={points} /> :
         <>
           <span
             className={`min-w-0 flex-1 truncate text-xs ${

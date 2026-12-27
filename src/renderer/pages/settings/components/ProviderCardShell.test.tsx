@@ -33,7 +33,6 @@ function makeOrgProvider(overrides: Partial<Provider> = {}): Provider {
       day: '2026-12-13',
       currency: 'CNY',
       memberDailyUsedPct: 12.4,
-      teamDailyUsedPct: 4,
       exhausted: false,
       exhaustedScope: null,
     },
@@ -76,7 +75,7 @@ describe('ProviderCardShell & unified card contract (ISS-020 AAAA)', () => {
     expect(screen.getByText('2 模型')).toBeVisible();
   });
 
-  it('collapses multiple org models into a single truncated line with hover title, shows — when quota pct missing, and keeps zero buttons', () => {
+  it('collapses multiple org models into a single truncated line with hover title, shows — when quota pct missing, and keeps legacy cards without refresh', () => {
     const { container } = render(
       <OrgLlmProviderCard
         provider={makeOrgProvider({

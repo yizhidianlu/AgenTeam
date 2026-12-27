@@ -30,6 +30,8 @@ import { LoaderIcon } from '@/components/icons';
 import { useLiveQuotaRefresh } from '@/hooks/useLiveQuotaRefresh';
 import Popover from './ui/Popover';
 import Tip from './Tip';
+import type { Points } from '../../shared/orgPoints';
+import { PointsPanel } from './OrgPoints';
 import './usage-panel.css';
 
 function UsageBar({ percent }: { percent: number }) {
@@ -170,6 +172,7 @@ interface UnifiedUsageRingViewProps {
   isLoading: boolean;
   quotaProvider?: SubscriptionQuotaProvider | null;
   quotaModel?: string;
+  points?: Points;
   onCompact?: () => void;
   onSwitchModel?: () => void;
 }
@@ -179,6 +182,7 @@ function UnifiedUsageRingView({
   isLoading,
   quotaProvider,
   quotaModel,
+  points,
   onCompact,
   onSwitchModel,
 }: UnifiedUsageRingViewProps) {
@@ -220,14 +224,14 @@ function UnifiedUsageRingView({
   const hasContext = !!contextUsage;
   const hasQuota = !!tightestQuota;
 
-  if (!hasContext && !hasQuota) return null;
+  if (!hasContext && !hasQuota && !points) return null;
 
   const ctxLevel = contextUsage ? contextLevel(contextUsage.usedPercent) : null;
   const quotaLevel = tightestQuota ? quotaSeverity(tightestQuota, now) : null;
-  const high = ctxLevel === 'critical' || quotaLevel === 'critical';
+  const high = points?.level ? points.level === 'critical' : ctxLevel === 'critical' || quotaLevel === 'critical';
 
   // 外弧：有订阅额度时显示最紧额度；无订阅额度时退化为上下文进度。
-  const outerPercent = tightestQuota
+  const outerPercent = points?.current ? points.current.percent : tightestQuota
     ? (quotaLevel === 'stale' ? 0 : (tightestQuota.utilization ?? (tightestQuota.status === 'rejected' ? 100 : 0)))
     : (contextUsage?.usedPercent ?? 0);
   const needlePercent = contextUsage?.usedPercent ?? outerPercent;
@@ -237,7 +241,9 @@ function UnifiedUsageRingView({
     : null;
 
   let ariaLabel: string;
-  if (tightestQuota && contextUsage && quotaProvider) {
+  if (points) {
+    ariaLabel = t('orgPoints.title') + (contextUsage ? ' · ' + t('contextUsage.aria', { percent: contextUsage.usedPercent.toFixed(0) }) : '');
+  } else if (tightestQuota && contextUsage && quotaProvider) {
     const qVal = quotaLevel === 'stale'
       ? t('subscriptionQuota.staleShort')
       : (percentText(tightestQuota) ?? (tightestQuota.status === 'rejected' ? t('subscriptionQuota.usedUp') : '—'));
@@ -293,13 +299,13 @@ function UnifiedUsageRingView({
         }}
         aria-label={ariaLabel}
         aria-expanded={open}
-        data-high={high ? 'true' : undefined}
+        data-high={high || points?.level === 'warning' ? 'true' : undefined}
         className="flex h-[30px] w-[30px] items-center justify-center border-0 bg-transparent p-0 usage-gauge"
       >
         <UnifiedSingleRing
           outerPercent={outerPercent}
           needlePercent={needlePercent}
-          gaugeLevel={quotaLevel ?? ctxLevel ?? 'steady'}
+          gaugeLevel={points?.level ?? quotaLevel ?? ctxLevel ?? 'steady'}
           high={high}
         />
       </button>
@@ -358,7 +364,13 @@ function UnifiedUsageRingView({
             </section>
           )}
 
-          {primaryGroup && (
+          {points && (
+            <PointsPanel key={points.org} points={points} onSwitch={onSwitchModel && (() => {
+              closeNow();
+              onSwitchModel();
+            })} />
+          )}
+          {!points && primaryGroup && (
             <section className="usage-quota" aria-label={t(`subscriptionQuota.provider.${primaryGroup.provider}`)}>
               <div className="mb-2 flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
@@ -409,6 +421,7 @@ export interface ContextUsageIndicatorProps {
   /** 当前会话使用的订阅 Provider（由 SimpleChatInput 传入；非订阅 Provider 为 null）。 */
   quotaProvider?: SubscriptionQuotaProvider | null;
   quotaModel?: string;
+  points?: Points;
   /**
    * 触发智能压缩。Chat.tsx 负责选择 builtin SDK 命令或 Runtime 原生控制面；
    * 未提供时不渲染压缩按钮。
@@ -421,6 +434,7 @@ export interface ContextUsageIndicatorProps {
 export default function ContextUsageIndicator({
   quotaProvider = null,
   quotaModel,
+  points,
   onCompact,
   onSwitchModel,
 }: ContextUsageIndicatorProps) {
@@ -431,6 +445,7 @@ export default function ContextUsageIndicator({
       isLoading={tabState?.isLoading ?? false}
       quotaProvider={quotaProvider}
       quotaModel={quotaModel}
+      points={points}
       onCompact={onCompact}
       onSwitchModel={onSwitchModel}
     />
@@ -441,10 +456,12 @@ export default function ContextUsageIndicator({
 export function LauncherQuotaRingIndicator({
   quotaProvider,
   quotaModel,
+  points,
   onSwitchModel,
 }: {
-  quotaProvider: SubscriptionQuotaProvider;
+  quotaProvider?: SubscriptionQuotaProvider | null;
   quotaModel?: string;
+  points?: Points;
   onSwitchModel?: () => void;
 }) {
   return (
@@ -453,6 +470,7 @@ export function LauncherQuotaRingIndicator({
       isLoading={false}
       quotaProvider={quotaProvider}
       quotaModel={quotaModel}
+      points={points}
       onSwitchModel={onSwitchModel}
     />
   );

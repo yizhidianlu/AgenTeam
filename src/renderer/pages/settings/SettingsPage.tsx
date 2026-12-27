@@ -4478,7 +4478,7 @@ export default function Settings({
         {/* Usage Stats section */}
         {mode === 'settings' && activeSection === 'usage-stats' && (
           <div className="mx-auto max-w-5xl px-8 py-8" data-settings-content-container>
-            <UsageStatsPanel />
+            <UsageStatsPanel providers={providers} />
           </div>
         )}
 

@@ -2167,6 +2167,18 @@ export default function Chat({
         : null,
     [rawInPlaceActiveTarget, currentRuntime, currentRuntimeSource, effectiveSelectedProviderId],
   );
+  const turnProviderId = inPlaceActiveTarget?.providerId ?? effectiveSelectedProviderId;
+  const orgTurn = useRef(false);
+  useEffect(() => {
+    const running = isLoading || sessionState === 'running' || sessionState === 'starting';
+    if (orgTurn.current && !running) {
+      void import('@/config/services/hubAccountService')
+        .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(false))
+        .catch(() => undefined);
+    }
+    orgTurn.current = running && !!turnProviderId?.startsWith('org:');
+  }, [isLoading, sessionState, turnProviderId]);
+
   const showBuiltinSdkSlashCommands =
     shouldShowBuiltinSdkSlashCommands(currentRuntime);
   const visibleSdkSlashCommands = useMemo(

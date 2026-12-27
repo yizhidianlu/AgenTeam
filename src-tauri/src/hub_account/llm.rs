@@ -70,6 +70,50 @@ struct WireOrg {
     models: Vec<WireModel>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+struct QuotaBucket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    period: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remaining_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exhausted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+struct MemberPoints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    points_per_cny: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_daily_used_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_daily_cap_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_daily_remaining_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_monthly_used_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_monthly_cap_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_monthly_remaining_points: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    buckets: Vec<QuotaBucket>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct WireQuota {
     #[serde(default)]
@@ -78,8 +122,8 @@ struct WireQuota {
     day: String,
     #[serde(default)]
     member_daily_used_pct: f64,
-    #[serde(default)]
-    team_daily_used_pct: f64,
+    #[serde(flatten)]
+    points: MemberPoints,
     #[serde(default)]
     exhausted: bool,
     #[serde(default)]
@@ -88,6 +132,8 @@ struct WireQuota {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct WireModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_group_key: Option<String>,
     #[serde(default)]
     model_id: String,
     #[serde(default)]
@@ -125,6 +171,8 @@ struct ProviderReasoningEffortOption {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_group_key: Option<String>,
     model: String,
     model_name: String,
     model_series: String,
@@ -158,7 +206,10 @@ struct ProviderQuota {
     day: String,
     currency: String,
     member_daily_used_pct: f64,
-    team_daily_used_pct: f64,
+    #[serde(flatten)]
+    points: MemberPoints,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_at: Option<i64>,
     exhausted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     exhausted_scope: Option<String>,
@@ -288,6 +339,7 @@ fn provider_file_for(org: &WireOrg, mgmt_port: u16) -> Option<(String, ProviderF
                     (None, supported, default_effort)
                 };
             ProviderModel {
+                quota_group_key: model.quota_group_key.clone(),
                 model: model.model_id.trim().to_string(),
                 model_name: {
                     let display = model.display_name.trim();
@@ -366,7 +418,12 @@ fn provider_file_for(org: &WireOrg, mgmt_port: u16) -> Option<(String, ProviderF
                     }
                 },
                 member_daily_used_pct: org.quota.member_daily_used_pct,
-                team_daily_used_pct: org.quota.team_daily_used_pct,
+                points: org.quota.points.clone(),
+                observed_at: org
+                    .quota
+                    .points
+                    .points_per_cny
+                    .map(|_| chrono::Utc::now().timestamp_millis()),
                 exhausted: org.quota.exhausted,
                 exhausted_scope: org.quota.exhausted_scope.clone(),
             },
@@ -611,7 +668,7 @@ mod tests {
                 currency: "CNY".into(),
                 day: "2026-12-08".into(),
                 member_daily_used_pct: 12.5,
-                team_daily_used_pct: 4.0,
+                points: MemberPoints::default(),
                 exhausted: false,
                 exhausted_scope: None,
             },
@@ -621,6 +678,7 @@ mod tests {
 
     fn model(id: &str, vendor: &str, is_default: bool, sort: i32) -> WireModel {
         WireModel {
+            quota_group_key: None,
             model_id: id.into(),
             display_name: "DeepSeek Chat".into(),
             vendor: vendor.into(),
@@ -633,6 +691,36 @@ mod tests {
             default_reasoning_effort: None,
             is_default,
             sort_order: sort,
+        }
+    }
+
+    #[test]
+    fn projects_member_points_without_team_usage() {
+        let mut team = org("demo", vec![model("a", "deepseek", true, 0)]);
+        for quota in [
+            serde_json::json!({"team_daily_used_pct":45}),
+            serde_json::json!({
+                "points_per_cny":100,"member_daily_cap_points":500,"member_monthly_remaining_points":30,
+                "buckets":[{"group_key":"k","period":"month","used_pct":85.33,"remaining_points":12}]
+            }),
+        ] {
+            team.quota = serde_json::from_value(quota.clone()).unwrap();
+            team.models[0] =
+                serde_json::from_value(serde_json::json!({"model_id":"a","quota_group_key":"k"}))
+                    .unwrap();
+            let (_, file) = provider_file_for(&team, 43123).unwrap();
+            let value = serde_json::to_value(file).unwrap();
+            let q = &value["orgQuota"];
+            assert!(q.get("teamDailyUsedPct").is_none());
+            assert_eq!(value["models"][0]["quotaGroupKey"], "k");
+            if quota.get("points_per_cny").is_some() {
+                assert_eq!(q["pointsPerCny"], 100);
+                assert_eq!(q["memberMonthlyRemainingPoints"], 30);
+                assert_eq!(q["buckets"][0]["usedPct"], 85.33);
+                assert_eq!(q["buckets"][0]["groupKey"], "k");
+            } else {
+                assert!(q.get("pointsPerCny").is_none() && q.get("buckets").is_none());
+            }
         }
     }
 
