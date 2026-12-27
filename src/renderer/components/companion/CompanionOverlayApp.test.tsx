@@ -89,6 +89,54 @@ describe('CompanionOverlayApp (ISS-038 V1 permanently click-through overlay)', (
     expect(screen.queryByText(/密码/)).toBeNull();
   });
 
+  it.each(['observing', 'acting', undefined] as const)(
+    'distinguishes working phase %s',
+    (phase) => {
+      const { container } = render(
+        <CompanionOverlayApp
+          initialSnapshot={{
+            ...DEFAULT_COMPANION_SNAPSHOT,
+            mode: 'working',
+            phase,
+          }}
+        />,
+      );
+      const observing = phase === 'observing';
+      const svg = container.querySelector('svg');
+      expect(svg).toHaveAttribute('data-v1-mascot-phase', phase ?? 'acting');
+      expect(container.querySelector('[data-v1-hand="left"]')).toHaveAttribute(
+        'transform',
+        observing ? 'translate(-13 50)' : 'translate(34 92)',
+      );
+      expect(container.querySelector('[data-v1-hand="right"]')).toHaveAttribute(
+        'transform',
+        observing ? 'translate(113 50)' : 'translate(110 99)',
+      );
+      expect(container.querySelector('path[stroke-linecap="round"][d^="M4"]')).toHaveAttribute(
+        'd',
+        observing ? 'M45.5 60.2 Q50 62.5 54.5 60.2' : 'M42 58.6 Q50 65.0 58 58.6',
+      );
+      expect(
+        container.querySelector(observing ? '.v1-pill-dot-observing' : '.v1-pill-dot-acting'),
+      ).toHaveClass(observing ? 'bg-[#0EA5E9]' : 'bg-[#E3876A]');
+      const keys = container.querySelectorAll('[data-v1-keycap]');
+      expect(keys).toHaveLength(observing ? 0 : 3);
+      const button = container.querySelector('[data-v1-mouse-lmb]');
+      const ripple = container.querySelector('[data-v1-mouse-ripple]');
+      if (observing) {
+        expect(button).toBeNull();
+        expect(ripple).toBeNull();
+      } else {
+        keys.forEach((key) => {
+          expect(key).toHaveAttribute('width', '5.6');
+          expect(key).toHaveAttribute('height', '3.2');
+        });
+        expect(button).toHaveAttribute('d', 'M 188 152 L 197 152 A 9 9 0 0 1 188 161 Z');
+        expect(ripple).toHaveAttribute('transform', 'translate(193.5 157.5)');
+      }
+    },
+  );
+
   it.each(['working', 'idle', 'dodging', 'paused'] as const)(
     'renders exactly two floating square block hands and zero long arm bars in %s mode',
     (mode) => {
@@ -105,6 +153,11 @@ describe('CompanionOverlayApp (ISS-038 V1 permanently click-through overlay)', (
 
       const mascot = container.querySelector('[data-v1-mascot-mode]') as SVGSVGElement;
       expect(mascot).not.toBeNull();
+
+      const split = mascot.querySelector('[data-v1-mouse-split="bottom-forward"]');
+      expect(split).toHaveAttribute('y1', '152');
+      expect(split).toHaveAttribute('y2', '161');
+      expect(mascot.querySelector('line[y1="139"][y2="147"]')).toBeNull();
 
       // Two free-floating terracotta block hands, one per side.
       const hands = Array.from(mascot.querySelectorAll('[data-v1-hand]'));
@@ -128,7 +181,7 @@ describe('CompanionOverlayApp (ISS-038 V1 permanently click-through overlay)', (
 
       // No long arm bars anywhere: every terracotta-filled rect is either the
       // 100x90 body or one of the square hands.
-      const terracottaRects = Array.from(mascot.querySelectorAll('rect')).filter(
+      const terracottaRects = Array.from(mascot.querySelectorAll('rect:not([data-v1-keycap])')).filter(
         (rect) => rect.getAttribute('fill') === '#E3876A',
       );
       for (const rect of terracottaRects) {
@@ -139,7 +192,7 @@ describe('CompanionOverlayApp (ISS-038 V1 permanently click-through overlay)', (
       }
       expect(terracottaRects).toHaveLength(3);
 
-      // Working hands keep the reduced-motion-safe pulse; paused hands never
+      // Working hands keep the reduced-motion fallback; paused hands never
       // cover the eyes; overlay never grows interactive controls.
       if (mode === 'working') {
         for (const hand of hands) {

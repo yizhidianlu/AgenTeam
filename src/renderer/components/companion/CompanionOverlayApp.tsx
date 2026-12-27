@@ -82,14 +82,16 @@ export const CompanionOverlayApp: React.FC<CompanionOverlayAppProps> = ({
   const label = companionStatusLabel(snapshot.mode, snapshot.phase);
   const dotClass =
     snapshot.phase === 'emergency_stopped'
-      ? 'bg-rose-500'
+      ? 'bg-[#F43F5E]'
       : snapshot.mode === 'paused'
-        ? 'bg-amber-500'
+        ? 'bg-[#F59E0B]'
         : snapshot.mode === 'dodging'
-          ? 'bg-sky-500'
+          ? 'bg-[#38BDF8]'
           : snapshot.mode === 'working'
-            ? 'bg-[#E3876A] animate-pulse motion-reduce:animate-none'
-            : 'bg-emerald-500';
+            ? snapshot.phase === 'observing'
+              ? 'bg-[#0EA5E9] v1-pill-dot-observing motion-reduce:animate-none'
+              : 'bg-[#E3876A] v1-pill-dot-acting motion-reduce:animate-none'
+            : 'bg-[#10B981]';
 
   return (
     <div
@@ -107,7 +109,12 @@ export const CompanionOverlayApp: React.FC<CompanionOverlayAppProps> = ({
             : 'border-[#1F1B18] bg-[#FBF8F3]/95 text-[#1F1B18]'
         }`}
       >
-        <V1CompanionMascot mode={snapshot.mode} dark={isDark} className="h-auto w-full" />
+        <V1CompanionMascot
+          mode={snapshot.mode}
+          phase={snapshot.phase}
+          dark={isDark}
+          className="h-auto w-full"
+        />
         <div
           data-companion-status-pill
           className={`pointer-events-none mt-1 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-sans text-xs font-semibold leading-5 ${
