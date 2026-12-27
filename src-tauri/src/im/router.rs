@@ -1,0 +1,2543 @@
+// Session Router — maps IM peers to Sidecar instances
+// Handles: peer→Sidecar mapping, crash recovery, idle session collection, and HTTP client factory.
+//
+// Concurrency model:
+//   Global semaphore + per-peer locks live OUTSIDE the router (in the processing loop).
+//   The router lock is only held briefly for data operations (ensure_sidecar, record_response).
+//   SSE streaming to Sidecars happens WITHOUT the router lock, enabling true per-peer parallelism.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::{ulog_info, ulog_warn};
+use reqwest::Client;
+use tauri::{AppHandle, Runtime};
+use tokio::sync::Mutex;
+
+use crate::sidecar::{
+    ensure_session_sidecar_with_runtime_identity_override_lifecycle, release_session_sidecar,
+    resolve_session_runtime_identity_full, ManagedSidecarManager, SidecarOwner,
+};
+
+use super::types::{ImMessage, ImPlatform, ImSourceType, PeerSession};
+
+/// Max concurrent AI requests across all peers
+pub const GLOBAL_CONCURRENCY: usize = 8;
+/// Idle session timeout (30 minutes)
+const IDLE_TIMEOUT_SECS: u64 = 1800;
+/// Max Sidecar restart attempts (reserved for future reconnect logic)
+#[allow(dead_code)]
+const MAX_RESTART_ATTEMPTS: u32 = 5;
+/// Initial restart backoff (seconds)
+#[allow(dead_code)]
+const INITIAL_RESTART_BACKOFF_SECS: u64 = 1;
+/// Max restart backoff (seconds)
+#[allow(dead_code)]
+const MAX_RESTART_BACKOFF_SECS: u64 = 30;
+/// HTTP timeout for Sidecar API calls
+const SIDECAR_HTTP_TIMEOUT_SECS: u64 = 300;
+
+fn short_id(s: &str) -> String {
+    s.chars().take(8).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerMetadataDisposition {
+    Indexed,
+    BirthPending,
+    RotateStale,
+}
+
+/// A source Session may be frozen only when SessionStore currently owns its
+/// metadata. Missing birth-pending and stale Router bindings have no durable
+/// source to preserve and must be replaced without resurrecting the old ID.
+pub(crate) fn peer_binding_source_requires_freeze(
+    disposition: Option<PeerMetadataDisposition>,
+) -> bool {
+    matches!(disposition, Some(PeerMetadataDisposition::Indexed))
+}
+
+fn reconcile_peer_metadata_with_lookup<F>(
+    restored_metadata_birth_pending: bool,
+    restored_metadata_indexed: bool,
+    session_id: &str,
+    metadata_exists: F,
+) -> PeerMetadataDisposition
+where
+    F: FnOnce(&str) -> bool,
+{
+    if metadata_exists(session_id) {
+        return PeerMetadataDisposition::Indexed;
+    }
+    if restored_metadata_birth_pending && !restored_metadata_indexed {
+        return PeerMetadataDisposition::BirthPending;
+    }
+    PeerMetadataDisposition::RotateStale
+}
+
+/// Result of Phase 1 of ensure_sidecar: either the sidecar is healthy, or we need to create one.
+pub enum EnsureSidecarPrep {
+    /// Existing sidecar is healthy — return immediately with port.
+    Healthy(u16),
+    /// Need to create/restart sidecar — extracted info for Phase 2.
+    NeedCreate(EnsureSidecarInfo),
+}
+
+/// Info extracted from router state needed to create a sidecar (Phase 2).
+/// Cloned out so the router lock can be released during the blocking create.
+#[derive(Clone)]
+pub struct EnsureSidecarInfo {
+    pub session_key: String,
+    pub session_id: String,
+    pub workspace: PathBuf,
+    pub prev_count: u32,
+    pub metadata_birth_pending: bool,
+    pub metadata_indexed: bool,
+    pub runtime_override: Option<String>,
+    pub runtime_source_override: Option<String>,
+}
+
+/// Transient proof for one peer binding mutation. It is never persisted as a
+/// second state owner: the Router remains authoritative, while this snapshot
+/// only permits exact rollback if the durable projection fails.
+#[derive(Debug, Clone)]
+pub struct PeerBindingTransition {
+    session_key: String,
+    prior: Option<PeerSession>,
+    target_session_id: String,
+}
+
+impl PeerBindingTransition {
+    pub fn old_session_id(&self) -> Option<&str> {
+        self.prior.as_ref().map(|peer| peer.session_id.as_str())
+    }
+
+    pub fn target_session_id(&self) -> &str {
+        &self.target_session_id
+    }
+}
+
+/// Error from Sidecar routing — distinguishes rejection from unknown admission.
+#[derive(Debug)]
+pub enum RouteError {
+    /// Sidecar setup failed (ensure_sidecar error)
+    Setup(String),
+    /// HTTP request or response decoding failed; execution may already be admitted.
+    Unavailable(String),
+    /// Sidecar returned non-success HTTP status
+    Response(u16, String),
+}
+
+impl RouteError {
+    pub fn admission_is_unknown(&self) -> bool {
+        // A server error may follow runtime admission (for example, metadata
+        // persistence fails). Only the producer registry can settle that input.
+        matches!(self, Self::Unavailable(_) | Self::Response(500..=599, _))
+    }
+}
+
+impl std::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(e) => write!(f, "{}", e),
+            Self::Unavailable(e) => write!(f, "Sidecar unavailable: {}", e),
+            Self::Response(status, body) => write!(f, "Sidecar returned {}: {}", status, body),
+        }
+    }
+}
+
+pub struct SessionRouter {
+    peer_sessions: HashMap<String, PeerSession>,
+    peer_history: HashMap<String, super::types::PeerSessionHistory>,
+    default_workspace: PathBuf,
+    http_client: Client,
+    /// Agent ID (if this router belongs to an Agent channel). None for legacy IM bots.
+    agent_id: Option<String>,
+    /// Owning Agent Channel ID; locates Channel-owned config such as Team AI peer profiles.
+    channel_id: Option<String>,
+}
+
+/// Private peer target selected for heartbeat/cron delivery.
+#[derive(Debug, Clone)]
+pub struct HeartbeatPeerTarget {
+    pub session_key: String,
+    pub source: String,
+    pub source_id: String,
+    pub last_active: Instant,
+}
+
+/// Create an HTTP client configured for local Sidecar communication.
+pub fn create_sidecar_http_client() -> Client {
+    crate::local_http::json_client(Duration::from_secs(SIDECAR_HTTP_TIMEOUT_SECS))
+}
+
+/// HTTP client for SSE streaming (read_timeout as idle timeout, not overall timeout).
+/// No overall timeout — the stream stays open until the turn completes.
+/// read_timeout acts as idle timeout: if no bytes arrive within 300s, the connection drops.
+/// Heartbeat from Sidecar is 15s; 300s margin covers cold-start SDK initialization.
+pub fn create_sidecar_stream_client() -> Client {
+    crate::local_http::sse_client()
+}
+
+impl SessionRouter {
+    pub fn new(default_workspace: PathBuf) -> Self {
+        Self {
+            peer_sessions: HashMap::new(),
+            peer_history: HashMap::new(),
+            default_workspace,
+            http_client: create_sidecar_http_client(),
+            agent_id: None,
+            channel_id: None,
+        }
+    }
+
+    /// Create a router for an Agent channel (uses `agent:` session key format).
+    pub fn new_for_agent(default_workspace: PathBuf, agent_id: String) -> Self {
+        Self {
+            peer_sessions: HashMap::new(),
+            peer_history: HashMap::new(),
+            default_workspace,
+            http_client: create_sidecar_http_client(),
+            agent_id: Some(agent_id),
+            channel_id: None,
+        }
+    }
+
+    /// Attach the Agent Channel this router serves.
+    pub fn with_channel_id(mut self, channel_id: String) -> Self {
+        self.channel_id = Some(channel_id);
+        self
+    }
+
+    /// `(agentId, channelId)` for an Agent Channel router.
+    pub fn channel_owner(&self) -> Option<(&str, &str)> {
+        Some((self.agent_id.as_deref()?, self.channel_id.as_deref()?))
+    }
+
+    /// Generate session key from IM message.
+    /// If agent_id is set, uses new format: agent:{agentId}:{channelType}:{type}:{id}
+    /// Otherwise falls back to legacy: im:{platform}:{type}:{id}
+    pub fn session_key(&self, msg: &ImMessage) -> String {
+        self.session_key_for_peer(&msg.platform, &msg.source_type, &msg.chat_id)
+    }
+
+    /// The same identity function serves inbound messages and internal handoffs.
+    pub(crate) fn session_key_for_peer(
+        &self,
+        platform: &ImPlatform,
+        source_type: &ImSourceType,
+        id: &str,
+    ) -> String {
+        let source = match source_type {
+            ImSourceType::Private => "private",
+            ImSourceType::Group => "group",
+        };
+        match &self.agent_id {
+            Some(agent) => format!("agent:{agent}:{platform}:{source}:{id}"),
+            None => format!("im:{platform}:{source}:{id}"),
+        }
+    }
+
+    /// Startup-only repair, before any peer fences or Sidecar owners exist.
+    /// Known install-ID aliases become the registered protocol key. A real
+    /// inbound binding wins over its historical handoff alias; Sessions and
+    /// transcripts are never deleted or merged. Validate the whole set first.
+    pub(crate) fn reconcile_protocol_bindings(
+        &mut self,
+        configured: &ImPlatform,
+        registered: &ImPlatform,
+    ) -> Result<usize, String> {
+        let mut moves = Vec::new();
+        for peer in self.peer_sessions.values() {
+            let source_id = super::channel_messaging::inbound_peer_id(registered, &peer.source_id);
+            let canonical = self.session_key_for_peer(registered, &peer.source_type, &source_id);
+            if peer.session_key == canonical {
+                continue;
+            }
+            let alias = self.session_key_for_peer(configured, &peer.source_type, &peer.source_id);
+            let prefixed =
+                self.session_key_for_peer(registered, &peer.source_type, &peer.source_id);
+            if (peer.session_key != alias && peer.session_key != prefixed) || peer.sidecar_port != 0
+            {
+                return Err(format!(
+                    "Cannot reconcile Channel binding {}; unexpected protocol or active owner",
+                    peer.session_key
+                ));
+            }
+            moves.push((peer.session_key.clone(), canonical, source_id));
+        }
+        // Without an inbound key, two different alias Sessions have no
+        // authoritative winner. Do not let HashMap iteration decide.
+        for (_, canonical, _) in &moves {
+            if !self.peer_sessions.contains_key(canonical)
+                && moves.iter().filter(|(_, key, _)| key == canonical).count() > 1
+            {
+                return Err(format!(
+                    "Ambiguous historical Channel bindings for {canonical}"
+                ));
+            }
+        }
+        let count = moves.len();
+        for (alias, canonical, source_id) in moves {
+            let mut peer = self
+                .peer_sessions
+                .remove(&alias)
+                .expect("validated binding");
+            peer.session_key = canonical.clone();
+            peer.source_id = source_id;
+            match self.peer_sessions.entry(canonical.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(peer);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    ulog_info!("[im-router] Detached duplicate binding {} (Session {}); keeping {} (Session {}). History retained.", alias, peer.session_id, canonical, entry.get().session_id);
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn display_name_from_message(msg: &ImMessage) -> Option<String> {
+        match msg.source_type {
+            ImSourceType::Private => msg
+                .sender_name
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| Some(msg.sender_id.clone())),
+            ImSourceType::Group => msg
+                .hint_group_name
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| Some(msg.chat_id.clone())),
+        }
+    }
+
+    /// Update human-readable peer metadata from the latest inbound message.
+    /// Routing remains keyed by `session_key`; these fields only make status
+    /// snapshots explicit enough for desktop handover UI to target a specific
+    /// private/group chat instead of the whole channel.
+    pub fn update_peer_metadata_from_message(&mut self, session_key: &str, msg: &ImMessage) {
+        if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+            let candidate = Self::display_name_from_message(msg);
+            let peer_id = if msg.source_type == ImSourceType::Group {
+                &msg.chat_id
+            } else {
+                &msg.sender_id
+            };
+            if ps.source_display_name.is_none()
+                || candidate.as_ref().is_some_and(|name| name != peer_id)
+            {
+                ps.source_display_name = candidate;
+            }
+            ps.last_sender_name = msg
+                .sender_name
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            // Preserve the observed sender↔chat relationship in existing health
+            // history. Native Feishu's open_id is not its p2p chat_id.
+            let entry = self.peer_history.entry(session_key.to_string()).or_insert_with(|| {
+                super::types::PeerSessionHistory {
+                    session_key: session_key.to_string(),
+                    source_type: ps.source_type.clone(),
+                    source_id: ps.source_id.clone(),
+                    source_display_name: ps.source_display_name.clone(),
+                    user_id: None,
+                    user_username: None,
+                    workspace_path: ps.workspace_path.display().to_string(),
+                    session_ids: Vec::new(),
+                    last_announced_context: None,
+                }
+            });
+            if msg.source_type == ImSourceType::Private {
+                entry.user_id = Some(msg.sender_id.clone());
+                entry.user_username = if msg.platform == ImPlatform::Telegram {
+                    msg.source_metadata.sender_username.clone()
+                } else { None };
+            }
+        }
+    }
+
+    /// Ensure under the caller's per-peer fence, releasing the router mutex
+    /// during process startup. Recovery calls back into channel-context lookup,
+    /// which must be able to read this same router before readiness can complete.
+    pub async fn ensure_sidecar<R: Runtime>(
+        router: &Arc<Mutex<Self>>,
+        session_key: &str,
+        app_handle: &AppHandle<R>,
+        manager: &ManagedSidecarManager,
+    ) -> Result<(u16, bool), String> {
+        let prep = router
+            .lock()
+            .await
+            .prepare_ensure_sidecar(session_key, manager)
+            .await;
+        Self::complete_ensure_sidecar(router, session_key, prep, |info| {
+            Self::create_sidecar_blocking(info, app_handle, manager)
+        })
+        .await
+    }
+
+    async fn complete_ensure_sidecar<F, Fut>(
+        router: &Arc<Mutex<Self>>,
+        session_key: &str,
+        prep: EnsureSidecarPrep,
+        create: F,
+    ) -> Result<(u16, bool), String>
+    where
+        F: FnOnce(EnsureSidecarInfo) -> Fut,
+        Fut: std::future::Future<Output = Result<(u16, bool), String>>,
+    {
+        match prep {
+            EnsureSidecarPrep::Healthy(port) => Ok((port, false)),
+            EnsureSidecarPrep::NeedCreate(info) => {
+                let (port, is_new) = create(info.clone()).await?;
+                router
+                    .lock()
+                    .await
+                    .commit_ensure_sidecar(session_key, &info, port);
+                Ok((port, is_new))
+            }
+        }
+    }
+
+    // ---- Split ensure_sidecar into 3 phases for lock-free blocking ----
+
+    /// Phase 1: Check if sidecar is healthy, or extract info needed to create one.
+    /// If unhealthy, zeros `sidecar_port` to prevent idle-collector from killing
+    /// the sidecar that Phase 2 will create (TOCTOU guard).
+    /// Holds the lock briefly (health check ~4.5s worst case).
+    pub async fn prepare_ensure_sidecar(
+        &mut self,
+        session_key: &str,
+        manager: &ManagedSidecarManager,
+    ) -> EnsureSidecarPrep {
+        if let Some(session_id) = self
+            .peer_sessions
+            .get(session_key)
+            .map(|peer| peer.session_id.clone())
+        {
+            let _lifecycle = crate::sidecar::acquire_session_lifecycle(&[&session_id]).await;
+            let has_live_owner = manager
+                .lock()
+                .is_ok_and(|state| state.session_has_owners(&session_id));
+            match crate::sidecar::has_persisted_session_owner(&session_id).await {
+                Ok(false) if !has_live_owner => {
+                    self.reconcile_peer_session_metadata_before_use(session_key, manager)
+                        .await
+                }
+                Ok(_) => {}
+                Err(error) => ulog_warn!(
+                    "[im-router] Skipping Session identity reconciliation for {}: {}",
+                    session_id,
+                    error
+                ),
+            }
+        }
+
+        // Check existing peer session
+        if let Some(ps) = self.peer_sessions.get(session_key) {
+            if ps.sidecar_port > 0 {
+                if self.check_sidecar_health(ps.sidecar_port).await {
+                    return EnsureSidecarPrep::Healthy(ps.sidecar_port);
+                }
+                ulog_warn!(
+                    "[im-router] Sidecar on port {} unhealthy for {}",
+                    ps.sidecar_port,
+                    session_key
+                );
+            }
+        }
+        // Zero the port BEFORE releasing the lock. This prevents idle-collector
+        // from calling release_session_sidecar on a sidecar that Phase 2 is about
+        // to create (idle-collector skips entries with port=0).
+        if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+            ps.sidecar_port = 0;
+        }
+
+        let peer_session = self.peer_sessions.get(session_key);
+        let prev_count = peer_session.map(|ps| ps.message_count).unwrap_or(0);
+        let metadata_birth_pending = peer_session
+            .map(|ps| ps.metadata_birth_pending)
+            .unwrap_or(true);
+        let metadata_indexed = peer_session.map(|ps| ps.metadata_indexed).unwrap_or(false);
+
+        let workspace = self
+            .peer_sessions
+            .get(session_key)
+            .map(|ps| ps.workspace_path.clone())
+            .unwrap_or_else(|| self.default_workspace.clone());
+
+        let session_id = self
+            .peer_sessions
+            .get(session_key)
+            .map(|ps| ps.session_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        EnsureSidecarPrep::NeedCreate(EnsureSidecarInfo {
+            session_key: session_key.to_string(),
+            session_id,
+            workspace,
+            prev_count,
+            metadata_birth_pending,
+            metadata_indexed,
+            runtime_override: None,
+            runtime_source_override: None,
+        })
+    }
+
+    pub(crate) fn classify_peer_session_metadata_for_binding_rotation_with_lookup<F>(
+        &self,
+        session_key: &str,
+        metadata_exists: F,
+    ) -> Option<PeerMetadataDisposition>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let peer = self.peer_sessions.get(session_key)?;
+        Some(reconcile_peer_metadata_with_lookup(
+            peer.metadata_birth_pending,
+            peer.metadata_indexed,
+            &peer.session_id,
+            metadata_exists,
+        ))
+    }
+
+    /// Classify the source binding against SessionStore without mutating the
+    /// Router or Sidecar owners. Binding rotations need this read before freeze
+    /// while preserving their exact stage/persist/release rollback boundary.
+    pub(crate) fn classify_peer_session_metadata_for_binding_rotation(
+        &self,
+        session_key: &str,
+    ) -> Option<PeerMetadataDisposition> {
+        self.classify_peer_session_metadata_for_binding_rotation_with_lookup(session_key, |sid| {
+            resolve_session_runtime_identity_full(sid).is_some()
+        })
+    }
+
+    async fn reconcile_peer_session_metadata_before_use(
+        &mut self,
+        session_key: &str,
+        manager: &ManagedSidecarManager,
+    ) {
+        let Some(snapshot) = self.peer_sessions.get(session_key) else {
+            return;
+        };
+
+        let disposition = self
+            .classify_peer_session_metadata_for_binding_rotation(session_key)
+            .expect("peer binding exists after snapshot lookup");
+
+        match disposition {
+            PeerMetadataDisposition::Indexed => {
+                if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+                    ps.metadata_birth_pending = false;
+                    ps.metadata_indexed = true;
+                }
+            }
+            PeerMetadataDisposition::BirthPending => {
+                if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+                    ps.metadata_birth_pending = true;
+                    ps.metadata_indexed = false;
+                }
+            }
+            PeerMetadataDisposition::RotateStale => {
+                let old_session_id = snapshot.session_id.clone();
+                let new_session_id = uuid::Uuid::new_v4().to_string();
+                let owner = SidecarOwner::Agent(session_key.to_string());
+                if let Err(e) = release_session_sidecar(manager, &old_session_id, &owner).await {
+                    ulog_warn!(
+                        "[im-router] Failed to release stale unindexed peer session {} for {}: {}",
+                        short_id(&old_session_id),
+                        session_key,
+                        e
+                    );
+                }
+                if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+                    ps.session_id = new_session_id.clone();
+                    ps.sidecar_port = 0;
+                    ps.message_count = 0;
+                    ps.metadata_birth_pending = true;
+                    ps.metadata_indexed = false;
+                    ps.last_active = Instant::now();
+                }
+                ulog_info!(
+                    "[im-router] Rotated stale unindexed peer session before use: {} -> {} (session_key={})",
+                    short_id(&old_session_id),
+                    short_id(&new_session_id),
+                    session_key
+                );
+            }
+        }
+    }
+
+    /// Phase 2: Create the sidecar (blocking, up to 5 minutes). Does NOT hold the router lock.
+    /// This is a static method — callers invoke it after releasing the lock.
+    ///
+    /// Returns `(port, is_new)`. `is_new` is the AUTHORITATIVE value from
+    /// `ensure_session_sidecar` (decided inside the manager lock): false when the
+    /// manager reused an already-healthy Sidecar (adding only the Agent owner),
+    /// true when it spawned one. Execution configuration remains Session-owned.
+    pub async fn create_sidecar_blocking<R: Runtime>(
+        info: EnsureSidecarInfo,
+        app_handle: &AppHandle<R>,
+        manager: &ManagedSidecarManager,
+    ) -> Result<(u16, bool), String> {
+        let owner = SidecarOwner::Agent(info.session_key.clone());
+        let app_clone = app_handle.clone();
+        let manager_clone = Arc::clone(manager);
+        let sid = info.session_id.clone();
+        let ws = info.workspace.clone();
+        let runtime_override = info.runtime_override.clone();
+        let runtime_source_override = info.runtime_source_override.clone();
+
+        let result = ensure_session_sidecar_with_runtime_identity_override_lifecycle(
+            app_clone,
+            manager_clone,
+            sid,
+            ws,
+            owner,
+            runtime_override,
+            runtime_source_override,
+        )
+        .await
+        .map_err(|e| format!("Failed to ensure Sidecar: {}", e))?;
+
+        ulog_info!(
+            "[im-router] Sidecar ready for {} on port {} (workspace={}, is_new={})",
+            info.session_key,
+            result.port,
+            info.workspace.display(),
+            result.is_new,
+        );
+
+        Ok((result.port, result.is_new))
+    }
+
+    /// Phase 3: Write the new sidecar port back into the peer session map.
+    /// Holds the lock briefly.
+    pub fn commit_ensure_sidecar(
+        &mut self,
+        session_key: &str,
+        info: &EnsureSidecarInfo,
+        port: u16,
+    ) {
+        let (source_type, source_id) = parse_session_key(session_key);
+        self.peer_sessions.insert(
+            session_key.to_string(),
+            PeerSession {
+                session_key: session_key.to_string(),
+                session_id: info.session_id.clone(),
+                sidecar_port: port,
+                workspace_path: info.workspace.clone(),
+                source_type,
+                source_id,
+                source_display_name: None,
+                last_sender_name: None,
+                message_count: info.prev_count,
+                metadata_birth_pending: info.metadata_birth_pending,
+                metadata_indexed: info.metadata_indexed,
+                last_active: Instant::now(),
+            },
+        );
+    }
+
+    /// Get a reference to a peer session by session_key.
+    pub fn default_workspace_path(&self) -> PathBuf {
+        self.default_workspace.clone()
+    }
+
+    pub fn get_peer_session(&self, session_key: &str) -> Option<&PeerSession> {
+        self.peer_sessions.get(session_key)
+    }
+
+    /// Record a successful response only for the binding that admitted the
+    /// turn. `/new` may rotate this stable peer key while A is still finishing;
+    /// that stale terminal must not materialize or increment the pending B.
+    pub fn record_response_if_bound(
+        &mut self,
+        session_key: &str,
+        admitted_session_id: &str,
+    ) -> bool {
+        let Some(peer) = self.peer_sessions.get_mut(session_key) else {
+            return false;
+        };
+        if peer.session_id != admitted_session_id {
+            return false;
+        }
+        peer.message_count += 1;
+        peer.metadata_birth_pending = false;
+        peer.metadata_indexed = true;
+        peer.last_active = Instant::now();
+        true
+    }
+
+    /// Check if Sidecar is healthy via HTTP.
+    /// Uses retry with increasing timeout to avoid false positives when Bun is
+    /// temporarily busy (MCP tool execution, heavy computation, GC pause).
+    async fn check_sidecar_health(&self, port: u16) -> bool {
+        let url = format!("http://127.0.0.1:{}/health", port);
+        // Retry once with longer timeout before declaring unhealthy.
+        // First attempt: 1.5s (handles normal load).
+        // Retry: 3s (handles heavy MCP processing / GC pauses).
+        for timeout_ms in [1500u64, 3000] {
+            match self
+                .http_client
+                .get(&url)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Snapshot candidates only. The caller must hold the peer admission fence,
+    /// check unfinished replies, and release owners outside the Router lock.
+    pub fn idle_candidates(&self) -> Vec<(String, String, u16)> {
+        self.peer_sessions
+            .iter()
+            .filter(|(_, ps)| {
+                ps.sidecar_port > 0 && ps.last_active.elapsed().as_secs() >= IDLE_TIMEOUT_SECS
+            })
+            .map(|(key, ps)| (key.clone(), ps.session_id.clone(), ps.sidecar_port))
+            .collect()
+    }
+
+    pub fn idle_binding_matches(&self, key: &str, session_id: &str, port: u16) -> bool {
+        self.peer_sessions.get(key).is_some_and(|ps| {
+            ps.session_id == session_id
+                && ps.sidecar_port == port
+                && ps.last_active.elapsed().as_secs() >= IDLE_TIMEOUT_SECS
+        })
+    }
+
+    pub fn commit_idle_release(&mut self, key: &str, session_id: &str, port: u16) {
+        if self.idle_binding_matches(key, session_id, port) {
+            self.peer_sessions
+                .get_mut(key)
+                .expect("checked binding")
+                .sidecar_port = 0;
+        }
+    }
+
+    /// Get workspace path for a peer session (for attachment file saving).
+    pub fn peer_session_workspace(&self, session_key: &str) -> Option<PathBuf> {
+        self.peer_sessions
+            .get(session_key)
+            .map(|ps| ps.workspace_path.clone())
+    }
+
+    /// Get the default workspace path.
+    pub fn default_workspace(&self) -> &PathBuf {
+        &self.default_workspace
+    }
+
+    /// Find any active session with a running Sidecar.
+    /// Returns (port, source_string, source_id) for cron tasks etc.
+    /// Picks the most recently active session for deterministic behavior.
+    pub fn find_any_active_session(&self) -> Option<(u16, String, String)> {
+        self.peer_sessions
+            .values()
+            .filter(|ps| ps.sidecar_port > 0)
+            .max_by_key(|ps| ps.last_active)
+            .map(|ps| {
+                (
+                    ps.sidecar_port,
+                    session_key_to_source_str(&ps.session_key),
+                    ps.source_id.clone(),
+                )
+            })
+    }
+
+    /// Find any peer session (regardless of sidecar status).
+    /// Returns (session_key, source_string, source_id).
+    /// Used by heartbeat/cron to find a session to wake up even if sidecar was idle-collected.
+    /// Picks the most recently active session for deterministic behavior.
+    pub fn find_any_peer_session(&self) -> Option<(String, String, String)> {
+        self.latest_private_peer_session_target()
+            .map(|target| (target.session_key, target.source, target.source_id))
+    }
+
+    /// Return a private peer target by exact session key.
+    /// Explicit Agent-level heartbeat targets use this and never fallback to
+    /// another peer if it returns None.
+    pub fn get_private_peer_session_target(
+        &self,
+        session_key: &str,
+    ) -> Option<HeartbeatPeerTarget> {
+        self.peer_sessions
+            .get(session_key)
+            .filter(|ps| ps.source_type == ImSourceType::Private)
+            .map(peer_to_heartbeat_target)
+    }
+
+    /// Return the latest private peer target, ignoring sidecar liveness.
+    /// Used only by legacy per-bot wakes that have no explicit Agent target.
+    pub fn latest_private_peer_session_target(&self) -> Option<HeartbeatPeerTarget> {
+        self.peer_sessions
+            .values()
+            .filter(|ps| ps.source_type == ImSourceType::Private)
+            .max_by_key(|ps| ps.last_active)
+            .map(peer_to_heartbeat_target)
+    }
+
+    pub fn active_private_peer_session_port(&self, session_key: &str) -> Option<u16> {
+        self.peer_sessions
+            .get(session_key)
+            .filter(|ps| ps.source_type == ImSourceType::Private)
+            .filter(|ps| ps.sidecar_port > 0)
+            .map(|ps| ps.sidecar_port)
+    }
+
+    pub fn latest_active_private_peer_session_port(&self) -> Option<u16> {
+        self.peer_sessions
+            .values()
+            .filter(|ps| ps.source_type == ImSourceType::Private)
+            .filter(|ps| ps.sidecar_port > 0)
+            .max_by_key(|ps| ps.last_active)
+            .map(|ps| ps.sidecar_port)
+    }
+
+    pub fn peer_source_type(&self, session_key: &str) -> Option<ImSourceType> {
+        self.peer_sessions
+            .get(session_key)
+            .map(|ps| ps.source_type.clone())
+    }
+
+    /// Touch session activity timestamp to prevent idle collection.
+    /// Called after heartbeat successfully uses a sidecar.
+    pub fn touch_session_activity(&mut self, session_key: &str) {
+        if let Some(ps) = self.peer_sessions.get_mut(session_key) {
+            ps.last_active = Instant::now();
+        }
+    }
+
+    /// True only while this peer binding points at a Rust-minted session_id that
+    /// has not yet been accepted by the sidecar as a real AgenTeam session.
+    pub fn metadata_birth_pending(&self, session_key: &str) -> bool {
+        self.peer_sessions
+            .get(session_key)
+            .map(|ps| ps.metadata_birth_pending)
+            .unwrap_or(false)
+    }
+
+    /// The sidecar accepted the first enqueue for this exact peer-session
+    /// incarnation. The expected id fences delayed ACKs from an older binding:
+    /// `session_key` is stable across runtime/model rotations, `session_id` is not.
+    pub fn mark_metadata_birth_consumed_if_session(
+        &mut self,
+        session_key: &str,
+        expected_session_id: &str,
+    ) -> bool {
+        let Some(ps) = self.peer_sessions.get_mut(session_key) else {
+            return false;
+        };
+        if ps.session_id != expected_session_id || !ps.metadata_birth_pending {
+            return false;
+        }
+        ps.metadata_birth_pending = false;
+        ps.metadata_indexed = true;
+        true
+    }
+
+    // ===== Surface handover helpers (PRD 0.2.14) =====
+
+    /// True if a peer_session entry exists for the given session_key.
+    /// Used by `cmd_session_new_with_surface_migration` to find which channel
+    /// owns a session_key without exposing the full HashMap.
+    pub fn has_peer_session(&self, session_key: &str) -> bool {
+        self.peer_sessions.contains_key(session_key)
+    }
+
+    /// Snapshot a peer_session for read-only inspection (e.g. capture
+    /// `prior_session_id` before we overwrite the entry during handover).
+    pub fn peer_session_snapshot(&self, session_key: &str) -> Option<PeerSession> {
+        self.peer_sessions.get(session_key).cloned()
+    }
+
+    pub fn restore_peer_history(&mut self, history: Vec<super::types::PeerSessionHistory>) {
+        self.peer_history = history
+            .into_iter()
+            .map(|entry| (entry.session_key.clone(), entry))
+            .collect();
+    }
+
+    pub fn peer_history(&self) -> Vec<super::types::PeerSessionHistory> {
+        let mut history = self.peer_history.clone();
+        for peer in self.peer_sessions.values() {
+            let entry = history.entry(peer.session_key.clone()).or_insert_with(|| {
+                super::types::PeerSessionHistory {
+                    session_key: peer.session_key.clone(),
+                    source_type: peer.source_type.clone(),
+                    source_id: peer.source_id.clone(),
+                    source_display_name: peer.source_display_name.clone(),
+                    user_id: None,
+                    user_username: None,
+                    workspace_path: peer.workspace_path.display().to_string(),
+                    session_ids: Vec::new(),
+                    last_announced_context: None,
+                }
+            });
+            if peer.source_display_name.is_some() {
+                entry.source_display_name = peer.source_display_name.clone();
+            }
+            if (peer.metadata_indexed || !peer.metadata_birth_pending)
+                && !entry.session_ids.contains(&peer.session_id)
+            {
+                entry.session_ids.push(peer.session_id.clone());
+            }
+        }
+        let mut entries: Vec<_> = history.into_values().collect();
+        entries.sort_by(|a, b| a.session_key.cmp(&b.session_key));
+        entries
+    }
+
+    fn remember_current_peers(&mut self) {
+        self.peer_history = self
+            .peer_history()
+            .into_iter()
+            .map(|entry| (entry.session_key.clone(), entry))
+            .collect();
+    }
+
+    pub fn knows_peer(&self, key: &str) -> bool {
+        self.peer_sessions.contains_key(key) || self.peer_history.contains_key(key)
+    }
+
+    pub fn last_announced_context(
+        &self,
+        session_key: &str,
+    ) -> Option<super::types::AnnouncedReplyContext> {
+        self.peer_history
+            .get(session_key)
+            .and_then(|entry| entry.last_announced_context.clone())
+    }
+
+    pub fn set_last_announced_context(
+        &mut self,
+        session_key: &str,
+        context: super::types::AnnouncedReplyContext,
+    ) {
+        self.remember_current_peers();
+        if let Some(entry) = self.peer_history.get_mut(session_key) {
+            entry.last_announced_context = Some(context);
+            return;
+        }
+        let (source_type, source_id) = parse_session_key(session_key);
+        let workspace_path = self.default_workspace.display().to_string();
+        self.peer_history.insert(
+            session_key.to_string(),
+            super::types::PeerSessionHistory {
+                session_key: session_key.to_string(),
+                source_type,
+                source_id,
+                source_display_name: None,
+                user_id: None,
+                user_username: None,
+                workspace_path,
+                session_ids: Vec::new(),
+                last_announced_context: Some(context),
+            },
+        );
+    }
+
+    /// Clear all live peer bindings while preserving `peer_history` on the
+    /// source Agent side (used when a Channel switches to another Project).
+    pub async fn release_bindings_preserving_history(
+        &mut self,
+        manager: &ManagedSidecarManager,
+    ) -> Result<usize, String> {
+        self.remember_current_peers();
+        self.release_all(manager).await
+    }
+
+    /// Insert-or-replace a peer_session — used by handover to redirect a
+    /// channel binding to a new session_id. Caller is responsible for
+    /// SidecarOwner accounting (release old, ensure new) — this method only
+    /// touches the router's HashMap.
+    pub fn upsert_peer_session(&mut self, ps: PeerSession) {
+        self.remember_current_peers();
+        self.peer_sessions.insert(ps.session_key.clone(), ps);
+    }
+
+    /// Stage the owner-scoped `/new` binding. The old Sidecar identity is not
+    /// touched; its Agent owner is released only after the caller durably
+    /// projects this pending peer state.
+    pub fn stage_new_session_binding(&mut self, session_key: &str) -> PeerBindingTransition {
+        self.remember_current_peers();
+        let prior = self.peer_sessions.get(session_key).cloned();
+        let target_session_id = uuid::Uuid::new_v4().to_string();
+        let next = match prior.as_ref() {
+            Some(peer) => PeerSession {
+                session_id: target_session_id.clone(),
+                sidecar_port: 0,
+                message_count: 0,
+                metadata_birth_pending: true,
+                metadata_indexed: false,
+                last_active: Instant::now(),
+                ..peer.clone()
+            },
+            None => {
+                let (source_type, source_id) = parse_session_key(session_key);
+                PeerSession {
+                    session_key: session_key.to_string(),
+                    session_id: target_session_id.clone(),
+                    sidecar_port: 0,
+                    workspace_path: self.default_workspace.clone(),
+                    source_type,
+                    source_id,
+                    source_display_name: None,
+                    last_sender_name: None,
+                    message_count: 0,
+                    metadata_birth_pending: true,
+                    metadata_indexed: false,
+                    last_active: Instant::now(),
+                }
+            }
+        };
+        self.peer_sessions.insert(session_key.to_string(), next);
+        PeerBindingTransition {
+            session_key: session_key.to_string(),
+            prior,
+            target_session_id,
+        }
+    }
+
+    /// A metadata-first IM birth uses the returned Product Session id, never a second UUID.
+    pub fn stage_materialized_session_binding(
+        &mut self,
+        session_key: &str,
+        session_id: &str,
+    ) -> PeerBindingTransition {
+        let mut transition = self.stage_new_session_binding(session_key);
+        transition.target_session_id = session_id.to_string();
+        if let Some(peer) = self.peer_sessions.get_mut(session_key) {
+            peer.session_id = session_id.to_string();
+            peer.metadata_birth_pending = false;
+            peer.metadata_indexed = true;
+        }
+        transition
+    }
+
+    /// Stage desktop surface migration after binding and live-owner admission.
+    /// Cache only the Manager-proven Channel lease port. Dormant bindings keep
+    /// port 0 for the next ensure; attached leases remain eligible for idle release.
+    pub fn stage_surface_session_migration(
+        &mut self,
+        session_key: &str,
+        expected_old_session_id: &str,
+        target_session_id: &str,
+        channel_sidecar_port: u16,
+    ) -> Result<PeerBindingTransition, String> {
+        let prior = self
+            .peer_sessions
+            .get(session_key)
+            .cloned()
+            .ok_or_else(|| format!("No peer binding for {session_key}"))?;
+        if prior.session_id != expected_old_session_id {
+            return Err(format!(
+                "Peer binding changed before surface migration: expected {}, found {}",
+                expected_old_session_id, prior.session_id
+            ));
+        }
+        let next = PeerSession {
+            session_id: target_session_id.to_string(),
+            sidecar_port: channel_sidecar_port,
+            message_count: 0,
+            metadata_birth_pending: false,
+            metadata_indexed: true,
+            last_active: Instant::now(),
+            ..prior.clone()
+        };
+        self.remember_current_peers();
+        self.peer_sessions.insert(session_key.to_string(), next);
+        Ok(PeerBindingTransition {
+            session_key: session_key.to_string(),
+            prior: Some(prior),
+            target_session_id: target_session_id.to_string(),
+        })
+    }
+
+    /// Restore only the exact transition target. A later binding incarnation
+    /// wins and cannot be overwritten by stale rollback work.
+    pub fn rollback_peer_binding_transition(&mut self, transition: &PeerBindingTransition) -> bool {
+        let current_matches = self
+            .peer_sessions
+            .get(&transition.session_key)
+            .is_some_and(|peer| peer.session_id == transition.target_session_id);
+        if !current_matches {
+            return false;
+        }
+        if let Some(prior) = transition.prior.clone() {
+            self.peer_sessions
+                .insert(transition.session_key.clone(), prior);
+        } else {
+            self.peer_sessions.remove(&transition.session_key);
+        }
+        true
+    }
+
+    pub(super) fn detach_peer(&mut self, key: &str, expected: &str) -> Result<PeerSession, String> {
+        if !self
+            .peer_sessions
+            .get(key)
+            .is_some_and(|peer| peer.session_id == expected)
+        {
+            return Err("The conversation binding changed; refresh and retry.".into());
+        }
+        self.remember_current_peers();
+        Ok(self
+            .peer_sessions
+            .remove(key)
+            .expect("validated peer under router lock"))
+    }
+
+    /// Remove every peer_session bound to `session_id` except `keep_session_key`.
+    ///
+    /// Handover uses this to enforce the global invariant that a desktop
+    /// session can be bound to only one live IM channel at a time. The router
+    /// only owns its local HashMap; the caller remains responsible for
+    /// SidecarOwner release and any cross-router coordination.
+    pub fn remove_peer_sessions_for_session_except(
+        &mut self,
+        session_id: &str,
+        keep_session_key: Option<&str>,
+    ) -> Vec<PeerSession> {
+        self.remember_current_peers();
+        let keys: Vec<String> = self
+            .peer_sessions
+            .iter()
+            .filter(|(key, ps)| {
+                ps.session_id == session_id
+                    && keep_session_key.map_or(true, |keep| key.as_str() != keep)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        keys.into_iter()
+            .filter_map(|key| self.peer_sessions.remove(&key))
+            .collect()
+    }
+
+    /// Pick the most-recently-active peer_session_key in this channel.
+    /// Used as the handover target — preserves "talk to the same chat,
+    /// different session backend" semantics.
+    pub fn most_recent_peer_session_key(&self) -> Option<String> {
+        self.peer_sessions
+            .values()
+            .max_by_key(|ps| ps.last_active)
+            .map(|ps| ps.session_key.clone())
+    }
+
+    /// Iterate over the channel's peer_sessions (read-only). Used by the
+    /// mirror endpoint (`/api/im/mirror`) to find which channel binds a given
+    /// session_id without exposing the full HashMap.
+    pub fn peer_sessions_iter(&self) -> impl Iterator<Item = &PeerSession> {
+        self.peer_sessions.values()
+    }
+
+    /// Session identities retained by channel→conversation bindings, even
+    /// when their Sidecars were collected or released for hot reload.
+    pub fn bound_session_ids(&self) -> Vec<String> {
+        let mut session_ids = self
+            .peer_sessions
+            .values()
+            .map(|peer| peer.session_id.clone())
+            .collect::<Vec<_>>();
+        session_ids.sort();
+        session_ids.dedup();
+        session_ids
+    }
+
+    /// Snapshot the set of peer_session_keys currently bound. Used by the
+    /// runtime-change orchestrator (`runtime_change.rs`) to iterate without
+    /// holding a borrow into the HashMap during async freeze HTTP calls.
+    pub fn peer_session_keys(&self) -> Vec<String> {
+        self.peer_sessions.keys().cloned().collect()
+    }
+
+    /// Get active peer session info (for health state)
+    pub fn active_sessions(&self) -> Vec<super::types::ImActiveSession> {
+        let now_instant = Instant::now();
+        let now_utc = chrono::Utc::now();
+        let mut sessions: Vec<_> = self
+            .peer_sessions
+            .values()
+            .map(|ps| super::types::ImActiveSession {
+                session_key: ps.session_key.clone(),
+                session_id: ps.session_id.clone(),
+                source_type: ps.source_type.clone(),
+                source_id: Some(ps.source_id.clone()),
+                source_display_name: ps.source_display_name.clone(),
+                last_sender_name: ps.last_sender_name.clone(),
+                workspace_path: ps.workspace_path.display().to_string(),
+                message_count: ps.message_count,
+                metadata_birth_pending: ps.metadata_birth_pending,
+                metadata_indexed: ps.metadata_indexed,
+                last_active: chrono::Duration::from_std(
+                    now_instant.saturating_duration_since(ps.last_active),
+                )
+                .ok()
+                .and_then(|age| now_utc.checked_sub_signed(age))
+                .unwrap_or(now_utc)
+                .to_rfc3339(),
+                weixin_quota_exhausted: false,
+            })
+            .collect();
+        sessions.sort_by(|a, b| b.last_active.cmp(&a.last_active));
+        sessions
+    }
+
+    /// Restore peer sessions from persisted health state (startup recovery).
+    /// Sidecar ports are set to 0 — the first message will trigger re-creation.
+    ///
+    /// Session IDs are restored from persisted state so Bun can resume the conversation
+    /// via --session-id → SDK resume. This preserves IM conversation history across app restarts.
+    ///
+    /// Workspace is always set to the current `default_workspace` (from settings),
+    /// NOT the persisted value. This ensures workspace changes take effect on restart.
+    pub async fn restore_sessions(&mut self, sessions: &[super::types::ImActiveSession]) {
+        let session_ids = sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>();
+        let _lifecycle = crate::sidecar::acquire_session_lifecycle(&session_ids).await;
+        let mut sessions = sessions.to_vec();
+        for session in &mut sessions {
+            match crate::sidecar::has_persisted_session_owner(&session.session_id).await {
+                Ok(true) => {
+                    // Missing SessionStore metadata normally rotates a stale IM binding.
+                    // A durable Goal/task owns this identity, so keep it birth-pending
+                    // until its owner has reconciled instead of silently forking it.
+                    session.metadata_birth_pending = true;
+                    session.metadata_indexed = false;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    session.metadata_birth_pending = true;
+                    session.metadata_indexed = false;
+                    ulog_warn!(
+                        "[im-router] Preserving restored Session identity {} because owner lookup failed: {}",
+                        short_id(&session.session_id),
+                        error
+                    );
+                }
+            }
+        }
+        self.restore_sessions_with_metadata_lookup(&sessions, |sid| {
+            resolve_session_runtime_identity_full(sid).is_some()
+        });
+    }
+
+    fn restore_sessions_with_metadata_lookup<F>(
+        &mut self,
+        sessions: &[super::types::ImActiveSession],
+        metadata_exists: F,
+    ) where
+        F: Fn(&str) -> bool,
+    {
+        for s in sessions {
+            // TD-2: Migrate session key format if router has agent_id but key uses legacy "im:" prefix.
+            // Old keys: im:{platform}:{type}:{id} → new: agent:{agentId}:{platform}:{type}:{id}
+            let session_key = if let Some(ref agent_id) = self.agent_id {
+                if s.session_key.starts_with("im:") {
+                    // Translate: im:{platform}:{type}:{id} → agent:{agentId}:{platform}:{type}:{id}
+                    let rest = s.session_key.strip_prefix("im:").unwrap_or(&s.session_key);
+                    let migrated = format!("agent:{}:{}", agent_id, rest);
+                    ulog_info!(
+                        "[im-router] Migrated session key: {} → {}",
+                        s.session_key,
+                        migrated
+                    );
+                    migrated
+                } else {
+                    s.session_key.clone()
+                }
+            } else {
+                s.session_key.clone()
+            };
+            let (source_type, source_id) = parse_session_key(&session_key);
+            let disposition = reconcile_peer_metadata_with_lookup(
+                s.metadata_birth_pending,
+                s.metadata_indexed,
+                &s.session_id,
+                &metadata_exists,
+            );
+            let (session_id, message_count, metadata_birth_pending, metadata_indexed) =
+                match disposition {
+                    PeerMetadataDisposition::Indexed => {
+                        (s.session_id.clone(), s.message_count, false, true)
+                    }
+                    PeerMetadataDisposition::BirthPending => {
+                        (s.session_id.clone(), s.message_count, true, false)
+                    }
+                    PeerMetadataDisposition::RotateStale => {
+                        let new_session_id = uuid::Uuid::new_v4().to_string();
+                        ulog_info!(
+                            "[im-router] Rotated stale restored peer session: {} -> {} (session_key={})",
+                            short_id(&s.session_id),
+                            short_id(&new_session_id),
+                            session_key
+                        );
+                        (new_session_id, 0, true, false)
+                    }
+                };
+            self.peer_sessions.insert(
+                session_key.clone(),
+                PeerSession {
+                    session_key: session_key.clone(),
+                    session_id,
+                    sidecar_port: 0, // Sidecar not running yet; ensure_sidecar will start it
+                    workspace_path: self.default_workspace.clone(),
+                    source_type,
+                    source_id,
+                    source_display_name: s.source_display_name.clone(),
+                    last_sender_name: s.last_sender_name.clone(),
+                    message_count,
+                    metadata_birth_pending,
+                    metadata_indexed,
+                    last_active: Instant::now(),
+                },
+            );
+        }
+        if !sessions.is_empty() {
+            ulog_info!(
+                "[im-router] Restored {} peer session(s) from previous run (workspace={})",
+                sessions.len(),
+                self.default_workspace.display(),
+            );
+        }
+    }
+
+    /// Get all unique active Sidecar ports (for hot-reload config broadcast).
+    pub fn active_sidecar_ports(&self) -> Vec<u16> {
+        let mut seen = std::collections::HashSet::new();
+        self.peer_sessions
+            .values()
+            .filter(|ps| ps.sidecar_port > 0)
+            .filter_map(|ps| {
+                if seen.insert(ps.sidecar_port) {
+                    Some(ps.sidecar_port)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Update default workspace path (hot-reload, only affects new sessions).
+    pub fn set_default_workspace(&mut self, path: PathBuf) {
+        self.default_workspace = path;
+    }
+
+    /// Get a reference to the HTTP client (for callers that need to sync config outside the lock).
+    pub fn http_client(&self) -> &Client {
+        &self.http_client
+    }
+
+    /// Release all sessions and DROP the peer→session binding map.
+    ///
+    /// **Destructive.** Use only when the bot itself is being torn down
+    /// (`shutdown_bot_instance`) — after a successful call, `peer_sessions` is
+    /// empty, so any handover / message-routing / `most_recent_peer_session_key`
+    /// lookup will treat the channel as if it had never seen a chat. Failed
+    /// releases retain their binding so the lifecycle owner can report the
+    /// incomplete teardown instead of silently losing retry evidence. For
+    /// hot-reload paths that just need sidecars to restart (e.g. runtime
+    /// switch), use [`Self::release_all_sidecars_preserve_bindings`] instead.
+    pub async fn release_all(&mut self, manager: &ManagedSidecarManager) -> Result<usize, String> {
+        let count = self.peer_sessions.len();
+        let keys: Vec<String> = self.peer_sessions.keys().cloned().collect();
+        let mut released = 0usize;
+        let mut failures = Vec::new();
+        for key in keys {
+            if let Some(ps) = self.peer_sessions.get(&key) {
+                let owner = SidecarOwner::Agent(key.clone());
+                match release_session_sidecar(manager, &ps.session_id, &owner).await {
+                    Ok(_) => {
+                        self.peer_sessions.remove(&key);
+                        released += 1;
+                    }
+                    Err(error) => failures.push(format!("{}: {}", ps.session_id, error)),
+                }
+            }
+        }
+        if released > 0 {
+            ulog_info!(
+                "[im-router] release_all: dropped {} peer_session(s) and released their sidecars",
+                released,
+            );
+        }
+        if failures.is_empty() {
+            Ok(released)
+        } else {
+            Err(format!(
+                "failed to release {} of {} Sidecar owner(s): {}",
+                failures.len(),
+                count,
+                failures.join("; ")
+            ))
+        }
+    }
+
+    /// Release running Sidecars but PRESERVE the peer→session bindings.
+    ///
+    /// Used by hot-reload paths where the next IM message must spawn a fresh
+    /// Sidecar (e.g. runtime change from `builtin` → `claude-code`), but the
+    /// channel→chat binding must survive so handover / message routing /
+    /// `/new` resume keep working. Each entry's `sidecar_port` is zeroed —
+    /// `prepare_ensure_sidecar` will see the existing peer_session and re-mint
+    /// the Sidecar on the next dispatch, reusing the same `session_id` so the
+    /// SDK conversation resumes seamlessly.
+    pub async fn release_all_sidecars_preserve_bindings(
+        &mut self,
+        manager: &ManagedSidecarManager,
+    ) {
+        let mut released = 0_usize;
+        let keys: Vec<String> = self.peer_sessions.keys().cloned().collect();
+        for key in keys {
+            if let Some(ps) = self.peer_sessions.get_mut(&key) {
+                let owner = SidecarOwner::Agent(key.clone());
+                let _ = release_session_sidecar(manager, &ps.session_id, &owner).await;
+                ps.sidecar_port = 0;
+                released += 1;
+            }
+        }
+        if released > 0 {
+            ulog_info!(
+                "[im-router] Released {} sidecar(s); {} peer_session binding(s) preserved for resume",
+                released,
+                self.peer_sessions.len(),
+            );
+        }
+    }
+}
+
+/// Derive source string (e.g. "telegram_private") from session key.
+fn session_key_to_source_str(session_key: &str) -> String {
+    if session_key.contains("telegram") && session_key.contains("private") {
+        "telegram_private".to_string()
+    } else if session_key.contains("telegram") && session_key.contains("group") {
+        "telegram_group".to_string()
+    } else if session_key.contains("feishu") && session_key.contains("private") {
+        "feishu_private".to_string()
+    } else if session_key.contains("feishu") && session_key.contains("group") {
+        "feishu_group".to_string()
+    } else {
+        "telegram_private".to_string()
+    }
+}
+
+fn peer_to_heartbeat_target(ps: &PeerSession) -> HeartbeatPeerTarget {
+    HeartbeatPeerTarget {
+        session_key: ps.session_key.clone(),
+        source: session_key_to_source_str(&ps.session_key),
+        source_id: ps.source_id.clone(),
+        last_active: ps.last_active,
+    }
+}
+
+/// Parse session key into (source_type, source_id)
+/// Supports both legacy and new format:
+///   Legacy: im:{platform}:{private|group}:{id}
+///   New:    agent:{agentId}:{channelType}:{private|group}:{id}
+///
+/// NOTE: Both channelType AND source_id may contain colons:
+///   - channelType: "openclaw:feishu" (OpenClaw plugin names)
+///   - source_id:   "group:abc123"    (DingTalk group chat IDs)
+/// We search FORWARD from the platform start position for the FIRST
+/// "private"/"group" token, since platform names never contain these words
+/// while source_id may (e.g. DingTalk "group:{openConversationId}").
+pub fn parse_session_key(session_key: &str) -> (ImSourceType, String) {
+    let parts: Vec<&str> = session_key.split(':').collect();
+
+    // Determine where to start searching (skip fixed prefix fields)
+    let search_start = if parts.len() >= 5 && parts[0] == "agent" {
+        2 // agent:{agentId}: — platform starts at index 2
+    } else if parts.len() >= 4 {
+        1 // im: — platform starts at index 1
+    } else {
+        return (ImSourceType::Private, session_key.to_string());
+    };
+
+    // Find the FIRST "private" or "group" after the prefix — this is the source_type marker.
+    // Platform names (telegram, feishu, dingtalk, openclaw:xxx) don't contain these words.
+    if let Some(rel_pos) = parts[search_start..]
+        .iter()
+        .position(|p| *p == "private" || *p == "group")
+    {
+        let abs_pos = search_start + rel_pos;
+        let source_type = match parts[abs_pos] {
+            "group" => ImSourceType::Group,
+            _ => ImSourceType::Private,
+        };
+        let source_id = parts[abs_pos + 1..].join(":");
+        (source_type, source_id)
+    } else {
+        (ImSourceType::Private, session_key.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        parse_session_key, peer_binding_source_requires_freeze,
+        reconcile_peer_metadata_with_lookup, EnsureSidecarInfo, EnsureSidecarPrep,
+        PeerMetadataDisposition, RouteError, SessionRouter, IDLE_TIMEOUT_SECS,
+    };
+    use crate::im::types::{ImActiveSession, PeerSession};
+    use crate::sidecar::{release_session_sidecar, SidecarManager, SidecarOwner};
+
+    #[test]
+    fn enqueue_server_error_does_not_prove_input_was_rejected() {
+        // Metadata persistence can fail after SessionEngine accepts the input.
+        // Keep its reply lease and reconcile the same request, just as for a lost ACK.
+        assert!(RouteError::Response(500, "metadata write failed".into()).admission_is_unknown());
+        assert!(RouteError::Response(503, "unavailable".into()).admission_is_unknown());
+        assert!(RouteError::Unavailable("connection closed".into()).admission_is_unknown());
+        assert!(!RouteError::Response(409, "runtime mismatch".into()).admission_is_unknown());
+        assert!(!RouteError::Setup("startup failed".into()).admission_is_unknown());
+    }
+
+    fn peer(session_key: &str, session_id: &str) -> PeerSession {
+        let (source_type, source_id) = parse_session_key(session_key);
+        PeerSession {
+            session_key: session_key.to_string(),
+            session_id: session_id.to_string(),
+            sidecar_port: 0,
+            workspace_path: PathBuf::from("/tmp/workspace"),
+            source_type,
+            source_id,
+            source_display_name: None,
+            last_sender_name: None,
+            message_count: 0,
+            metadata_birth_pending: false,
+            metadata_indexed: true,
+            last_active: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn protocol_binding_repair_preserves_canonical_sessions_and_alias_only_history() {
+        use crate::im::types::{ImPlatform, ImSourceType};
+        for (configured, registered, private, group) in [
+            (
+                ImPlatform::OpenClaw("wecom-openclaw-plugin".into()),
+                ImPlatform::OpenClaw("wecom".into()),
+                "u",
+                "g",
+            ),
+            (
+                ImPlatform::OpenClaw("openclaw-lark".into()),
+                ImPlatform::OpenClaw("feishu".into()),
+                "user:ou_u",
+                "chat:oc_g",
+            ),
+        ] {
+            let mut router = SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
+            for (source, id, sid) in [
+                (ImSourceType::Private, private, "private"),
+                (ImSourceType::Group, group, "group"),
+            ] {
+                let alias = router.session_key_for_peer(&configured, &source, id);
+                let canonical_id = crate::im::channel_messaging::inbound_peer_id(&registered, id);
+                let canonical = router.session_key_for_peer(&registered, &source, &canonical_id);
+                router.upsert_peer_session(peer(&alias, &format!("duplicate-{sid}")));
+                router.upsert_peer_session(peer(&canonical, sid));
+            }
+            assert_eq!(
+                router
+                    .reconcile_protocol_bindings(&configured, &registered)
+                    .unwrap(),
+                2
+            );
+            let active = router.active_sessions();
+            assert_eq!(active.len(), 2);
+            assert!(active
+                .iter()
+                .all(|p| p.session_id == "private" || p.session_id == "group"));
+            let mut restored =
+                SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
+            restored.restore_sessions_with_metadata_lookup(&active, |_| true);
+            assert_eq!(
+                restored
+                    .reconcile_protocol_bindings(&configured, &registered)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(restored.active_sessions().len(), 2);
+            let mut lone = SessionRouter::new(PathBuf::from("/synthetic"));
+            let key = lone.session_key_for_peer(&configured, &ImSourceType::Private, private);
+            lone.upsert_peer_session(peer(&key, "history"));
+            lone.reconcile_protocol_bindings(&configured, &registered)
+                .unwrap();
+            let one = lone.active_sessions();
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].session_id, "history");
+            assert_eq!(
+                one[0].source_id.as_deref(),
+                Some(crate::im::channel_messaging::inbound_peer_id(&registered, private).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_binding_repair_rejects_ambiguity_and_foreign_keys_without_partial_mutation() {
+        use crate::im::types::ImPlatform;
+        let configured = ImPlatform::OpenClaw("openclaw-lark".into());
+        let registered = ImPlatform::OpenClaw("feishu".into());
+        for other in [
+            "agent:a:openclaw:feishu:private:user:ou_u",
+            "agent:other:openclaw:feishu:private:ou_u",
+        ] {
+            let mut router = SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
+            let alias = "agent:a:openclaw:openclaw-lark:private:user:ou_u";
+            router.upsert_peer_session(peer(alias, "one"));
+            router.upsert_peer_session(peer(other, "two"));
+            assert!(router
+                .reconcile_protocol_bindings(&configured, &registered)
+                .is_err());
+            assert_eq!(
+                router.peer_session_snapshot(alias).unwrap().session_id,
+                "one"
+            );
+            assert_eq!(
+                router.peer_session_snapshot(other).unwrap().session_id,
+                "two"
+            );
+        }
+    }
+
+    #[test]
+    fn native_and_same_id_plugin_bindings_remain_isolated_and_unchanged() {
+        use crate::im::types::{ImPlatform, ImSourceType};
+        for platform in [
+            ImPlatform::Telegram,
+            ImPlatform::Feishu,
+            ImPlatform::Dingtalk,
+            ImPlatform::OpenClaw("qqbot".into()),
+            ImPlatform::OpenClaw("openclaw-weixin".into()),
+        ] {
+            let mut router = SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
+            for (source, sid) in [
+                (ImSourceType::Private, "private"),
+                (ImSourceType::Group, "group"),
+            ] {
+                let key = router.session_key_for_peer(&platform, &source, "same-id");
+                router.upsert_peer_session(peer(&key, sid));
+            }
+            assert_eq!(
+                router
+                    .reconcile_protocol_bindings(&platform, &platform)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(router.active_sessions().len(), 2);
+            let other = SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "other".into());
+            assert_ne!(
+                router.session_key_for_peer(&platform, &ImSourceType::Private, "same-id"),
+                other.session_key_for_peer(&platform, &ImSourceType::Private, "same-id")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_name_cannot_transfer_previous_group_senders_identity() {
+        use crate::im::types::{ImMessage, ImPlatform, ImSourceType};
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        let key = "agent:a:telegram:group:g";
+        let mut known = peer(key, "session");
+        known.source_display_name = Some("Team".into());
+        known.last_sender_name = Some("Alice".into());
+        router.upsert_peer_session(known);
+        // The next event is from a different member whose name is unavailable.
+        let mut msg = ImMessage {
+            access_admission: None,
+            source_metadata: Default::default(),
+            chat_id: "g".into(),
+            message_id: "m".into(),
+            text: "hello".into(),
+            sender_id: "u".into(),
+            sender_name: None,
+            account_id: None,
+            source_type: ImSourceType::Group,
+            platform: ImPlatform::Telegram,
+            timestamp: chrono::Utc::now(),
+            attachments: vec![],
+            media_group_id: None,
+            is_mention: true,
+            reply_to_bot: false,
+            hint_group_name: None,
+            reply_to_body: None,
+            group_system_prompt: None,
+            request_id: String::new(),
+            delivery_protocol: None,
+        };
+        msg.sender_id = "alice-id".into();
+        msg.sender_name = Some("Alice".into());
+        router.update_peer_metadata_from_message(key, &msg);
+        msg.sender_id = "bob-id".into();
+        msg.sender_name = None;
+        router.update_peer_metadata_from_message(key, &msg);
+        let snapshot = router.peer_session_snapshot(key).unwrap();
+        assert_eq!(snapshot.source_display_name.as_deref(), Some("Team"));
+        assert_eq!(snapshot.last_sender_name, None);
+        msg.hint_group_name = Some("Renamed".into());
+        router.update_peer_metadata_from_message(key, &msg);
+        assert_eq!(
+            router
+                .peer_session_snapshot(key)
+                .unwrap()
+                .source_display_name
+                .as_deref(),
+            Some("Renamed")
+        );
+        assert!(router.peer_history()[0].user_id.is_none(), "a group sender is not a private peer");
+    }
+
+    #[test]
+    fn private_sender_identity_survives_history_persistence_without_rewriting_delivery() {
+        use crate::im::types::{ImMessage, ImPlatform, ImSourceType};
+        let mut router = SessionRouter::new(PathBuf::from("/synthetic"));
+        let key = "agent:a:feishu:private:oc_p2p";
+        router.upsert_peer_session(peer(key, "session"));
+        let msg = ImMessage {
+            access_admission: None, source_metadata: Default::default(),
+            chat_id: "oc_p2p".into(), message_id: "m".into(), text: "hello".into(),
+            sender_id: "ou_sender".into(), sender_name: Some("Sender".into()), account_id: None,
+            source_type: ImSourceType::Private, platform: ImPlatform::Feishu,
+            timestamp: chrono::Utc::now(), attachments: vec![], media_group_id: None,
+            is_mention: false, reply_to_bot: false, hint_group_name: None,
+            reply_to_body: None, group_system_prompt: None, request_id: String::new(), delivery_protocol: None,
+        };
+        router.update_peer_metadata_from_message(key, &msg);
+        let bytes = serde_json::to_vec(&router.peer_history()).unwrap();
+        let mut restored = SessionRouter::new(PathBuf::from("/synthetic"));
+        restored.restore_peer_history(serde_json::from_slice(&bytes).unwrap());
+        let history = restored.peer_history();
+        assert_eq!(history[0].user_id.as_deref(), Some("ou_sender"));
+        assert_eq!(history[0].source_id, "oc_p2p");
+        assert_eq!(history[0].session_key, key);
+    }
+
+    #[tokio::test]
+    async fn cold_start_releases_router_for_context_callback_and_preserves_peer_isolation() {
+        let group = "agent:a:openclaw:wecom:group:g";
+        let private = "agent:a:openclaw:wecom:private:u";
+        let mut initial = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        initial.upsert_peer_session(peer(group, "group-session"));
+        initial.upsert_peer_session(peer(private, "private-session"));
+        let router = Arc::new(tokio::sync::Mutex::new(initial));
+        let info = EnsureSidecarInfo {
+            session_key: group.into(),
+            session_id: "group-session".into(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            prev_count: 7,
+            metadata_birth_pending: false,
+            metadata_indexed: true,
+            runtime_override: None,
+            runtime_source_override: None,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            SessionRouter::complete_ensure_sidecar(
+                &router,
+                group,
+                EnsureSidecarPrep::NeedCreate(info.clone()),
+                |_| async {
+                    // Equivalent to the Management API callback required before
+                    // Sidecar readiness: it needs the same channel routing mutex.
+                    let guard = router.lock().await;
+                    assert_eq!(
+                        guard.peer_session_snapshot(group).unwrap().session_id,
+                        "group-session"
+                    );
+                    assert_eq!(
+                        guard.peer_session_snapshot(private).unwrap().session_id,
+                        "private-session"
+                    );
+                    Ok((1234, true))
+                },
+            ),
+        )
+        .await
+        .expect("startup must not hold the callback's router lock")
+        .unwrap();
+        assert_eq!(result, (1234, true));
+        let restored = router.lock().await.peer_session_snapshot(group).unwrap();
+        assert_eq!(restored.session_id, "group-session");
+        assert_eq!(restored.message_count, 7);
+        assert_eq!(restored.sidecar_port, 1234);
+        assert_eq!(
+            router
+                .lock()
+                .await
+                .peer_session_snapshot(private)
+                .unwrap()
+                .sidecar_port,
+            0
+        );
+        let reused = SessionRouter::complete_ensure_sidecar(
+            &router,
+            group,
+            EnsureSidecarPrep::Healthy(1234),
+            |_| async {
+                panic!("healthy Sidecar must not be recreated");
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused, (1234, false));
+        let failed = SessionRouter::complete_ensure_sidecar(
+            &router,
+            group,
+            EnsureSidecarPrep::NeedCreate(info),
+            |_| async { Err("synthetic startup failure".into()) },
+        )
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(
+            router
+                .lock()
+                .await
+                .peer_session_snapshot(group)
+                .unwrap()
+                .sidecar_port,
+            1234
+        );
+    }
+
+    #[test]
+    fn heartbeat_private_target_helper_rejects_group_session() {
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer("agent:a:openclaw:weixin:group:g1", "g1"));
+        router.upsert_peer_session(peer("agent:a:openclaw:weixin:private:u1", "p1"));
+
+        assert!(router
+            .get_private_peer_session_target("agent:a:openclaw:weixin:group:g1")
+            .is_none());
+        assert_eq!(
+            router
+                .get_private_peer_session_target("agent:a:openclaw:weixin:private:u1")
+                .map(|target| target.session_key),
+            Some("agent:a:openclaw:weixin:private:u1".to_string())
+        );
+    }
+
+    #[test]
+    fn latest_private_heartbeat_target_ignores_newer_group() {
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        let mut old_private = peer("agent:a:openclaw:weixin:private:old", "p-old");
+        old_private.last_active = Instant::now() - std::time::Duration::from_secs(60);
+        let mut current_private = peer("agent:a:openclaw:weixin:private:current", "p-current");
+        current_private.last_active = Instant::now() - std::time::Duration::from_secs(10);
+        let newer_group = peer("agent:a:openclaw:weixin:group:g1", "g1");
+        router.upsert_peer_session(old_private);
+        router.upsert_peer_session(current_private);
+        router.upsert_peer_session(newer_group);
+
+        assert_eq!(
+            router
+                .latest_private_peer_session_target()
+                .map(|target| target.session_key),
+            Some("agent:a:openclaw:weixin:private:current".to_string())
+        );
+    }
+
+    #[test]
+    fn detach_requires_exact_current_peer_and_preserves_history() {
+        let mut router = SessionRouter::new(PathBuf::from("/fixture"));
+        router.upsert_peer_session(peer("a", "one"));
+        router.upsert_peer_session(peer("b", "two"));
+        assert!(router.detach_peer("a", "two").is_err());
+        assert!(router.detach_peer("a", "one").is_ok());
+        assert_eq!(router.bound_session_ids(), vec!["two"]);
+        assert!(router
+            .peer_history()
+            .iter()
+            .any(|entry| entry.session_ids.contains(&"one".into())));
+    }
+
+    #[test]
+    fn remove_peer_sessions_for_session_except_preserves_target_binding() {
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer("agent:a:openclaw:feishu:private:source", "s1"));
+        router.upsert_peer_session(peer("agent:a:openclaw:feishu:private:target", "s1"));
+        router.upsert_peer_session(peer("agent:a:openclaw:feishu:private:other", "s2"));
+
+        let removed = router.remove_peer_sessions_for_session_except(
+            "s1",
+            Some("agent:a:openclaw:feishu:private:target"),
+        );
+
+        assert_eq!(removed.len(), 1);
+        assert_eq!(
+            removed[0].session_key,
+            "agent:a:openclaw:feishu:private:source"
+        );
+        assert!(router
+            .peer_session_snapshot("agent:a:openclaw:feishu:private:target")
+            .is_some());
+        assert!(router
+            .peer_session_snapshot("agent:a:openclaw:feishu:private:other")
+            .is_some());
+        assert!(router
+            .peer_session_snapshot("agent:a:openclaw:feishu:private:source")
+            .is_none());
+    }
+
+    #[test]
+    fn remove_peer_sessions_for_session_without_keep_removes_all_matching_bindings() {
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer("agent:a:feishu:private:same-key", "s1"));
+        router.upsert_peer_session(peer("agent:a:feishu:private:other", "s2"));
+
+        let removed = router.remove_peer_sessions_for_session_except("s1", None);
+
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].session_key, "agent:a:feishu:private:same-key");
+        assert!(router
+            .peer_session_snapshot("agent:a:feishu:private:same-key")
+            .is_none());
+        assert!(router
+            .peer_session_snapshot("agent:a:feishu:private:other")
+            .is_some());
+    }
+
+    #[test]
+    fn bound_session_ids_survive_sidecar_release_state() {
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer("agent:a:feishu:private:first", "session-b"));
+        router.upsert_peer_session(peer("agent:a:feishu:private:second", "session-a"));
+        router.upsert_peer_session(peer("agent:a:feishu:private:duplicate", "session-b"));
+
+        assert_eq!(
+            router.bound_session_ids(),
+            vec!["session-a".to_string(), "session-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn new_binding_stage_is_lazy_and_exactly_rollbackable() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        let mut original = peer(session_key, "session-a");
+        original.sidecar_port = 32100;
+        original.message_count = 7;
+        router.upsert_peer_session(original.clone());
+
+        let transition = router.stage_new_session_binding(session_key);
+        let pending = router
+            .peer_session_snapshot(session_key)
+            .expect("pending binding");
+        assert_ne!(pending.session_id, "session-a");
+        assert_eq!(pending.sidecar_port, 0);
+        assert_eq!(pending.message_count, 0);
+        assert!(pending.metadata_birth_pending);
+        assert!(!pending.metadata_indexed);
+
+        assert!(router.rollback_peer_binding_transition(&transition));
+        let restored = router
+            .peer_session_snapshot(session_key)
+            .expect("restored binding");
+        assert_eq!(restored.session_id, original.session_id);
+        assert_eq!(restored.sidecar_port, original.sidecar_port);
+        assert_eq!(restored.message_count, original.message_count);
+    }
+
+    #[test]
+    fn new_binding_stage_materializes_a_missing_peer_as_lazy_state() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+
+        let transition = router.stage_new_session_binding(session_key);
+        let pending = router
+            .peer_session_snapshot(session_key)
+            .expect("new pending binding");
+        assert_eq!(pending.session_id, transition.target_session_id());
+        assert_eq!(pending.sidecar_port, 0);
+        assert!(pending.metadata_birth_pending);
+        assert!(!pending.metadata_indexed);
+
+        assert!(router.rollback_peer_binding_transition(&transition));
+        assert!(router.peer_session_snapshot(session_key).is_none());
+    }
+
+    #[test]
+    fn stale_binding_transition_cannot_overwrite_a_newer_binding() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer(session_key, "session-a"));
+        let transition = router.stage_new_session_binding(session_key);
+        router.upsert_peer_session(peer(session_key, "session-c"));
+
+        assert!(!router.rollback_peer_binding_transition(&transition));
+        assert_eq!(
+            router
+                .peer_session_snapshot(session_key)
+                .expect("newer binding")
+                .session_id,
+            "session-c"
+        );
+    }
+
+    #[test]
+    fn stale_terminal_cannot_materialize_the_binding_created_by_new() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer(session_key, "session-a"));
+
+        let transition = router.stage_new_session_binding(session_key);
+        let target = transition.target_session_id().to_string();
+
+        assert!(!router.record_response_if_bound(session_key, "session-a"));
+        let pending = router
+            .peer_session_snapshot(session_key)
+            .expect("pending binding");
+        assert_eq!(pending.session_id, target);
+        assert_eq!(pending.message_count, 0);
+        assert!(pending.metadata_birth_pending);
+        assert!(!pending.metadata_indexed);
+
+        assert!(router.record_response_if_bound(session_key, &target));
+        let materialized = router
+            .peer_session_snapshot(session_key)
+            .expect("materialized binding");
+        assert_eq!(materialized.message_count, 1);
+        assert!(!materialized.metadata_birth_pending);
+        assert!(materialized.metadata_indexed);
+    }
+
+    #[test]
+    fn surface_stage_uses_current_lease_port_and_rollback_restores_prior_binding() {
+        for (port, current_lease_port) in [(0, 0), (32001, 0), (0, 32002), (32001, 32002)] {
+            let key = "agent:a:openclaw:wecom:group:chat";
+            let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+            let mut source = peer(key, "session-a");
+            source.sidecar_port = port;
+            router.upsert_peer_session(source.clone());
+            let transition = router
+                .stage_surface_session_migration(key, "session-a", "session-b", current_lease_port)
+                .unwrap();
+            let next = router.peer_session_snapshot(key).unwrap();
+            assert_eq!(
+                next.sidecar_port, current_lease_port,
+                "cache follows the current lease, not the old Router port"
+            );
+            assert_eq!(next.session_id, "session-b");
+            assert!(router.rollback_peer_binding_transition(&transition));
+            let restored = router.peer_session_snapshot(key).unwrap();
+            assert_eq!(restored.session_id, source.session_id);
+            assert_eq!(restored.sidecar_port, source.sidecar_port);
+            assert_eq!(restored.message_count, source.message_count);
+        }
+    }
+
+    #[tokio::test]
+    async fn surface_migrated_channel_lease_is_collected_without_another_message() {
+        let key = "agent:a:openclaw:wecom:group:chat";
+        let manager = crate::sidecar::create_sidecar_manager();
+        let tab = SidecarOwner::Tab("tab-a".to_string());
+        let agent = SidecarOwner::Agent(key.to_string());
+        {
+            let mut state = manager.lock().unwrap();
+            state.insert_test_ready_frontend_sidecar("source", 32001, tab.clone());
+            state.add_session_owner("source", agent.clone());
+            assert!(
+                state.upgrade_session_id_for_surface_migration("source", "target", "tab-a", key)
+            );
+        }
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer(key, "source"));
+        router
+            .stage_surface_session_migration(key, "source", "target", 32001)
+            .unwrap();
+        router.peer_sessions.get_mut(key).unwrap().last_active =
+            Instant::now() - Duration::from_secs(IDLE_TIMEOUT_SECS + 1);
+        assert_eq!(
+            router.idle_candidates(),
+            vec![(key.to_string(), "target".to_string(), 32001)]
+        );
+        release_session_sidecar(&manager, "target", &agent)
+            .await
+            .unwrap();
+        router.commit_idle_release(key, "target", 32001);
+        {
+            let state = manager.lock().unwrap();
+            assert!(state.session_has_exact_owner("target", &tab));
+            assert!(!state.session_has_exact_owner("target", &agent));
+        }
+        assert_eq!(router.peer_session_snapshot(key).unwrap().sidecar_port, 0);
+        release_session_sidecar(&manager, "target", &tab)
+            .await
+            .unwrap();
+        assert!(manager.lock().unwrap().get_session_port("target").is_none());
+        assert_eq!(
+            router.peer_session_snapshot(key).unwrap().session_id,
+            "target"
+        );
+    }
+
+    #[test]
+    fn surface_stage_requires_the_current_source_binding() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        router.upsert_peer_session(peer(session_key, "session-newer"));
+
+        let error = router
+            .stage_surface_session_migration(session_key, "session-stale", "session-target", 0)
+            .expect_err("stale source must fail closed");
+        assert!(error.contains("binding changed"));
+        assert_eq!(
+            router
+                .peer_session_snapshot(session_key)
+                .expect("binding preserved")
+                .session_id,
+            "session-newer"
+        );
+    }
+
+    #[test]
+    fn metadata_birth_pending_is_consumed_after_first_enqueue() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        let info = EnsureSidecarInfo {
+            session_key: session_key.to_string(),
+            session_id: "new-session".to_string(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            prev_count: 0,
+            metadata_birth_pending: true,
+            metadata_indexed: false,
+            runtime_override: None,
+            runtime_source_override: None,
+        };
+
+        router.commit_ensure_sidecar(session_key, &info, 1234);
+        assert!(router.metadata_birth_pending(session_key));
+        assert!(
+            !router
+                .peer_session_snapshot(session_key)
+                .expect("peer session exists")
+                .metadata_indexed
+        );
+
+        assert!(router.mark_metadata_birth_consumed_if_session(session_key, "new-session"));
+        assert!(!router.metadata_birth_pending(session_key));
+        assert!(
+            router
+                .peer_session_snapshot(session_key)
+                .expect("peer session exists")
+                .metadata_indexed
+        );
+    }
+
+    #[test]
+    fn stale_session_ack_cannot_consume_new_binding_birth_authority() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router = SessionRouter::new(PathBuf::from("/tmp/workspace"));
+        let old_info = EnsureSidecarInfo {
+            session_key: session_key.to_string(),
+            session_id: "session-a".to_string(),
+            workspace: PathBuf::from("/tmp/workspace"),
+            prev_count: 0,
+            metadata_birth_pending: true,
+            metadata_indexed: false,
+            runtime_override: None,
+            runtime_source_override: None,
+        };
+        let new_info = EnsureSidecarInfo {
+            session_id: "session-b".to_string(),
+            ..old_info.clone()
+        };
+
+        router.commit_ensure_sidecar(session_key, &old_info, 1234);
+        router.commit_ensure_sidecar(session_key, &new_info, 5678);
+
+        assert!(!router.mark_metadata_birth_consumed_if_session(session_key, "session-a"));
+        let current = router
+            .peer_session_snapshot(session_key)
+            .expect("new binding should remain present");
+        assert_eq!(current.session_id, "session-b");
+        assert!(current.metadata_birth_pending);
+        assert!(!current.metadata_indexed);
+
+        assert!(router.mark_metadata_birth_consumed_if_session(session_key, "session-b"));
+        assert!(!router.metadata_birth_pending(session_key));
+    }
+
+    #[test]
+    fn active_session_restore_preserves_metadata_birth_pending() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        let mut pending = peer(session_key, "birth-pending-session");
+        pending.metadata_birth_pending = true;
+        pending.metadata_indexed = false;
+        router.upsert_peer_session(pending);
+
+        let active = router.active_sessions();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].metadata_birth_pending);
+
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        restored.restore_sessions_with_metadata_lookup(&active, |_| false);
+
+        assert!(restored.metadata_birth_pending(session_key));
+    }
+
+    #[test]
+    fn active_session_legacy_json_defaults_rotate_when_metadata_missing() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        router.upsert_peer_session(peer(session_key, "legacy-session"));
+
+        let mut active = router.active_sessions();
+        let mut legacy_value = serde_json::to_value(active.remove(0)).unwrap();
+        legacy_value
+            .as_object_mut()
+            .expect("active session serializes as an object")
+            .remove("metadataBirthPending");
+        legacy_value
+            .as_object_mut()
+            .expect("active session serializes as an object")
+            .remove("metadataIndexed");
+
+        let restored_active: ImActiveSession = serde_json::from_value(legacy_value).unwrap();
+        assert!(!restored_active.metadata_birth_pending);
+        assert!(!restored_active.metadata_indexed);
+
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        restored.restore_sessions_with_metadata_lookup(&[restored_active], |_| false);
+
+        let restored_peer = restored
+            .peer_session_snapshot(session_key)
+            .expect("peer session exists");
+        assert_ne!(restored_peer.session_id, "legacy-session");
+        assert_eq!(restored_peer.message_count, 0);
+        assert!(restored_peer.metadata_birth_pending);
+        assert!(!restored_peer.metadata_indexed);
+    }
+
+    #[test]
+    fn restored_peer_metadata_reconciles_with_session_index() {
+        assert_eq!(
+            reconcile_peer_metadata_with_lookup(false, true, "indexed-present", |sid| sid
+                == "indexed-present",),
+            PeerMetadataDisposition::Indexed,
+        );
+        assert_eq!(
+            reconcile_peer_metadata_with_lookup(false, true, "deleted-after-indexed", |_| false,),
+            PeerMetadataDisposition::RotateStale,
+        );
+        assert_eq!(
+            reconcile_peer_metadata_with_lookup(false, false, "legacy-present", |sid| sid
+                == "legacy-present",),
+            PeerMetadataDisposition::Indexed,
+        );
+        assert_eq!(
+            reconcile_peer_metadata_with_lookup(true, false, "birth-pending", |_| false,),
+            PeerMetadataDisposition::BirthPending,
+        );
+        assert_eq!(
+            reconcile_peer_metadata_with_lookup(false, false, "legacy-unindexed", |_| false,),
+            PeerMetadataDisposition::RotateStale,
+        );
+    }
+
+    #[test]
+    fn restore_sessions_rotates_stale_indexed_peer_session() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        router.upsert_peer_session(peer(session_key, "deleted-after-indexed"));
+
+        let active = router.active_sessions();
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        restored.restore_sessions_with_metadata_lookup(&active, |_| false);
+
+        let restored_peer = restored
+            .peer_session_snapshot(session_key)
+            .expect("peer session exists");
+        assert_ne!(restored_peer.session_id, "deleted-after-indexed");
+        assert_eq!(restored_peer.message_count, 0);
+        assert!(restored_peer.metadata_birth_pending);
+        assert!(!restored_peer.metadata_indexed);
+    }
+
+    #[tokio::test]
+    async fn accepted_unpublished_peer_keeps_its_owned_identity_on_next_ingress() {
+        for owner in [
+            SidecarOwner::Agent("peer-v2".into()),
+            SidecarOwner::Companion("floating-ball".into()),
+        ] {
+            let session_id = format!("unpublished-{}", uuid::Uuid::new_v4());
+            let mut router = SessionRouter::new(PathBuf::from("/synthetic"));
+            let mut binding = peer("peer-v2", &session_id);
+            binding.sidecar_port = 0; // A stale port cache must not rotate a live identity.
+            binding.metadata_birth_pending = true;
+            binding.metadata_indexed = false;
+            router.upsert_peer_session(binding);
+            router.mark_metadata_birth_consumed_if_session("peer-v2", &session_id);
+            let manager = Arc::new(Mutex::new(SidecarManager::new()));
+            manager
+                .lock()
+                .unwrap()
+                .insert_test_ready_frontend_sidecar(&session_id, 1234, owner);
+            let EnsureSidecarPrep::NeedCreate(info) =
+                router.prepare_ensure_sidecar("peer-v2", &manager).await
+            else {
+                panic!("stale port cache must go through authoritative ensure");
+            };
+            assert_eq!(info.session_id, session_id);
+            assert!(
+                !info.metadata_birth_pending,
+                "ordinary continuation cannot mint the Session again"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_path_rotates_stale_indexed_peer_before_freeze() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        let mut stale = peer(session_key, "deleted-before-new-command");
+        stale.message_count = 3;
+        stale.metadata_birth_pending = false;
+        stale.metadata_indexed = true;
+        router.upsert_peer_session(stale);
+        let manager = Arc::new(Mutex::new(SidecarManager::new()));
+
+        router
+            .reconcile_peer_session_metadata_before_use(session_key, &manager)
+            .await;
+
+        let reconciled = router
+            .peer_session_snapshot(session_key)
+            .expect("peer session remains bound after stale rotation");
+        assert_ne!(reconciled.session_id, "deleted-before-new-command");
+        assert_eq!(reconciled.sidecar_port, 0);
+        assert_eq!(reconciled.message_count, 0);
+        assert!(reconciled.metadata_birth_pending);
+        assert!(!reconciled.metadata_indexed);
+    }
+
+    #[test]
+    fn binding_rotation_classifies_stale_metadata_without_mutating_the_source_binding() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        let mut stale = peer(session_key, "deleted-before-new-command");
+        stale.sidecar_port = 32100;
+        stale.message_count = 3;
+        stale.metadata_birth_pending = false;
+        stale.metadata_indexed = true;
+        router.upsert_peer_session(stale.clone());
+
+        let disposition = router
+            .classify_peer_session_metadata_for_binding_rotation_with_lookup(session_key, |_| false)
+            .expect("peer binding exists");
+
+        assert_eq!(disposition, PeerMetadataDisposition::RotateStale);
+        let source_after_classification = router
+            .peer_session_snapshot(session_key)
+            .expect("classification must keep the source binding");
+        assert_eq!(source_after_classification.session_id, stale.session_id);
+        assert_eq!(source_after_classification.sidecar_port, stale.sidecar_port);
+        assert_eq!(
+            source_after_classification.message_count,
+            stale.message_count
+        );
+        assert_eq!(
+            source_after_classification.metadata_birth_pending,
+            stale.metadata_birth_pending,
+        );
+        assert_eq!(
+            source_after_classification.metadata_indexed,
+            stale.metadata_indexed,
+        );
+    }
+
+    #[test]
+    fn binding_rotation_freezes_only_sources_owned_by_session_store() {
+        assert!(peer_binding_source_requires_freeze(Some(
+            PeerMetadataDisposition::Indexed,
+        )));
+        assert!(!peer_binding_source_requires_freeze(Some(
+            PeerMetadataDisposition::BirthPending,
+        )));
+        assert!(!peer_binding_source_requires_freeze(Some(
+            PeerMetadataDisposition::RotateStale,
+        )));
+        assert!(!peer_binding_source_requires_freeze(None));
+    }
+
+    fn synthetic_group(account: Option<&str>) -> crate::im::types::ImMessage {
+        use crate::im::types::{ImMessage, ImPlatform, ImSourceType};
+        ImMessage {
+            access_admission: None,
+            source_metadata: Default::default(),
+            chat_id: "g".into(),
+            message_id: "m".into(),
+            text: "hello".into(),
+            sender_id: "u".into(),
+            sender_name: None,
+            account_id: account.map(str::to_owned),
+            source_type: ImSourceType::Group,
+            platform: ImPlatform::OpenClaw("wecom".into()),
+            timestamp: chrono::Utc::now(),
+            attachments: vec![],
+            media_group_id: None,
+            is_mention: true,
+            reply_to_bot: false,
+            hint_group_name: None,
+            reply_to_body: None,
+            group_system_prompt: None,
+            request_id: String::new(),
+            delivery_protocol: None,
+        }
+    }
+
+    // Characterize the current collision before choosing a compatible account boundary.
+    #[test]
+    fn same_channel_replacement_can_resolve_previous_accounts_group_after_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_router = || {
+            SessionRouter::new_for_agent(dir.path().into(), "agent-a".into())
+                .with_channel_id("channel-a".into())
+        };
+        let mut first = new_router();
+        let key = first.session_key(&synthetic_group(Some("account-a")));
+        first.upsert_peer_session(peer(&key, "session-a"));
+        let saved = serde_json::to_vec(&first.active_sessions()).unwrap();
+        let active: Vec<ImActiveSession> = serde_json::from_slice(&saved).unwrap();
+        let mut restored = new_router();
+        restored.restore_sessions_with_metadata_lookup(&active, |id| id == "session-a");
+        for account in [Some("account-a"), Some("account-b"), None] {
+            let candidate = restored.session_key(&synthetic_group(account));
+            assert_eq!(restored.peer_session_snapshot(&candidate).unwrap().session_id, "session-a");
+        }
+    }
+
+    #[test]
+    fn agent_buffer_misses_own_group_and_legacy_lookup_would_mix_unknown_accounts() {
+        use crate::im::buffer::MessageBuffer;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-buffer.json");
+        let router = SessionRouter::new_for_agent(dir.path().into(), "agent-a".into())
+            .with_channel_id("channel-a".into());
+        let mut buffer = MessageBuffer::new(Some(path.clone()));
+        let first = synthetic_group(Some("account-a"));
+        buffer.push(&first);
+        let mut unknown = synthetic_group(None);
+        unknown.message_id = "unknown".into();
+        buffer.push(&unknown);
+        buffer.save_to_disk().unwrap();
+
+        let mut cold = MessageBuffer::load_from_disk(&path);
+        assert_eq!(cold.len_for_session(&router.session_key(&first)), 0);
+        let legacy = synthetic_group(Some("account-b")).session_key();
+        assert_eq!(cold.len_for_session(&legacy), 2);
+        assert_eq!(cold.pop_for_session(&legacy).unwrap().account_id, first.account_id);
+        assert_eq!(cold.pop_for_session(&legacy).unwrap().account_id, None);
+    }
+
+    #[test]
+    fn restore_sessions_promotes_legacy_indexed_peer_sessions() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        router.upsert_peer_session(peer(session_key, "legacy-present"));
+
+        let mut active = router.active_sessions();
+        active[0].metadata_indexed = false;
+
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        restored.restore_sessions_with_metadata_lookup(&active, |sid| sid == "legacy-present");
+
+        assert!(
+            restored
+                .peer_session_snapshot(session_key)
+                .expect("peer session exists")
+                .metadata_indexed
+        );
+    }
+
+    #[test]
+    fn restore_sessions_clears_birth_pending_when_metadata_exists() {
+        let session_key = "agent:a:feishu:private:user";
+        let mut router =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        let mut pending = peer(session_key, "legacy-present");
+        pending.metadata_birth_pending = true;
+        pending.metadata_indexed = false;
+        router.upsert_peer_session(pending);
+
+        let active = router.active_sessions();
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
+        restored.restore_sessions_with_metadata_lookup(&active, |sid| sid == "legacy-present");
+
+        let restored_peer = restored
+            .peer_session_snapshot(session_key)
+            .expect("peer session exists");
+        assert!(!restored_peer.metadata_birth_pending);
+        assert!(restored_peer.metadata_indexed);
+    }
+    #[test]
+    fn peer_history_survives_rotation_removal_and_restore_without_changing_current() {
+        let key = "agent:a:feishu:group:team";
+        let mut router = SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".into());
+        router.upsert_peer_session(peer(key, "session-a"));
+        router.upsert_peer_session(peer(key, "session-b"));
+        let history = router.peer_history();
+        assert_eq!(history[0].session_ids, vec!["session-a", "session-b"]);
+        router.remove_peer_sessions_for_session_except("session-b", None);
+        assert!(!router.has_peer_session(key));
+        assert_eq!(router.peer_history()[0].session_ids, history[0].session_ids);
+        let wire = serde_json::to_string(&router.peer_history()).unwrap();
+        let mut restored =
+            SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".into());
+        restored.restore_peer_history(serde_json::from_str(&wire).unwrap());
+        assert!(restored.knows_peer(key));
+        assert!(!restored.has_peer_session(key));
+        assert_eq!(
+            restored.peer_history()[0].session_ids,
+            history[0].session_ids
+        );
+    }
+
+    #[test]
+    fn rollback_does_not_publish_an_uncommitted_target_as_history() {
+        let key = "agent:a:feishu:private:member";
+        let mut router = SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".into());
+        router.upsert_peer_session(peer(key, "session-a"));
+        let transition = router.stage_materialized_session_binding(key, "uncommitted");
+        assert!(router.rollback_peer_binding_transition(&transition));
+        assert_eq!(router.peer_history()[0].session_ids, vec!["session-a"]);
+        assert_eq!(
+            router.peer_session_snapshot(key).unwrap().session_id,
+            "session-a"
+        );
+    }
+}

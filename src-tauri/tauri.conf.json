@@ -1,0 +1,130 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "AgenTeam",
+  "version": "0.9.6",
+  "identifier": "io.github.micsnq2yoma-lgtm.agenteam",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev:web",
+    "beforeBuildCommand": "npm run build:assets"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [],
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$HOME/.agenteam/**"
+        ]
+      },
+      "csp": "default-src 'self' ipc: tauri: asset: http://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ipc: tauri: asset: http://ipc.localhost http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; img-src 'self' data: blob: asset: agenteam-resource: myagents-resource: myagents: http://agenteam-resource.localhost http://myagents-resource.localhost http://myagents.localhost http://asset.localhost https://asset.localhost https:; media-src 'self' blob: asset: agenteam-resource: myagents-resource: myagents: http://agenteam-resource.localhost http://myagents-resource.localhost http://myagents.localhost http://asset.localhost https://asset.localhost;",
+      "dangerousDisableAssetCspModification": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "license": "AGPL-3.0-only",
+    "targets": [
+      "dmg",
+      "app",
+      "nsis",
+      "appimage",
+      "deb"
+    ],
+    "createUpdaterArtifacts": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../src-tauri/resources/server-dist.js": "server-dist.js",
+      "../src-tauri/resources/plugin-bridge-dist.mjs": "plugin-bridge-dist.mjs",
+      "../src/server/plugin-bridge/sdk-shim": "plugin-bridge-sdk-shim",
+      "../src-tauri/resources/claude-agent-sdk": "claude-agent-sdk",
+      "../src-tauri/resources/sharp-runtime": "sharp-runtime",
+      "../src-tauri/resources/nodejs": "nodejs",
+      "../src-tauri/resources/playwright-control/@playwright/mcp": "node_modules/@playwright/mcp",
+      "../src-tauri/resources/playwright-control/playwright-core": "node_modules/playwright-core",
+      "../src-tauri/resources/shared-runtime": "shared",
+      "../bundled-skills": "bundled-skills",
+      "../bundled-agents": "bundled-agents",
+      "../src-tauri/resources/cli": "cli",
+      "../src-tauri/resources/document-processing": "document-processing",
+      "../bundled-workspaces": "bundled-workspaces",
+      "../LICENSE": "legal/LICENSE",
+      "../src/renderer/assets/brand/AgenTeam-LICENSE.txt": "legal/AgenTeam-LICENSE.txt",
+      "../src/renderer/assets/brand/CormorantGaramond-OFL.txt": "legal/CormorantGaramond-OFL.txt",
+      "../THIRD_PARTY_NOTICES.md": "legal/THIRD_PARTY_NOTICES.md",
+      "../src/renderer/plugin-marketplace/LOBE-ICONS-LICENSE": "legal/LOBE-ICONS-LICENSE.txt",
+      "infoplist/en.lproj/InfoPlist.strings": "en.lproj/InfoPlist.strings",
+      "infoplist/zh-Hans.lproj/InfoPlist.strings": "zh-Hans.lproj/InfoPlist.strings"
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.5",
+      "entitlements": "Entitlements.plist",
+      "exceptionDomain": "",
+      "frameworks": [],
+      "providerShortName": null,
+      "signingIdentity": null,
+      "dmg": {
+        "appPosition": {
+          "x": 180,
+          "y": 170
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 170
+        },
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        }
+      }
+    },
+    "windows": {
+      "certificateThumbprint": null,
+      "timestampUrl": null,
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "compression": "lzma",
+        "template": "nsis/installer.nsi",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": null,
+        "sidebarImage": null,
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "SimpChinese": "nsis/languages/SimpChinese.nsh",
+          "English": "nsis/languages/English.nsh"
+        }
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "agenteam"
+        ]
+      }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM1RjIwNEExMDE0Mzk1RTkKUldUcGxVTUJvUVR5eFEzdFJ3eDgyQUdxVjNKVCtydGNQL3hwejd4NERxc1VucllFUWJmVTBDSHkK",
+      "endpoints": [
+        "https://download.agenteamhub.com/releases/latest.json"
+      ]
+    }
+  }
+}

@@ -1,0 +1,242 @@
+// Presentation behavior tests for registry-backed content slots. Restored
+// Sessions always mount TabProvider, while the heavy Chat child may stay
+// deferred until the active shell has painted.
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useState, type ReactNode } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+
+import type { PendingAppRoute } from '@/../shared/appRoute';
+import type { CapabilitiesTab, ChatTab, SettingsTab, TaskCenterTab } from '@/types/tab';
+import type { MainWindowPresentation } from '@/utils/mainWindowPresentation';
+import { BuiltinTabSlot, type BuiltinTabBindings } from '@/tab-workspace/BuiltinTabSlot';
+
+const tabProviderSpy = vi.fn();
+vi.mock('@/context/TabProvider', () => ({
+  default: ({ children }: { children: ReactNode }) => {
+    tabProviderSpy();
+    return <div data-testid="tab-provider">{children}</div>;
+  },
+}));
+
+const chatRenderSpy = vi.hoisted(() => vi.fn());
+const taskCenterRenderSpy = vi.hoisted(() => vi.fn());
+vi.mock('@/pages/Chat', () => ({
+  default: ({ windowPresentation }: { windowPresentation: MainWindowPresentation }) => {
+    chatRenderSpy(windowPresentation);
+    return <div data-testid="chat" />;
+  },
+}));
+vi.mock('@/pages/Launcher', () => ({
+  default: () => <div data-testid="launcher" />,
+}));
+vi.mock('@/pages/Settings', () => ({
+  default: function MockSettings({ mode = 'settings' }: { mode?: 'settings' | 'capabilities' }) {
+    const [draft, setDraft] = useState('');
+    return <input data-testid={`${mode}-draft`} value={draft} onChange={(event) => setDraft(event.target.value)} />;
+  },
+}));
+vi.mock('@/pages/TaskCenter', () => ({
+  default: ({
+    pendingRoute,
+  }: {
+    pendingRoute?: PendingAppRoute | null;
+  }) => {
+    taskCenterRenderSpy(pendingRoute ?? null);
+    return <div data-testid="taskcenter" />;
+  },
+}));
+vi.mock('@/components/ChatBootOverlay', () => ({
+  default: () => <div data-testid="chat-boot-overlay" />,
+}));
+
+const AVAILABLE_PRESENTATION: MainWindowPresentation = {
+  surfaceAvailable: true,
+  generation: 0,
+};
+const SUSPENDED_PRESENTATION: MainWindowPresentation = {
+  surfaceAvailable: false,
+  generation: 1,
+};
+
+function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindings {
+  const updater = {
+    updateReady: false,
+    updateVersion: null,
+    updateChannel: 'stable' as const,
+    updateSelectedChannel: 'stable' as const,
+    updateBetaAllowed: false,
+    updateErrorCode: null,
+    updateProgress: null,
+    updateChecking: false,
+    updateDownloading: false,
+    updateInstalling: false,
+    updatePreparing: false,
+    onUpdateChannelChange: vi.fn(async () => {}),
+    onCheckUpdaterEligibility: vi.fn(async () => null),
+    onCheckForUpdate: vi.fn(async () => 'up-to-date' as const),
+    onRestartAndUpdate: vi.fn(),
+  };
+  return {
+    launcher: {
+      isStarting: () => false,
+      startError: () => null,
+      onWorkspaceSelectionChange: vi.fn(),
+      onLaunchProject: vi.fn(async () => true),
+      onOpenNewAgentPanel: vi.fn(),
+    },
+    chat: {
+      windowPresentation: AVAILABLE_PRESENTATION,
+      onOpenHistorySession: vi.fn(async () => {}),
+      onNewSession: vi.fn(async () => true),
+      onLaunchRuntimeBackedProviderSession: vi.fn(async () => null),
+      onContinueSessionInTab: vi.fn(async () => false),
+      onUpdateGenerating: vi.fn(),
+      onUpdateTitle: vi.fn(),
+      onUpdateUnread: vi.fn(),
+      onRenameSession: vi.fn(),
+      onForkSession: vi.fn(async () => true),
+      onUpdateSessionId: vi.fn(async () => true),
+      claimSessionOpeningTransition: vi.fn(() => () => undefined),
+      onClearInitialMessage: vi.fn(),
+      onSidecarConfigAdopted: vi.fn(),
+      onFilePreviewIntentConsumed: vi.fn(),
+    },
+    settings: { ...updater, onNavigationConsumed: vi.fn() },
+    capabilities: { ...updater, onNavigationConsumed: vi.fn()},
+    taskcenter: {
+      onSearchIntentConsumed: vi.fn(),
+      onRouteConsumed: vi.fn(),
+    },
+    agentnetwork: { onOpenSettings: vi.fn() },
+    meeting: { onOpenSession: vi.fn() },
+    projectmanagement: { onOpenSession: vi.fn(), onOpenWorkspace: vi.fn() },
+    bots: null,
+    record: {
+      onRecordingSnapshotChange: vi.fn(),
+      onTitleChange: vi.fn(),
+      onDeleted: vi.fn(),
+    },
+    ...overrides,
+  };
+}
+
+function restoredTab(): ChatTab {
+  return {
+    id: 'restored-1',
+    agentDir: '/ws/a',
+    sessionId: '11111111-2222-3333-4444-555555555555',
+    view: 'chat',
+    title: 'Restored',
+    sidecarConfigDisposition: 'pending',
+  };
+}
+
+describe('registry-backed tab content', () => {
+  it('mounts TabProvider immediately for the active restored tab', async () => {
+    tabProviderSpy.mockClear();
+    render(<BuiltinTabSlot tab={restoredTab()} isActive isDeferred={false} bindings={bindings()} />);
+    expect(tabProviderSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('tab-provider')).toBeInTheDocument();
+    expect(await screen.findByTestId('chat')).toBeInTheDocument();
+  });
+
+  it('keeps deferred restored tabs lifecycle-live without mounting Chat', () => {
+    tabProviderSpy.mockClear();
+    render(<BuiltinTabSlot tab={restoredTab()} isActive isDeferred bindings={bindings()} />);
+    expect(tabProviderSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('tab-provider')).toBeInTheDocument();
+    expect(screen.getByTestId('chat-boot-overlay')).toBeInTheDocument();
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+  });
+
+  it('mounts Chat when deferral clears and keeps it mounted while inactive', async () => {
+    const tab = restoredTab();
+    const liveBindings = bindings();
+    const view = render(<BuiltinTabSlot tab={tab} isActive isDeferred bindings={liveBindings} />);
+    expect(screen.queryByTestId('chat')).not.toBeInTheDocument();
+    view.rerender(<BuiltinTabSlot tab={tab} isActive isDeferred={false} bindings={liveBindings} />);
+    expect(await screen.findByTestId('chat')).toBeInTheDocument();
+    view.rerender(<BuiltinTabSlot tab={tab} isActive={false} isDeferred={false} bindings={liveBindings} />);
+    expect(screen.getByTestId('chat')).toBeInTheDocument();
+  });
+
+  it('keeps inactive Chat out of presentation-only rerenders', async () => {
+    chatRenderSpy.mockClear();
+    const tab = restoredTab();
+    const first = bindings();
+    const view = render(<BuiltinTabSlot tab={tab} isActive={false} isDeferred={false} bindings={first} />);
+    await screen.findByTestId('chat');
+    const inactiveRenderCount = chatRenderSpy.mock.calls.length;
+    const suspended = bindings({
+      chat: { ...first.chat, windowPresentation: SUSPENDED_PRESENTATION },
+    });
+    view.rerender(<BuiltinTabSlot tab={tab} isActive={false} isDeferred={false} bindings={suspended} />);
+    expect(chatRenderSpy).toHaveBeenCalledTimes(inactiveRenderCount);
+    view.rerender(<BuiltinTabSlot tab={tab} isActive isDeferred={false} bindings={suspended} />);
+    await waitFor(() => expect(chatRenderSpy).toHaveBeenLastCalledWith(SUSPENDED_PRESENTATION));
+  });
+
+  it('keeps Settings and Capabilities local UI state mounted across switches', async () => {
+    const settingsTab: SettingsTab = {
+      id: 'settings-tab',
+      view: 'settings',
+      title: 'Settings',
+    };
+    const capabilitiesTab: CapabilitiesTab = {
+      id: 'capabilities-tab',
+      view: 'capabilities',
+      title: 'Capabilities',
+    };
+    const liveBindings = bindings();
+    const contents = (active: 'settings' | 'capabilities') => (
+      <>
+        <BuiltinTabSlot tab={settingsTab} isActive={active === 'settings'} isDeferred={false} bindings={liveBindings} />
+        <BuiltinTabSlot
+          tab={capabilitiesTab}
+          isActive={active === 'capabilities'}
+          isDeferred={false}
+          bindings={liveBindings}
+        />
+      </>
+    );
+    const view = render(contents('settings'));
+    fireEvent.change(await screen.findByTestId('settings-draft'), {
+      target: { value: 'provider draft' },
+    });
+    view.rerender(contents('capabilities'));
+    fireEvent.change(await screen.findByTestId('capabilities-draft'), {
+      target: { value: 'mcp draft' },
+    });
+    view.rerender(contents('settings'));
+    expect(screen.getByTestId('settings-draft')).toHaveValue('provider draft');
+    expect(screen.getByTestId('capabilities-draft')).toHaveValue('mcp draft');
+  });
+
+  it('projects repeated Task routes from the exact singleton tab', async () => {
+    taskCenterRenderSpy.mockClear();
+    const route = (generation: number): PendingAppRoute => ({
+      generation,
+      route: {
+        version: 1,
+        name: 'task.comment',
+        params: { taskId: 'task-1', commentId: 'comment-1' },
+      },
+    });
+    const taskTab = (generation?: number): TaskCenterTab => ({
+      id: 'task-center-tab',
+      view: 'taskcenter',
+      title: 'Task Center',
+      ...(generation ? { routeIntent: route(generation) } : {}),
+    });
+    const liveBindings = bindings();
+    const view = render(<BuiltinTabSlot tab={taskTab()} isActive isDeferred={false} bindings={liveBindings} />);
+    view.rerender(<BuiltinTabSlot tab={taskTab(1)} isActive isDeferred={false} bindings={liveBindings} />);
+    await waitFor(() =>
+      expect(taskCenterRenderSpy).toHaveBeenLastCalledWith(expect.objectContaining({ generation: 1 })),
+    );
+    view.rerender(<BuiltinTabSlot tab={taskTab(2)} isActive isDeferred={false} bindings={liveBindings} />);
+    await waitFor(() =>
+      expect(taskCenterRenderSpy).toHaveBeenLastCalledWith(expect.objectContaining({ generation: 2 })),
+    );
+  });
+});

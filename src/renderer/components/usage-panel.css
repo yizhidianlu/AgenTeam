@@ -1,0 +1,122 @@
+.usage-gauge {
+  --veil: 1;
+  --hub: 1;
+  --dur: 200ms;
+  --wait: 0ms;
+  --ease: ease-out;
+  border-radius: 8px;
+  transition: color 160ms ease-out, background-color 160ms ease-out;
+}
+.usage-gauge:not([data-high]) {
+  --veil: 0.32;
+  --hub: 0.32;
+  --dur: 320ms;
+  --wait: 120ms;
+  --ease: ease-in-out;
+}
+@media (hover: none) {
+  .usage-gauge:not([data-high]) {
+    --veil: 0.72;
+    --hub: 0.72;
+  }
+}
+.usage-gauge:not([data-high]):is(:hover, :focus-visible, [aria-expanded=true]) {
+  --veil: 1;
+  --hub: 1;
+  --dur: 200ms;
+  --wait: 0ms;
+  --ease: ease-out;
+}
+.usage-dial {
+  opacity: var(--veil);
+  transition: opacity var(--dur) var(--ease) var(--wait);
+}
+.usage-gauge .usage-hub {
+  opacity: var(--hub);
+  transition: opacity var(--dur) var(--ease) var(--wait), color 160ms ease-out;
+}
+.usage-gauge [data-level] { color: var(--level); transition: color 160ms ease-out; }
+.usage-gauge[aria-expanded=true] { background: var(--hover-bg); }
+.usage-gauge:is(:hover, :focus-visible, [aria-expanded=true]) .usage-arc {
+  animation: usage-draw 240ms cubic-bezier(.22,1,.36,1);
+}
+@keyframes usage-draw { from { stroke-dashoffset: var(--arc-length); } }
+.usage-gauge .usage-needle {
+  transform-origin: 12px 13px;
+  transform: rotate(var(--needle-angle));
+  transition: transform 280ms cubic-bezier(.22, 1, .36, 1), color 160ms ease-out;
+}
+.usage-gauge:is(:hover, :focus-visible, [aria-expanded=true]) .usage-needle {
+  animation: usage-needle-sweep 340ms cubic-bezier(.22, 1, .36, 1);
+}
+@keyframes usage-needle-sweep {
+  0% { transform: rotate(-125deg); }
+  62% { transform: rotate(min(125deg, calc(var(--needle-angle) + 18deg))); }
+  100% { transform: rotate(var(--needle-angle)); }
+}
+.usage-panel {
+  position: relative;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 18px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 12%);
+  animation: usage-enter 220ms cubic-bezier(.22,1,.36,1);
+}
+.usage-panel::before, .usage-panel::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: 12px;
+}
+.usage-panel::before { bottom: 100%; }
+.usage-panel::after { top: 100%; }
+.usage-context {
+  padding: 10px 16px 13px;
+  background: var(--usage-tint);
+  border-radius: 13px 13px 0 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.usage-context:last-child { border-radius: 13px; border-bottom: none; }
+.usage-quota { padding: 12px 16px 15px; }
+.usage-row { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.usage-context .usage-muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-panel button { flex: none; padding-block: 0; }
+.usage-panel .usage-muted { color: var(--usage-muted); font-size: 12px; }
+.usage-row strong { flex: none; min-width: 38px; text-align: right; color: var(--level-text, var(--ink)); transition: color 160ms ease-out; }
+:is(.usage-panel, .usage-gauge) [data-level=steady] { --level: var(--usage-steady); --level-text: var(--usage-steady-text); }
+:is(.usage-panel, .usage-gauge) [data-level=warning] { --level: var(--usage-warning); --level-text: var(--usage-warning-text); }
+:is(.usage-panel, .usage-gauge) [data-level=critical] { --level: var(--usage-critical); --level-text: var(--usage-critical-text); }
+.usage-bar {
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 99px;
+  background: var(--usage-track);
+}
+.usage-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--level, var(--ink));
+  transition: background-color 160ms ease-out;
+  transform-origin: left;
+  animation: usage-grow 220ms 40ms cubic-bezier(.22,1,.36,1) backwards;
+}
+.usage-quota li:nth-child(1) i { animation-delay: 70ms; }
+.usage-quota li:nth-child(2) i { animation-delay: 100ms; }
+.usage-quota li:nth-child(3) i { animation-delay: 130ms; }
+.usage-quota li:nth-child(4) i { animation-delay: 160ms; }
+@keyframes usage-enter { from { opacity: 0; transform: translateY(5px); } }
+@keyframes usage-grow { from { transform: scaleX(0); } }
+@media (prefers-contrast: more) {
+  .usage-gauge:not([data-high]) {
+    --veil: 1;
+    --hub: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .usage-dial, .usage-gauge .usage-hub,
+  .usage-gauge [data-level], .usage-row strong,
+  .usage-gauge, .usage-gauge:is(:hover, :focus-visible, [aria-expanded=true]) .usage-arc,
+  .usage-gauge:is(:hover, :focus-visible, [aria-expanded=true]) .usage-needle,
+  .usage-panel, .usage-bar i { animation: none; transition: none; }
+}

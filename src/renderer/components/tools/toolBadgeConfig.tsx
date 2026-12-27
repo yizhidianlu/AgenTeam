@@ -1,0 +1,1002 @@
+import { formatElapsedSeconds } from '@/utils/formatTokens';
+import {
+  BookIcon,
+  BrainIcon,
+  ClockIcon,
+  FileEditIcon,
+  DocumentIcon,
+  GlobeIcon,
+  HelpBubbleIcon,
+  ImageIcon,
+  ListTodoIcon,
+  PaletteIcon,
+  PlugIcon,
+  SearchIcon,
+  SearchCodeIcon,
+  CapabilitiesIcon,
+  TerminalIcon,
+  VolumeIcon,
+  WrenchIcon,
+  XCircleIcon,
+  ZapIcon,
+} from '@/components/icons';
+import type { ReactNode } from 'react';
+
+import { i18n } from '@/i18n';
+import type { SubagentToolCall, ToolInput, ToolUseSimple } from '@/types/chat';
+
+import { getEffectiveTodoWriteTodos } from '@/utils/todoWriteState';
+import { getTaskListSnapshot } from '@/utils/taskTodoState';
+import {
+  getAskUserQuestionSummaryAnswer,
+  parseAskUserQuestionToolState,
+} from './AskUserQuestionTool';
+import {
+  getFilePatchPrimaryPath,
+  resolveFilePatchRenderModel,
+  type FilePatchRenderModel,
+} from '../../../shared/toolDisplay/filePatch';
+import { dshToolDisplayName } from '../../../shared/toolDisplay/dshToolNames';
+import {
+  isSubagentCallRunning,
+  isSubagentContainerRunning,
+  sanitizeSubagentCalls,
+} from './subagentActivity';
+
+// ===== MCP Server Name Registry =====
+// Module-level map updated by Chat.tsx when MCP config changes.
+// Enables tool display to show user-configured server names instead of raw IDs.
+
+const mcpServerNames = new Map<string, string>();
+
+type ToolChromeTranslator = (key: string, options?: Record<string, unknown>) => string;
+
+function tc(t: ToolChromeTranslator | undefined, key: string, options?: Record<string, unknown>): string {
+  const fullKey = `shell.toolChrome.${key}`;
+  if (t) return t(fullKey, options);
+  return String(i18n.t(fullKey, { ns: 'chat', ...options }));
+}
+
+// Internal MCP servers (Context-injected, not in user config) — localized fallback names.
+// User-configured MCP names remain data and are returned verbatim by getMcpServerDisplayName.
+const INTERNAL_MCP_NAME_KEYS: Record<string, string> = {
+  'im-cron': 'mcpServers.imCron',
+  'cron-tools': 'mcpServers.cronTools',
+  'im-media': 'mcpServers.imMedia',
+  'im-bridge-tools': 'mcpServers.imBridgeTools',
+};
+
+/** Called by Chat.tsx when MCP server list changes */
+export function syncMcpServerNames(servers: Array<{ id: string; name: string }>): void {
+  mcpServerNames.clear();
+  for (const s of servers) {
+    mcpServerNames.set(s.id, s.name);
+  }
+}
+
+/** Get display name for an MCP server ID */
+function getMcpServerDisplayName(serverId: string, t?: ToolChromeTranslator): string {
+  const configuredName = mcpServerNames.get(serverId);
+  if (configuredName) return configuredName;
+  const fallbackKey = INTERNAL_MCP_NAME_KEYS[serverId];
+  return fallbackKey ? tc(t, fallbackKey) : serverId;
+}
+
+/** Extract server ID from MCP tool name: mcp__<server-id>__<tool-name> → server-id */
+function extractMcpServerId(toolName: string): string | null {
+  if (!toolName.startsWith('mcp__')) return null;
+  const parts = toolName.split('__');
+  return parts.length >= 3 ? parts[1] : null;
+}
+
+// 格式化时间 - 共享函数
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  return formatElapsedSeconds(ms / 1000);
+}
+
+// Type guards for safe property access
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+// Safe property extraction helpers
+function getStringProp(input: ToolInput | Record<string, unknown> | null | undefined, key: string): string | undefined {
+  if (!input || !isObject(input)) return undefined;
+  const value = input[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function getFirstSearchQuery(input: ToolInput | Record<string, unknown> | null | undefined): string | undefined {
+  if (!input || !isObject(input) || !Array.isArray(input.queries)) return undefined;
+  const first: unknown = input.queries[0];
+  return typeof first === 'string' ? first : undefined;
+}
+
+// Helper to get string prop from either parsedInput or raw input
+function getSubagentStringProp(call: SubagentToolCall, key: string): string | undefined {
+  // Try parsedInput first
+  const fromParsed = getStringProp(call.parsedInput, key);
+  if (fromParsed) return fromParsed;
+  // Fall back to raw input
+  if (call.input && typeof call.input[key] === 'string') {
+    return call.input[key] as string;
+  }
+  return undefined;
+}
+
+// Generate label for subagent tool call (used in Task tool display)
+export function getSubagentCallLabel(call: SubagentToolCall | null | undefined, t?: ToolChromeTranslator, maxLength = 35): string {
+  if (!call || typeof call !== 'object' || typeof call.name !== 'string' || !call.name.trim()) {
+    const fallback = tc(t, 'labels.tool');
+    return fallback.length > maxLength ? `${fallback.substring(0, maxLength - 3)}...` : fallback;
+  }
+  const rawName = call.name.trim();
+  const name = dshToolDisplayName(rawName) || rawName;
+  let label = name;
+
+  switch (name) {
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+    case 'MultiEdit': {
+      const filePath = getSubagentStringProp(call, 'file_path');
+      if (filePath) {
+        const fileName = filePath.split(/[/\\]/).pop() || filePath;
+        label = `${name} ${fileName}`;
+      }
+      break;
+    }
+    case 'bash':
+    case 'pwsh':
+    case 'Bash':
+    case 'PowerShell': {
+      const desc = getSubagentStringProp(call, 'description');
+      if (desc) {
+        label = desc;
+      } else {
+        const cmd = getSubagentStringProp(call, 'command');
+        if (cmd) {
+          // Show first part of command
+          const firstPart = cmd.split('\n')[0].substring(0, 30);
+          label = firstPart.length < cmd.split('\n')[0].length ? `${firstPart}...` : firstPart;
+        }
+      }
+      break;
+    }
+    case 'Grep': {
+      const pattern = getSubagentStringProp(call, 'pattern');
+      if (pattern) {
+        label = tc(t, 'labels.searchWithQuery', { query: pattern });
+      }
+      break;
+    }
+    case 'CollabAgent': {
+      const action = getSubagentStringProp(call, 'tool');
+      label = action ? getCollabActionLabel(action, t) : tc(t, 'labels.subAgentControl');
+      break;
+    }
+    case 'AgentMessage':
+      label = tc(t, 'labels.agentMessage');
+      break;
+    case 'Thinking':
+      label = tc(t, 'labels.thinking');
+      break;
+    case 'Glob': {
+      const pattern = getSubagentStringProp(call, 'pattern');
+      if (pattern) {
+        label = tc(t, 'labels.findWithPattern', { pattern });
+      }
+      break;
+    }
+    case 'WebFetch': {
+      const url = getSubagentStringProp(call, 'url');
+      if (url) {
+        try {
+          const parsed = new URL(url);
+          label = tc(t, 'labels.fetchTarget', { target: parsed.hostname });
+        } catch {
+          label = tc(t, 'labels.fetchTarget', { target: url });
+        }
+      }
+      break;
+    }
+    case 'WebSearch': {
+      const query = getSubagentStringProp(call, 'query');
+      if (query) {
+        label = tc(t, 'labels.searchWithQuery', { query });
+      }
+      break;
+    }
+    case 'Task': {
+      const desc = getSubagentStringProp(call, 'description');
+      if (desc) {
+        label = desc;
+      }
+      break;
+    }
+    default: {
+      // For unknown tools, try to use description if available
+      const desc = getSubagentStringProp(call, 'description');
+      if (desc) {
+        label = `${name} ${desc}`;
+      }
+    }
+  }
+
+  return label.length > maxLength ? `${label.substring(0, maxLength - 3)}...` : label;
+}
+
+function getTodoWriteLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  const todos = getEffectiveTodoWriteTodos(tool);
+  if (todos && todos.length > 0) {
+    const completedCount = todos.filter((t) => t.status === 'completed').length;
+    return tc(t, 'labels.todoProgress', { completed: completedCount, total: todos.length });
+  }
+  return tc(t, 'labels.todoList');
+}
+
+function getFilePatchLabel(tool: ToolUseSimple): string | null {
+  const display = resolveFilePatchRenderModel(tool);
+  const filePath = display ? getFilePatchPrimaryPath(display) : null;
+  return filePath ? formatCompactFilePath(filePath) : null;
+}
+
+function formatCompactFilePath(filePath: string): string {
+  const fileName = filePath.split(/[/\\]/).pop() || filePath;
+  return fileName.length > 20 ? `${fileName.substring(0, 17)}...` : fileName;
+}
+
+// SDK 0.3.142+ incremental Task tools (TaskCreate/TaskUpdate/TaskGet/TaskList) —
+// compact badge labels. Distinct from the sub-agent launcher 'Task'.
+function getTaskTodoLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  switch (tool.name) {
+    case 'TaskCreate': {
+      const subject = getStringProp(tool.parsedInput, 'subject');
+      return subject ? tc(t, 'labels.newTaskWithSubject', { subject }) : tc(t, 'labels.newTask');
+    }
+    case 'TaskUpdate': {
+      const status = getStringProp(tool.parsedInput, 'status');
+      const subject = getStringProp(tool.parsedInput, 'subject');
+      if (status === 'completed') return subject ? tc(t, 'labels.taskDoneWithSubject', { subject }) : tc(t, 'labels.taskDone');
+      if (status === 'in_progress') return subject ? tc(t, 'labels.taskStartedWithSubject', { subject }) : tc(t, 'labels.taskStarted');
+      if (status === 'deleted') return subject ? tc(t, 'labels.taskDroppedWithSubject', { subject }) : tc(t, 'labels.taskDropped');
+      return subject ? tc(t, 'labels.updateTaskWithSubject', { subject }) : tc(t, 'labels.updateTask');
+    }
+    case 'TaskGet':
+      return tc(t, 'labels.getTask');
+    case 'TaskList': {
+      const tasks = getTaskListSnapshot(tool);
+      if (tasks && tasks.length > 0) {
+        const completedCount = tasks.filter((t) => t.status === 'completed').length;
+        return tc(t, 'labels.tasksProgress', { completed: completedCount, total: tasks.length });
+      }
+      return tc(t, 'labels.taskList');
+    }
+    default:
+      return tool.name;
+  }
+}
+
+export interface ToolBadgeConfig {
+  icon: ReactNode;
+  colors: {
+    border: string;
+    bg: string;
+    text: string;
+    hoverBg: string;
+    chevron: string;
+    iconColor: string;
+  };
+}
+
+const toolColors: ToolBadgeConfig['colors'] = {
+  border: 'border-[var(--line)]',
+  bg: 'bg-[var(--paper-inset)]',
+  text: 'text-[var(--ink-muted)]',
+  hoverBg: 'hover:bg-[var(--hover-bg)]',
+  chevron: 'text-[var(--ink-muted)]',
+  iconColor: 'text-[var(--ink-muted)]',
+};
+
+// Unified tool badge configuration - single source of truth.
+//
+// Icons carry a flat `size-4` class (16px) on the SVG itself. ProcessRow renders
+// them inside a `[&>svg]:size-4` container, but that override compiles to native
+// CSS nesting under Tailwind v4 — its specificity only wins on nesting-capable
+// engines. On an older Windows WebView2 the nested rule didn't apply, so an
+// authored `size-2.5` (10px) icon stayed small and looked off-center beside the
+// flat-`size-4` spinner/brain icons. A flat size class is engine-independent.
+// ToolHeader (utils.tsx) rewrites this size class to `size-3` for its denser
+// header via regex, so the flat base size here does not change that view.
+export function getToolBadgeConfig(toolName: string): ToolBadgeConfig {
+  const safeName = typeof toolName === 'string' ? toolName : '';
+  const displayName = dshToolDisplayName(safeName) || safeName;
+  if (displayName !== safeName) return getToolBadgeConfig(displayName);
+  switch (safeName) {
+    // File operations
+    case 'Read':
+      return {
+        icon: <DocumentIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'Write':
+      return {
+        icon: <FileEditIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'Edit':
+      return {
+        icon: <FileEditIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Terminal/Shell operations
+    case 'bash':
+    case 'pwsh':
+    case 'Bash':
+    case 'job_output':
+    case 'job_list':
+    case 'job_kill':
+    case 'PowerShell':
+    case 'BashOutput':
+      return {
+        icon: <TerminalIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'KillShell':
+      return {
+        icon: <XCircleIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Search operations
+    case 'Grep':
+      return {
+        icon: <SearchCodeIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'Glob':
+      return {
+        icon: <SearchIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'WebSearch':
+      return {
+        icon: <SearchIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Web operations
+    case 'WebFetch':
+      return {
+        icon: <GlobeIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Task / Agent (sub-agent)
+    case 'Task':
+    case 'Agent':
+      return {
+        icon: <ZapIcon className="size-4" />,
+        colors: toolColors
+      };
+    // SDK 0.3.142+ Task tools share the task-list family styling (ListTodo).
+    case 'TodoWrite':
+    case 'TaskCreate':
+    case 'TaskUpdate':
+    case 'TaskGet':
+    case 'TaskList':
+      return {
+        icon: <ListTodoIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Skills
+    case 'Skill':
+      return {
+        icon: <CapabilitiesIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Notebook
+    case 'NotebookEdit':
+      return {
+        icon: <BookIcon className="size-4" />,
+        colors: toolColors
+      };
+    case 'AskUserQuestion':
+    case 'request_user_input':
+      return {
+        icon: <HelpBubbleIcon className="size-4" />,
+        colors: toolColors
+      };
+    // Default
+    default:
+      // Gemini Image tools
+      if (toolName.startsWith('mcp__gemini-image__')) {
+        return {
+          icon: <PaletteIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // Edge TTS tools
+      if (toolName.startsWith('mcp__edge-tts__')) {
+        return {
+          icon: <VolumeIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // Cron/Scheduled task tools
+      if (toolName.startsWith('mcp__im-cron__') || toolName.startsWith('mcp__cron-tools__')) {
+        return {
+          icon: <ClockIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // IM Media tools
+      if (toolName.startsWith('mcp__im-media__')) {
+        return {
+          icon: <ImageIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // IM Bridge (OpenClaw plugin) tools
+      if (toolName.startsWith('mcp__im-bridge-tools__')) {
+        return {
+          icon: <PlugIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // Playwright browser tools
+      if (toolName.startsWith('mcp__playwright__')) {
+        return {
+          icon: <GlobeIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // Search tools (DuckDuckGo, Tavily, etc.)
+      if (toolName.startsWith('mcp__ddg-search__') || toolName.startsWith('mcp__tavily-search__')) {
+        return {
+          icon: <SearchIcon className="size-4" />,
+          colors: toolColors
+        };
+      }
+
+      // Default fallback for unknown MCP and other tools
+      return {
+        icon: <WrenchIcon className="size-4" />,
+        colors: toolColors
+      };
+  }
+}
+
+// Get main label for tool (displayed as primary text in ProcessRow)
+// For MCP tools: uses server display name from config (e.g., "Playwright 浏览器", "天眼查")
+// For Task tool: returns the subagent_type (e.g., "Explore", "Plan")
+// Generic override: if parsedInput has `_displayName`, use it verbatim — this lets
+// external runtimes surface their real tool identifier (e.g.
+// "run_shell_command") in the UI while internally still routing tool.name to a
+// AgenTeam-native component (BashTool/GrepTool/...) for rich body rendering.
+export { isSubagentContainerTool } from './subagentActivity';
+
+// Human-readable label for a Codex collab-agent card by its action + model.
+const COLLAB_ACTION_LABEL_KEYS: Record<string, string> = {
+  spawnAgent: 'labels.spawnAgent',
+  wait: 'labels.waitAgent',
+  closeAgent: 'labels.closeAgent',
+  sendInput: 'labels.sendInput',
+  resumeAgent: 'labels.resumeAgent',
+};
+
+function getCollabActionLabel(action: string, t?: ToolChromeTranslator): string {
+  const key = COLLAB_ACTION_LABEL_KEYS[action];
+  return key ? tc(t, key) : action;
+}
+
+function getCollabAgentLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  const input = tool.parsedInput ?? tool.input;
+  const action = getStringProp(input, 'tool');
+  const description = tool.subagentLifecycle?.description ?? getStringProp(input, 'description');
+  if (description) return description;
+  const model = tool.subagentLifecycle?.model ?? getStringProp(input, 'model');
+  const base = action ? getCollabActionLabel(action, t) : tc(t, 'labels.subAgent');
+  return model ? `${base} · ${model}` : base;
+}
+
+export function getToolMainLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  const displayNameOverride = getStringProp(tool.parsedInput, '_displayName');
+  if (displayNameOverride) return displayNameOverride;
+  if (tool.name === 'Bash' || tool.name === 'PowerShell') return tc(t, 'labels.runCommand');
+  if (tool.name === 'Tool') return tc(t, 'labels.tool');
+  if (tool.name === 'CollabAgent') return tc(t, 'labels.subAgent');
+  if (tool.name === 'Task' || tool.name === 'Agent') {
+    const subagentType = getStringProp(tool.parsedInput, 'subagent_type');
+    return subagentType || tool.name;
+  }
+  // MCP tools: use server display name
+  const serverId = extractMcpServerId(tool.name);
+  if (serverId) {
+    return getMcpServerDisplayName(serverId, t);
+  }
+  return tool.name;
+}
+
+// Unified label generation logic - extracts compact label from tool
+export function getToolLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  const displayName = dshToolDisplayName(tool.name);
+  if (displayName !== tool.name) return getToolLabel({ ...tool, name: displayName }, t);
+  if (tool.name === 'TodoWrite') {
+    return getTodoWriteLabel(tool, t);
+  }
+  // Task tools read result (TaskList) / input that may be absent mid-stream —
+  // handle before the `!parsedInput` early-return below.
+  if (tool.name === 'TaskCreate' || tool.name === 'TaskUpdate' || tool.name === 'TaskGet' || tool.name === 'TaskList') {
+    return getTaskTodoLabel(tool, t);
+  }
+  if (tool.name === 'Write' || tool.name === 'Edit') {
+    const label = getFilePatchLabel(tool);
+    if (label) return label;
+  }
+
+  if (!tool.parsedInput && tool.name !== 'CollabAgent') {
+    // Try to parse from inputJson if available
+    if (tool.inputJson) {
+      try {
+        const parsed = JSON.parse(tool.inputJson);
+        if (tool.name === 'Read' || tool.name === 'Write' || tool.name === 'Edit') {
+          const filePath = getStringProp(parsed, 'file_path');
+          return filePath ? formatCompactFilePath(filePath) : tool.name;
+        }
+        if (['Bash', 'PowerShell', 'bash', 'pwsh'].includes(tool.name)) {
+          return parsed.description || parsed.command ?
+              parsed.description || parsed.command.split(' ')[0]
+            : tc(t, 'labels.runCommand');
+        }
+        if (tool.name === 'BashOutput') {
+          return tc(t, 'labels.bashOutput');
+        }
+        if (tool.name === 'Skill') {
+          return parsed.skill ? tc(t, 'labels.skillWithName', { name: parsed.skill }) : tc(t, 'labels.skill');
+        }
+        if (tool.name === 'Glob') {
+          return tc(t, 'labels.find');
+        }
+        if (tool.name === 'Grep') {
+          return tc(t, 'labels.search');
+        }
+        if (tool.name === 'WebSearch') {
+          return tc(t, 'labels.search');
+        }
+        if (tool.name === 'WebFetch') {
+          return tc(t, 'labels.fetch');
+        }
+        if (tool.name === 'KillShell') {
+          return tc(t, 'labels.killShell');
+        }
+      } catch {
+        if (['Bash', 'PowerShell', 'bash', 'pwsh'].includes(tool.name)) {
+          const raw = tool.inputJson.trim();
+          if (raw) {
+            const cmd = raw.split(' ')[0];
+            return cmd.length > 15 ? `${cmd.substring(0, 12)}...` : cmd;
+          }
+        }
+      }
+    }
+    return tool.name;
+  }
+
+  switch (tool.name) {
+    case 'Read':
+    case 'Write':
+    case 'Edit': {
+      if (tool.name === 'Write' || tool.name === 'Edit') {
+        const label = getFilePatchLabel(tool);
+        if (label) return label;
+      }
+      const filePath = getStringProp(tool.parsedInput, 'file_path');
+      return filePath ? formatCompactFilePath(filePath) : tool.name;
+    }
+    case 'bash':
+    case 'pwsh':
+    case 'PowerShell':
+    case 'Bash': {
+      const description = getStringProp(tool.parsedInput, 'description');
+      if (description) return description;
+      const command = getStringProp(tool.parsedInput, 'command');
+      if (command) {
+        const cmd = command.split(' ')[0];
+        return cmd.length > 15 ? `${cmd.substring(0, 12)}...` : cmd;
+      }
+      return tc(t, 'labels.runCommand');
+    }
+    case 'Tool':
+      return getStringProp(tool.parsedInput, 'title')
+        || getStringProp(tool.parsedInput, 'native_name')
+        || tc(t, 'labels.tool');
+    case 'BashOutput': {
+      return tc(t, 'labels.bashOutput');
+    }
+    case 'Grep': {
+      const pattern = getStringProp(tool.parsedInput, 'pattern');
+      if (pattern) {
+        const truncated = pattern.length > 15 ? `${pattern.substring(0, 12)}...` : pattern;
+        return tc(t, 'labels.searchWithQuery', { query: truncated });
+      }
+      return tc(t, 'labels.search');
+    }
+    case 'Glob': {
+      const pattern = getStringProp(tool.parsedInput, 'pattern');
+      if (pattern) {
+        const truncated = pattern.length > 15 ? `${pattern.substring(0, 12)}...` : pattern;
+        return tc(t, 'labels.findWithPattern', { pattern: truncated });
+      }
+      return tc(t, 'labels.find');
+    }
+    case 'Task':
+    case 'Agent':
+    case 'CollabAgent': {
+      const isTaskRunning = isSubagentContainerRunning(tool);
+      const { calls: validSubagentCalls } = sanitizeSubagentCalls(tool);
+      // When running, show the latest subagent tool (running or most recent).
+      if (isTaskRunning && validSubagentCalls.length > 0) {
+        // Prefer the latest running tool, otherwise show the last valid tool.
+        const runningCall = [...validSubagentCalls].reverse().find(isSubagentCallRunning);
+        const latestCall = runningCall || validSubagentCalls[validSubagentCalls.length - 1];
+        if (latestCall) {
+          return getSubagentCallLabel(latestCall, t);
+        }
+      }
+      // Codex collab card has no description/subagent_type — label by action + model.
+      if (tool.name === 'CollabAgent') {
+        return getCollabAgentLabel(tool, t);
+      }
+      // When completed or no subagent calls yet, show the description.
+      // No JS truncation — CSS truncate handles overflow via max-width in ProcessRow.
+      // No (后台) suffix — the 后台 badge tag already indicates background mode.
+      const description = getStringProp(tool.parsedInput, 'description');
+      const subagentType = getStringProp(tool.parsedInput, 'subagent_type') || tool.name;
+      if (description) return description;
+      return subagentType;
+    }
+    case 'WebFetch': {
+      const urlStr = getStringProp(tool.parsedInput, 'url');
+      if (urlStr) {
+        try {
+          const url = new URL(urlStr);
+          return url.hostname.length > 20 ? `${url.hostname.substring(0, 17)}...` : url.hostname;
+        } catch {
+          return urlStr.length > 20 ? `${urlStr.substring(0, 17)}...` : urlStr;
+        }
+      }
+      return tc(t, 'labels.fetch');
+    }
+    case 'WebSearch': {
+      const query = getStringProp(tool.parsedInput, 'query') || getFirstSearchQuery(tool.parsedInput);
+      if (query) {
+        return query.length > 20 ? `${query.substring(0, 17)}...` : query;
+      }
+      return tc(t, 'labels.search');
+    }
+    case 'TodoWrite': {
+      return getTodoWriteLabel(tool, t);
+    }
+    case 'Skill': {
+      const skill = getStringProp(tool.parsedInput, 'skill');
+      if (skill) {
+        return tc(t, 'labels.skillWithName', { name: skill });
+      }
+      return tc(t, 'labels.skill');
+    }
+    case 'AskUserQuestion':
+    case 'request_user_input': {
+      const parsed = parseAskUserQuestionToolState(tool);
+      if (parsed.status === 'answered') {
+        const answer = getAskUserQuestionSummaryAnswer(tool);
+        if (answer) {
+          const compact = answer.length > 24 ? `${answer.slice(0, 21)}...` : answer;
+          return tc(t, 'labels.questionAnsweredWithSummary', { answer: compact });
+        }
+        return tc(t, 'labels.questionAnswered');
+      }
+      if (parsed.status === 'cancelled') {
+        return tc(t, 'labels.questionCancelled');
+      }
+      return tc(t, 'labels.questionPending');
+    }
+    default:
+      return tool.name;
+  }
+}
+
+// Unified expanded label generation logic - for ToolHeader in expanded state
+// Returns the base semantic label (without pattern/file details) to match collapsed badge
+export function getToolExpandedLabel(tool: ToolUseSimple, t?: ToolChromeTranslator): string {
+  const displayName = dshToolDisplayName(tool.name);
+  if (displayName !== tool.name) return getToolExpandedLabel({ ...tool, name: displayName }, t);
+  // External-runtime display override — see getToolMainLabel for the rationale.
+  const displayNameOverride = getStringProp(tool.parsedInput, '_displayName');
+  if (displayNameOverride) return displayNameOverride;
+  switch (tool.name) {
+    case 'Glob':
+      return tc(t, 'labels.find');
+    case 'Grep':
+      return tc(t, 'labels.search');
+    case 'WebSearch':
+      return tc(t, 'labels.search');
+    case 'WebFetch':
+      return tc(t, 'labels.fetch');
+    case 'bash':
+    case 'pwsh':
+    case 'Bash': {
+      const description = getStringProp(tool.parsedInput, 'description');
+      return description || tc(t, 'labels.runCommand');
+    }
+    case 'BashOutput':
+      return tc(t, 'labels.bashOutput');
+    case 'TodoWrite':
+      return tc(t, 'labels.todoList');
+    case 'TaskCreate':
+    case 'TaskUpdate':
+    case 'TaskGet':
+    case 'TaskList':
+      return getTaskTodoLabel(tool, t);
+    case 'Task':
+    case 'Agent': {
+      const description = getStringProp(tool.parsedInput, 'description');
+      const subagentType = getStringProp(tool.parsedInput, 'subagent_type') || tool.name;
+      return description || subagentType;
+    }
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+      return tool.name;
+    case 'Skill': {
+      const skill = getStringProp(tool.parsedInput, 'skill');
+      return skill ? tc(t, 'labels.skillWithName', { name: skill }) : tc(t, 'labels.skill');
+    }
+    case 'AskUserQuestion':
+    case 'request_user_input': {
+      const parsed = parseAskUserQuestionToolState(tool);
+      if (parsed.status === 'answered') return tc(t, 'labels.questionAnswered');
+      if (parsed.status === 'cancelled') return tc(t, 'labels.questionCancelled');
+      return tc(t, 'labels.questionPending');
+    }
+    case 'NotebookEdit': {
+      const editMode = getStringProp(tool.parsedInput, 'edit_mode') || 'replace';
+      const mode = editMode.charAt(0).toUpperCase() + editMode.slice(1);
+      return tc(t, 'labels.notebookCell', { mode });
+    }
+    case 'KillShell':
+      return tc(t, 'labels.killShell');
+    default: {
+      // MCP tools: show "ServerName: tool_action" or just ServerName
+      const serverId = extractMcpServerId(tool.name);
+      if (serverId) {
+        const serverName = getMcpServerDisplayName(serverId, t);
+        // Extract tool action name (after the last __)
+        const parts = tool.name.split('__');
+        const toolAction = parts.length >= 3 ? parts.slice(2).join('__') : '';
+
+        // Special cases with richer labels
+        if (serverId === 'gemini-image') {
+          return toolAction === 'edit_image' ? tc(t, 'labels.editImage') : tc(t, 'labels.generateImage');
+        }
+        if (serverId === 'edge-tts') {
+          return toolAction === 'list_voices' ? tc(t, 'labels.listVoices') : tc(t, 'labels.textToSpeech');
+        }
+        // Generic MCP: show action if distinct from server name
+        if (toolAction && toolAction !== 'search' && toolAction !== 'cron') {
+          return `${serverName}: ${toolAction.replace(/_/g, ' ')}`;
+        }
+        return serverName;
+      }
+      return tool.name;
+    }
+  }
+}
+
+/**
+ * Parse Grep SDK result. Prefers SDK's authoritative `numMatches` / `numFiles`
+ * fields (see `node_modules/@anthropic-ai/claude-agent-sdk/sdk-tools.d.ts::GrepOutput`),
+ * falls back to deriving from `content` for older payloads or `output_mode: "content"`
+ * results that omit the count fields.
+ */
+export type GrepResultStats = {
+  matches: number;
+  files: number;
+  returnedLines?: number;
+  totalFiles?: number;
+  totalLines?: number;
+  appliedLimit?: number;
+  appliedOffset?: number;
+};
+
+function nonNegativeSafeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+export function parseGrepStats(result: string | undefined): GrepResultStats | null {
+  if (!result) return null;
+  const trimmed = result.trimStart();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      numMatches?: number;
+      numLines?: number;
+      numFiles?: number;
+      content?: string;
+      totalFiles?: number;
+      totalLines?: number;
+      appliedLimit?: number;
+      appliedOffset?: number;
+    };
+    if (!parsed || typeof parsed !== 'object') return null;
+    const files = nonNegativeSafeInteger(parsed.numFiles) ?? 0;
+    const sdkMatches =
+      nonNegativeSafeInteger(parsed.numMatches)
+      ?? nonNegativeSafeInteger(parsed.numLines)
+      ?? null;
+    const paginationValues = [
+      parsed.numFiles,
+      parsed.numLines,
+      parsed.totalFiles,
+      parsed.totalLines,
+      parsed.appliedLimit,
+      parsed.appliedOffset,
+    ];
+    const hasMalformedPagination = paginationValues.some(value => (
+      value !== undefined && nonNegativeSafeInteger(value) === undefined
+    ));
+    const pagination = hasMalformedPagination ? {} : {
+      returnedLines: nonNegativeSafeInteger(parsed.numLines),
+      totalFiles: nonNegativeSafeInteger(parsed.totalFiles),
+      totalLines: nonNegativeSafeInteger(parsed.totalLines),
+      appliedLimit: nonNegativeSafeInteger(parsed.appliedLimit),
+      appliedOffset: nonNegativeSafeInteger(parsed.appliedOffset),
+    };
+    if (sdkMatches !== null) return { matches: sdkMatches, files, ...pagination };
+    // Fallback: derive from content (only valid for output_mode: 'content').
+    const content = typeof parsed.content === 'string' ? parsed.content : '';
+    if (!content) return { matches: 0, files, ...pagination };
+    return {
+      matches: content.split('\n').filter(Boolean).length,
+      files,
+      ...pagination,
+    };
+  } catch { /* not JSON */ }
+  return null;
+}
+
+/**
+ * Parse Glob SDK result. Prefers SDK's `numFiles` field
+ * (see `GlobOutput` in `sdk-tools.d.ts`), falls back to `filenames.length`.
+ */
+function parseGlobStats(result: string | undefined): { files: number } | null {
+  if (!result) return null;
+  const trimmed = result.trimStart();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as { numFiles?: number; filenames?: unknown };
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.numFiles === 'number') return { files: parsed.numFiles };
+    if (Array.isArray(parsed.filenames)) return { files: parsed.filenames.length };
+  } catch { /* not JSON */ }
+  return null;
+}
+
+function renderFilePatchSummary(display: FilePatchRenderModel, t?: ToolChromeTranslator): ReactNode {
+  const { added, removed } = display.summary;
+  const written = display.changes.reduce((total, change) => total + (change.written ?? 0), 0);
+  if (written > 0 && added === 0 && removed === 0) {
+    return (
+      <span className="text-xs font-mono whitespace-nowrap text-[var(--ink-muted)]">
+        {tc(t, 'labels.writeLines', { count: written })}
+      </span>
+    );
+  }
+  if (added === 0 && removed === 0) return null;
+  const showRemoved =
+    removed > 0 ||
+    display.changes.some((change) => change.kind !== 'add' || change.removed > 0 || change.viewKind === 'old-new');
+
+  if (!showRemoved) {
+    return (
+      <span className="text-xs font-mono whitespace-nowrap text-[var(--success)]">
+        +{added}
+      </span>
+    );
+  }
+
+  return (
+    <span className="text-xs font-mono whitespace-nowrap">
+      <span className="text-[var(--success)]">+{added}</span>
+      {' '}
+      <span className="text-[var(--error)]">-{removed}</span>
+    </span>
+  );
+}
+
+/**
+ * Outer ProcessRow summary chip — surfaces the most actionable result detail
+ * next to the tool's main label (Edit `+5 -13`, Write `+25`, Grep `N matches in M files`).
+ *
+ * Returns a ReactNode (not a string) so each tool can pick its own color treatment.
+ * The plain-text "A3" style: mono, no pill background, semantic color only.
+ *
+ * Returns `null` if the tool has no useful summary or the input/result hasn't
+ * arrived yet (streaming-safe).
+ */
+export function getToolSummaryNode(tool: ToolUseSimple, t?: ToolChromeTranslator): ReactNode | null {
+  const displayName = dshToolDisplayName(tool.name);
+  if (displayName !== tool.name) return getToolSummaryNode({ ...tool, name: displayName }, t);
+  switch (tool.name) {
+    case 'Edit':
+    case 'Write': {
+      const display = resolveFilePatchRenderModel(tool);
+      return display ? renderFilePatchSummary(display, t) : null;
+    }
+    case 'Grep': {
+      const stats = parseGrepStats(tool.result);
+      if (!stats) return null;
+      const filesPart = stats.files > 0 ?
+        ` ${tc(t, 'labels.filesPart', { count: stats.files })}`
+        : '';
+      return (
+        <span className="text-xs font-mono text-[var(--ink-muted)]">
+          {tc(t, 'labels.matches', { count: stats.matches })}{filesPart}
+        </span>
+      );
+    }
+    case 'Glob': {
+      const stats = parseGlobStats(tool.result);
+      if (!stats) return null;
+      return (
+        <span className="text-xs font-mono text-[var(--ink-muted)]">
+          {tc(t, 'labels.files', { count: stats.files })}
+        </span>
+      );
+    }
+    default:
+      return null;
+  }
+}
+
+// Thinking badge configuration - single source of truth
+export function getThinkingBadgeConfig(): ToolBadgeConfig {
+  return {
+    icon: <BrainIcon className="size-4" />,
+    colors: toolColors
+  };
+}
+
+// Unified thinking label generation logic
+export function getThinkingLabel(isComplete: boolean, durationMs?: number, t?: ToolChromeTranslator): string {
+  const durationSeconds =
+    typeof durationMs === 'number' ? Math.max(1, Math.round(durationMs / 1000)) : null;
+
+  if (isComplete && durationSeconds) {
+    return formatElapsedSeconds(durationSeconds);
+  }
+  if (isComplete) {
+    return tc(t, 'labels.thinking');
+  }
+  return tc(t, 'labels.thinking');
+}
+
+// Get expanded thinking label (more descriptive)
+export function getThinkingExpandedLabel(isComplete: boolean, durationMs?: number, t?: ToolChromeTranslator): string {
+  const durationSeconds =
+    typeof durationMs === 'number' ? Math.max(1, Math.round(durationMs / 1000)) : null;
+
+  if (isComplete && durationSeconds) {
+    return tc(t, 'thinking.completedWithDuration', { duration: formatElapsedSeconds(durationSeconds) });
+  }
+  if (isComplete) {
+    return tc(t, 'labels.thinking');
+  }
+  return tc(t, 'labels.thinking');
+}

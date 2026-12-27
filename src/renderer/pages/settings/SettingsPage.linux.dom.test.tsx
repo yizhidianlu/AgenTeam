@@ -1,0 +1,294 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { useState } from 'react';
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "@/i18n";
+
+import { ToastProvider } from "@/components/Toast";
+import { DEFAULT_CONFIG, PROXY_DEFAULTS, type AppConfig, type Provider, type Project } from "@/config/types";
+import Settings from "./SettingsPage";
+
+const settingsMocks = vi.hoisted(() => ({
+  linux: true,
+  config: {} as AppConfig,
+  spaceAvailable: true,
+  updateConfig: vi.fn(),
+  atomicModifyConfig: vi.fn(),
+  patchProxySettings: vi.fn(),
+  refreshConfig: vi.fn(),
+  apiPostJson: vi.fn(),
+  invoke: vi.fn(),
+}));
+
+const visionProvider = {
+  id: "vision-provider",
+  name: "Vision Provider",
+  vendor: "Test",
+  cloudProvider: "模型官方",
+  type: "api",
+  primaryModel: "vision-model",
+  isBuiltin: false,
+  config: { baseUrl: "https://example.invalid" },
+  models: [
+    {
+      model: "vision-model",
+      modelName: "Vision Model",
+      modelSeries: "test",
+      inputModalities: ["text", "image"],
+    },
+  ],
+} as Provider;
+const stableProviders = [visionProvider];
+const stableProjects: Project[] = [];
+const stableApiKeys = { "vision-provider": "configured-key" };
+const stableVerifyStatus = {};
+const configNoop = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: settingsMocks.invoke }));
+vi.mock("@/components/MonacoEditor", () => ({ default: () => null }));
+vi.mock("@/components/SettingsHelperInbox", () => ({ default: () => null }));
+vi.mock("@/components/UnifiedLogsPanel", () => ({
+  UnifiedLogsPanel: () => null,
+}));
+vi.mock("@/components/WorkspaceConfigPanel", () => ({ default: () => null }));
+vi.mock("@/components/GlobalPluginsPanel", () => ({ default: () => null }));
+vi.mock("@/components/dev/CronTaskDebugPanel", () => ({ default: () => null }));
+vi.mock("@/components/ImSettings", () => ({ BotPlatformRegistry: () => null }));
+vi.mock("@/utils/debug", async () => {
+  const actual = await vi.importActual<typeof import("@/utils/debug")>("@/utils/debug");
+  return {
+    ...actual,
+    getBuildVersions: () => ({ claudeAgentSdk: "test", node: "test", tauri: "test" }),
+  };
+});
+
+vi.mock("@/hooks/useConfig", () => ({
+  useConfig: () => ({
+    apiKeys: stableApiKeys,
+    saveApiKey: configNoop,
+    deleteApiKey: configNoop,
+    providerVerifyStatus: stableVerifyStatus,
+    saveProviderVerifyStatus: configNoop,
+    config: settingsMocks.config,
+    updateConfig: settingsMocks.updateConfig,
+    patchProxySettings: settingsMocks.patchProxySettings,
+    providers: stableProviders,
+    projects: stableProjects,
+    addProject: configNoop,
+    updateProject: configNoop,
+    addCustomProvider: configNoop,
+    updateCustomProvider: configNoop,
+    deleteCustomProvider: configNoop,
+    refreshProviders: configNoop,
+    savePresetCustomModels: configNoop,
+    removePresetCustomModel: configNoop,
+    savePrimaryModel: configNoop,
+    saveProviderModelAliases: configNoop,
+    refreshConfig: settingsMocks.refreshConfig,
+    managedCodexRuntimeUpdateInFlight: false,
+    requestManagedCodexRuntimeUpdate: configNoop,
+  }),
+}));
+
+vi.mock("@/config/configService", async () => {
+  const actual = await vi.importActual<typeof import("@/config/configService")>(
+    "@/config/configService",
+  );
+  return {
+    ...actual,
+    atomicModifyConfig: settingsMocks.atomicModifyConfig,
+    getAllMcpServers: vi.fn().mockResolvedValue([]),
+    getEnabledMcpServerIds: vi.fn().mockResolvedValue([]),
+  };
+});
+
+vi.mock("@/api/apiFetch", () => ({
+  apiFetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
+  apiGetJson: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  apiPostJson: settingsMocks.apiPostJson,
+}));
+
+
+vi.mock("@/hooks/useAutostart", () => ({
+  useAutostart: () => ({
+    isEnabled: false,
+    isLoading: false,
+    setAutostart: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/useHelperAgentModelDefaults", () => ({
+  useHelperAgentModelDefaults: () => ({}),
+}));
+
+vi.mock("@/theme", async () => {
+  const actual = await vi.importActual<typeof import("@/theme")>("@/theme");
+  return { ...actual, useResolvedTheme: () => ({ id: "warm-paper" }) };
+});
+
+vi.mock("@/api/recording", () => ({
+}));
+
+
+vi.mock('@/utils/desktopPlatform', () => ({
+  isLinuxDesktop: () => settingsMocks.linux,
+  getPlatformHiddenProviderIds: () => settingsMocks.linux ? ['codex-sub', 'antigravity-sub'] : [],
+}));
+vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async () => {}) }));
+
+describe('Ubuntu settings availability', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    settingsMocks.spaceAvailable = true;
+    stableProjects.length = 0;
+    settingsMocks.config = { ...DEFAULT_CONFIG, agents: [], showDevTools: true,
+      managedCodexProviderDevGate: true,
+      proxySettings: { ...PROXY_DEFAULTS, enabled: true, scope: { mode: 'custom', generalRequests: false,
+        providerIds: ['codex-sub', 'vision-provider', 'antigravity-sub'] } } };
+    settingsMocks.invoke.mockImplementation(async (command) => command === 'cmd_detect_runtimes' ? {
+      builtin: { installed: true }, dsh: { installed: true },
+      antigravity: { installed: false },
+      'claude-code': { installed: false }, codex: { installed: false },
+    } : undefined);
+    settingsMocks.apiPostJson.mockResolvedValue({ success: true, data: { models: [] } });
+    await i18n.changeLanguage('en-US');
+  });
+
+  it('uses the Agent workspace selector and the same defaultWorkspacePath as Launcher', async () => {
+    const project = (id: string, displayName: string, extra: Partial<Project> = {}): Project => ({
+      id, name: id, displayName, path: `/agents/${id}`, lastOpened: '2026-10-02T00:00:00Z',
+      providerId: null, permissionMode: null, ...extra,
+    });
+    stableProjects.push(project('alpha', 'Agent Alpha'), project('beta', 'Agent Beta'),
+      project('hidden', 'Hidden Agent', { hidden: true }),
+      project('archived', 'Archived Agent', { archivedAt: '2026-10-01T00:00:00Z' }));
+    settingsMocks.config.defaultWorkspacePath = '/agents/alpha';
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const trigger = await screen.findByRole('button', { name: 'Agent Alpha' });
+    fireEvent.click(trigger);
+    expect(screen.getByText(String(i18n.t('workspaceSelector.title', { ns: 'launcher' })))).toBeInTheDocument();
+    expect(screen.queryByText('Hidden Agent')).not.toBeInTheDocument();
+    expect(screen.queryByText('Archived Agent')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Agent Beta/ }));
+    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith({ defaultWorkspacePath: '/agents/beta' }));
+  });
+
+  it('keeps Team look without the desktop pet and removes unsupported/update controls without changing config', async () => {
+    settingsMocks.linux = true;
+    const onCheckForUpdate = vi.fn();
+    const { container } = render(<ToastProvider><Settings mode="settings" initialSection="desktop-pet" isActive
+      updateErrorCode={null}
+      onCheckForUpdate={onCheckForUpdate} /></ToastProvider>);
+    // Retired team-office / desktop-pet UI is no longer rendered (ISS-043 Wave 1A).
+    expect(container.querySelector('[data-team-appearance]')).not.toBeInTheDocument();
+    expect(container.querySelector('[data-team-appearance-pet]')).not.toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: String(i18n.t('sidebar.nav.about', { ns: 'settings' })) }));
+    await waitFor(() => expect(screen.getByText(String(i18n.t('about.manualLinuxUpdate', { ns: 'settings' })))).toBeInTheDocument());
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: String(i18n.t('about.checkUpdates', { ns: 'settings' })) })).not.toBeInTheDocument();
+    expect(screen.queryByText(String(i18n.t('about.developer.codexProviderTitle', { ns: 'settings' })))).not.toBeInTheDocument();
+    expect(onCheckForUpdate).not.toHaveBeenCalled();
+    expect(settingsMocks.config.managedCodexProviderDevGate).toBe(true);
+    expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
+    expect(settingsMocks.invoke.mock.calls.filter(([command]) => String(command).startsWith('cmd_managed_codex'))).toHaveLength(0);
+  });
+
+  it('keeps the normal update controls and omits the retired Team Look top-level settings tab on supported platforms', async () => {
+    settingsMocks.linux = false;
+    render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    await waitFor(() => expect(screen.getByRole('button', { name: String(i18n.t('about.checkUpdates', { ns: 'settings' })) })).toBeInTheDocument());
+    expect(screen.queryByText(String(i18n.t('about.manualLinuxUpdate', { ns: 'settings' })))).not.toBeInTheDocument();
+  });
+
+  it('redirects a Developer deep link to About until the gesture unlocks it', async () => {
+    settingsMocks.linux = false;
+    render(<ToastProvider><Settings mode="settings" initialSection="developer" isActive /></ToastProvider>);
+
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'AgenTeam' })).toBeInTheDocument());
+    expect(within(screen.getByRole('navigation')).queryByRole('button', { name: String(i18n.t('sidebar.nav.developer', { ns: 'settings' })) })).not.toBeInTheDocument();
+    expect(screen.queryByText(String(i18n.t('general.defaultRuntimeTitle', { ns: 'settings' })))).not.toBeInTheDocument();
+  });
+
+  it('keeps the default Runtime in General without requiring Developer mode', async () => {
+    settingsMocks.linux = false;
+    render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+
+    const navigation = screen.getByRole('navigation');
+    const developerLabel = String(i18n.t('sidebar.nav.developer', { ns: 'settings' }));
+    const runtimeLabel = String(i18n.t('general.defaultRuntimeTitle', { ns: 'settings' }));
+    expect(within(navigation).queryByRole('button', { name: developerLabel })).not.toBeInTheDocument();
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
+
+    const wordmark = screen.getByRole('heading', { name: 'AgenTeam' });
+    for (let i = 0; i < 5; i += 1) fireEvent.click(wordmark);
+
+    const developerTab = within(navigation).getByRole('button', { name: developerLabel });
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
+    fireEvent.click(developerTab);
+
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
+    fireEvent.click(within(navigation).getByRole('button', { name: String(i18n.t('sidebar.nav.general', { ns: 'settings' })) }));
+    expect(screen.getByText(runtimeLabel)).toBeInTheDocument();
+    expect(screen.getByText(String(i18n.t('general.agentFeaturesTitle', { ns: 'settings' })))).toBeInTheDocument();
+    fireEvent.click(developerTab);
+    expect(screen.getByText(String(i18n.t('about.developer.devModeTitle', { ns: 'settings' })))).toBeInTheDocument();
+    expect(screen.getByText(String(i18n.t('about.developer.cronTaskTitle', { ns: 'settings' })))).toBeInTheDocument();
+
+  });
+
+
+
+  it('keeps the targeted capabilities section when the host consumes navigation', async () => {
+    const consumed = vi.fn();
+    function NavigationHost() {
+      const [pending, setPending] = useState(true);
+      return <ToastProvider><Settings mode="capabilities" initialSection={pending ? 'plugins' : undefined}
+        navigationNonce={pending ? 1 : undefined} isActive
+        onSectionChange={pending ? () => { consumed(); setPending(false); } : undefined} /></ToastProvider>;
+    }
+    render(<NavigationHost />);
+    await waitFor(() => expect(consumed).toHaveBeenCalledOnce());
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.querySelector('[data-plugins-hub-page]')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: new RegExp(String(i18n.t('plugins.hub.tabs.team', { ns: 'settings' }))) }))
+      .toHaveAttribute('aria-selected', 'true');
+  });
+
+  it.each([undefined, false, true])('writes the AgentNet switch through Device Network settings (stored: %s)', async (enabled) => {
+    settingsMocks.config.agentNetworkSelfhostDevGate = enabled;
+    render(<ToastProvider><Settings mode="settings" initialSection="agent-network" isActive /></ToastProvider>);
+    const toggle = await screen.findByRole('switch', { name: 'Self-hosted AgentNet' });
+    expect(toggle).toHaveAttribute('aria-checked', String(enabled === true));
+    fireEvent.click(toggle);
+    expect(settingsMocks.updateConfig).toHaveBeenCalledWith({ agentNetworkSelfhostDevGate: enabled !== true });
+    await waitFor(() => expect(toggle).toBeEnabled());
+  });
+
+  it.each([undefined, true, false])('writes the Task result push-back switch from General (stored: %s; missing means on)', async (stored) => {
+    settingsMocks.config.taskResultPushBack = stored;
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const toggle = await screen.findByRole('switch', { name: 'Report finished tasks in the chat' });
+    expect(toggle).toHaveAttribute('aria-checked', String(stored !== false));
+    fireEvent.click(toggle);
+    expect(settingsMocks.updateConfig).toHaveBeenCalledWith({ taskResultPushBack: stored === false });
+  });
+
+
+  it('keeps the run-log export with the software version, not under General', async () => {
+    const logsTitle = String(i18n.t('general.logsTitle', { ns: 'settings' }));
+    const general = render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    await screen.findByRole('navigation');
+    expect(screen.queryByText(logsTitle)).not.toBeInTheDocument();
+    general.unmount();
+
+    render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    expect(await screen.findByText(logsTitle)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: String(i18n.t('general.logsExport', { ns: 'settings' })) })).toBeInTheDocument();
+  });
+});

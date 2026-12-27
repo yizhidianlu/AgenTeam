@@ -1,0 +1,73 @@
+import type { AgentConfig } from '../../shared/types/agent';
+import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
+import { originFromMaterializationScenario } from '../../shared/session-origin';
+import type { SessionOrigin } from '../../shared/session-origin';
+import { createSessionMetadata, type SessionMetadata } from '../types/session';
+import {
+  snapshotForImSession,
+  snapshotForOwnedSession,
+  snapshotRuntimeIdentity,
+  type SessionSnapshotPermissionPolicy,
+} from './session-snapshot';
+
+export type SessionMaterializationScenario = 'desktop' | 'cron' | 'im' | 'agent-channel';
+
+export function snapshotForMaterializedSession(
+  agent: AgentConfig,
+  scenario: SessionMaterializationScenario,
+  options?: {
+    runtimeOverride?: RuntimeType;
+    runtimeSourceOverride?: RuntimeSource;
+    managedCodexProviderReady?: boolean;
+    permissionPolicy?: SessionSnapshotPermissionPolicy;
+  },
+): Partial<SessionMetadata> {
+  if (scenario === 'im' || scenario === 'agent-channel') return snapshotForImSession(agent, options);
+  return snapshotForOwnedSession(agent, options);
+}
+
+export function bindOwnedSnapshotToRuntimeIdentity(
+  snapshot: Partial<SessionMetadata>,
+  identity: { runtime: RuntimeType; runtimeSource?: RuntimeSource },
+): Partial<SessionMetadata> {
+  return {
+    ...snapshot,
+    ...snapshotRuntimeIdentity(identity.runtime, identity.runtimeSource),
+  };
+}
+
+export function createMaterializedSessionMetadata(params: {
+  agentDir: string;
+  sessionId: string;
+  scenario: SessionMaterializationScenario;
+  agent?: AgentConfig;
+  runtimeOverride?: RuntimeType;
+  runtimeSourceOverride?: RuntimeSource;
+  managedCodexProviderReady?: boolean;
+  permissionPolicy?: SessionSnapshotPermissionPolicy;
+  fallbackRuntime?: RuntimeType;
+  title?: string;
+  titleSource?: 'default' | 'auto' | 'user';
+  origin?: SessionOrigin;
+}): SessionMetadata {
+  const snapshot = params.agent
+    ? snapshotForMaterializedSession(params.agent, params.scenario, {
+        runtimeOverride: params.runtimeOverride,
+        runtimeSourceOverride: params.runtimeSourceOverride,
+        managedCodexProviderReady: params.managedCodexProviderReady,
+        permissionPolicy: params.permissionPolicy,
+      })
+    : undefined;
+  const fallbackRuntime = params.runtimeOverride ?? params.fallbackRuntime;
+  const fallbackSnapshot = !params.agent && fallbackRuntime
+    ? snapshotRuntimeIdentity(fallbackRuntime, params.runtimeSourceOverride)
+    : undefined;
+  const meta = createSessionMetadata(params.agentDir, snapshot ?? fallbackSnapshot);
+  meta.id = params.sessionId;
+  meta.title = params.title ?? 'New Chat';
+  if (params.titleSource) {
+    meta.titleSource = params.titleSource;
+  }
+  meta.origin = params.origin ?? originFromMaterializationScenario(params.scenario);
+  return meta;
+}

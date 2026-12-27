@@ -1,0 +1,1627 @@
+{
+  "retryOlderPage": "重新加载更早的消息",
+  "scrollToBottom": "回到底部",
+  "transcriptSave": {
+    "warning": "对话记录暂时无法保存，不影响继续使用；未保存内容可能在关闭后丢失。",
+    "recovered": "对话记录保存已恢复。"
+  },
+  "asyncQuestion": {
+    "compose": "自由回答",
+    "answered": "已回答",
+    "submittedAnswer": "已提交回答",
+    "queued": "等待发送",
+    "sending": "正在提交…",
+    "failed": "发送失败，可以重试",
+    "replyingTo": "回答：{{title}}",
+    "cancel": "取消回答"
+  },
+  "input": {
+    "placeholder": "派发任务，使用 @ 指定智能体",
+    "companionPlaceholder": "问问小 T，或者派个活…",
+    "addScreenshot": "添加屏幕截图",
+    "send": "发送",
+    "stop": "停止",
+    "stopRetry": "停止重试",
+    "currentModel": "当前模型",
+    "modelDefault": "默认",
+    "selectModel": "选择模型",
+    "runtimeModelCatalogFailed": "暂时无法加载模型列表。",
+    "runtimeImageUnsupported": "当前运行环境不接收图片。可移除图片后发送，草稿已保留。",
+    "modelCatalogLoading": "正在加载模型列表…",
+    "modelCatalogFailed": "模型列表加载失败，已选模型仍可使用。",
+    "modelCatalogEmpty": "暂未发现可用模型。",
+    "refreshModelCatalog": "重新加载",
+    "runtimeModelHeader": "{{runtime}} 模型",
+    "setupModelProvider": "请先设置模型服务 →",
+    "providerWarning": "验证未通过，部分模型可能不可用",
+    "reasoningEffort": "推理强度",
+    "fastMode": "快速模式",
+    "reasoningModelReset": "原推理档位不适用于此模型，已切换为模型默认。",
+    "reasoningDefault": "默认",
+    "reasoningUnavailable": "不可调节",
+    "reasoningEffortLevels": {
+      "none": "Off",
+      "minimal": "Minimal",
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "xhigh": "XHigh",
+      "max": "Max",
+      "persistent": "Persistent"
+    },
+    "modelPicker": {
+      "showMore": "展开更多",
+      "showLess": "收起",
+      "providersRail": "模型供应商"
+    },
+    "customModelService": "管理自定义模型服务",
+    "systemBusy": "正在执行系统任务，请稍等",
+    "stopping": "正在停止...",
+    "providerUnavailableDefault": "请前往设置页面设置模型供应商",
+    "deleteImage": "删除图片",
+    "quote": {
+      "prefix": "引用",
+      "self": "我",
+      "assistant": "AI",
+      "imagePlaceholder": "[图片]",
+      "clear": "取消引用"
+    },
+    "referencesListAria": "已引用的智能体与文件",
+    "agentReferenceLabel": "智能体",
+    "fileReferenceLabel": "文件引用",
+    "folderReferenceLabel": "文件夹引用",
+    "removeReference": "移除引用 {{name}}",
+    "addContext": "添加上下文",
+    "useSkill": "使用技能",
+    "uploadFile": "上传文件",
+    "referenceFolder": "选文件夹",
+    "createProject": "新建团队",
+    "permissionModeTitle": "切换执行模式",
+    "permissionModeHeader": "会话模式",
+    "defaultSettings": "默认设置",
+    "agentSettings": "团队设置",
+    "autonomyWarning": "自主行动已启用：Agent 可能做出不可挽回的操作，请谨慎使用",
+    "antigravityAutonomyWarning": "完全自主允许 Antigravity 在当前账户权限范围内操作文件和使用网络，无需审批。",
+    "toolsTitle": "使用插件",
+    "toolsLabel": "插件",
+    "permissionModeReading": "正在读取权限",
+    "permissionModePending": "待生效",
+    "permissionModePendingDetail": "当前生效：{{current}}，已选「{{selected}}」待生效",
+    "runtimeConfigAfterCurrentTurn": "更改将在当前轮结束后生效。",
+    "antigravityManagedTools": "由 Antigravity CLI 管理",
+    "toolsHeader": "插件（当前会话）",
+    "settings": "设置",
+    "settingsPage": "设置页面",
+    "toolsEmpty": "暂无可用插件",
+    "mcpStatus": {
+      "readyTools": "{{count}} 个工具已就绪",
+      "needsAuth": "需要登录授权",
+      "unavailable": "当前不可用",
+      "starting": "正在启动…",
+      "stopped": "插件环境已停止，下轮消息时启动",
+      "start": "启动插件环境",
+      "unreported": "已配置，是否可用待确认",
+      "stale": "状态待确认",
+      "retry": "重试连接",
+      "retryHint": "重新连接当前会话的插件，保留对话与插件选择",
+      "errors": {
+        "MCP_STARTUP_FAILED": "当前不可用",
+        "MCP_CONNECTION_TIMEOUT": "插件连接超时",
+        "MCP_RUNTIME_MISSING": "找不到插件启动程序",
+        "MCP_PACKAGE_FAILED": "插件依赖加载失败",
+        "MCP_CONFIG_INVALID": "插件启动参数有误",
+        "MCP_CONNECTION_FAILED": "插件连接已中断",
+        "MCP_NEEDS_AUTH": "插件需要重新授权",
+        "MCP_RUNTIME_EXITED": "插件环境异常退出"
+      },
+      "retryErrors": {
+        "endpoint_unavailable": "重连接口不可用（HTTP 404），请更新或重启应用",
+        "session_busy": "请等待当前会话任务完成后重试",
+        "unsupported_runtime": "当前运行环境不支持原地重试",
+        "server_not_failed": "插件状态已变化，请查看最新状态",
+        "retry_failed": "未能重新连接，请稍后重试"
+      }
+    },
+    "pluginsHeader": "扩展插件",
+    "knowledgeHeader": "知识库（当前会话）",
+    "knowledgeSaveFailed": "未能更新当前会话的知识库绑定，请重试",
+    "pluginLoadsMcpTitle": "启用此插件会自动加载这些 MCP server：{{names}}",
+    "pluginLoadsMcp": "{{count}} 个 MCP：{{names}}",
+    "managePlugins": "管理插件",
+    "noPlugins": "暂无扩展插件",
+    "pluginPicker": {
+      "title": "插件",
+      "categoriesAria": "插件分类",
+      "all": "全部",
+      "official": "官方插件",
+      "organization": "组织插件",
+      "mcp": "MCP 工具",
+      "community": "社区插件",
+      "search": "搜索插件",
+      "enabledCount": "{{count}} 已启用",
+      "allPlugins": "全部插件",
+      "itemCount": "{{count}} 个",
+      "statusEnabled": "已启用",
+      "statusDisabled": "未启用",
+      "statusSessionOverride": "会话覆盖",
+      "statusTeamOverride": "团队覆盖",
+      "statusNeedsConfig": "需配置",
+      "sessionScope": "仅作用于当前会话",
+      "workspaceScope": "写入团队默认配置",
+      "resetTeam": "恢复团队配置",
+      "resetDone": "已恢复团队配置",
+      "resetFailed": "恢复团队配置失败",
+      "toggleFailed": "插件切换失败",
+      "sessionUnavailable": "请先在当前会话发送一条消息，再调整插件",
+      "runtimeApplyFailed": "插件选择已保存，但当前运行环境未能立即应用，将在下轮会话生效",
+      "loading": "正在读取插件",
+      "empty": "暂无插件",
+      "error": "插件列表加载失败",
+      "retry": "重试",
+      "readOnly": "当前 Runtime 由 CLI 管理插件配置",
+      "knowledgeHeader": "知识库（当前会话）"
+    },
+    "cronEnabled": "定时已启用",
+    "cron": "定时任务",
+    "switchModel": "切换模型",
+    "antigravityStatus": {
+      "needsUpdate": "需更新",
+      "updateAction": "更新",
+      "notLoggedIn": "未登录",
+      "loginAction": "登录"
+    },
+    "undoFilesAdded": "已撤销 {{count}} 个文件的添加",
+    "undoFilesPartial": "已撤销 {{successCount}} 个文件，{{failCount}} 个文件删除失败",
+    "undoReferenceOnly": "已移除引用，但文件删除失败",
+    "mention": {
+      "workspaceFiles": "项目文件",
+      "filePlaceholder": "搜索智能体…",
+      "searching": "搜索中...",
+      "teams": "团队",
+      "agents": "智能体",
+      "emptyAgents": "暂无智能体",
+      "results": "提及选项",
+      "retry": "重试",
+      "noMatches": "没有匹配结果",
+      "failed": "暂时无法加载"
+    },
+    "antigravityPermissionModes": {
+      "accept-edits": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "auto": {
+        "label": "智能批准",
+        "description": "常规放行，高危操作前询问"
+      },
+      "dangerously-skip-permissions": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      },
+      "default": {
+        "label": "请求批准",
+        "description": "每次工具调用均需确认"
+      },
+      "plan": {
+        "label": "规划模式",
+        "description": "先出方案，确认后再执行"
+      }
+    },
+    "claudeCodePermissionModes": {
+      "plan": {
+        "label": "规划模式",
+        "description": "先出方案，确认后再执行"
+      },
+      "acceptEdits": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "auto": {
+        "label": "智能批准",
+        "description": "常规放行，高危操作前询问"
+      },
+      "bypassPermissions": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      },
+      "manual": {
+        "label": "请求批准",
+        "description": "每次工具调用均需确认"
+      },
+      "dontAsk": {
+        "label": "拒绝未授权",
+        "description": "未授权操作直接拒绝"
+      }
+    },
+    "permissionModes": {
+      "approval-required": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "workspace-autonomous": {
+        "label": "智能批准",
+        "description": "常规放行，高危操作前询问"
+      },
+      "full-autonomous": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      },
+      "auto": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "smartAuto": {
+        "label": "智能批准",
+        "description": "常规放行，高危操作前询问"
+      },
+      "plan": {
+        "label": "规划模式",
+        "description": "先出方案，确认后再执行"
+      },
+      "fullAgency": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      },
+      "custom": {
+        "label": "自定义",
+        "description": "用户自定义的权限规则"
+      },
+      "manual": {
+        "label": "请求批准",
+        "description": "每次工具调用均需确认"
+      },
+      "default": {
+        "label": "请求批准",
+        "description": "每次工具调用均需确认"
+      },
+      "acceptEdits": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "bypassPermissions": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      },
+      "dontAsk": {
+        "label": "拒绝未授权",
+        "description": "未授权操作直接拒绝"
+      },
+      "suggest": {
+        "label": "规划模式",
+        "description": "先出方案，确认后再执行"
+      },
+      "auto-edit": {
+        "label": "请求批准",
+        "description": "文件直改，终端命令需确认"
+      },
+      "full-auto": {
+        "label": "智能批准",
+        "description": "常规放行，高危操作前询问"
+      },
+      "no-restrictions": {
+        "label": "完全自主",
+        "description": "全程免审，自主读写与执行"
+      }
+    },
+    "slashCommands": {
+      "noResults": "未找到指令",
+      "compact": "压缩对话历史，释放上下文空间",
+      "context": "显示或管理当前上下文",
+      "cost": "查看 token 使用量和费用",
+      "init": "初始化项目配置 (.CLAUDE.md)",
+      "goal": "目标模式：持续执行直到目标全部达成",
+      "loop": "目标模式（/goal 的兼容别名）",
+      "pr-comments": "生成 Pull Request 评论",
+      "release-notes": "根据最近提交生成发布说明",
+      "review": "对代码进行审查",
+      "security-review": "进行安全相关的代码审查"
+    },
+    "attachments": {
+      "unsupportedImageType": "不支持的图片格式，请使用 PNG/JPG/GIF/WebP",
+      "imageTooLarge": "图片大小不能超过 10MB",
+      "maxImages": "最多只能上传 {{count}} 张图片",
+      "previewFailed": "图片 \"{{name}}\" 预览地址生成失败",
+      "oversizedImageAsFile": "图片超过 10MB，请使用“上传文件”或从文件夹拖入以作为 @文件 引用",
+      "oversizedImagesAsFile": "{{count}} 张图片超过 10MB，请使用“上传文件”或从文件夹拖入以作为 @文件 引用",
+      "imageUnderstandingNotReady": "当前模型不支持图片，图片已作为项目文件添加；图片理解未就绪，Agent 可能无法读取。请启用并配置图片理解，或切换支持图片的模型。",
+      "desktopRequiredForUpload": "无法上传文件：当前为浏览器开发模式，请使用桌面应用",
+      "selectWorkspaceForUpload": "无法上传文件：请先选择团队",
+      "uploadFailed": "上传失败",
+      "filesAdded": "已添加 {{count}} 个文件到项目",
+      "fileUploadFailed": "文件上传失败",
+      "desktopRequiredForProcess": "无法处理文件：当前为浏览器开发模式，请使用桌面应用",
+      "selectWorkspaceForProcess": "无法处理文件：请先选择团队",
+      "sessionNotReadyForImage": "无法添加图片：当前会话尚未就绪",
+      "oversizedImageAddedAsReference": "图片超过 10MB，已作为文件引用添加",
+      "oversizedImagesAddedAsReference": "{{count}} 张图片超过 10MB，已作为文件引用添加",
+      "copyFailed": "复制失败",
+      "noFilesCopied": "没有文件被成功复制",
+      "filesAddedPartial": "已添加 {{successCount}}/{{totalCount}} 个文件到项目",
+      "fileCopyFailed": "文件复制失败",
+      "pickFilesTitle": "选择文件",
+      "pickFilesFailed": "选择文件失败",
+      "pickFolderTitle": "选择要在对话中引用的文件夹",
+      "pickFolderFailed": "选择文件夹失败",
+      "folderDesktopOnly": "选择文件夹需要在桌面版中使用"
+    },
+    "repetition": {
+      "title": "检测到内容存在大量重复",
+      "message": "同一段文字重复了约 {{count}} 次（共 {{chars}} 字符）。常见于第三方输入法的语音识别异常。仍要发送吗？",
+      "confirm": "仍要发送",
+      "cancel": "取消"
+    }
+  },
+  "goalEdit": {
+    "title": "编辑目标",
+    "placeholder": "输入新的目标...",
+    "update": "更新",
+    "updating": "更新中...",
+    "updated": "目标已更新",
+    "updateFailed": "目标更新失败",
+    "empty": "目标不能为空"
+  },
+  "literatureCards": {
+    "saved": "已存入 papers/",
+    "read": "阅读全文",
+    "jump": "返回论文任务：{{label}}",
+    "list": "候选论文列表",
+    "candidates": "候选论文（{{total}} 篇）",
+    "selected": "已勾选 {{pickedCount}} 篇",
+    "school": "需学校登录",
+    "open": "开放全文",
+    "hint": "勾选后直接下载全文至当前工作区",
+    "download": "下载 {{count}} 篇",
+    "download_one": "下载 {{count}} 篇",
+    "retry": "重试",
+    "login_institution": "登录学校",
+    "open_original": "打开原文",
+    "view_file": "查看文件",
+    "progress": "下载进度",
+    "noFree": "{{n}} 篇没有找到合法的免费全文",
+    "confirm": "等待点选确认",
+    "manual": "请将文件拖到对话输入框。",
+    "network_offline": "网络没连上",
+    "institution_login_needed": "需要登录学校",
+    "institution_not_subscribed": "学校没有订阅这篇",
+    "content_mismatch": "下到的不是这一篇",
+    "publisher_rate_limited": "出版商暂时限制了下载",
+    "no_legal_free_fulltext": "没有找到合法的免费全文",
+    "done": "下载完成汇总",
+    "more": "更多操作",
+    "options": "更多选项",
+    "review": "写综述",
+    "reviewLabel": "基于这些论文写综述",
+    "library": "打开文献库",
+    "bib": "导出 BibTeX (.bib)",
+    "ris": "导出 RIS (.ris)",
+    "knowledge": "加入知识库",
+    "neither": "都不是",
+    "skipOne": "跳过此条，不加入下载",
+    "ask": "自动认领下载文件夹里的新论文？",
+    "allow": "允许",
+    "drag": "我自己拖进来",
+    "back": "返回登录选项",
+    "browser": "用我的浏览器打开",
+    "check": "重新检查",
+    "after": "登录一次后，同一出版商的论文将自动继续收取全文。",
+    "scope": "等待期间会复制「下载」中所有新增 PDF 和 CAJ 到工作区 papers/，含无关文件。保留原件，请核对题名。",
+    "waiting": "等待学校登录",
+    "batch": "清单下载进度",
+    "running": "正在下载",
+    "collapse": "收起",
+    "choose": "点选确认",
+    "hide": "收起篇目",
+    "show": "展开篇目",
+    "save": "请在浏览器中保存 PDF 至「下载」文件夹。",
+    "stored": "{{n}} 篇已入库",
+    "issues": "{{n}} 篇需要处理",
+    "loginTitle": "已完成 {{n}} 篇 · {{login}} 篇需要学校登录",
+    "summary": "已完成 {{n}} / {{directTotal}} 篇直达论文 · 共 {{total}} 篇",
+    "total": "共 {{total}} 篇",
+    "direct": "{{directTotal}} 篇直达论文正在后台下载（已入库 {{n}} 篇，{{directActiveCount}} 篇进行中）",
+    "verified": "{{n}} 篇直达论文已核对入库",
+    "matches": "{{n}} 篇题名有多个匹配（点选即加入下载，不阻塞其他论文）",
+    "watch": "正在等待下载（已自动认领 {{claimedCount}} / {{total}} 篇）",
+    "copied": "已复制 {{lastClaimedFileName}}，请核对题名。",
+    "login": "{{n}} 篇需要学校登录",
+    "skip": "跳过这 {{n}} 篇",
+    "laterAt": "{{n}} 篇因出版商暂时限制了下载已暂停，预计 {{time}} 后自动继续",
+    "later": "{{n}} 篇因出版商暂时限制了下载已暂停，稍后自动继续",
+    "failed": "{{n}} 篇暂未拿到全文（完成后可在下方逐条处理）"
+  },
+  "literatureHost": {
+    "login": "{{count}} 篇论文等你登录",
+    "confirm": "论文等你确认",
+    "retry": "文献加载或操作失败，重试",
+    "loading": "加载中…",
+    "back": "‹ 文献库",
+    "trace": "综述溯源",
+    "empty": "暂无带出处的综述",
+    "unavailable": "暂无全文",
+    "pdfError": "PDF 读取失败，重试"
+  },
+  "workspaceFiles": {
+    "common": {
+      "more": "更多",
+      "close": "关闭",
+      "preview": "预览",
+      "quote": "引用",
+      "copy": "复制",
+      "cut": "剪切",
+      "paste": "粘贴",
+      "delete": "删除",
+      "deleteAll": "全部删除",
+      "rename": "重命名",
+      "refresh": "刷新",
+      "open": "打开",
+      "selectAll": "全选",
+      "undoLast": "撤销上一步操作",
+      "newNote": "新建笔记",
+      "newFile": "新建文件",
+      "newFolder": "新建文件夹",
+      "importFile": "导入文件",
+      "revealInTree": "在文件目录中展示",
+      "openContainingFolder": "打开所在文件夹",
+      "copyFilePath": "复制文件路径",
+      "copyFolderPath": "复制文件夹路径",
+      "copyFailed": "复制失败",
+      "openFolderFailed": "打开所在文件夹失败",
+      "operationFailed": "操作失败",
+      "trashMoved": "已移至废纸篓"
+    },
+    "filePreview": {
+      "fileUnavailable": "文件无法读取，可能已移动或删除；本地修改仍保留",
+      "saving": "保存中",
+      "saved": "已保存",
+      "saveFailed": "保存失败",
+      "externalUpdate": "外部更新",
+      "updated": "已更新",
+      "externalUpdateTitle": "文件已在外部更新，本地编辑尚未覆盖",
+      "updatedTitle": "文件内容已自动更新",
+      "doubleClickRename": "双击重命名",
+      "previewMode": "预览",
+      "editMode": "编辑",
+      "sourceMode": "源码",
+      "copyFullText": "复制全文",
+      "copyFullTextAfterLoad": "文件加载后可复制",
+      "copyFullTextPreviewFailed": "文件预览失败，无法复制全文",
+      "emptyDocument": "文档内容为空",
+      "switchToEdit": "切换到编辑",
+      "browserPreview": "网页预览",
+      "fullscreenPreview": "全屏预览",
+      "toasts": {
+        "externalUpdateConflict": "文件已在外部更新，未自动覆盖",
+        "closeAutosaveFailed": "保存失败，编辑器未关闭；本地修改仍保留",
+        "renameFailed": "重命名失败",
+        "copiedFilePath": "已复制文件路径",
+        "copyWhileLoading": "文件加载中，暂时无法复制",
+        "copyAfterPreviewFailed": "文件预览失败，暂时无法复制",
+        "copiedFullText": "已复制全文",
+        "copiedPlainText": "已复制纯文本"
+      }
+    },
+    "directory": {
+      "tabs": {
+        "files": "文件树",
+        "library": "文献库",
+        "label": "项目面板",
+        "workspace": "工作区",
+        "team": "团队看板"
+      },
+      "teamBoard": {
+        "active": "进行中",
+        "locate": "定位回执",
+        "decide": "前往确认",
+        "history": "空闲 / 历史成员 {{count}}",
+        "empty": "暂无团队成员",
+        "members": "成员 {{count}}",
+        "working": "工作中 {{count}}",
+        "awaiting": "待确认 {{count}}",
+        "status": {
+          "needs_you": "等你确认",
+          "error": "异常",
+          "working": "工作中",
+          "waiting_agents": "等 {{count}} 个子任务",
+          "waiting_external": "等外部",
+          "completed": "已完成",
+          "idle": "空闲"
+        }
+      },
+      "title": "项目",
+      "collapseWorkspace": "收起项目",
+      "expandWorkspace": "展开项目",
+      "foldWorkspace": "折叠项目",
+      "fileSearch": "文件搜索",
+      "closeSearch": "关闭搜索",
+      "showTerminal": "显示终端",
+      "openTerminal": "打开终端",
+      "browser": "浏览器",
+      "openAgentSettings": "打开团队设置",
+      "agentSettings": "团队设置",
+      "searchPlaceholder": "搜索文件及内容...",
+      "exitSearch": "退出搜索",
+      "loading": "加载中...",
+      "copyCount": "复制 ({{count}})",
+      "cutCount": "剪切 ({{count}})",
+      "openFoldersCount": "打开所在文件夹 ({{count}})",
+      "quoteCount": "引用 ({{count}})",
+      "deleteCount": "删除 ({{count}})",
+      "deleteDialog": {
+        "fileTitle": "删除文件",
+        "folderTitle": "删除文件夹",
+        "message": "确定要删除 \"{{name}}\" 吗？将移至系统废纸篓。",
+        "multiTitle": "删除 {{count}} 个项目",
+        "multiMessage": "确定要删除选中的 {{count}} 个文件/文件夹吗？将移至系统废纸篓。"
+      },
+      "errors": {
+        "loadDirectoryFailed": "加载目录信息失败",
+        "importFailed": "导入失败",
+        "copyFailed": "复制失败",
+        "moveFailed": "移动失败",
+        "createFailed": "创建失败",
+        "deleteFailed": "删除失败",
+        "pasteFailed": "粘贴失败",
+        "openFailed": "打开失败",
+        "batchUploadTooLarge": "批量上传不能超过 {{maxMb}} MB（当前 {{currentMb}} MB）。大文件请直接拖拽到目录。",
+        "tooManyNotes": "当前分钟内已有过多笔记，请稍后再试"
+      },
+      "toasts": {
+        "fileMissing": "文件不存在或已删除",
+        "previewFailed": "文件预览失败",
+        "imageLoadFailed": "图片加载失败",
+        "unsupportedPreview": "暂不支持预览此文件类型，可右键菜单打开",
+        "partialImportFailed": "部分文件未能导入：{{error}}",
+        "autoRenamedOne": "已自动重命名避免冲突：{{from}} → {{to}}",
+        "autoRenamedMany": "{{count}} 项因重名已自动重命名",
+        "movePartial": "已移动 {{moved}} 项；{{failed}} 项失败：{{error}}",
+        "clipboardNoFiles": "剪贴板中没有可粘贴的文件——先在文件树中选中文件按 {{shortcut}}",
+        "copiedFolderPath": "已复制文件夹路径",
+        "copiedFilePath": "已复制文件路径",
+        "copiedSelection": "{{action}} {{target}}，在目标文件夹按 {{shortcut}} 粘贴",
+        "copied": "已复制",
+        "cut": "已剪切",
+        "itemName": "\"{{name}}\"",
+        "itemCount": "{{count}} 项",
+        "clipboardStale": "系统剪贴板已有新内容，文件剪贴板已失效——请重新复制后粘贴",
+        "pastePartialFailed": "部分粘贴失败：{{error}}",
+        "movePartialFailed": "部分移动失败：{{error}}",
+        "undoEmpty": "没有可撤销的操作",
+        "undoPartialFailed": "撤销部分失败：{{error}}",
+        "undoWithRenameFailures": "已撤销（{{count}} 项未能恢复原文件名）",
+        "undone": "已撤销",
+        "undoFailed": "撤销失败：{{error}}",
+        "undoFailedGeneric": "撤销失败",
+        "multiTrashMoved": "已将 {{count}} 项移至废纸篓"
+      }
+    },
+    "search": {
+      "searching": "搜索中...",
+      "searchInWorkspace": "在当前项目中搜索",
+      "fileNameAndContent": "文件夹、文件名和文件内容",
+      "zeroResults": "0 个结果",
+      "refreshingSuffix": " · 正在更新索引...",
+      "summary": "找到 {{folders}} 个文件夹、{{files}} 个文件",
+      "folderSection": "文件夹（{{count}}）",
+      "fileSection": "文件（{{count}}）",
+      "contentMatchCount": "{{count}} 条正文命中",
+      "collapseResults": "收起",
+      "expandResults": "展开",
+      "moreResults": "... 还有 {{count}} 个结果"
+    }
+  },
+  "runtime": {
+    "header": "运行环境",
+    "settings": "设置",
+    "detecting": "正在检测…",
+    "detectFailed": "检测失败",
+    "detectAgain": "重新检测",
+    "agyInstallGuide": "Antigravity 安装说明",
+    "codexInstallGuide": "Codex 安装说明",
+    "claudeCodeInstallGuide": "Claude Code 安装说明",
+    "installAgy": "请安装 agy",
+    "upgradeAgy": "请升级 agy",
+    "notInstalled": "未安装",
+    "comingSoon": "即将支持",
+    "integrated": "内置 Agent 运行环境",
+    "integratedHelp": "内置Agent 运行环境，在 AgenTeam 可完成全部设置",
+    "externalCli": "外部 CLI",
+    "externalCliHelp": "本机安装的其他 Agent 环境，设置与升级均需要前往对应软件进行"
+  },
+  "shell": {
+    "common": {
+      "cancel": "取消",
+      "close": "关闭"
+    },
+    "sessionMenu": {
+      "trigger": "智能体操作",
+      "runtimeLoading": "运行环境加载中…",
+      "copySessionIdAria": "复制智能体 ID",
+      "copied": "已复制",
+      "copy": "复制",
+      "rename": "重命名",
+      "renameDisabledTitle": "发送一条消息后再为智能体命名",
+      "favorite": "收藏智能体",
+      "unfavorite": "取消收藏智能体",
+      "exportMarkdown": "导出为 md 文件",
+      "tokenStats": "会话 Token 消耗统计",
+      "contextUsage": "上下文 Token 使用详情",
+      "continueInBot": "在聊天机器人继续此智能体",
+      "deleteBlockedByOwner": "该智能体仍在使用中。请先完成、归档或删除关联的自动化任务/目标，等待后台回复结束，或解绑聊天机器人后再删除",
+      "deleteTransitionInProgress": "该智能体正在打开或切换，请稍后再删除",
+      "deleteActivityUnavailable": "暂时无法确认该智能体是否仍在运行，已保留，请稍后重试",
+      "delete": "删除智能体",
+      "bound": "已绑定",
+      "unbindBot": "解除机器人绑定",
+      "switchToOther": "切换到其他",
+      "source": {
+        "private": "私聊",
+        "group": "群聊",
+        "unknownChat": "未知聊天"
+      },
+      "deleteDialog": {
+        "title": "删除智能体",
+        "message": "确定要删除「{{title}}」吗？此操作不可撤销。",
+        "confirm": "删除"
+      },
+      "toasts": {
+        "copySessionIdSuccess": "已复制智能体 ID",
+        "copyFailed": "复制失败",
+        "favoriteAdded": "已收藏",
+        "favoriteRemoved": "已取消收藏",
+        "favoriteFailed": "收藏失败，请重试",
+        "deleteFailed": "删除失败，请重试",
+        "deleted": "已删除",
+        "handoverSuccess": "已交接到 {{target}}",
+        "handoverNotifyFailed": "已交接到 {{target}}，但通知未送达 IM",
+        "handoverFailed": "交接失败",
+        "handoverFailedWithError": "交接失败：{{error}}",
+        "detachSuccess": "已解除聊天机器人绑定",
+        "detachFailedWithError": "解除绑定失败：{{error}}",
+        "referenceCopied": "已复制会话引用，粘贴到任意对话的输入框即可让 AI 读取这段对话"
+      },
+      "continueInNew": "在新对话中继续",
+      "copyReference": "复制引用",
+      "continueDraft": "请先阅读 {{token}} 的对话，说明上次做到哪里；如果还有没完成的工作就接着做，已经完成就说明一下并等我下一步的指示。"
+    },
+    "history": {
+      "title": "项目历史记录",
+      "loading": "加载中...",
+      "empty": "暂无历史记录",
+      "current": "当前",
+      "turnCount": "{{count}} 轮",
+      "unreadNotifications": "{{count}} 条未读通知",
+      "automationVisible": "自动化运行的任务已显示",
+      "automationHidden": "自动化运行的任务已隐藏",
+      "openInNewTab": "在新 tab 打开",
+      "more": "更多",
+      "moreActions": "更多操作",
+      "favorite": "收藏智能体",
+      "unfavorite": "取消收藏智能体",
+      "exportMarkdown": "导出为 md 文件",
+      "viewStats": "查看统计",
+      "deleteBlockedByOwner": "该智能体仍在使用中。请先完成、归档或删除关联的自动化任务/目标，等待后台回复结束，或解绑聊天机器人后再删除",
+      "deleteTransitionInProgress": "该智能体正在打开或切换，请稍后再删除",
+      "deleteActivityUnavailable": "暂时无法确认该智能体是否仍在运行，已保留，请稍后重试",
+      "delete": "删除智能体",
+      "deleteDialog": {
+        "title": "删除智能体",
+        "message": "确定要删除「{{title}}」吗？此操作不可撤销。",
+        "confirm": "删除"
+      },
+      "errors": {
+        "deleteFailed": "删除失败，请重试",
+        "favoriteFailed": "收藏失败，请重试"
+      }
+    },
+    "stats": {
+      "title": "会话统计",
+      "loading": "加载中...",
+      "empty": "暂无统计数据",
+      "errors": {
+        "unavailable": "无法加载统计数据",
+        "loadFailed": "加载失败"
+      },
+      "common": {
+        "input": "输入",
+        "output": "输出",
+        "inputCache": "输入缓存"
+      },
+      "summary": {
+        "turns": "执行轮次",
+        "humanQueries": "真人输入",
+        "totalTokens": "总 Tokens",
+        "inputOutput": "输入 {{input}} / 输出 {{output}}",
+        "inputCache": "输入缓存",
+        "inputCacheTokens": "输入缓存 tokens"
+      },
+      "byModel": {
+        "title": "按模型统计",
+        "model": "模型",
+        "count": "次数"
+      },
+      "turnDetails": {
+        "title": "Turn 用量明细",
+        "trigger": "可见触发"
+      }
+    },
+    "queue": {
+      "title": "排队中 ({{count}})",
+      "afterCurrentTurn": "当前轮结束后发送（{{count}}）",
+      "stopAndSend": "停止当前轮并发送",
+      "sendNow": "立即发送",
+      "recallSend": "撤回发送",
+      "cancelQueued": "取消排队"
+    },
+    "permissionPrompt": {
+      "sandboxTitle": "项目外写入请求",
+      "sandboxSubtitle": "仅允许当前这次操作突破项目写入限制",
+      "sandboxScope": "本次批准只用于当前操作，不改变会话权限模式。",
+      "commandTitle": "{{shell}} 执行请求",
+      "terminalCommandTitle": "终端命令执行请求",
+      "awaitingApproval": "等待确认",
+      "command": "命令",
+      "expandCommand": "展开完整命令",
+      "collapseCommand": "收起命令",
+      "allowOnce": "允许一次",
+      "cwd": "执行目录",
+      "sessionWorkspaceScope": "“始终允许”会在当前会话内，同时允许此项目中的其他 Bash 命令。",
+      "sessionRuleScope": "“始终允许”：在当前会话及其子 Agent 中，允许 {{tool}} 对相同目标 {{target}} 的操作。",
+      "progress": "权限审批 {{index}} / {{total}}",
+      "title": "权限请求",
+      "subtitle": "AI 请求执行以下操作",
+      "badge": "需授权",
+      "deny": "拒绝",
+      "alwaysAllow": "始终允许",
+      "allow": "允许",
+      "query": "搜索内容",
+      "provider": "搜索服务",
+      "allowedDomains": "仅搜索这些域名",
+      "blockedDomains": "排除这些域名",
+      "purpose": "用途",
+      "file": "文件",
+      "create": "创建文件",
+      "write": "覆盖文件",
+      "edit": "修改文件",
+      "replacements": "替换次数",
+      "fullChange": "完整变更",
+      "before": "修改前",
+      "after": "修改后",
+      "action": "操作",
+      "target": "目标",
+      "arguments": "参数",
+      "rootAgent": "主 Agent",
+      "childAgent": "子 Agent",
+      "loadingDetails": "正在读取完整操作详情…",
+      "detailsFailed": "无法读取完整详情",
+      "retry": "重试",
+      "responseFailed": "审批响应未完成，可重试同一请求",
+      "ruleScope": "“始终允许”：在当前会话及其子 Agent 中，批准后 {{hours}} 小时内允许 {{tool}} 对相同目标 {{target}} 的操作。"
+    },
+    "askQuestion": {
+      "cardTitle": "问题回答",
+      "answeredBadge": "已回答",
+      "pendingBadge": "等待回答",
+      "cancelledBadge": "未回答",
+      "submittedAnswer": "已提交回答",
+      "preview": "预览",
+      "customPlaceholder": "说说你的想法",
+      "progressAria": "问题进度",
+      "questionAria": "问题 {{index}}: {{header}}",
+      "previous": "上一题",
+      "submit": "提交",
+      "next": "下一题",
+      "submitFailed": "回答提交失败，已保留你的选择，请重试或取消。",
+      "cancelFailed": "取消失败，请重试；也可以用输入框的停止按钮结束本轮。"
+    },
+    "planPrompt": {
+      "submitFeedback": "提交修改意见",
+      "rejectPlan": "拒绝方案",
+      "title": "方案审核",
+      "subtitle": "AI 完成了方案设计，请审核后决定是否执行",
+      "approved": "已批准",
+      "rejected": "已拒绝",
+      "permissions": "需要的权限：",
+      "approve": "批准执行",
+      "feedbackPlaceholder": "说说我的想法（留空则拒绝方案）"
+    },
+    "runtimeDiagnostics": {
+      "problems": {
+        "needsCodexLogin": "需要登录 Codex（点账户头像或运行 codex login）",
+        "extensionComponent": "扩展 {{component}}{{id}} 为 {{state}}：{{reason}}"
+      },
+      "headlines": {
+        "needsCodexLogin": "需要登录 Codex 才能继续使用",
+        "extensionsFailed": "Managed Codex 扩展应用失败"
+      },
+      "status": {
+        "unsupported": "不支持",
+        "failed": "失败：{{error}}",
+        "notReported": "未报告"
+      },
+      "sections": {
+        "problems": "问题",
+        "auth": "认证",
+        "featureFlags": "Feature flags",
+        "mcpServers": "MCP servers",
+        "apps": "Apps",
+        "effectiveEnv": "Effective env",
+        "extensions": "AgenTeam 扩展"
+      },
+      "requiresLoginSuffix": " • 需登录",
+      "appAccessible": "可访问 ",
+      "appInaccessible": "不可访问 ",
+      "yes": "yes",
+      "no": "no",
+      "snapshot": "诊断快照：{{timestamp}}。命令行同步信息：",
+      "closeTitle": "关闭此提示"
+    },
+    "toolChrome": {
+      "common": {
+        "completedContinuable": "已完成，可继续",
+        "background": "后台",
+        "providerOwned": "Provider 执行",
+        "providerOutcome": {
+          "running": "执行中",
+          "succeeded": "已返回结果",
+          "failed": "失败",
+          "unknown": "结果未确认"
+        },
+        "copy": "复制",
+        "copied": "已复制",
+        "exportMarkdown": "导出 markdown",
+        "expandAll": "展开全部",
+        "expandMore": "展开更多",
+        "collapse": "收起",
+        "parameters": "参数",
+        "loadOutput": "加载完整输出",
+        "loadingOutput": "正在加载输出…",
+        "loadOutputFailed": "无法加载完整输出",
+        "result": "结果",
+        "output": "输出",
+        "executing": "执行中",
+        "running": "运行中",
+        "completedCount": "{{completed}}/{{total}} 已完成",
+        "generatedImageAlt": "生成的图片"
+      },
+      "thinking": {
+        "active": "思考中…",
+        "activeWithDuration": "思考中… ({{duration}})",
+        "failed": "思考失败",
+        "failedWithDuration": "思考失败 ({{duration}})",
+        "stopped": "思考中断",
+        "stoppedWithDuration": "思考中断 ({{duration}})",
+        "completedWithDuration": "思考了 {{duration}}",
+        "copyAria": "复制思考过程",
+        "exportAria": "导出思考过程为 markdown",
+        "exportFilename": "思考过程"
+      },
+      "truncate": {
+        "result": "... [结果过长，已截断显示前 {{shown}} 字符，共 {{total}} 字符]"
+      },
+      "filePath": {
+        "file": "文件: {{path}}",
+        "folder": "文件夹: {{path}}",
+        "startLine": "从第 {{line}} 行开始",
+        "line": "第 {{line}} 行",
+        "lines": "第 {{from}}–{{to}} 行",
+        "noReadContent": "未返回文本"
+      },
+      "filePatch": {
+        "moreActions": "更多文件操作",
+        "unnamedFile": "未命名文件",
+        "operation": {
+          "add": "新建",
+          "update": "修改",
+          "delete": "删除",
+          "move": "移动",
+          "write": "写入",
+          "change": "变更"
+        },
+        "replaceAll": "替换全部",
+        "userModified": "结果已在审批时调整",
+        "boundedPreview": "变更过大，仅展示有界预览",
+        "noTextChanges": "没有文本变更",
+        "emptyWrittenContent": "写入后的文件内容为空",
+        "detailUnavailable": "变更详情不可用",
+        "previousVersionUnavailable": "结果未提供旧版本",
+        "showAll": "展示全部",
+        "showAllForFile": "展示 {{file}} 的全部变更，还有 {{count}} 行未显示",
+        "remainingLines_one": "还有 {{count}} 行未显示",
+        "remainingLines_other": "还有 {{count}} 行未显示",
+        "onlyFirstLines": "内容过长，仅展示前 {{count}} 行",
+        "rawResult": "原始工具结果",
+        "diffAria": "{{file}} 的变更",
+        "hunkLineCount_one": "{{count}} 行",
+        "hunkLineCount_other": "{{count}} 行",
+        "hunkSameStart": "第 {{line}} 行附近 · 原 {{oldSpan}} → 新 {{newSpan}}",
+        "hunkMovedStart": "原第 {{oldStart}} 行 → 新第 {{newStart}} 行 · 原 {{oldSpan}} → 新 {{newSpan}}",
+        "addedLine": "新增第 {{line}} 行",
+        "removedLine": "删除第 {{line}} 行",
+        "addedLineUnknown": "新增行",
+        "removedLineUnknown": "删除行",
+        "moveTo": "移动到 {{path}}",
+        "status": {
+          "declined": "已拒绝",
+          "failed": "失败",
+          "stopped": "已停止",
+          "interrupted": "已中断",
+          "running": "运行中",
+          "unknown": "{{status}}"
+        }
+      },
+      "image": {
+        "noLocalPath": "没有可复制的本地路径",
+        "copyPathSuccess": "已复制图片路径",
+        "copyPathFailed": "复制路径失败",
+        "copySuccess": "已复制图片",
+        "copyFallbackPath": "无法复制图片，已复制本地路径",
+        "copyFailed": "复制图片失败",
+        "notReady": "图片尚未加载完成",
+        "saveSuccess": "图片已另存",
+        "saveFailed": "另存图片失败",
+        "copyImage": "复制图片",
+        "saveAs": "另存为…",
+        "copyLocalPath": "复制本地路径",
+        "generating": "生成中…",
+        "loading": "加载中…",
+        "renderFailed": "图片渲染失败：{{reason}}"
+      },
+      "audio": {
+        "generating": "音频生成中…",
+        "renderFailed": "音频渲染失败：{{reason}}",
+        "more": "更多",
+        "rewindSeconds": "后退 {{seconds}} 秒",
+        "forwardSeconds": "前进 {{seconds}} 秒",
+        "reveal": "在文件管理器中显示",
+        "openDefault": "用默认应用打开",
+        "audio": "音频",
+        "pause": "暂停",
+        "play": "播放"
+      },
+      "labels": {
+        "subAgent": "子 Agent",
+        "spawnAgent": "派生子 Agent",
+        "waitAgent": "等待子 Agent",
+        "closeAgent": "关闭子 Agent",
+        "sendInput": "发送指令",
+        "resumeAgent": "恢复子 Agent",
+        "subAgentControl": "子 Agent 控制",
+        "agentMessage": "Agent 消息",
+        "thinking": "思考",
+        "searchWithQuery": "搜索 \"{{query}}\"",
+        "findWithPattern": "查找 {{pattern}}",
+        "fetchTarget": "获取 {{target}}",
+        "newTask": "新建任务",
+        "newTaskWithSubject": "新建：{{subject}}",
+        "taskDone": "任务已完成",
+        "taskDoneWithSubject": "完成：{{subject}}",
+        "taskStarted": "任务已开始",
+        "taskStartedWithSubject": "开始：{{subject}}",
+        "taskDropped": "任务已删除",
+        "taskDroppedWithSubject": "删除：{{subject}}",
+        "updateTask": "更新任务",
+        "updateTaskWithSubject": "更新：{{subject}}",
+        "getTask": "查询任务",
+        "taskList": "任务列表",
+        "tasksProgress": "任务 {{completed}}/{{total}}",
+        "todoList": "待办列表",
+        "todoProgress": "待办 {{completed}}/{{total}}",
+        "runCommand": "运行命令",
+        "tool": "工具",
+        "bashOutput": "Bash 输出",
+        "find": "查找",
+        "search": "搜索",
+        "fetch": "获取",
+        "killShell": "终止 Shell",
+        "skill": "技能",
+        "skillWithName": "技能({{name}})",
+        "notebookCell": "{{mode}} notebook 单元格",
+        "matches": "{{count}} 条匹配",
+        "files": "{{count}} 个文件",
+        "filesPart": "在 {{count}} 个文件中",
+        "writeLines_one": "写入 {{count}} 行",
+        "writeLines_other": "写入 {{count}} 行",
+        "editImage": "编辑图片",
+        "generateImage": "生成图片",
+        "listVoices": "查询语音",
+        "textToSpeech": "语音合成",
+        "questionAnswered": "已回答",
+        "questionAnsweredWithSummary": "已回答 · {{answer}}",
+        "questionPending": "等待回答",
+        "questionCancelled": "未回答"
+      },
+      "mcpServers": {
+        "imCron": "定时任务",
+        "cronTools": "定时任务",
+        "imMedia": "IM 媒体",
+        "imBridgeTools": "插件工具"
+      },
+      "taskOp": {
+        "rootOwner": "负责人：主 Agent（root）",
+        "agentOwner": "负责人：Agent（{{owner}}）",
+        "loadingList": "加载任务列表...",
+        "emptyList": "暂无任务",
+        "create": "创建任务",
+        "createWithSubject": "创建任务：{{subject}}",
+        "delete": "删除任务",
+        "deleteWithSubject": "删除任务：{{subject}}",
+        "complete": "完成任务",
+        "completeWithSubject": "完成：{{subject}}",
+        "start": "开始任务",
+        "startWithSubject": "进行中：{{subject}}",
+        "update": "更新任务",
+        "updateWithSubject": "更新任务：{{subject}}",
+        "get": "查询任务",
+        "getWithId": "查询任务 #{{id}}",
+        "loadingTodos": "加载待办事项..."
+      },
+      "task": {
+        "initializing": "正在初始化任务...",
+        "collapse": "收起",
+        "expandMore": "展开更多",
+        "ranFor": "已运行 {{duration}}",
+        "toolCalls": "调用工具 {{count}} 次",
+        "toolCallsShort": "{{count}} 次工具调用",
+        "tokenUsage": "消耗 {{tokens}} token",
+        "resolvedModel": "模型 {{model}}",
+        "modelsUsed": "模型 {{models}}",
+        "statusCompleted": "完成",
+        "statusError": "错误",
+        "statusRunning": "运行中",
+        "statusStopped": "已停止",
+        "backgroundCompleted": "后台完成",
+        "backgroundFailed": "后台失败",
+        "backgroundRunning": "后台运行中",
+        "traceTitle": "调用记录 ({{count}})",
+        "traceOmitted": "已省略 {{count}} 条历史调用记录（完整记录保留在本地会话文件中）",
+        "output": "输出"
+      },
+      "grep": {
+        "partialLines": "显示第 {{start}}–{{end}} 行，共 {{total}} 行",
+        "partialFiles": "显示第 {{start}}–{{end}} 个文件，共 {{total}} 个文件"
+      },
+      "webSearch": {
+        "unverifiedText": "部分来源链接尚未确认，以下保留搜索服务返回的原文。",
+        "unverifiedDomainText": "部分来源链接及域名筛选尚未确认，以下保留搜索服务返回的原文。",
+        "noMatches": "未找到匹配的网页。",
+        "initializing": "正在初始化搜索...",
+        "expandRemaining": "展开剩余 {{count}} 条结果",
+        "toolOutput": "工具输出",
+        "searchingFor": "正在搜索“{{query}}”..."
+      },
+      "bash": {
+        "initializing": "正在初始化终端...",
+        "terminal": "终端",
+        "terminalAria": "终端执行，状态：{{status}}",
+        "transcriptAria": "终端执行记录",
+        "command": "命令",
+        "output": "输出",
+        "rawOutput": "原始输出",
+        "stdout": "标准输出",
+        "stderr": "错误输出",
+        "waitingForOutput": "等待输出...",
+        "noOutput": "无输出",
+        "showAll": "展示全部",
+        "moreOutput": "还有更多终端内容未显示",
+        "contentTruncated": "终端内容过长，仅展示安全范围内的内容",
+        "duration": "耗时 {{duration}}",
+        "backgroundedAfter": "等待 {{duration}} 后转入后台",
+        "backgroundCwdUnchanged": "会话工作目录未改变",
+        "status": {
+          "initializing": "初始化中",
+          "pending": "等待执行",
+          "running": "运行中",
+          "completed": "已完成",
+          "failed": "失败",
+          "declined": "已拒绝",
+          "stopped": "已停止",
+          "interrupted": "已中断",
+          "timeout": "已超时",
+          "background": "后台运行",
+          "backgroundCompleted": "后台已完成",
+          "backgroundFailed": "后台失败",
+          "backgroundStopped": "后台已停止"
+        },
+        "format": {
+          "json": "JSON",
+          "diff": "Diff",
+          "plain": "终端文本"
+        }
+      },
+      "tts": {
+        "querying": "查询中...",
+        "generating": "生成中...",
+        "voice": "语音",
+        "duration": "时长",
+        "format": "格式",
+        "size": "大小",
+        "rate": "语速",
+        "volume": "音量",
+        "pitch": "音调",
+        "file": "文件"
+      },
+      "geminiImage": {
+        "generating": "生成中...",
+        "loading": "加载中...",
+        "loadFailed": "图片加载失败",
+        "zoom": "点击放大",
+        "resolution": "分辨率",
+        "aspectRatio": "宽高比",
+        "model": "模型",
+        "file": "文件"
+      },
+      "widget": {
+        "scriptErrorPrefix": "这个组件的脚本没能运行（通常是模型生成的代码有语法错误）："
+      }
+    },
+    "sessionTitle": {
+      "renameTitle": "点击重命名"
+    },
+    "header": {
+      "backToProjects": "返回团队",
+      "newChat": "新建对话",
+      "newChatShort": "新对话",
+      "history": "历史",
+      "focusReading": "专注阅读",
+      "exitFocusReading": "退出专注（Esc）",
+      "expandWorkspace": "展开项目",
+      "newTurn": "开启新轮次",
+      "newTurnConfirmTitle": "开启新轮次",
+      "newTurnConfirmAction": "开启新轮次",
+      "newTurnConfirmMessage": "将归档当前上下文并开启新轮次，智能体身份、模型与 IM 绑定保持不变。",
+      "newTurnSuccess": "已开启新轮次",
+      "newTurnFailed": "开启新轮次失败",
+      "archivedTurns": "历史轮次",
+      "archivedTurnItem": "第 {{index}} 轮"
+    },
+    "currentChatFallback": "此任务",
+    "dropZone": {
+      "message": "松手将文件加入项目"
+    },
+    "boot": {
+      "loading": "AI 启动中",
+      "restoreFailed": "任务加载失败，请重新打开或切换任务后重试",
+      "retry": "重试"
+    },
+    "agentError": {
+      "title": "AI 调用失败：",
+      "antigravityQuotaExhausted": "Antigravity 额度已用尽",
+      "coordinatorWriteDenied": "当前智能体已启用只读护栏，禁止在非只读模式下直接写入代码。请切换为只读/规划模式，或通过 agenteam employee send 委派给执行智能体。",
+      "imageTooLargePrefix": "工具截图超过模型处理限制，",
+      "rewindAction": "点击时间回溯到之前",
+      "resend": "重新发送"
+    },
+    "diagnostics": {
+      "askHelper": "助理诊断"
+    },
+    "selection": {
+      "quote": "引用",
+      "elaborate": "深入讲讲",
+      "quotePrompt": "针对引用的内容：",
+      "elaboratePrompt": "针对引用的内容：深入讲讲"
+    },
+    "search": {
+      "placeholder": "在当前页面中查找",
+      "previousTitle": "上一个 (Shift+Enter)",
+      "previousAria": "上一个匹配",
+      "nextTitle": "下一个 (Enter)",
+      "nextAria": "下一个匹配",
+      "closeTitle": "关闭 (Esc)",
+      "closeAria": "关闭搜索"
+    },
+    "split": {
+      "closeFile": "关闭文件",
+      "terminal": "终端",
+      "hideTerminal": "隐藏终端",
+      "newTab": "新标签页",
+      "browser": "浏览器",
+      "closeBrowser": "关闭浏览器"
+    },
+    "handover": {
+      "noActiveSessions": "暂无聊天记录"
+    },
+    "providerSwitch": {
+      "channelTransferNotice": "确认后将创建新会话，并把当前 IM 对话转移到新会话。原会话历史仍保留。",
+      "codexSubscription": "Codex（订阅）",
+      "currentProviderFallback": "当前 Provider",
+      "targetProviderFallback": "目标 Provider",
+      "targetModelFallback": "目标模型",
+      "newSessionTitle": "切换 Runtime",
+      "createNewSession": "创建新会话",
+      "defaultMessage": "目标模型需要新的会话环境。确认后将使用目标模型开始新的对话。",
+      "codexTarget": {
+        "title": "切换到 Codex 会话",
+        "message": "Codex（订阅）运行在 Codex Runtime 中。确认后将使用 Codex 开始新的对话。",
+        "confirm": "创建 Codex 会话"
+      },
+      "codexCurrent": {
+        "message": "当前会话运行在 Codex Runtime 中。确认后将使用目标内置模型开始新的对话。"
+      },
+      "runtimeBacked": {
+        "message": "目标 Provider 运行在另一个 Runtime 中。确认后将使用目标 Provider 开始新的对话。"
+      },
+      "sameProvider": {
+        "message": "「{{targetModel}}」需要独立会话环境。确认后将使用该模型开始新的对话。"
+      },
+      "crossProvider": {
+        "message": "当前会话使用「{{currentProviderName}}」，目标为「{{targetProviderName}}」。确认后将使用目标模型开始新的对话。"
+      },
+      "keepContext": "保留上下文",
+      "startBlank": "新建空白会话",
+      "keepContextHint": "选择「保留上下文」，会在当前对话中接着聊，前面的记录保留在上方。",
+      "keepContextMessage": "将接着当前对话继续，前面的记录保留在上方，由目标模型接续回答。"
+    },
+    "dialogs": {
+      "crossRuntime": {
+        "title": "需要新开会话发送",
+        "message": "这个历史会话由「{{sessionRuntime}}」创建，但当前外部 Runtime 功能已关闭，不能继续在原会话中发送。将保留当前会话，并用「{{currentRuntime}}」新开会话发送这条消息。",
+        "confirm": "新开会话并发送"
+      },
+      "rewind": {
+        "title": "时间回溯",
+        "message": "您的「对话记录」与「文件修改状态」都将回溯到本次对话发生之前。",
+        "confirm": "确认回溯"
+      },
+      "codexRewind": {
+        "title": "时间回溯",
+        "message": "对话将回到本次提问之前。项目文件不会自动恢复，当前文件修改会保留。",
+        "messageWithDraft": "对话将回到本次提问之前。项目文件不会自动恢复，当前文件修改会保留。当前未发送的草稿和图片将被本次提问替换。",
+        "confirm": "仅回溯对话"
+      },
+      "fork": {
+        "title": "创建分支",
+        "message": "将从此处创建一个新的会话分支，在新标签页中打开。原会话不受影响。",
+        "confirm": "创建分支"
+      }
+    },
+    "toasts": {
+      "composerLockedByCron": "当前会话有定时任务运行中，停止任务后可修改此设置",
+      "composerLockedByGoal": "当前会话处于目标模式，目标停止后可修改此设置",
+      "providerUnavailable": "当前会话指定的 Provider「{{providerId}}」不可用（缺少 API Key 或已被禁用）。请在设置中补充密钥，或在模型选择器中切换 Provider 后再发送。",
+      "snapshotProviderIncomplete": "这个历史会话缺少 Provider 信息，请先在模型选择器里重新选择一次模型。",
+      "previewWorkspaceUnavailable": "无法打开预览：项目文件服务不可用",
+      "previewUnsupportedType": "这个文件类型暂不支持 AgenTeam 预览",
+      "previewOpenFailed": "打开文件预览失败",
+      "autoSendRestoredDraft": "发送失败，已恢复草稿，请重试",
+      "skillSyncedToGlobal": "已同步至全局技能",
+      "syncFailed": "同步失败",
+      "syncFailedRetry": "同步失败，请重试",
+      "configPartiallySaved": "配置未能完全保存，重启后可能恢复旧值",
+      "runtimeChangeNextSession": "智能体运行环境已更新，将在下次会话或开启新轮次后生效",
+      "extensionsDeferred": "扩展变更将在当前回合结束后应用",
+      "extensionsUnsupported": "部分所选扩展能力暂不受 Managed Codex 支持",
+      "searchUnsupported": "当前环境不支持页内搜索（缺少 CSS Highlight API）",
+      "codexSubscriptionNeedsSession": "Codex 订阅需要新开 Codex 会话后使用，请先在模型选择器中切换并确认创建新会话。",
+      "queueLimit": "最多排队 5 条消息",
+      "cronTaskCreated": "定时任务已创建",
+      "createFailedWithError": "创建失败: {{error}}",
+      "channelNotificationFailed": "新会话已接管 Channel，但 IM 通知发送失败",
+      "providerSwitchTargetUnavailable": "创建新会话失败：目标 Provider 不可用",
+      "providerSwitchDefaultSaveFailed": "新会话已创建，但 Agent 默认模型未能保存",
+      "providerSwitchChannelTransferFailed": "新会话已打开，但 Channel 绑定未迁移",
+      "providerSwitchKeepContextFailed": "无法在当前对话中接续，原对话与历史未改动，可重试或新建空白会话。",
+      "createNewSessionFailed": "创建新会话失败",
+      "imagesNotTransferred": "图片附件无法带入新会话，请重新添加",
+      "newConversationFailed": "新任务创建失败",
+      "channelRebindFailedNewCancelled": "Channel 重绑失败，已取消新任务",
+      "channelRebindFailedDeleteCancelled": "Channel 重绑失败，已取消删除",
+      "reselectModelFirst": "请先在模型选择器里重新选择一次模型",
+      "runtimeUnavailable": "此 Runtime 产物不可用或未通过完整性校验，请修复或重新安装 AgenTeam 后再发送。",
+      "submitFailedRetry": "提交失败，请重试",
+      "unknownError": "未知错误",
+      "rewindFailedWithError": "时间回溯失败：{{error}}",
+      "rewindFailedRetry": "时间回溯失败，请重试",
+      "codexRewindSuccess": "对话已回溯；项目文件保持当前状态。",
+      "codexRestoreFailed": "对话已回溯，但 Codex 需要重启后才能继续。",
+      "codexRewindReconciled": "连接曾中断，已按本地历史重新同步对话；请确认当前记录后再继续。",
+      "conversationError": {
+        "session_busy": "当前会话仍有操作在执行，请稍后再试。",
+        "anchor_unavailable": "这个历史位置缺少可用的定位信息，或底层会话历史已发生变化。",
+        "codex_update_required": "请将 Codex CLI 更新到 0.143.0 或更高版本。",
+        "native_fork_failed": "当前运行时无法创建对话分支，请重试。",
+        "persistence_failed": "分支已创建，但 AgenTeam 无法安全保存本地会话。",
+        "storage_consistency_error": "会话存储状态不一致，请重启 AgenTeam 后再试。",
+        "restore_failed": "操作已生效，但当前运行时需要重启后才能继续。",
+        "unsupported_runtime": "当前 Runtime 不支持此操作。"
+      },
+      "rewindPartialLinks": "对话已回溯，但为保证安全，有 {{count}} 个链接文件未恢复。",
+      "rewindFilesFailed": "对话已回溯，但项目文件恢复失败，文件保持当前状态。",
+      "rewindFilesNotAttempted": "对话已回溯，但没有可用的文件检查点，项目文件保持当前状态。",
+      "retryFailedWithError": "重试失败：{{error}}",
+      "retryFailed": "重试失败",
+      "forkOpenFailed": "创建分支失败：无法打开新会话",
+      "forkReconciled": "连接曾中断，但已找回并打开新分支",
+      "forkFailedWithError": "创建分支失败：{{error}}",
+      "forkFailed": "创建分支失败",
+      "taskDeleted": "任务已删除",
+      "taskResumed": "任务已恢复",
+      "taskStopped": "任务已停止"
+    },
+    "terminalReason": {
+      "newSession": "新开会话",
+      "unknown": {
+        "label": "未知原因 ({{reason}})",
+        "detail": "SDK 返回了未知的 terminal_reason={{reason}}。可能是 SDK 版本升级带来的新枚举值。"
+      },
+      "reasons": {
+        "completed": {
+          "label": "已完成",
+          "detail": "本轮对话正常结束"
+        },
+        "max_turns": {
+          "label": "已达到最大对话轮次",
+          "detail": "本轮执行触达最大轮次上限。建议新开会话继续，或调整 Agent 的 maxTurns 配置。"
+        },
+        "prompt_too_long": {
+          "label": "上下文已满",
+          "detail": "当前对话的 token 总量已达到模型上下文窗口上限，必须精简历史、清理附件或新开会话才能继续。"
+        },
+        "blocking_limit": {
+          "label": "API 额度已用完",
+          "detail": "供应商返回 rate limit / quota 命中。请检查供应商后台配额或等待重置。"
+        },
+        "rapid_refill_breaker": {
+          "label": "上下文反复填满，本轮已停止",
+          "detail": "自动压缩后，上下文仍在短时间内多次达到上限。请缩小文件或工具输出后重试；若仍失败，可新开会话继续。"
+        },
+        "aborted_tools": {
+          "label": "工具执行被中断",
+          "detail": "工具调用被用户或系统中断。可重新发送消息让 AI 重试。"
+        },
+        "aborted_streaming": {
+          "label": "回复被中断",
+          "detail": "流式回复在完成前被中断。可重新发送消息让 AI 重新生成。"
+        },
+        "tool_deferred": {
+          "label": "工具被延迟执行",
+          "detail": "部分工具调用被延迟处理，本轮已返回。"
+        },
+        "background_requested": {
+          "label": "已转入后台执行",
+          "detail": "SDK 已把后续工作转为后台任务，本轮前台响应已结束。可在后台任务通知中查看进展。"
+        },
+        "stop_hook_prevented": {
+          "label": "被 Stop Hook 阻止结束",
+          "detail": "项目配置的 Stop Hook 主动阻止了会话结束。请检查 Hook 逻辑或 settings.json。"
+        },
+        "hook_stopped": {
+          "label": "被 Hook 主动终止",
+          "detail": "某个 Hook 主动请求终止当前轮次。请检查 Hook 配置或日志定位触发的 Hook。"
+        },
+        "image_error": {
+          "label": "图像处理失败",
+          "detail": "图像内容块无法被模型处理，可能是格式不支持或尺寸超限（>8000px）。"
+        },
+        "model_error": {
+          "label": "模型返回错误",
+          "detail": "模型侧返回错误，请查看日志定位具体原因。"
+        },
+        "api_error": {
+          "label": "API 请求失败",
+          "detail": "模型供应商 API 请求失败。请检查网络、凭据、供应商状态或日志中的响应信息。"
+        },
+        "malformed_tool_use_exhausted": {
+          "label": "工具调用格式多次失败",
+          "detail": "模型多次生成无效的工具调用格式，SDK 已停止本轮执行。可重新发送或调整模型。"
+        },
+        "conversation_ended": {
+          "label": "对话已结束",
+          "detail": "如需继续，请新建对话。"
+        },
+        "five_hour_line_reached": {
+          "label": "已达到 5 小时用量阈值",
+          "detail": "本轮已暂停，请检查剩余额度后再继续。"
+        },
+        "budget_exhausted": {
+          "label": "已达到本轮执行预算",
+          "detail": "本轮已达到 SDK 执行预算，尚未正常完成。可继续对话或调整任务范围。"
+        },
+        "structured_output_retry_exhausted": {
+          "label": "结构化输出生成失败",
+          "detail": "模型多次重试后仍未生成符合要求的结构化输出。"
+        },
+        "tool_deferred_unavailable": {
+          "label": "延迟工具已不可用",
+          "detail": "先前延迟的工具在继续执行时已不可用，本轮未正常完成。"
+        },
+        "turn_setup_failed": {
+          "label": "本轮启动失败",
+          "detail": "SDK 无法完成本轮执行前的初始化。请检查配置、Provider 和运行日志。"
+        }
+      }
+    },
+    "messageList": {
+      "elapsed": {
+        "hms": "{{hours}}h {{minutes}}m {{seconds}}s",
+        "ms": "{{minutes}}m {{seconds}}s",
+        "seconds": "{{seconds}}s"
+      },
+      "systemStatus": {
+        "compacting": "会话内容过长，智能总结中…",
+        "rewinding": "正在时间回溯中，请稍等…",
+        "apiRetry": "API 请求重试中（第 {{attempt}}/{{max}} 次）…"
+      },
+      "starting": "AI 启动中…（首次启动可能较慢）",
+      "loadingHistory": "加载对话记录…",
+      "waitingForInteraction": "等待你的选择",
+      "thinking": "思考中…"
+    }
+  },
+  "discussionRecovery": {
+    "retryStartup": "重试启动（不会发送）",
+    "saved": "讨论原始输入已保存。",
+    "unconfirmed": "尚未确认正文已进入会话历史。请先检查历史和队列，避免重复发送；恢复不会自动发送。",
+    "view": "查看原始输入",
+    "copy": "复制原文",
+    "copied": "已复制",
+    "restore": "恢复到输入框",
+    "confirm": "正文可能已经被接纳。请先检查当前历史和队列；恢复会替换输入框中的内容，并保留原讨论上下文及必需技能，之后由你决定是否发送。",
+    "readFailed": "暂时无法读取已保存的讨论输入。",
+    "reload": "重新读取",
+    "unavailable": "这次讨论没有保存可恢复的原文。请检查原始 Record 或已经保存的会话内容。",
+    "resend": "确认重新发送",
+    "resendConfirm": "发送响应丢失，正文可能已被接纳。请先检查会话历史和队列，重新发送可能产生重复消息。"
+  },
+  "readOnlyHistory": {
+    "title": "此对话已无法继续",
+    "description": "原运行环境已移除，仅供只读查看",
+    "newSession": "新建对话",
+    "export": "导出为 Markdown",
+    "loading": "正在加载历史记录…",
+    "loadFailed": "历史记录加载失败。",
+    "empty": "此对话没有消息。",
+    "user": "你",
+    "assistant": "助手"
+  },
+  "queryNavigator": {
+    "title": "对话目录",
+    "railLabel": "对话目录",
+    "jumpTop": "↑ 回到顶部",
+    "jumpLatest": "↓ 跳到最新",
+    "loadingOlder": "加载更早提问...",
+    "retryOlder": "加载失败，点击重试"
+  },
+  "welcome": {
+    "tryAskingPrompt": "试试问“{{prompt}}”",
+    "projectExecution": {
+      "greeting": "嗨，今天推进哪件事？",
+      "subtitle": "目标交给我，拆解、派给团队并行做和盯进度我来管；随时可 @ 拉其他团队协同。",
+      "starter1": "先出 3 套页面方案让我拍板，定稿后再让团队开工",
+      "starter2": "帮我在浏览器中核对竞品最新变化，拆成待办交给团队跟进",
+      "starter3": "新建一个专门盯进度和验收交付的智能体"
+    },
+    "advisory": {
+      "greeting": "嗨，今天一起把关什么决策？",
+      "subtitle": "把背景或方案丢进来，多席视角一起质疑假设、排雷并收敛拍板项。",
+      "starter1": "帮我评审这份方案的盲区与风险，给出可拍板的选项",
+      "starter2": "先出 3 套备选方案做优缺点对比，方便我直接拍板",
+      "starter3": "帮我在浏览器中查证行业标杆做法，补充到决策依据里"
+    },
+    "general": {
+      "greeting": "嗨，今天交给我什么事？",
+      "subtitle": "把目标直接抛给我，或输入 @ 随时拉其他团队一起配合。",
+      "starter1": "帮我在浏览器中调研最新行业动态，整理成一份简报",
+      "starter2": "新建一个负责每周汇总与提醒的专属智能体",
+      "starter3": "针对这个想法，先出 3 套页面方案让我拍板"
+    }
+  },
+  "peerReview": {
+    "name": "多模型评审",
+    "failed": "操作失败，请重试",
+    "close": "关闭",
+    "rounds": {
+      "one_round": "1 轮快审",
+      "two_round": "2 轮交叉互挑"
+    },
+    "roundsShort": {
+      "one_round": "1 轮",
+      "two_round": "2 轮"
+    },
+    "diversity": {
+      "homogeneous_multi_angle": "同源模型多视角",
+      "heterogeneous_multi_model": "异构多模型"
+    },
+    "toggle": {
+      "off": "关闭",
+      "oneshot": "本轮", "locked": "常驻", "running": "评审中",
+      "advisor": "{{vendor}} 顾问",
+      "attachments": "评审暂不支持附件，请移除后发送",
+      "busy": "已有评审在进行"
+    },
+    "setup": {
+      "effort": { "low": "低", "medium": "中", "high": "高" },
+      "other": "其他成员（默认不参评）：{{names}}",
+      "minimum": "至少选择 2 个席位",
+      "skip": "不参与",
+      "title": "创建顾问团队",
+      "lead": "顾问团队负责人",
+      "leadHint": "汇总 · 沿用当前模型",
+      "thinking": "思考",
+      "rounds": "评审轮次",
+      "calls": "每次提问 {{total}} 次调用（{{seats}} 席 × {{rounds}} 轮 + 汇总） · 自动只读隔离",
+      "create": "创建顾问团队并开启",
+      "linkExisting": "关联已有团队",
+      "team": "团队",
+      "link": "关联并开启"
+    },
+    "drawer": {
+      "switchTeam": "切换团队",
+      "add": "添加席位",
+      "title": "配置顾问团队",
+      "builtin": "每次提问 {{total}} 次调用 · 内置规范 · 自动只读隔离",
+      "save": "保存"
+    },
+    "progress": {
+      "phases": {
+        "pending": "准备中",
+        "round1_running": "第 1 轮独立初审中",
+        "round2_running": "第 2 轮交叉挑刺中",
+        "synthesizing": "汇总中",
+        "wait_for_user": "已中断",
+        "decided": "已拍板",
+        "cancelled": "已取消",
+        "failed": "评审失败"
+      },
+      "status": {
+        "pending": "等待中",
+        "dispatched": "已派发",
+        "running": "进行中",
+        "succeeded": "完成",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "interrupted": "已中断"
+      },
+      "synthesis": "汇总",
+      "cancel": "取消",
+      "cancelling": "取消中",
+      "dismiss": "关闭",
+      "continueSynthesis": "继续汇总",
+      "retrySeat": "重试 {{name}}"
+    },
+    "card": {
+      "done": "{{seats}} 多模型评审完成",
+      "consensusCount": "共识 {{count}} 项",
+      "splitCount": "待拍板分歧 {{count}} 项",
+      "unanimous": "全票共识 {{count}} 项",
+      "consensus": "共识 {{count}} 项",
+      "absent": "缺席：{{names}}",
+      "blind": "独立初审（未提供他席内容 · 已工具审计）",
+      "blindSuspect": "{{names}} 疑似接触他席内容，独立性存疑",
+      "drafts": "展开原稿",
+      "draftsHide": "收起原稿",
+      "draftRound": {
+        "r1": "第 1 轮",
+        "r2": "第 2 轮",
+        "synthesis": "汇总稿"
+      },
+      "tied": "平票",
+      "recommended": "综合推荐",
+      "stance": "{{names}} 立场",
+      "noStance": "暂无席位支持",
+      "split": "分歧 {{index}}",
+      "seat": "席位 {{index}}",
+      "useRecommended": "全按推荐",
+      "note": "补充一句（可选）",
+      "confirm": "确认拍板",
+      "amend": "追加变更拍板",
+      "revoke": "撤回重选",
+      "cancelAmend": "取消",
+      "submitting": "提交中",
+      "locked": "已拍板决策凭证",
+      "lockedNote": "补充说明",
+      "conflict": "评审状态已更新，请重新选择"
+    }
+  },
+  "popout": {
+    "focusMain": "回到主窗口",
+    "pinWindow": "置顶窗口",
+    "unpinWindow": "取消置顶",
+    "closeWindow": "关闭窗口"
+  },
+  "continuation": {
+    "loadEarlier": "显示更早",
+    "previousDeleted": "前一段已删除",
+    "loadFailed": "前一段加载失败",
+    "switchedTo": "已切换到 {{target}}"
+  }
+}

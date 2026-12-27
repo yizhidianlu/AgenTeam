@@ -1,0 +1,235 @@
+# LLM Provider 架构
+
+AgenTeam 把“用户选择哪个 Provider / model”与“执行时如何取得 credential 和构造 transport”分开。Provider 定义、模型表和当前 endpoint 以 `src/shared/config-types.ts` 及配置 resolver 为准；本文不复制易变的预设列表。
+
+## 核心表示
+
+### ProviderRoute
+
+`ProviderRoute` 是可持久化的选择 identity，表达 Provider ID、model 和 subscription/provider kind。Product Session 的 current metadata/config snapshot 使用 route，而不是保存可执行 secret。
+
+### ProviderEnv
+
+`src/server/provider-types.ts::ProviderEnv` 是 builtin execution 的进程内 materialization，可能包含：
+
+- `providerId` / `providerName`；
+- `baseUrl`、`apiKey`、`authType`；
+- `apiProtocol`、OpenAI upstream format / token limit；
+- model aliases；
+- host-managed credential 或 proxy-managed endpoint 的非 secret reference。
+
+它只供 Sidecar 当前执行、probe、title/vision one-shot 或 Bridge 使用。新 Session 不能把 materialized API key 写回 session metadata；legacy `providerEnvJson` 只在兼容读取边界使用并在外部 projection 中 redacted / 移除。Agent / IM Channel 配置仍可能维护供后台自启动的兼容 projection，但 `config.json` 的 Provider/API-key 配置仍是 credential authority，projection 不能成为第二份可编辑真相。
+
+逐模型 `conversationUpdates` 保存明确的传输能力声明，随既有 ModelEntity 配置持久化；发现结果只能补充预设缺失项，不能覆盖已维护的能力。手工声明可覆盖，空对象可显式撤销。各 Runtime 在自己的 profile 编译入口只消费支持的已选协议，不按 Provider 品牌自动开启。
+
+### Runtime-backed Provider
+
+`codex-sub` 是 Provider-shaped 的产品选择，但 execution 实际为 Managed Codex Runtime。它不能 materialize 为 builtin `ProviderEnv`：
+
+```text
+Provider choice: codex-sub
+  -> ProviderExecutionIntent(runtime-backed)
+  -> runtime=codex, source=managed-provider
+  -> Session birth 时冻结 execution identity
+```
+
+Agent / Channel defaults 保留 Provider choice，不把 managed runtime projection 混成用户自带 Codex CLI 配置。执行 Session snapshot 才携带完整 runtime/source/model。
+
+## Auth owner
+
+| Provider 类型 | Credential owner | Materialization |
+| --- | --- | --- |
+| `anthropic-sub` | Claude Code native credential store | 不设置第三方 base URL/key；不设置 host-managed marker |
+| 普通 API Provider | `config.json` / Provider API key store | 按 Provider definition 生成 `ProviderEnv` |
+| `xai-sub` | Rust `GrokAuthManager` | `ProviderEnv` 只携带 managed credential reference；SDK Bridge 凭据端口每请求取 bearer |
+| `codex-sub` | Managed Codex Runtime | 不进入 builtin ProviderEnv |
+| `antigravity-sub` | 原版 CLIProxy；Rust 只拥有组件、账号目录和准入 | endpointSource → 异步 binding → SDK 直连 Anthropic 接口 |
+
+Subscription 是产品/计费类型，不决定执行 Runtime 或 auth owner。官方 `anthropic-sub` 和 `anthropic-api` 只在 Claude Agent SDK 执行；`codex-sub` 由 Managed Codex 执行。其余已声明通用 API family 的 Provider 可由 Claude Agent SDK 执行；Grok OAuth 与 Antigravity CLIProxy 仍由上述唯一 Host owner 管理。新增 subscription 必须显式选择 `sdk-native`、`host-managed-oauth`、`proxy-managed` 或 `runtime-managed`，不能把所有 subscription 当成“空 ProviderEnv”。
+
+模型管理面板可以直接编辑供应商的内置预设。首次编辑只把改动的显示名称、上下文窗口或输入模态保存在该供应商的 `presetCustomModels` 条目的 `presetSettings` 中。未改字段继续使用当前预设与目录的合并值；清空上下文覆盖会恢复继承。协议仍由供应商的逐模型路由规则决定。
+
+## API Provider env
+
+### 逐模型协议路由
+
+`src/shared/provider-model-routing.ts::resolveProviderForModel` 是唯一逐模型路由策略，协议能力的优先级与解析在 `src/shared/model-protocol.ts`（Anthropic Messages → OpenAI Responses → OpenAI Chat Completions）。该策略依据具体模型生成不可变的 Provider execution projection，配套选择 `apiProtocol` / `upstreamFormat` / `baseUrl` / 认证与输出参数。`materializeProviderRouteEnv`、Task、IM、vision 和 provider probe 在既有入口接入；Renderer 使用同一纯函数显示模型对应的推理选项。未声明 `modelRouting: 'per-model'` 的普通 Provider 保持固定路由。切换协议由既有 `providerEnvEqual` 与 Query 重建路径处理，不修改全局 Provider。
+
+### 已下线的 Provider
+
+ZenMux（`zenmux`）为内置预设，聊天和 IM 使用 `https://zenmux.ai/api/anthropic`（`auth_token`），模型目录绑定 models.dev 的 `zenmux`。在线向量使用 [OpenAI 兼容接口](https://zenmux.ai/docs/api/openai/create-embeddings.html) `https://zenmux.ai/api/v1/embeddings`。旧版本已清除的密钥需要重新填写。
+
+目前仅 TokenDance 和 OpenCode Go 已下线。TokenDance 已整体删除（预设、PKCE 授权、余额与充值、归因请求头）。OpenCode Go 也已删除（预设、官方协议映射表、`x-opencode-session` 与客户端身份请求头、公开目录免凭据发现、协议冲突提示）。下线 Provider 的 id 登记在 `src/shared/retired-providers.ts::RETIRED_PROVIDER_IDS`；启动时 `purgeRetiredProviderConfig` 在配置锁内从 `config.json` 移除其 API Key、校验状态、模型增删、首选模型、默认推理强度与模型别名、排序 / 禁用列表、默认 Provider、启动页上次使用选择、旧版 `customProviders` 条目与包含它的派生缓存，以及指向它的默认模型和向量模型选择，只有确有残留时才写盘。仍引用它的 Agent / Session 与引用已删除自定义 Provider 时的回落相同。
+
+逐模型路由（`modelRouting: 'per-model'`、`modelProtocolBaseUrls`、`ModelEntity.executionProtocol`）作为通用能力保留，当前没有预设使用：模型的执行协议取用户在 `ModelSettingsEditor` 中的显式选择，否则取目录声明的唯一协议，两者都没有时不能保存或执行。三协议不互相试错；同一 SDK Query 中显式跨协议子代理仍不支持（`assertQueryModelRoutesCompatible`）。
+
+### SDK child 环境
+
+`buildClaudeSessionEnv()` 每次从 clean baseline 构造 SDK child env。切换 Provider 时必须显式设置或清除 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` 及 model aliases，不能让上一个 Provider 的值泄漏。
+
+Auth header 由 Provider 的 `authType` 决定：
+
+| authType | Env 语义 |
+| --- | --- |
+| `api_key` | 只设置 API key |
+| `auth_token` | 设置 bearer token；当前 SDK 兼容路径同时封住 stale key lookup |
+| `auth_token_clear_api_key` | bearer token + 显式空 API key |
+| `both` | 两个变量都设置；只作为定义明确要求或兼容默认 |
+
+不要在文档中把“所有 Provider 必须设置两个 key”当成通用规则。具体 Provider 的 `authType` 是唯一决策源。
+
+Provider model aliases 同时影响主 Query 和 SDK sub-agent 选择。Context window、output token 参数、input modalities 和模型显示名从 Provider registry / discovered models 解析；静态文档不维护副本。
+
+## Anthropic subscription
+
+`anthropic-sub` 使用 Claude Code native OAuth / keychain：
+
+- 不通过 AgenTeam `getOAuthToken` 注入；
+- 不重定向 `CLAUDE_CONFIG_DIR`；
+- 清空 inherited third-party routing/auth variables后让 native client读取其 credential；
+- 跳过 `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`，避免把 native subscription误标为 host-managed Provider。
+
+AgenTeam 仍拥有 Session、permission、proxy scope 和 tool surface，但不拥有 OAuth refresh。
+
+## Grok subscription
+
+`src-tauri/src/grok_auth/` 的单例 `GrokAuthManager` 拥有 device login、atomic credential store、refresh gate、credential version 和 quarantine。
+
+Claude Agent SDK 执行路径：
+
+1. Sidecar Provider resolver生成带 `credentialSource` 的 ProviderEnv；
+2. OpenAI Bridge 每个 upstream request向 Rust management API取得 bearer + opaque credential version；
+3. upstream 首次返回 401 时，只允许针对被拒 generation强制 refresh一次，并以 byte-equivalent request重试；
+4. recovery 后仍是 401，才 quarantine 对应 credential version；
+5. 403 表示 entitlement / region / model 问题，429 表示 rate/quota，不能触发 auth refresh；
+6. completion 只上报 status 与 generation，不记录 bearer。
+
+首次 401 的同轮强制刷新与重放由 SDK Bridge 处理。不能把 403 或 429 推断为凭据过期。
+
+One-shot verification 必须在完整 SDK / translator terminal success 后才提交 verified state。收到 2xx headers 不等于 turn 成功；旧 generation 的 late failure 不能污染新登录 lineage。
+
+## CLIProxy subscription
+
+`antigravity-sub` 可由 builtin SDK 消费同一 CLIProxy binding。Rust `CliProxyManager` 管理原版组件、active/candidate 目录、浏览器回调运输和 Query lease；OAuth/refresh 与协议转换归 CLIProxy。统一 `prepareProviderBinding()` 覆盖主 Query、pre-warm、标题、vision 及后台 Session。登录由原版账号摘要确认后即完整可用，无模型测试；模型从原版接口读取，不加白名单。binding 携带原生模型元数据，SDK env builder 拒绝未准备或持久化拷贝的 endpoint reference。
+
+客户端普通升版不改组件资源；CLIProxy 更新按最低 AgenTeam 版本策略分发。账号清理、更新 draining、稳定 history、资源发布操作手册与原版接口合同见 [托管 CLIProxy](./managed_cliproxy.md)。Grok 继续使用自己的 Rust OAuth + Responses Bridge，不做迁移。
+
+## OpenAI Bridge
+
+OpenAI-protocol Provider 仍让 Claude SDK 对 loopback 发送 Anthropic-shaped request：
+
+```text
+SDK subprocess
+  -> /bridge/<opaque-token>/v1/messages
+  -> bridge registry resolves this subprocess's live upstream config
+  -> translate to Chat Completions or Responses
+  -> Provider-aware proxy + auth
+  -> translate stream/result back to SDK
+```
+
+每个 SDK subprocess 使用独立 bridge token。Active Session、verify、title、vision 和 sub-agent 不能共享 process-global “current upstream”；registry entry 由创建者在 `finally` 注销，没有 token 时 fail closed。
+
+### Cache affinity
+
+Session affinity 只提供 conversation identity，不证明目标支持缓存扩展。`src/shared/provider-prompt-cache.ts` 根据实际 endpoint 和已翻译的模型判断 key / explicit breakpoint 能力；两者独立。当前只信任官方 OpenAI `/v1` endpoint，断点仅用于已核实支持的模型族；第三方、代理和未知 endpoint 保留基础请求形状。SDK 模型别名与 `[1m]` 修饰先经统一 model resolver 归一化，再用于能力决策和匿名 key。仅系统块确实含缓存标记时才为断点改用 developer content，不转译 Anthropic TTL，不承诺缓存语义等价或命中。
+
+One-shot probe、title 和 vision 不使用 conversation affinity。连接验证只证明该模型的基础调用，不测试长上下文、完整工具集或实际会话的缓存命中；未知 endpoint 的 active / one-shot 缓存字段和系统消息形状保持一致。可信目标的 active request 才添加缓存特征。
+
+上游 400/422 明确归因于缓存字段（包括结构化 param / detail.loc）或精确识别的新增 role/content shape 时，分别只允许一次 key / breakpoint 降级并从源请求重译；无关错误不重试。兼容观察属于 exact bridge generation，按 Provider、endpoint、实际模型和协议隔离；同 token 的模型/endpoint 切换不继承别的目标结论，新 subprocess 不继承旧 generation。并发首次请求各自有界，不串行探测或建立全局永久黑名单。
+
+### Timeout 与终态
+
+Bridge 对“等待 response headers”有有界 timeout；成功 streaming body 由 SDK turn、AbortSignal 和 stream protocol owning，不应用一个短固定总时长截断长回答。HTTP status、stream error、model refusal、translator failure 和 SDK terminal 必须保持可区分。
+
+普通 401/403/429/5xx 不做通用重试。只有明确的 managed-auth 401 recovery 和精确识别的 cache compatibility downgrade 拥有各自单次重试预算。
+
+Responses streaming 与 non-streaming 共用 terminal policy：completed 才允许 end_turn / tool_use；incomplete 的 max_output_tokens（无工具调用）投射为 max_tokens 并保留终态 usage；content_filter、未知 incomplete reason 和截断的工具调用进入错误，不执行不完整工具。response.failed / error 保持错误语义；没有真实协议终态的 EOF（包括空流）不能补成成功。真实终态立即结束下游并释放 upstream，不等待 provider 关闭连接。streaming failure 在 error 之前投射可用的终态 usage，Anthropic error 本身不承诺 SDK 最终失败结果会保留计费统计。
+
+### Responses 转换契约
+
+SDK `disable_parallel_tool_use` 保持为 `parallel_tool_calls: false`。工具 schema 原样传入并显式设置 `strict: false`，避免 Responses 的 strict normalization 改写可选字段。请求显式 `store: false`，不使用 previous_response_id / conversation；SDK 每轮发送 Anthropic-shaped history。该桥接不回放原生 reasoning item 或 encrypted reasoning，因此不能声称完整推理连续性。工具返回图片仍经现有 image saver 转成本地路径提示，保存失败时省略；这是有损兼容，不保证模型可见图片。
+
+### Proxy
+
+SDK child 到 Sidecar 是 loopback，必须剥离 proxy env。Bridge 到 upstream 使用 `getProxyForProviderUrl(providerId, url)`，详见 [`proxy_config.md`](proxy_config.md)。
+
+## Session 切换与 history boundary
+
+Provider / model 是 Session config。用户在已有 Session 修改它时：
+
+1. 通过 SessionEngine / builtin config owner 验证并写入；
+2. process-baked env 或 bridge identity 变化时 replacement 当前 Query，不在旧 child 上热改 env；
+3. Product Session ID 保持不变；
+4. 是否继续 resume 原 SDK transcript 由 `src/shared/providerHistory.ts` 的 policy 决定。
+
+当前 history family：
+
+- Anthropic direct；
+- portable third-party（Anthropic protocol 与 OpenAI Bridge 都保持 Anthropic-shaped transcript）；
+- runtime-backed `codex-sub`；
+- 只有确有证据的 Provider/model/endpoint 才进入 isolated key。
+
+Renderer 的 Provider definition 经 `optionResolve.ts::toProviderHistoryEnv` 转为非敏感历史身份后，再交给共享 policy 比较。转换必须读取 `subscriptionAuth`：Grok 保留声明的 API endpoint，Antigravity 保留稳定 `endpointSource`，不能因 `type: subscription` 丢掉这些信息并误归为 Anthropic direct。代理端口与本地凭据不参与历史身份。
+
+跨 family 时不能把旧 SDK execution identity 直接 resume 到新 transport；应在同一 Product Session 中创建新的 execution lineage。不要按 Provider 名称在各 UI / route 重新实现比较规则。
+
+## Server tool projection
+
+部分兼容 API 会在 stream 中发送 `server_tool_use`，并可能把 input 编成 JSON string 或附带装饰性文本。`agent-session.ts` 负责：
+
+- 把 server tool 与 client-side `tool_use` 分开建模；
+- 在完整 input 到达时解析已知 JSON string；
+- 只对同时满足精确多标记的已知 wrapper 过滤装饰文本；
+- 保留无法安全识别的原文，避免误删用户内容；
+- 对 server tool result 维持正确 stream index、计数和 UI projection。
+
+这是一条 protocol compatibility boundary，不应写进某个 Provider UI component。
+
+## 模型目录（models.dev / LiteLLM）
+
+Rust `src-tauri/src/model_catalog_cache.rs` 是两份社区模型目录的唯一拉取 owner：models.dev（`https://models.dev/api.json` → `~/.agenteam/cache/models_dev_api.json`）与 LiteLLM（`litellm_model_prices.json`）。两者共用启动 90 秒后检查 + 24 小时周期、ETag / `If-None-Match`（304 不重写数据文件）、流式字节上限、形状校验后 tmp + rename 原子写，以及开关 `config.modelCatalogRefresh`（旧键 `liteLLMModelDataRefresh` 在新键缺失时仍生效，Renderer 加载时迁移）。Sidecar 不联网，只读缓存文件。
+
+`src/server/utils/model-capabilities.ts` 逐字段合并，优先级 custom > discovered > preset > models.dev > LiteLLM（头部注释为准）。models.dev 匹配分两步：
+
+1. **精确**：`src/shared/model-catalog-providers.ts` 把 AgenTeam Provider id 绑定到 models.dev 供应商 id，按"供应商 + 模型"匹配。可补该 Provider 自有模型行的空缺字段，是唯一的目录价格来源（`lookupModelPricing`）。订阅 / Coding Plan 绑定到厂商官方 API listing，`billing: 'subscription'` 表示成本只是"按 API 价格折算"。
+2. **回落**：去掉 `provider/` 前缀的模型 id 跨供应商匹配，只补能力字段（显示名、上下文 / 输入 / 输出上限、模态、推理档位、发布日期），不补价格和弃用状态；其模态证据与 LiteLLM 一样只能做正向推断，不能否决 Provider offering。Provider 已拥有的模型行不接受回落值（#516）。
+
+`limit.input` 单独记为 `maxInputTokens`，`effectiveContextWindow` 只用它收紧 preset / 目录窗口，不收紧用户或 Provider 发现声明的窗口。设置页模型发现通过 Global Sidecar `model/catalog` 管理路由取目录信息，只用于展示（显示名回填、模态 / 上下文预览、按发布日期排序、弃用提示）；添加模型时仅把显示名写入，目录能力不落盘，避免跨供应商推断变成"已声明"值。目录永远不决定 Provider 有哪些模型，也不按品牌开启协议能力。推理档位目前只解析，不自动打开 effort 选择器。
+
+## 自定义 Provider
+
+### 创建草稿与模型管理
+
+创建自定义 Provider 时，连接信息、可选 API Key、完整 `ModelEntity[]` 与首选模型仍由 Settings 创建表单持有；`CustomProviderDialog` 复用 `ModelManagementPanel` 的发现/手动输入/参数/首选路径，通过草稿回调更新，不调用 Provider 配置 writer。返回创建表单保留选择，取消关闭后未提交结果不写配置。最终添加仍沿既有先保存 Key、再添加 Provider 的入口，草稿与最终保存共用 `buildCustomProvider`，避免将发现能力和用户参数降为 ID 列表。创建期间的目录发现也复用下述连接身份和生命周期，不能因为模型草稿变化重复请求。
+
+### 模型目录发现生命周期
+
+Renderer 的 `useProviderModelDiscovery` 由当前面板拥有，仅在打开、连接身份（Provider ID、Base URL、modelListUrl、有效凭据 / managed 模式）或发现资格变化时重新订阅；显式刷新 / 重试由按钮触发。模型名称、启用列表、首选、配置 projection 与回调引用都不是请求身份。尤其不能让日志驱动的 Settings 重渲染触发外部请求，否则请求自身的 Rust 日志会形成并发反馈循环。
+
+普通模型面板与 Token Dance 详情复用该生命周期；Token Dance 公开目录不依赖账户 Key。仅复用当前组件尚未完成的请求以承受 effect replay，不建立全局结果缓存或自动重试。切换、关闭或失去资格后，旧结果不能进入当前展示或发起能力补全；已提交的 native 单次 HTTP 没有取消接口，仍由 Rust 现有 15 秒 timeout 收敛。
+
+发现服务仅在有效 `data[]` 目录为空、或过滤已停用模型后无可用项时显示空态；上游错误、未知 envelope 或没有有效模型 ID 的非空响应进入可重试错误态，不能伪装为空列表。兼容原有 OpenAI / Anthropic `data[]` 格式、URL 推断与认证规则，不通过尝试多个端点或认证方式猜测自定义供应商协议。能力补全仍由 ConfigProvider 在 Provider 文件锁内重读后补缺；磁盘上的连接已变更时丢弃旧连接的补全意图。
+
+### 接入规则
+
+Custom Provider 复用相同 route/env/bridge 架构。新增或修改时：
+
+1. 在 Provider registry 定义 protocol、auth type、endpoint 和 model capability；
+2. credential 留在 config authority，不写 Session；
+3. OpenAI protocol 走 per-subprocess Bridge；
+4. model aliases 缺失时由现有 resolver 按 primary model 补齐，不在调用点猜；
+5. provider probe 使用相同 auth、proxy、timeout 和 protocol projection；
+6. 用 Provider ID / model identity 做 analytics，日志不输出 key 或 bearer。
+
+## 验证
+
+测试至少覆盖：
+
+- route 与 ProviderEnv materialization，以及 runtime-backed Provider 被拒进 builtin path；
+- 四种 auth type 的 env set/clear 与 subscription stale-env 清理；
+- Anthropic native credential owner 和 Grok managed OAuth generation；
+- OpenAI Bridge token isolation、translation、headers timeout、terminal semantics；
+- 401 单次 refresh / quarantine，以及 403/429 不 refresh；
+- Provider history family 与 Query replacement；
+- legacy session providerEnv redaction / repair；
+- `server_tool_use` input 和装饰性 wrapper 的精确兼容。

@@ -1,0 +1,230 @@
+name: Publish Managed Codex runtime to R2
+# This workflow only writes under the `components/codex/` R2 key prefix. The publishing script
+# enforces that prefix and rejects any key targeting `releases/` or containing `..` path traversal.
+#
+# Transitional R2 component credentials (ISS-023 PR-C0, advisory P-03 / §4.3):
+#   Preferred component-scoped secrets:
+#     - R2_COMPONENTS_ACCOUNT_ID
+#     - R2_COMPONENTS_BUCKET (optional variable/secret, defaults to `agenteam-downloads`)
+#     - R2_COMPONENTS_ACCESS_KEY_ID
+#     - R2_COMPONENTS_SECRET_ACCESS_KEY
+#   Legacy fallback secrets in `agenteam-signing` (kept until the old global production R2 write
+#   credentials are retired):
+#     - R2_ACCOUNT_ID, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+#   The upload steps pass `R2_COMPONENTS_*` with `||` fallback to the legacy names, and the script
+#   itself prefers `R2_COMPONENTS_*` while falling back per variable to `R2_*`. This keeps
+#   publishing uninterrupted while the component credentials are provisioned.
+#
+# Operations cutover checklist (after provisioning a Cloudflare R2 token restricted to bucket
+# prefix `components/codex/*` with Object Read & Write only):
+#   1. Create the `agenteam-components-publish` GitHub Environment and store the
+#      `R2_COMPONENTS_*` secrets plus `AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY` there.
+#   2. Switch `environment: agenteam-signing` on publish_windows / publish_macos to
+#      `agenteam-components-publish`.
+#   3. Drop the `|| secrets.R2_*` / `|| vars.R2_*` legacy fallbacks from the Upload steps.
+#   4. Rotate/revoke the old global production R2 write credentials once no workflow uses them.
+#
+# Required signing secrets in `agenteam-signing` environment:
+#   - AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY (+ optional AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD)
+# Optional macOS secrets when publishing darwin-* platforms with unsigned helpers (e.g. rg):
+#   - APPLE_SIGNING_IDENTITY
+#   - APPLE_CERTIFICATE_BASE64
+#   - APPLE_CERTIFICATE_PASSWORD
+on:
+  workflow_dispatch:
+    inputs:
+      codex_version:
+        description: 'Managed Codex semver to publish (leave empty to use src/shared/managed-codex-runtime.json)'
+        type: string
+        required: false
+        default: ''
+      platforms:
+        description: 'Target platforms to package, sign, and publish to Cloudflare R2'
+        type: choice
+        required: false
+        default: 'win32-x64'
+        options:
+          - 'win32-x64'
+          - 'darwin-arm64'
+          - 'darwin-x64'
+          - 'all'
+      allow_unsigned_macos_helpers:
+        description: 'Allow ad-hoc / unsigned macOS helper binaries when Apple Developer ID certificate secrets are not yet configured'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-managed-codex-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.repository == 'yizhidianlu/AgenTeam'
+    runs-on: ubuntu-latest
+    outputs:
+      codex_version: ${{ steps.resolve.outputs.codex_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve Managed Codex version
+        id: resolve
+        run: |
+          set -eu
+          locked_version="$(node -p "JSON.parse(require('fs').readFileSync('src/shared/managed-codex-runtime.json','utf8')).version")"
+          version="${{ inputs.codex_version }}"
+          if [ -z "$version" ]; then
+            version="$locked_version"
+          fi
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid Managed Codex semver: $version" >&2
+            exit 1
+          fi
+          echo "codex_version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved Managed Codex version: $version (locked: $locked_version)"
+
+  publish_windows:
+    needs: resolve
+    if: github.repository == 'yizhidianlu/AgenTeam' && (inputs.platforms == 'win32-x64' || inputs.platforms == 'all')
+    runs-on: windows-2022
+    environment: agenteam-signing
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install locked packaging and signing dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Package and sign Managed Codex (win32-x64)
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex_version }}
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY: ${{ secrets.AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY }}
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY)) {
+            throw 'Missing AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY secret in agenteam-signing environment'
+          }
+          if ($null -ne $env:AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD) {
+            $env:AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD = $env:AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD.Trim("`r", "`n")
+          }
+          node scripts/package-managed-codex-runtime.mjs --codex-version $env:CODEX_VERSION --platforms win32-x64 --out dist/managed-codex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload to Cloudflare R2 and verify public CDN + Ed25519 signature
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex_version }}
+          # Transitional fallback: prefer component-scoped secrets, fall back to legacy R2_* until cutover.
+          R2_COMPONENTS_ACCOUNT_ID: ${{ secrets.R2_COMPONENTS_ACCOUNT_ID || secrets.R2_ACCOUNT_ID }}
+          R2_COMPONENTS_BUCKET: ${{ secrets.R2_COMPONENTS_BUCKET || vars.R2_COMPONENTS_BUCKET || secrets.R2_BUCKET || vars.R2_BUCKET || 'agenteam-downloads' }}
+          R2_COMPONENTS_ACCESS_KEY_ID: ${{ secrets.R2_COMPONENTS_ACCESS_KEY_ID || secrets.R2_ACCESS_KEY_ID }}
+          R2_COMPONENTS_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPONENTS_SECRET_ACCESS_KEY || secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/publish-r2-managed-codex.mjs dist/managed-codex --codex-version $env:CODEX_VERSION --platforms win32-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish_macos:
+    needs: resolve
+    if: github.repository == 'yizhidianlu/AgenTeam' && (inputs.platforms == 'darwin-arm64' || inputs.platforms == 'darwin-x64' || inputs.platforms == 'all')
+    runs-on: macos-26
+    environment: agenteam-signing
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Install locked packaging and signing dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Import Apple Developer ID certificate into ephemeral keychain (when configured)
+        id: macos_keychain
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE_BASE64:-}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "Apple certificate secrets not configured; skipping ephemeral keychain import."
+            echo "keychain_configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/agenteam-codex-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/agenteam-codex-signing.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "keychain_configured=true" >> "$GITHUB_OUTPUT"
+          echo "Ephemeral macOS signing keychain ready."
+      - name: Package and sign Managed Codex (macOS)
+        env:
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex_version }}
+          TARGET_PLATFORMS: ${{ inputs.platforms == 'all' && 'darwin-arm64,darwin-x64' || inputs.platforms }}
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY: ${{ secrets.AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY }}
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_CONFIGURED: ${{ steps.macos_keychain.outputs.keychain_configured }}
+          ALLOW_UNSIGNED_HELPERS: ${{ inputs.allow_unsigned_macos_helpers }}
+        run: |
+          set -euo pipefail
+          test -n "$AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY"
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD="${AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD="${AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD#"${AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD%%[!$'\r\n']*}"}"
+          AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD="${AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD%"${AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD##*[!$'\r\n']}"}"
+          export AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY_PASSWORD
+
+          EXTRA_ARGS=()
+          if [ "$KEYCHAIN_CONFIGURED" != "true" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            if [ "$ALLOW_UNSIGNED_HELPERS" = "true" ]; then
+              echo "Apple signing certificate not configured and allow_unsigned_macos_helpers=true; passing --allow-unsigned."
+              EXTRA_ARGS+=(--allow-unsigned)
+            else
+              echo "Apple Developer ID signing certificate secrets (APPLE_CERTIFICATE_BASE64 / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY) are not configured; skipping helper codesign with --allow-unsigned only when allow_unsigned_macos_helpers=true." >&2
+              exit 1
+            fi
+          fi
+
+          node scripts/package-managed-codex-runtime.mjs --codex-version "$CODEX_VERSION" --platforms "$TARGET_PLATFORMS" --out dist/managed-codex "${EXTRA_ARGS[@]}"
+      - name: Upload to Cloudflare R2 and verify public CDN + Ed25519 signature
+        env:
+          CODEX_VERSION: ${{ needs.resolve.outputs.codex_version }}
+          TARGET_PLATFORMS: ${{ inputs.platforms == 'all' && 'darwin-arm64,darwin-x64' || inputs.platforms }}
+          # Transitional fallback: prefer component-scoped secrets, fall back to legacy R2_* until cutover.
+          R2_COMPONENTS_ACCOUNT_ID: ${{ secrets.R2_COMPONENTS_ACCOUNT_ID || secrets.R2_ACCOUNT_ID }}
+          R2_COMPONENTS_BUCKET: ${{ secrets.R2_COMPONENTS_BUCKET || vars.R2_COMPONENTS_BUCKET || secrets.R2_BUCKET || vars.R2_BUCKET || 'agenteam-downloads' }}
+          R2_COMPONENTS_ACCESS_KEY_ID: ${{ secrets.R2_COMPONENTS_ACCESS_KEY_ID || secrets.R2_ACCESS_KEY_ID }}
+          R2_COMPONENTS_SECRET_ACCESS_KEY: ${{ secrets.R2_COMPONENTS_SECRET_ACCESS_KEY || secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/publish-r2-managed-codex.mjs dist/managed-codex --codex-version "$CODEX_VERSION" --platforms "$TARGET_PLATFORMS"
+      - name: Clean up ephemeral macOS signing keychain
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/agenteam-codex-signing.p12"
+          if [ -f "${RUNNER_TEMP}/agenteam-codex-signing.keychain-db" ]; then
+            security delete-keychain "${RUNNER_TEMP}/agenteam-codex-signing.keychain-db" || true
+          fi

@@ -1,0 +1,3875 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ModelEgressError } from '../openai-bridge/verified-egress';
+import { NO_CHANNEL_DELIVERY } from '../session-core/channel-delivery';
+import type { TurnTerminalOutcome } from '../session-core/turn-queue';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
+
+const state = vi.hoisted(() => ({ home: '', failProductIo: false, publicationGate: null as Promise<void> | null, publicationBlocked: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, beforeTurn: vi.fn(), query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
+// The host app exports AGENTEAM_EGRESS_EXPECTED_IP to its real Sidecar.
+// Synthetic test homes have no matching restriction policy, so capture and
+// remove it before production modules load, then restore after this file.
+const savedEgressExpectedIp = vi.hoisted(() => {
+  const saved = process.env.AGENTEAM_EGRESS_EXPECTED_IP;
+  delete process.env.AGENTEAM_EGRESS_EXPECTED_IP;
+  return saved;
+});
+vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
+vi.mock('../utils/fs-utils', async original => {
+  const actual = await original<typeof import('../utils/fs-utils')>();
+  return { ...actual, ensureDirSync: (...args: Parameters<typeof actual.ensureDirSync>) => {
+    if (state.failProductIo && String(args[0]).endsWith(join('.agenteam', 'sessions'))) {
+      throw Object.assign(new Error('product directory denied'), { code: 'EACCES' });
+    }
+    return actual.ensureDirSync(...args);
+  } };
+});
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  return { ...actual, mkdir: async (...args: Parameters<typeof actual.mkdir>) => {
+    if (state.publicationGate && String(args[0]).endsWith(join('.agenteam', 'sessions-v2'))) {
+      state.publicationBlocked = true;
+      await state.publicationGate;
+    }
+    if (state.failProductIo && String(args[0]).endsWith(join('.agenteam', 'sessions-v2'))) {
+      return Promise.reject(Object.assign(new Error('product directory denied'), { code: 'EACCES' }));
+    }
+    return actual.mkdir(...args);
+  } };
+});
+vi.mock('../utils/managed-proxy-binding', async original => {
+  const actual = await original<typeof import('../utils/managed-proxy-binding')>();
+  return { ...actual, prepareProviderBinding: async (...args: Parameters<typeof actual.prepareProviderBinding>) => {
+    const prepared = await actual.prepareProviderBinding(...args);
+    return { ...prepared, beforeTurn: async () => { await state.beforeTurn(); await prepared.beforeTurn(); } };
+  } };
+});
+vi.mock('@anthropic-ai/claude-agent-sdk', async original => ({
+  ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(), query: (...args: unknown[]) => state.query(...args),
+  getSessionMessages: (...args: unknown[]) => state.sdkRead(...args),
+  forkSession: (...args: unknown[]) => state.sdkFork(...args),
+  deleteSession: (...args: unknown[]) => state.sdkDelete(...args),
+}));
+vi.mock('../runtimes/builtin-media-attachments', () => ({ buildBuiltinMediaAttachments: (...args: unknown[]) => state.media(...args) }));
+vi.mock('../sse', async original => ({
+  ...await original<typeof import('../sse')>(),
+  broadcast: (event: string, data: unknown) => { state.events.push([event, data]); },
+  broadcastLive: (event: string, data: unknown) => { state.events.push([event, data]); },
+}));
+
+let agent: typeof import('../agent-session');
+let store: typeof import('../SessionStore');
+let releaseWrite: (() => void) | undefined;
+let notificationReceipts = false;
+const applyFlagSettings = vi.fn();
+
+function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?: string; resume?: string; resumeSessionAt?: string } }) {
+  const prompt = args.prompt[Symbol.asyncIterator]();
+  const pullInput = () => prompt.next().then(next => {
+    if (!next.done) state.sdkInputs.push(next.value);
+    return next;
+  });
+  let prefetchedInput = state.independentInputPump ? pullInput() : null;
+  let close!: () => void;
+  const closed = new Promise<void>(resolve => { close = resolve; });
+  const pending: unknown[] = [];
+  let turn = 0;
+  let rejectedResume = false;
+  let backgroundTaskPending = false;
+  const sessionId = args.options.sessionId ?? args.options.resume;
+  if (!sessionId) throw new Error('SDK test transport requires a new or resumed Session identity');
+  const iterator = {
+    async next(): Promise<IteratorResult<unknown>> {
+      if (args.options.resumeSessionAt === state.rejectedResumeAt) {
+        if (rejectedResume) return { done: true, value: undefined };
+        rejectedResume = true;
+        return { done: false, value: {
+          type: 'result', subtype: 'error_during_execution', is_error: true,
+          result: `No message found with message.uuid of: ${state.rejectedResumeAt}`,
+          errors: [`No message found with message.uuid of: ${state.rejectedResumeAt}`],
+          terminal_reason: 'error', session_id: sessionId, uuid: randomUUID(),
+          duration_ms: 1, duration_api_ms: 0, num_turns: 0, total_cost_usd: 0,
+          usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [],
+        } };
+      }
+      if (pending.length) {
+        const value = pending.shift();
+        await state.beforeFrame(value);
+        if ((value as { type?: string })?.type === 'result') {
+          const consumeFollowup = await state.beforeResult(value);
+          if (consumeFollowup === true && prefetchedInput) {
+            const input = await prefetchedInput;
+            if (input.done) throw new Error('Synthetic queued input ended before consumption');
+            prefetchedInput = pullInput();
+            pending.unshift(value);
+            const message = input.value as { uuid: string; message: unknown };
+            return { done: false, value: { type: 'user', isReplay: true, uuid: message.uuid,
+              session_id: sessionId, parent_tool_use_id: null, message: message.message } };
+          }
+        }
+        return { done: false, value };
+      }
+      if (backgroundTaskPending) {
+        const outcome = await Promise.race([
+          Promise.resolve(state.backgroundTaskGate).then(() => 'complete' as const),
+          closed.then(() => 'closed' as const),
+        ]);
+        if (outcome === 'closed') return { done: true, value: undefined };
+        backgroundTaskPending = false;
+        pending.push({ type: 'system', subtype: 'task_notification', task_id: `background-${turn}`,
+          status: 'completed', summary: 'done', output_file: '' });
+        return { done: false, value: { type: 'system', subtype: 'background_tasks_changed', tasks: [] } };
+      }
+      if (state.exitWithoutResult && turn > 0) {
+        if (state.throwAfterInputEnd) throw new Error('Claude Code process exited with code 1. stderr: [claude-code:unrecognized_model]');
+        return { done: true, value: undefined };
+      }
+      const followup = state.queuedFollowup && turn === 1;
+      if (followup) {
+        const queue = await import('../builtin-session/queue');
+        queue.setInFlightQueueItem('queued-followup', { messageText: 'queued question', channelDelivery: NO_CHANNEL_DELIVERY });
+        queue.queueState.awaitingAssistantStartAckQueueId = 'queued-followup';
+      }
+      const next = followup ? { done: false, value: undefined }
+        : await Promise.race([prefetchedInput ?? pullInput(), closed.then(() => ({ done: true as const, value: undefined }))]);
+      if (next.done) {
+        state.queryInputEnded++;
+        await state.queryExitGate;
+        if (state.throwAfterInputEnd) throw new Error('synthetic query exit failure');
+        return { done: true, value: undefined };
+      }
+      if (state.independentInputPump) prefetchedInput = pullInput();
+      turn++;
+      const responseId = `response-${turn}`;
+      const envelope = { session_id: sessionId, parent_tool_use_id: null };
+      const stream = (event: unknown) => ({ ...envelope, type: 'stream_event', uuid: randomUUID(), event });
+      const assistant = (content: unknown[], uuid: string) => ({ ...envelope, type: 'assistant', uuid,
+        message: { id: responseId, role: 'assistant', model: 'test-model', content, usage: { input_tokens: 4, output_tokens: 5 } },
+      });
+      if (state.replayInputs && next.value) {
+        const input = next.value as { uuid: string; message: unknown };
+        pending.push({ ...envelope, type: 'user', isReplay: true, uuid: input.uuid, message: input.message });
+      }
+      pending.push(
+        { type: 'system', subtype: 'init', session_id: sessionId, uuid: randomUUID(), model: 'test-model', tools: [], mcp_servers: [] },
+        stream({ type: 'message_start', message: { id: responseId } }),
+        stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+        stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `answer ${turn}` } }),
+        assistant([{ type: 'text', text: `answer ${turn}` }], `text-frame-${turn}`),
+        stream({ type: 'content_block_stop', index: 0 }),
+        assistant([{ type: 'text', text: ' full-only tail' }], `tail-frame-${turn}`),
+        { type: 'result', subtype: 'success', is_error: false, result: `answer ${turn} full-only tail`,
+          session_id: sessionId, uuid: randomUUID(), duration_ms: 1, duration_api_ms: 1, num_turns: 1,
+          total_cost_usd: 0, usage: { input_tokens: 4, output_tokens: 5 }, permission_denials: [],
+          ...(state.sdkCumulativeBase === null ? {} : { modelUsage: { 'test-model': {
+            inputTokens: state.sdkCumulativeBase.input + turn * 4,
+            outputTokens: state.sdkCumulativeBase.output + turn * 5,
+          } } }),
+        },
+      );
+      if (state.compactAtTurn === turn) {
+        pending.splice(1);
+        pending.push(
+          { ...envelope, type: 'system', subtype: 'compact_boundary', uuid: randomUUID() },
+          { ...envelope, type: 'result', subtype: 'success', is_error: false, result: '',
+            uuid: randomUUID(), terminal_reason: 'completed', duration_ms: 1, duration_api_ms: 1,
+            num_turns: 1, total_cost_usd: 0, usage: { input_tokens: 4, output_tokens: 0 }, permission_denials: [],
+            modelUsage: { 'test-model': {
+              inputTokens: (state.sdkCumulativeBase?.input ?? 0) + turn * 4,
+              outputTokens: (state.sdkCumulativeBase?.output ?? 0) + (turn - 1) * 5,
+            } },
+          },
+        );
+      }
+      if (state.resetAtTurn === turn) {
+        pending.splice(1);
+        pending.push(
+          { ...envelope, type: 'conversation_reset', new_conversation_id: randomUUID(), uuid: randomUUID(), trigger: 'clear' },
+          { ...envelope, type: 'result', subtype: 'success', is_error: false, result: '',
+            uuid: randomUUID(), terminal_reason: 'completed', duration_ms: 1, duration_api_ms: 1,
+            num_turns: 0, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, permission_denials: [],
+            modelUsage: {},
+          },
+        );
+      }
+      if (state.resultMode === 'error') {
+        Object.assign(pending[pending.length - 1] as object, {
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: 'synthetic provider failure',
+          errors: ['synthetic provider failure'],
+          terminal_reason: 'error_during_execution',
+        });
+      }
+      pending.splice(1, 0, ...state.protocolFrames.map(frame => ({ ...envelope, uuid: randomUUID(), ...frame })));
+      if (state.toolFrames) {
+        pending.splice(1, 0,
+          assistant([{ type: 'tool_use', id: `tool-${turn}`, name: 'Read', input: { file_path: '/synthetic' } }], `tool-frame-${turn}`),
+          { ...envelope, type: 'user', uuid: randomUUID(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `tool-${turn}`, content: 'tool result' }] } },
+        );
+      }
+      if (state.childFrames) {
+        const childEnvelope = { ...envelope, parent_tool_use_id: `parent-${turn}` };
+        const childStream = (event: unknown) => ({ ...childEnvelope, type: 'stream_event', uuid: randomUUID(), event });
+        const childFull = { ...childEnvelope, type: 'assistant', uuid: `child-frame-${turn}`, message: {
+          id: `child-response-${turn}`, role: 'assistant', model: 'test-model', content: [{ type: 'text', text: 'child corrected' }],
+          usage: { input_tokens: 1, output_tokens: 2 },
+        } };
+        pending.splice(1, 0,
+          assistant([{ type: 'tool_use', id: `parent-${turn}`, name: 'Task', input: { prompt: 'child' } }], `parent-frame-${turn}`),
+          childStream({ type: 'message_start', message: { id: `child-response-${turn}` } }),
+          childStream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+          childStream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'child partial' } }),
+          childFull, childFull,
+          childStream({ type: 'content_block_stop', index: 0 }),
+        );
+      }
+      if (state.backgroundTask) {
+        pending.splice(pending.length - 1, 0, {
+          type: 'system', subtype: 'task_started', task_id: `background-${turn}`,
+          tool_use_id: `background-tool-${turn}`, description: 'background test task', task_type: 'agent',
+        }, { type: 'system', subtype: 'background_tasks_changed', tasks: [
+          { task_id: `background-${turn}`, task_type: 'local_agent', description: 'background test task' },
+        ] });
+        backgroundTaskPending = true;
+      }
+      if (state.exitWithoutResult) pending.pop();
+      if (notificationReceipts) {
+        // Receipts can precede output, or arrive after output but before its
+        // real result. Neither may settle the product turn or clear usage.
+        const receipt = () => ({ type: 'result', subtype: 'success', is_error: false,
+          origin: { kind: 'task-notification' }, num_turns: 0, result: '',
+          session_id: sessionId, uuid: randomUUID(), usage: { output_tokens: 0 }, modelUsage: {} });
+        pending.unshift(receipt());
+        pending.splice(pending.length - 1, 0, receipt());
+      }
+      return { done: false, value: pending.shift() };
+    },
+    [Symbol.asyncIterator]() { return this; },
+    initializationResult: async () => ({ commands: state.sdkCommands }),
+    interrupt: async () => { if (state.interruptCloses) close(); },
+    close,
+    rewindFiles: state.rewindFiles,
+    mcpServerStatus: async () => [],
+    setModel: async () => undefined,
+    applyFlagSettings,
+    setPermissionMode: async () => undefined,
+    setMcpServers: async () => undefined,
+  };
+  return iterator;
+}
+
+const resetEffortCase = 'keeps owned effort';
+
+beforeEach(async ({ task, onTestFinished }) => {
+  notificationReceipts = false;
+  applyFlagSettings.mockReset().mockResolvedValue(undefined);
+  state.home = await mkdtemp(join(tmpdir(), 'agenteam-builtin-v2-'));
+  if (task.name.startsWith(resetEffortCase)) {
+    // Scope the imports and the existing afterEach reset/drain to this case too.
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    vi.stubEnv('HOME', state.home);
+    vi.stubEnv('USERPROFILE', state.home);
+    for (const key of ['AGENTEAM_DATA_DIR', 'AGENTEAM_CONFIG_DIR', 'AGENTEAM_HOME']) {
+      vi.stubEnv(key, join(state.home, '.agenteam'));
+    }
+  }
+  state.events.length = 0;
+  state.failProductIo = false;
+  state.publicationGate = null;
+  state.publicationBlocked = false;
+  state.queryExitGate = null;
+  state.queryInputEnded = 0;
+  state.backgroundTask = false;
+  state.backgroundTaskGate = null;
+  state.independentInputPump = false;
+  state.sdkInputs.length = 0;
+  state.resultMode = 'success';
+  state.rejectedResumeAt = null;
+  state.sdkCumulativeBase = null;
+  state.compactAtTurn = null;
+  state.resetAtTurn = null;
+  state.sdkCommands = [];
+  state.interruptCloses = false;
+  state.throwAfterInputEnd = false;
+  state.replayInputs = false;
+  state.queuedFollowup = false;
+  state.exitWithoutResult = false;
+  state.toolFrames = false;
+  state.childFrames = false;
+  state.protocolFrames = [];
+  state.beforeFrame.mockReset();
+  state.beforeResult.mockReset();
+  state.beforeTurn.mockReset().mockResolvedValue(undefined);
+  state.media.mockReset().mockResolvedValue([]);
+  state.query.mockReset().mockImplementation(fakeQuery);
+  state.sdkRead.mockReset().mockResolvedValue([]);
+  state.sdkFork.mockReset();
+  state.rewindFiles.mockReset().mockResolvedValue({ canRewind: true });
+  state.sdkDelete.mockReset().mockResolvedValue(undefined);
+  releaseWrite = undefined;
+  vi.resetModules();
+  store = await import('../SessionStore');
+  agent = await import('../agent-session');
+  // The fake Query does not write a real Claude transcript. Unless a test
+  // overrides sdkRead to model branching/missing history, mirror the Product
+  // rows as the synthetic native current chain.
+  state.sdkRead.mockImplementation(async () => agent.getMessages()
+    .filter(message => Boolean(message.sdkUuid))
+    .map(message => ({ type: message.role, uuid: message.sdkUuid,
+      message: { role: message.role, content: message.content } })));
+});
+
+afterEach(async () => {
+  state.failProductIo = false;
+  releaseWrite?.();
+  vi.restoreAllMocks();
+  const lifecycle = await import('../builtin-session/lifecycle');
+  lifecycle.setPreWarmDisabled(true);
+  lifecycle.clearPreWarmTimer();
+  await agent.resetSession();
+  await store.drainSessionTranscripts();
+  await rm(state.home, { recursive: true, force: true });
+});
+
+describe('builtin V2 execution independent of product storage', () => {
+  it('persists a notification status once without a model turn, including a failed flush retry', async () => {
+    const workspace = join(state.home,'workspace'); await mkdir(workspace);
+    const metadata = await store.createSession(workspace,{runtime:'builtin'});
+    await agent.initializeAgent(workspace,null,metadata.id,{preWarmDisabled:true});
+    const writer = store.getActiveSessionTranscript(metadata.id)!.writer;
+    const flush = vi.spyOn(writer,'flush').mockResolvedValueOnce(false);
+    await expect(agent.recordNotificationEvent('task-status','Task status changed')).rejects.toThrow('Could not persist');
+    await agent.recordNotificationEvent('task-status','Task status changed');
+    expect(flush).toHaveBeenCalledTimes(2);
+    expect((await store.getSessionData(metadata.id))?.messages.filter(message=>message.id==='task-status')).toHaveLength(1);
+    expect(state.query).not.toHaveBeenCalled();
+  });
+  it.each(['claude-code', 'codex'] as const)('does not start SDK prewarm or publish a %s transcript after a stray builtin reload', async runtime => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace, { recursive: true });
+    vi.stubEnv('AGENTEAM_RUNTIME', runtime);
+    try {
+      await agent.initializeAgent(workspace);
+      const metadata = await store.createSession(workspace, { id: agent.getSessionId(), runtime });
+      const active = store.getActiveSessionTranscript(metadata.id)!;
+      const { TranscriptPresentation } = await import('./presentation');
+      const { ProductTranscriptContent } = await import('./content');
+      const publish = vi.fn();
+      const presentation = new TranscriptPresentation(new ProductTranscriptContent(active.writer), publish);
+
+      // SDK config helpers used to attach a second publisher to the shared
+      // Product writer even though another Runtime owns execution/presentation.
+      agent.publishBuiltinTranscriptSaveStatus(active.writer.status);
+      state.events.length = 0;
+      presentation.record('chat:message-chunk', 'A single delta');
+      expect(publish.mock.calls.filter(([op]) => op.kind === 'text-append')).toHaveLength(1);
+      expect(state.events.filter(([event]) => event === 'chat:transcript-operation')).toHaveLength(0);
+
+      agent.setMcpServers([]);
+      agent.setAgents({});
+      agent.forceReloadActiveSession('agents');
+      const lifecycle = await import('../builtin-session/lifecycle');
+      expect(lifecycle.getPreWarmTimer()).toBeNull();
+      expect(state.query).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['normal', 'delayed', 'failed'] as const)('desktop reset waits for %s disk publication before exposing success', async mode => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace, { recursive: true });
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    agent.setSessionModel('configured-model');
+    agent.setSessionProviderEnv({ providerId: 'configured-provider', baseUrl: 'http://127.0.0.1:1', apiKey: 'synthetic-not-a-secret' });
+    const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
+    if (mode === 'failed') state.failProductIo = true;
+    if (mode === 'delayed') state.publicationGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    let settled = false;
+    const reset = createBuiltinSessionEngine().transitionDesktopSession(workspace, { sourceSessionId: agent.getSessionId(), targetSessionId: '4d2c043d-e1ac-432d-9d3a-7f1619842ac0', channelBound: false }).finally(() => { settled = true; });
+    if (mode === 'failed') {
+      await expect(reset).rejects.toThrow();
+      return;
+    }
+    if (mode === 'delayed') {
+      await vi.waitFor(() => expect(state.publicationBlocked).toBe(true));
+      expect(settled).toBe(false);
+      releaseWrite!();
+    }
+    const result = await reset;
+    expect(result.success).toBe(true);
+    const disk = JSON.parse(await readFile(join(state.home, '.agenteam', 'sessions.json'), 'utf8'));
+    expect(disk).toContainEqual(expect.objectContaining({ id: result.sessionId, agentDir: workspace, model: 'configured-model', providerId: 'configured-provider', configSnapshotAt: expect.any(String) }));
+    expect(agent.getMessages()).toHaveLength(0);
+  });
+
+  it.each(['complete', 'stopped'] as const)('queues builtin Inbox C/D as separate turns after manual B, with %s terminal for D', async ending => {
+    const workspace = join(state.home, 'workspace'); await mkdir(workspace);
+    vi.spyOn(await import('../utils/admin-config'), 'loadConfig').mockReturnValue({ chatQueueResponseMode: 'turn' });
+    const sessionId = (await store.createSession(workspace, { runtime: 'builtin' })).id;
+    await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const delivery = vi.spyOn(await import('../inbox/watch-deliver'), 'deliverSessionWatchEvents').mockResolvedValue(undefined);
+    state.independentInputPump = true;
+    let release!: () => void;
+    releaseWrite = () => release();
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    state.replayInputs = true;
+    state.beforeResult.mockImplementation(async value => {
+      // A must finish before the SDK can receive any of the three queued turns.
+      if (state.sdkInputs.length === 1) await ready;
+      if (state.sdkInputs.length === 4 && ending === 'stopped') value.terminal_reason = 'aborted_streaming';
+      return false;
+    });
+    const a = await engine.sendDesktopMessage({ text: 'A', images: [], sessionId, workspacePath: workspace, scenario: { type: 'desktop' } });
+    await a.dispatchAcceptance;
+    await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
+    const b = await engine.sendDesktopMessage({ text: 'B', images: [], sessionId, workspacePath: workspace, scenario: { type: 'desktop' } });
+    expect(b.deliveryMode).toBe('turn');
+    for (const id of ['C', 'D']) await engine.enqueueInboxMessage({ text: id, sessionId, workspacePath: workspace,
+      inboxMeta: { fromSessionId: `caller-${id}`, fromLabel: id, originalMessageId: id, originalSnippet: id, replyBack: true } });
+    expect(state.sdkInputs).toHaveLength(1);
+    release();
+    await b.dispatchAcceptance;
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    await vi.waitFor(() => expect(delivery).toHaveBeenCalledTimes(4));
+    expect(state.sdkInputs.map(input => (input as { message: { content: { text?: string }[] } }).message.content.find(block => block.text)?.text)).toEqual(['A', 'B', 'C', 'D']);
+    for (const [index, id] of ['A', 'B', 'C', 'D'].entries()) {
+      const inbox = index >= 2;
+      expect(delivery).toHaveBeenNthCalledWith(index + 1, sessionId,
+        expect.objectContaining({
+          terminalStatus: id === 'D' ? ending : 'complete',
+          requestEventIds: inbox ? [id] : [],
+          text: expect.stringContaining(`answer ${index + 1}`),
+        }),
+        inbox ? [expect.objectContaining({ originalMessageId: id, fromSessionId: `caller-${id}` })] : []);
+    }
+  });
+
+  it.each([
+    ['group', false],
+    ['private', false],
+    ['group', true],
+    ['private', true],
+  ] as const)('persists IM birth %s with Goal dispatch guard=%s', async (sourceType, guarded) => {
+    const workspacePath = join(state.home, 'workspace');
+    await mkdir(workspacePath);
+    const sessionId = randomUUID();
+    await agent.initializeAgent(workspacePath, null, sessionId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const origin = { kind: 'agent-channel', surface: 'channel_message', imGroup: sourceType === 'group' } as const;
+    const { createGoalOrchestrator } = await import('../session-engine/goal-orchestrator');
+    const goal = {
+      sessionId, workspacePath, id: 'synthetic-goal', objective: 'Synthetic objective', status: 'active',
+      turnCount: 2, revision: 7, controlRevision: 3, endConditions: { aiCanExit: true },
+    };
+    const claim = vi.fn();
+    const orchestrator = createGoalOrchestrator(async (path, _method, body) => {
+      if (path.startsWith('/api/goal/get?')) return { ok: true, goal: guarded ? goal : null };
+      if (path === '/api/goal/turn/claim') {
+        claim();
+        return { ok: true, goal: { ...goal, revision: 8 }, turn: { queueId: body?.queueId, turnNumber: 3 } };
+      }
+      if (path === '/api/goal/turn/finalize' || path === '/api/goal/turn/abort') return { ok: true, applied: true, goal };
+      throw new Error('Unexpected synthetic Goal request');
+    });
+    const request: import('../session-engine/types').ImMessageRequest = {
+      sessionId, workspacePath, message: 'IM', requestId: 'synthetic-first-im',
+      scenario: { type: 'im', platform: 'feishu', sourceType },
+      metadata: { source: sourceType === 'group' ? 'feishu_group' : 'feishu_private' },
+      metadataBirthPending: true, analyticsOrigin: origin,
+    };
+    const result = await orchestrator.enqueueImMessage(engine, request);
+    expect(result.success).toBe(true);
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(claim).toHaveBeenCalledTimes(guarded ? 1 : 0);
+    expect(await store.getActiveSessionTranscript(sessionId)?.writer.flush()).toBe(true);
+    expect(store.getPersistedSessionMetadata(sessionId)).toMatchObject({ origin, source: `feishu_${sourceType}` });
+  });
+
+  it.each(['v1', 'v2'] as const)('keeps %s identity across real builtin IM, Inbox and injected-turn adapters', async format => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const sessionId = randomUUID();
+    if (format === 'v1') await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+      createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
+    state.failProductIo = format === 'v2';
+    state.toolFrames = true;
+    await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const im = await engine.enqueueImMessage({ message: 'IM', requestId: 'first-im', sessionId, workspacePath: workspace,
+      scenario: { type: 'agent-channel', platform: 'feishu', sourceType: 'private' }, metadataBirthPending: format === 'v2' });
+    expect(im.success).toBe(true);
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    const inbox = await engine.enqueueInboxMessage({ text: 'Inbox', sessionId, workspacePath: workspace,
+      scenario: { type: 'desktop' }, allowLazySessionMaterialization: true });
+    expect(inbox.error).toBeUndefined();
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    for (const prompt of ['Task', 'Goal', 'Heartbeat']) {
+      expect(await engine.runInjectedTurn({ prompt, sessionId, workspacePath: workspace,
+        scenario: { type: 'cron', taskId: prompt, intervalMinutes: 15, aiCanExit: false },
+        assistantChannelDelivery: 'caller-owned', timeoutMs: 2_000, pollMs: 10 })).toMatchObject({ success: true });
+    }
+    expect(agent.getSessionId()).toBe(sessionId);
+    expect(store.getSessionMetadata(sessionId)?.transcriptFormat).toBe(format === 'v2' ? 2 : undefined);
+    expect((await store.getSessionData(sessionId))?.messages.filter(row => row.role === 'assistant')).toHaveLength(5);
+    if (format === 'v2') {
+      const active = store.getActiveSessionTranscript(sessionId)!;
+      expect(await active.writer.flush(50)).toBe(false);
+      state.failProductIo = false;
+      expect(await active.writer.flush()).toBe(true);
+    } else expect(store.getActiveSessionTranscript(sessionId)).toBeUndefined();
+  });
+
+  it('keeps an existing V1 identity on the legacy path when an Inbox-style request allows missing metadata', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const id = randomUUID();
+    await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    const admission = await agent.enqueueUserMessage('Inbox query', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, allowLazySessionMaterialization: true, onTerminal: finish });
+    expect(admission.error).toBeUndefined();
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    expect(store.getSessionMetadata(id)?.transcriptFormat).toBeUndefined();
+    expect(store.getActiveSessionTranscript(id)).toBeUndefined();
+    expect((await store.getSessionData(id))?.messages.map(row => row.role)).toEqual(['user', 'assistant']);
+  });
+
+  it('refuses a known invalid history before touching SDK file checkpoints', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const rows = agent.getMessages();
+    store.getActiveSessionTranscript(metadata.id)!.writer.rejectIncompleteSource();
+    expect(await agent.rewindSession(rows[0].id)).toMatchObject({ success: false, error: 'Conversation history contains data that cannot be safely rewound.' });
+    expect(state.rewindFiles).not.toHaveBeenCalled();
+    expect(agent.getMessages().map(row => row.id)).toEqual(rows.map(row => row.id));
+  });
+
+  it('does not treat absence from the SDK single-chain projection as an invalid rewind boundary', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    const rows = [
+      { id: 'u1', role: 'user' as const, content: 'first', timestamp: 't', sdkUuid: 'native-u1' },
+      { id: 'a1', role: 'assistant' as const, content: 'orphaned answer', timestamp: 't', sdkUuid: 'native-orphan-a1' },
+      { id: 'u2', role: 'user' as const, content: 'second', timestamp: 't', sdkUuid: 'native-u2' },
+      { id: 'a2', role: 'assistant' as const, content: 'current answer', timestamp: 't', sdkUuid: 'native-current-a2' },
+    ];
+    const snapshot = await store.loadSessionTranscript(metadata.id);
+    expect(await store.appendSessionMessages(metadata.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+    state.sdkRead.mockResolvedValue([
+      { type: 'user', uuid: 'native-u1' },
+      { type: 'assistant', uuid: 'native-current-a2' },
+    ]);
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+
+    const result = await agent.rewindSession('u2');
+
+    expect(result).toMatchObject({ success: true });
+    expect(state.rewindFiles).not.toHaveBeenCalled();
+    expect(agent.getMessages().map(row => row.id)).toEqual(['u1', 'a1']);
+    expect(store.getSessionMetadata(metadata.id)?.sdkResumeSessionAt).toBe('native-orphan-a1');
+  });
+
+  it('lets native Query adjudicate a persisted boundary absent from the SDK projection', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    const snapshot = await store.loadSessionTranscript(metadata.id);
+    expect(await store.appendSessionMessages(metadata.id, snapshot.cursor, [
+      { id: 'u1', role: 'user', content: 'first', timestamp: 't', sdkUuid: 'native-u1' },
+      { id: 'a1', role: 'assistant', content: 'orphaned answer', timestamp: 't', sdkUuid: 'native-orphan-a1' },
+    ])).toMatchObject({ ok: true });
+    await store.updateSessionMetadata(metadata.id, {
+      sdkSessionId: metadata.id,
+      sdkResumeSessionAt: 'native-orphan-a1',
+      unifiedSession: false,
+    });
+    state.sdkRead.mockResolvedValue([
+      { type: 'user', uuid: 'native-u1' },
+      { type: 'assistant', uuid: 'native-current-a2' },
+    ]);
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+
+    await agent.enqueueUserMessage('continue', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+
+    await vi.waitFor(() => expect(state.query).toHaveBeenCalled());
+    expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('native-orphan-a1');
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(store.getSessionMetadata(metadata.id)?.sdkResumeSessionAt).toBeUndefined();
+    expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(false);
+  });
+
+  it('does not silently drop a persisted boundary when a legacy Product Session has no native identity', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const legacySessionId = 'legacy-non-uuid-session';
+    await store.saveSessionMetadata({
+      id: legacySessionId,
+      agentDir: workspace,
+      title: 'legacy',
+      createdAt: 't',
+      lastActiveAt: 't',
+      runtime: 'builtin',
+      sdkResumeSessionAt: 'native-boundary',
+    });
+    const snapshot = await store.loadSessionTranscript(legacySessionId);
+    expect(await store.appendSessionMessages(legacySessionId, snapshot.cursor, [
+      { id: 'u1', role: 'user', content: 'first', timestamp: 't', sdkUuid: 'native-u1' },
+      { id: 'a1', role: 'assistant', content: 'answer', timestamp: 't', sdkUuid: 'native-boundary' },
+    ])).toMatchObject({ ok: true });
+    await agent.initializeAgent(workspace, null, legacySessionId, { preWarmDisabled: true });
+
+    await agent.enqueueUserMessage('continue', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+
+    await vi.waitFor(() => expect(state.events).toContainEqual([
+      'chat:message-error',
+      expect.stringContaining('no native session identity'),
+    ]));
+    expect(state.query).not.toHaveBeenCalled();
+    expect(store.getSessionMetadata(legacySessionId)?.sdkResumeSessionAt).toBe('native-boundary');
+  });
+
+  it('does not silently drop a cold-reload boundary when a legacy Product Session has no native identity', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const legacySessionId = 'legacy-cold-reload-session';
+    await store.saveSessionMetadata({
+      id: legacySessionId,
+      agentDir: workspace,
+      title: 'legacy',
+      createdAt: 't',
+      lastActiveAt: 't',
+      runtime: 'builtin',
+    });
+    const snapshot = await store.loadSessionTranscript(legacySessionId);
+    expect(await store.appendSessionMessages(legacySessionId, snapshot.cursor, [
+      { id: 'u1', role: 'user', content: 'first', timestamp: 't', sdkUuid: 'native-u1' },
+      { id: 'a1', role: 'assistant', content: 'answer', timestamp: 't', sdkUuid: 'native-boundary' },
+    ])).toMatchObject({ ok: true });
+    await agent.initializeAgent(workspace, null, legacySessionId, { preWarmDisabled: true });
+
+    await agent.enqueueUserMessage('continue', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+
+    await vi.waitFor(() => expect(state.events).toContainEqual([
+      'chat:message-error',
+      expect.stringContaining('no native session identity'),
+    ]));
+    expect(state.query).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('executes first/next query with product EACCES before birth (provider boundary=%s)', async providerBoundary => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    state.failProductIo = true;
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    for (const prompt of ['first', 'next']) {
+      let finish!: (outcome: TurnTerminalOutcome) => void;
+      const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+      const admission = await agent.enqueueUserMessage(prompt, [], undefined, undefined, providerBoundary
+        ? { providerId: 'synthetic-provider', baseUrl: 'https://example.invalid', apiKey: 'synthetic-test-key' } : undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+      expect(admission.error).toBeUndefined();
+      await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    }
+    const active = store.getActiveSessionTranscript(agent.getSessionId())!;
+    expect(active.writer.projection.messages.size).toBe(4);
+    expect(await active.writer.flush(100)).toBe(false);
+    expect(active.writer.status.state).not.toBe('healthy');
+  });
+
+  it('starts a frozen V2 fork without waiting for optional provider route repair', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    // Existing fork snapshots can carry a pinned provider/model without the
+    // newer concrete route. Execution resolves it before its metadata repair.
+    const metadata = await store.createSession(workspace, {
+      runtime: 'builtin', model: 'claude-sonnet-4-6', providerId: 'anthropic-sub',
+      configSnapshotAt: new Date().toISOString(),
+    });
+    const active = store.getActiveSessionTranscript(metadata.id)!;
+    vi.spyOn(active.file, 'append').mockImplementation(() => new Promise<void>(resolve => { releaseWrite = resolve; }));
+    expect(await active.writer.flush(20)).toBe(false);
+    const config = await import('../utils/admin-config');
+    expect(config.resolveWorkspaceConfig(workspace, metadata, { includeMcp: false }).providerRoute)
+      .toMatchObject({ providerId: 'anthropic-sub', model: 'claude-sonnet-4-6' });
+    const repair = vi.spyOn(store, 'updateSessionMetadata');
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const completed = (async () => {
+        await agent.initializeAgent(workspace, null, metadata.id);
+        let finish!: (outcome: TurnTerminalOutcome) => void;
+        const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+        const admission = await agent.enqueueUserMessage('continue fork', [], undefined, undefined, undefined, undefined,
+          undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+        expect(admission.error).toBeUndefined();
+        return terminal;
+      })();
+      await expect(Promise.race([completed, new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('AI waited for optional product route repair')), 1_000);
+      })])).resolves.toMatchObject({ status: 'complete' });
+      expect(repair).toHaveBeenCalledWith(metadata.id, expect.objectContaining({ providerRoute: expect.any(Object) }), expect.any(Function));
+      expect(await active.writer.flush(20)).toBe(false);
+    } finally { clearTimeout(timeout); }
+  });
+
+  it('preserves acknowledged queue order and exact materialized fork/rewind boundaries', async () => {
+    state.queuedFollowup = true;
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    await agent.enqueueUserMessage('first question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+    const rows = agent.getMessages();
+    expect(rows.map(row => row.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(rows[1].sdkUuid).toBe('tail-frame-1');
+    expect(rows[3].sdkUuid).toBe('tail-frame-2');
+    expect(JSON.stringify(rows[1].content)).not.toContain('response-2');
+    expect(rows[2]).toMatchObject({ content: 'queued question', sdkUuid: undefined });
+    const active = store.getActiveSessionTranscript(metadata.id)!;
+    expect(await active.writer.flush()).toBe(true);
+    expect((await active.file.read()).projection.messages.get(rows[1].id)?.sdkUuid).toBe('tail-frame-1');
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const newSid = randomUUID();
+    const sdkRows = rows.filter(row => row.sdkUuid).map(row => ({ type: row.role, uuid: row.sdkUuid! }));
+    const sourcePrefix = sdkRows.slice(0, sdkRows.findIndex(row => row.uuid === 'tail-frame-1') + 1);
+    state.sdkRead.mockImplementation(async (id: string) => id === newSid
+      ? sourcePrefix.map(row => ({ ...row, uuid: `fork-${row.uuid}` })) : sdkRows);
+    state.sdkFork.mockResolvedValue({ sessionId: newSid });
+    active.patchMetadata({ configSnapshotAt: 'frozen', reasoningEffort: 'high', enabledPluginIds: ['synthetic-plugin'], enabledOfficialToolIds: ['image-understanding'] });
+    const targetId = randomUUID();
+    const forked = await agent.forkSession(rows[1].id, targetId);
+    expect(forked.newSessionId).toBe(targetId);
+    expect(await agent.forkSession(rows[1].id, targetId)).toMatchObject({ success: true, newSessionId: targetId });
+    expect(state.sdkFork).toHaveBeenCalledOnce();
+    expect(forked.success).toBe(true);
+    const target = (await store.getSessionData(forked.newSessionId!))!;
+    expect(target.messages.map(row => row.role)).toEqual(['user', 'assistant']);
+    expect(state.sdkFork).toHaveBeenCalledWith(metadata.id, expect.objectContaining({ upToMessageId: 'tail-frame-1' }));
+    expect(target.messages[1].sdkUuid).toBe('fork-tail-frame-1');
+    expect(target.forkFrom).toBeUndefined();
+    expect(target).toMatchObject({ reasoningEffort: 'high', enabledPluginIds: ['synthetic-plugin'], enabledOfficialToolIds: ['image-understanding'] });
+    state.queuedFollowup = false;
+    expect(await agent.rewindSession(rows[2].id)).toMatchObject({ success: true });
+    expect(agent.getMessages().map(row => row.id)).toEqual(rows.slice(0, 2).map(row => row.id));
+    await agent.enqueueUserMessage('after rewind', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => {
+      expect(agent.isSessionBusy()).toBe(false);
+      expect(agent.getMessages().at(-1)?.role).toBe('assistant');
+    });
+    expect(state.query).toHaveBeenCalledTimes(2);
+    expect(state.query.mock.calls[1][0].options.resumeSessionAt).toBe('tail-frame-1');
+    expect(await active.writer.flush()).toBe(true);
+    expect([...((await active.file.read()).projection.messages.keys())]).toEqual(agent.getMessages().map(row => row.id));
+  });
+
+  it('keeps partial/full child content under its parent while the root reuses the same stream index', async () => {
+    state.childFrames = true;
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    const blocks = agent.getMessages().flatMap(message => typeof message.content === 'string' ? [] : message.content);
+    expect(blocks.filter(block => block.type === 'text').map(block => block.text)).toEqual(['answer 1', ' full-only tail']);
+    expect(blocks.find(block => block.tool?.id === 'parent-1')?.tool?.subagentCalls).toMatchObject([
+      { name: 'AgentMessage', result: 'child corrected', isLoading: false },
+    ]);
+    expect(blocks.find(block => block.tool?.id === 'parent-1')?.tool?.result).toBeUndefined();
+    const active = store.getActiveSessionTranscript(metadata.id)!;
+    expect(await active.writer.flush()).toBe(true);
+    expect((await active.file.read()).projection.messages).toEqual(active.writer.projection.messages);
+  });
+
+  it('settles each background execution and rejects the previous run after resume', async () => {
+    const start = (run: string) => ({ type: 'system', subtype: 'task_started', task_id: 'agent', run_id: run, tool_use_id: `tool-${run}` });
+    const updated = (run: string) => ({ type: 'system', subtype: 'task_updated', task_id: 'agent', run_id: run, patch: { status: 'completed' } });
+    const notified = (run: string) => ({ type: 'system', subtype: 'task_notification', task_id: 'agent', run_id: run, status: 'completed', summary: `report ${run}` });
+    state.protocolFrames = [start('run-1'), updated('run-1'), notified('run-1'), start('run-2'), notified('run-1'), updated('run-2'), notified('run-2')];
+    state.beforeFrame.mockImplementation(frame => {
+      if (frame.run_id === 'run-2' && frame.subtype === 'task_updated') {
+        return import('../builtin-session/lifecycle').then(lifecycle => expect(lifecycle.hasQueryBackgroundTask(lifecycle.getQuerySession(), 'agent')).toBe(true));
+      }
+    });
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    const notifications = state.events.filter(([event]) => event === 'chat:task-notification').map(([, payload]) => payload);
+    expect(notifications).toEqual([
+      expect.objectContaining({ runId: 'run-1', toolUseId: 'tool-run-1', summary: '' }),
+      expect.objectContaining({ runId: 'run-1', toolUseId: 'tool-run-1', summary: 'report run-1' }),
+      expect.objectContaining({ runId: 'run-2', toolUseId: 'tool-run-2', summary: '' }),
+      expect.objectContaining({ runId: 'run-2', toolUseId: 'tool-run-2', summary: 'report run-2' }),
+    ]);
+    const lifecycle = await import('../builtin-session/lifecycle');
+    expect(lifecycle.hasQueryBackgroundTasks()).toBe(false);
+  });
+
+  it('projects replace-level background work through the builtin SessionEngine without treating ambient watchers as work', async () => {
+    const frames = [
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'agent', task_type: 'local_agent', description: '' }] },
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'watch', task_type: 'monitor', description: '', ambient: true }] },
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'bash', task_type: 'local_bash', description: '' }] },
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [] },
+    ];
+    state.protocolFrames = frames;
+    const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
+    const engine = createBuiltinSessionEngine();
+    state.beforeFrame.mockImplementation(frame => {
+      const index = frames.indexOf(frame);
+      if (index >= 0) expect(engine.getLiveSessionState().hasBackgroundWork).toBe(index === 1 || index === 3);
+    });
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    expect(engine.getLiveSessionState().hasBackgroundWork).toBe(false);
+  });
+
+  it.each([
+    [null, { structuredContentOmitted: true }],
+    ['parent', { structuredContentOmitted: true }],
+    [null, { detachedToolCall: true, content: [{ type: 'text', text: 'Readable result' }], structuredContent: { success: true } }],
+    ['parent', { detachedToolCall: true, content: [{ type: 'text', text: 'Readable result' }], structuredContent: { success: true } }],
+  ] as const)('waits for the actual detached tool result and retains readable text (parent=%s, output=%j)', async (parent, output) => {
+    const completionEvent = parent ? 'chat:subagent-tool-result-complete' : 'chat:tool-result-complete';
+    state.protocolFrames = [
+      { type: 'assistant', parent_tool_use_id: parent, message: { id: 'fetch', role: 'assistant', model: 'test-model', content: [{ type: 'tool_use', id: 'fetch-tool', name: 'WebFetch', input: { url: 'https://example.invalid' } }] } },
+      { type: 'user', parent_tool_use_id: parent, tool_use_result: { detachedToolCall: true }, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'fetch-tool', content: 'Continuing in background' }] } },
+      { type: 'user', parent_tool_use_id: parent, tool_use_result: output, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'fetch-tool', content: 'Readable result' }] } },
+    ];
+    state.beforeFrame.mockImplementation(frame => {
+      if (frame.tool_use_result === output) expect(state.events.filter(([event]) => event === completionEvent)).toEqual([]);
+    });
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+    expect(state.events.filter(([event]) => event === completionEvent)).toEqual([
+      [completionEvent, expect.objectContaining({ toolUseId: 'fetch-tool', content: expect.stringContaining('Readable result') })],
+    ]);
+  });
+
+  it('publishes full-only tools and completes subsequent turns while attachment archiving is hung', async () => {
+    state.toolFrames = true;
+    state.media.mockImplementation(() => new Promise(resolve => { releaseWrite = () => resolve([]); }));
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    for (let turn = 1; turn <= 2; turn++) {
+      let finish!: (outcome: TurnTerminalOutcome) => void;
+      const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+      await agent.enqueueUserMessage(`question ${turn}`, [], undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined,
+        { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+      await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+      expect(state.events).toContainEqual(['chat:tool-use-start', expect.objectContaining({ id: `tool-${turn}`, name: 'Read' })]);
+      expect(state.events).toContainEqual(['chat:content-block-stop', expect.objectContaining({ toolId: `tool-${turn}`, input: { file_path: '/synthetic' } })]);
+      expect(agent.getMessages().flatMap(message => typeof message.content === 'string' ? [] : message.content)).toContainEqual(expect.objectContaining({ tool: expect.objectContaining({ id: `tool-${turn}`, result: 'tool result' }) }));
+    }
+    expect(state.media).toHaveBeenCalledTimes(2);
+  });
+
+  it('settles an unexpected native exit without waiting for history IO', async () => {
+    state.exitWithoutResult = true;
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    const active = store.getActiveSessionTranscript(metadata.id)!;
+    vi.spyOn(active.file, 'append').mockRejectedValue(new Error('disk full'));
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    let resolveTerminal!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { resolveTerminal = resolve; });
+    await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: outcome => { resolveTerminal(outcome); } });
+    await expect(terminal).resolves.toMatchObject({ status: 'error', error: 'AI runtime ended before completing this turn' });
+    expect([...active.writer.projection.turns.values()]).toMatchObject([{ status: 'error', usage: { inputTokens: 4, outputTokens: 5 } }]);
+    expect(agent.getMessages()[1].content).toMatchObject([
+      { text: 'answer 1' }, { text: ' full-only tail' },
+    ]);
+    expect(agent.getMessages()[2]).toMatchObject({ messageKind: 'diagnostic',
+      content: 'Error: AI runtime ended before completing this turn' });
+  });
+
+  it.each(['hung', 'full'] as const)('completes current and subsequent native turns with %s history IO', async failure => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+    const active = store.getActiveSessionTranscript(metadata.id)!;
+    if (failure === 'hung') vi.spyOn(active.file, 'append').mockImplementation(() => new Promise<void>(resolve => { releaseWrite = resolve; }));
+    else vi.spyOn(active.file, 'append').mockRejectedValue(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+    expect(await active.writer.flush(20)).toBe(false);
+    expect(active.file.append).toHaveBeenCalled();
+    await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+    for (let turn = 1; turn <= 2; turn++) {
+      let resolveTerminal!: (outcome: TurnTerminalOutcome) => void;
+      const terminal = new Promise<TurnTerminalOutcome>(resolve => { resolveTerminal = resolve; });
+      const result = await agent.enqueueUserMessage(`question ${turn}`, [], undefined, undefined, undefined, undefined,
+        undefined, undefined, undefined, undefined, undefined,
+        { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: outcome => { resolveTerminal(outcome); } });
+      expect(result.error).toBeUndefined();
+      const outcome = await Promise.race([terminal, new Promise<never>((_, reject) => {
+        const timeout = setTimeout(() => reject(new Error('native turn waited for product storage')), 2_000);
+        void terminal.finally(() => clearTimeout(timeout));
+      })]);
+      expect(outcome).toMatchObject({ status: 'complete' });
+      expect(agent.getLastBuiltinAssistantText()).toBe(`answer ${turn} full-only tail`);
+      expect(store.getSessionMetadata(metadata.id)).toMatchObject({ stats: { messageCount: turn, totalInputTokens: 4 * turn, totalOutputTokens: 5 * turn }, lastMessagePreview: `question ${turn}` });
+    }
+    expect(agent.getMessages().map(message => message.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect([...active.writer.projection.turns.values()].map(turn => turn.status)).toEqual(['complete', 'complete']);
+    expect(state.events.some(([event]) => event === 'chat:agent-error')).toBe(false);
+  });
+});
+
+  it('materializes a fork of an unstarted legacy lazy branch from its real source', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const source = await store.createSession(workspace, { runtime: 'builtin' });
+    const { createSessionMetadata } = await import('../types/session');
+    await mkdir(join(state.home, '.agenteam'), { recursive: true });
+    const branch = createSessionMetadata(workspace, { runtime: 'builtin', forkFrom: { sourceSessionId: source.id, messageUuid: 'native-a' } });
+    await store.publishForkSession(branch, [
+      { id: 'u', role: 'user', content: 'question', timestamp: 't', sdkUuid: 'native-u' },
+      { id: 'a', role: 'assistant', content: 'answer', timestamp: 't', sdkUuid: 'native-a' },
+    ], source.id);
+    await agent.initializeAgent(workspace, null, branch.id, { preWarmDisabled: true });
+    const newNative = randomUUID();
+    state.sdkFork.mockResolvedValue({ sessionId: newNative });
+    state.sdkRead.mockImplementation(async (id: string) => id === branch.id ? [] : [
+      { type: 'user', uuid: id === newNative ? 'copy-u' : 'native-u' },
+      { type: 'assistant', uuid: id === newNative ? 'copy-a' : 'native-a' },
+    ]);
+    const forked = await agent.forkSession('a');
+    expect(forked.success).toBe(true);
+    const target = store.getSessionMetadata(forked.newSessionId!)!;
+    expect(target.forkFrom).toBeUndefined();
+    expect(target.sdkSessionId).toBe(newNative);
+    expect(state.sdkFork).toHaveBeenCalledWith(source.id, expect.objectContaining({ upToMessageId: 'native-a' }));
+  });
+
+  it('rewinds an unstarted legacy lazy branch using its real native source chain', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const source = await store.createSession(workspace, { runtime: 'builtin' });
+    const { createSessionMetadata } = await import('../types/session');
+    await mkdir(join(state.home, '.agenteam'), { recursive: true });
+    const branch = createSessionMetadata(workspace, {
+      runtime: 'builtin',
+      forkFrom: { sourceSessionId: source.id, messageUuid: 'native-a2' },
+    });
+    await store.publishForkSession(branch, [
+      { id: 'u1', role: 'user', content: 'first', timestamp: 't', sdkUuid: 'native-u1' },
+      { id: 'a1', role: 'assistant', content: 'first answer', timestamp: 't', sdkUuid: 'native-a1' },
+      { id: 'u2', role: 'user', content: 'second', timestamp: 't', sdkUuid: 'native-u2' },
+      { id: 'a2', role: 'assistant', content: 'second answer', timestamp: 't', sdkUuid: 'native-a2' },
+    ], source.id);
+    await agent.initializeAgent(workspace, null, branch.id, { preWarmDisabled: true });
+    state.sdkRead.mockImplementation(async (id: string) => id === branch.id ? [] : [
+      { type: 'user', uuid: 'native-u1' },
+      { type: 'assistant', uuid: 'native-a1' },
+      { type: 'user', uuid: 'native-u2' },
+      { type: 'assistant', uuid: 'native-a2' },
+    ]);
+
+    expect(await agent.rewindSession('u2')).toMatchObject({ success: true });
+
+    expect(agent.getMessages().map(message => message.id)).toEqual(['u1', 'a1']);
+    expect(store.getSessionMetadata(branch.id)).toMatchObject({
+      forkFrom: { sourceSessionId: source.id, messageUuid: 'native-a2' },
+      sdkResumeSessionAt: 'native-a1',
+    });
+  });
+
+it.each(['original', 'retained', 'removed'])('preserves local file restoration when later transcript persistence fails (fork point=%s)', async forkPoint => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const metadata = await store.createSession(workspace, {
+    runtime: 'builtin',
+    ...(forkPoint === 'original' ? {} : { forkOrigin: { sessionId: 'parent', messageId: 'fork-point' } }),
+  });
+  if (forkPoint === 'retained') {
+    const { cursor } = await store.loadSessionTranscript(metadata.id);
+    expect(await store.appendSessionMessages(metadata.id, cursor, [
+      { id: 'fork-point', role: 'assistant', content: 'inherited', timestamp: 't', sdkUuid: 'fork-assistant' },
+    ])).toMatchObject({ ok: true });
+  }
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const user = agent.getMessages().find(row => row.role === 'user')!;
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: user.sdkInputUuid,
+    message: { role: 'user', content: user.content } }]);
+  expect(await store.getActiveSessionTranscript(metadata.id)!.writer.flush()).toBe(true);
+  const persistence = await import('../builtin-session/transcript-persistence');
+  vi.spyOn(persistence, 'truncateTranscriptPersistenceForRewind').mockRejectedValue(new Error('injected persistence failure'));
+  state.rewindFiles.mockResolvedValue({ canRewind: true, filesChanged: ['synthetic-file'] });
+  const response = await agent.rewindSession(user.id);
+  expect(state.rewindFiles).toHaveBeenCalledWith(user.sdkInputUuid);
+  expect(response.success).toBe(false);
+  expect(response.fileRewindStatus).toBe('complete');
+  expect(response.error).toContain('injected persistence failure');
+});
+
+it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinary send admission', async format => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
+    : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
+  if (format === 'v1') await store.saveSessionMetadata(meta);
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const sent = await engine.sendDesktopMessage({ sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' }, text: 'original question' });
+  expect(sent.success).toBe(true);
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toContain('answer 1'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const original = agent.getMessages().slice();
+  const user = original[0];
+  expect(await engine.retryUserMessage(user.id)).toMatchObject({ success: true, retryQueued: true, conversationCommitted: true });
+  if (format === 'v1') expect(state.events).toContainEqual(['chat:messages-retracted', {
+    messageIds: original.map(message => message.id), retractedStreamingTail: true,
+  }]);
+  await vi.waitFor(() => {
+    expect(agent.getMessages()).toHaveLength(2);
+    expect(agent.getMessages()[0].id).not.toBe(user.id);
+    expect(agent.getMessages()[0].content).toBe('original question');
+    expect(agent.isSessionBusy()).toBe(false);
+  });
+});
+
+it('retains an exact rewind boundary across rejection and cold reopen', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('original', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const target = agent.getMessages()[2].id;
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(target)).toMatchObject({ success: true });
+  expect(await store.getActiveSessionTranscript(meta.id)!.writer.flushForMutation()).toBe(true);
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  await agent.resetSession();
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  state.query.mockImplementation(() => { throw new Error('No message found with message.uuid of: tail-frame-1'); });
+  await agent.enqueueUserMessage('after reopen', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('tail-frame-1'));
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+  expect(agent.getMessages().some(message => message.role === 'user' && message.content === 'after reopen')).toBe(true);
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.query.mock.calls.at(-1)?.[0].options.resume).toBe(meta.id);
+});
+
+it.each([
+  ['v1', 'result', false], ['v2', 'result', false], ['v1', 'throw', false], ['v2', 'throw', false],
+  ['v1', 'result', true], ['v2', 'throw', true],
+] as const)('recovers a rejected derived reload anchor for %s (%s, no-pre-warm=%s) without repeating the user turn', async (format, failure, noPreWarm) => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const id = randomUUID();
+  if (format === 'v2') await store.createSession(workspace, { runtime: 'builtin', id });
+  else await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin', sdkSessionId: id });
+  const snapshot = await store.loadSessionTranscript(id);
+  expect(await store.appendSessionMessages(id, snapshot.cursor, [
+    { id: 'u1', role: 'user', content: 'prior', timestamp: 't', sdkUuid: 'native-user' },
+    { id: 'a1', role: 'assistant', content: 'prior answer', timestamp: 't', sdkUuid: 'native-tail' },
+  ])).toMatchObject({ ok: true });
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: 'native-user' }, { type: 'assistant', uuid: 'native-tail' }]);
+  if (failure === 'result') state.rejectedResumeAt = 'native-tail';
+  else state.query.mockImplementation((args: Parameters<typeof fakeQuery>[0]) => {
+    if (args.options.resumeSessionAt === 'native-tail') {
+      throw new Error('No message found with message.uuid of: native-tail');
+    }
+    return fakeQuery(args);
+  });
+  await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+  if (!noPreWarm) (await import('../builtin-session/lifecycle')).setPreWarmDisabled(false);
+
+  await agent.enqueueUserMessage('continue once', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+
+  await vi.waitFor(() => expect(state.query.mock.calls.some(([args]) =>
+    args.options.resume === id && args.options.resumeSessionAt === undefined)).toBe(true));
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toContain('answer 1'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query.mock.calls[0][0].options.resumeSessionAt).toBe('native-tail');
+  expect(state.sdkInputs).toHaveLength(1);
+  expect(agent.getMessages().filter(message => message.role === 'user' && message.content === 'continue once')).toHaveLength(1);
+  expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(false);
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined();
+});
+
+it('pre-warm retries a rejected inferred anchor against the native head', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, [
+    { id: 'u1', role: 'user', content: 'prior', timestamp: 't', sdkUuid: 'native-user' },
+    { id: 'a1', role: 'assistant', content: 'prior answer', timestamp: 't', sdkUuid: 'native-tail' },
+  ])).toMatchObject({ ok: true });
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: 'native-user' }, { type: 'assistant', uuid: 'native-tail' }]);
+  state.rejectedResumeAt = 'native-tail';
+
+  await agent.initializeAgent(workspace, null, meta.id);
+  agent.setMcpServers([]);
+  await vi.waitFor(() => {
+    const calls = state.query.mock.calls.map(([args]) => args.options);
+    const rejectedIndex = calls.findIndex(options => options.resume === meta.id && options.resumeSessionAt === 'native-tail');
+    expect(rejectedIndex).toBeGreaterThanOrEqual(0);
+    expect(calls.slice(rejectedIndex + 1).some(options =>
+      options.resume === meta.id && options.resumeSessionAt === undefined)).toBe(true);
+  }, { timeout: 3_000 });
+  expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(false);
+
+  await agent.enqueueUserMessage('continue', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toContain('answer 1'));
+  expect(state.sdkInputs).toHaveLength(1);
+});
+
+it('preserves an IM turn across rejected inferred-anchor recovery', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, [
+    { id: 'u1', role: 'user', content: 'prior', timestamp: 't', sdkUuid: 'native-user' },
+    { id: 'a1', role: 'assistant', content: 'prior answer', timestamp: 't', sdkUuid: 'native-tail' },
+  ])).toMatchObject({ ok: true });
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: 'native-user' }, { type: 'assistant', uuid: 'native-tail' }]);
+  state.rejectedResumeAt = 'native-tail';
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  (await import('../builtin-session/lifecycle')).setPreWarmDisabled(false);
+
+  const onTerminal = vi.fn<(outcome: TurnTerminalOutcome) => void>();
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  expect(await engine.enqueueImMessage({ message: 'IM once', requestId: 'im-reload', sessionId: meta.id, workspacePath: workspace,
+    scenario: { type: 'agent-channel', platform: 'feishu', sourceType: 'private' }, turnBoundaryOnly: true, onTerminal })).toMatchObject({ success: true });
+
+  await vi.waitFor(() => expect(state.query.mock.calls.some(([args]) =>
+    args.options.resume === meta.id && args.options.resumeSessionAt === undefined)).toBe(true));
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+  await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledTimes(1));
+  expect(onTerminal.mock.calls[0][0]).toMatchObject({ status: 'complete' });
+});
+
+it('admits the replay before a desktop send arriving during rewind', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const request = (text: string) => ({ sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' as const }, text, turnBoundaryOnly: true });
+  await engine.sendDesktopMessage(request('original'));
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const user = agent.getMessages()[0];
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: user.sdkInputUuid,
+    message: { role: 'user', content: user.content } }]);
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  state.rewindFiles.mockImplementation(async () => { entered(); await gate; return { canRewind: true }; });
+  const retry = engine.retryUserMessage(user.id);
+  await started;
+  const competitor = engine.sendDesktopMessage(request('competing send'));
+  release();
+  expect(await retry).toMatchObject({ success: true, retryQueued: true });
+  expect(await competitor).toMatchObject({ success: true });
+  await vi.waitFor(() => expect(agent.getMessages().filter(message => message.role === 'user').map(message => message.content)).toEqual(['original', 'competing send']));
+});
+
+it('publishes a rewound turn only after the native Query has materialized its selected head', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+
+  state.queryInputEnded = 0;
+  state.queryExitGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const completionsBeforeReplacement = state.events.filter(([event]) => event === 'chat:message-complete').length;
+  await send('replacement');
+  await vi.waitFor(() => expect(state.queryInputEnded).toBe(1));
+
+  // The native rows and SDK result already exist, but the Query has not yet
+  // exited and published its durable branch selector.
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(completionsBeforeReplacement);
+  expect(agent.isSessionBusy()).toBe(true);
+
+  releaseWrite!();
+  releaseWrite = undefined;
+  await vi.waitFor(() => expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined());
+  await vi.waitFor(() => expect(state.events.filter(([event]) => event === 'chat:message-complete'))
+    .toHaveLength(completionsBeforeReplacement + 1));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+});
+
+it('waits for rewound Query background tasks before materializing the selected head', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+
+  state.queryInputEnded = 0;
+  state.backgroundTask = true;
+  state.independentInputPump = true;
+  state.sdkInputs.length = 0;
+  state.backgroundTaskGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  const completionsBeforeReplacement = state.events.filter(([event]) => event === 'chat:message-complete').length;
+  const resultsBeforeReplacement = state.beforeResult.mock.calls.length;
+  await send('replacement');
+  await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:task-started')).toBe(true));
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(resultsBeforeReplacement + 1));
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+
+  expect(state.queryInputEnded).toBe(0);
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(completionsBeforeReplacement);
+
+  const successor = send('successor after replacement');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(state.sdkInputs).toHaveLength(1);
+
+  state.backgroundTask = false;
+  releaseWrite!();
+  releaseWrite = undefined;
+  await successor;
+  await vi.waitFor(() => expect(state.queryInputEnded).toBe(1));
+  await vi.waitFor(() => expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined());
+  await vi.waitFor(() => expect(state.events.filter(([event]) => event === 'chat:message-complete'))
+    .toHaveLength(completionsBeforeReplacement + 1));
+});
+
+it('does not publish deferred rewind success when the Query is explicitly aborted', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+
+  state.backgroundTask = true;
+  state.backgroundTaskGate = new Promise<void>(() => {});
+  state.interruptCloses = true;
+  const completionsBeforeReplacement = state.events.filter(([event]) => event === 'chat:message-complete').length;
+  const resultsBeforeReplacement = state.beforeResult.mock.calls.length;
+  await send('replacement');
+  await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:task-started')).toBe(true));
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(resultsBeforeReplacement + 1));
+
+  await agent.resetSession();
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(completionsBeforeReplacement);
+});
+
+it('retains the rewind boundary when native Query exit fails after a successful result', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+
+  state.throwAfterInputEnd = true;
+  const completionsBeforeReplacement = state.events.filter(([event]) => event === 'chat:message-complete').length;
+  await send('replacement');
+  await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:message-error')).toBe(true));
+
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(completionsBeforeReplacement);
+});
+
+it('retires a rewound Query after an SDK error result and lets a new Query recover the retained boundary', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+
+  state.independentInputPump = true;
+  state.sdkInputs.length = 0;
+  state.queryInputEnded = 0;
+  state.resultMode = 'error';
+  await send('replacement fails');
+
+  await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:agent-error')).toBe(true));
+  await vi.waitFor(() => expect(state.queryInputEnded).toBe(1));
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+  expect(state.sdkInputs).toHaveLength(1);
+
+  state.independentInputPump = false;
+  state.resultMode = 'success';
+  await send('replacement succeeds on a fresh Query');
+  await vi.waitFor(() => expect(state.query).toHaveBeenCalledTimes(3));
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('tail-frame-1');
+  await vi.waitFor(() => expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined());
+});
+
+describe('live Claude reasoning effort', () => {
+  const send = (text: string, effort?: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, effort,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'turn' });
+  async function ready() {
+    const workspace = join(state.home, 'effort-workspace');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    await agent.setSessionReasoningEffort('low');
+    await send('first');
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(state.sdkInputs).toHaveLength(1);
+    return (await import('../builtin-session/lifecycle')).lifecycleState.query;
+  }
+
+  it('waits for rapid idle changes before sending and restores model default without replacing Query', async () => {
+    const query = await ready();
+    let release!: () => void;
+    applyFlagSettings.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const high = agent.setSessionReasoningEffort('high');
+    const medium = agent.setSessionReasoningEffort('medium');
+    await vi.waitFor(() => expect(applyFlagSettings).toHaveBeenCalledWith({ effortLevel: 'high' }));
+    const next = send('after selection');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(state.sdkInputs).toHaveLength(1);
+    release();
+    await Promise.all([high, medium, next]);
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: 'medium' });
+    await agent.setSessionReasoningEffort('default');
+    expect(applyFlagSettings).toHaveBeenLastCalledWith({ effortLevel: null });
+    expect((await import('../builtin-session/lifecycle')).lifecycleState.query).toBe(query);
+    expect(state.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds the current turn setting and applies its changed choice to a queued next turn', async () => {
+    const query = await ready();
+    let release!: () => void;
+    state.beforeResult.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    await send('running');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    applyFlagSettings.mockClear();
+    await agent.setSessionReasoningEffort('high');
+    expect(applyFlagSettings).not.toHaveBeenCalled();
+    await send('queued');
+    expect(applyFlagSettings).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(3));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(applyFlagSettings).toHaveBeenCalledExactlyOnceWith({ effortLevel: 'high' });
+    expect((await import('../builtin-session/lifecycle')).lifecycleState.query).toBe(query);
+    expect(state.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a failed native control write before a new input reaches SDK', async () => {
+    const query = await ready();
+    applyFlagSettings.mockRejectedValue(new Error('native effort control failed'));
+    await expect(agent.setSessionReasoningEffort('high')).rejects.toThrow('native effort control failed');
+    await expect(send('must not run')).rejects.toThrow('native effort control failed');
+    expect(state.sdkInputs).toHaveLength(1);
+    expect((await import('../builtin-session/lifecycle')).lifecycleState.query).toBe(query);
+    expect(state.query).toHaveBeenCalledTimes(1);
+    applyFlagSettings.mockResolvedValue(undefined);
+    await agent.setSessionReasoningEffort('low');
+    await send('explicit recovery');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  });
+
+  it('captures picker changes during admission and rejects native failure without yielding that input', async () => {
+    await ready();
+    let release!: () => void;
+    state.beforeTurn.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const next = send('held at admission');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    applyFlagSettings.mockRejectedValue(new Error('admission effort failed'));
+    await agent.setSessionReasoningEffort('max');
+    release();
+    await next;
+    await vi.waitFor(() => expect(applyFlagSettings).toHaveBeenCalledWith({ effortLevel: 'max' }));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(state.sdkInputs).toHaveLength(1);
+    expect(state.query).toHaveBeenCalledTimes(1);
+    expect(state.events.some(([name, data]) => name === 'chat:message-error' && String(data).includes('admission effort failed'))).toBe(true);
+  });
+
+  it('cancels a promoted input while its native effort acknowledgement is still pending', async () => {
+    const workspace = join(state.home, 'cancel-effort');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    let release!: () => void;
+    applyFlagSettings.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    await send('cancel before native configuration');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
+    release();
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(state.sdkInputs).toHaveLength(0);
+    expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(false);
+  });
+
+  it.each([
+    { saved: 'default', team: 'high', restored: undefined },
+    { saved: 'high', team: 'medium', restored: 'high' },
+    // Owned snapshot, no provider default: preserve the resolved model default, not an explicit selection.
+    { saved: undefined, team: 'high', restored: undefined },
+  ])(`${resetEffortCase} $saved across a desktop reset over team $team through first input`, async ({ saved, team, restored }) => {
+    const data = join(state.home, '.agenteam');
+    const workspace = join(state.home, 'effort-reset');
+    expect(process.env.AGENTEAM_DATA_DIR).toBe(data);
+    const lifecycle = await import('../builtin-session/lifecycle');
+    const config = await import('../builtin-session/config');
+    try {
+      const { resolveAgenteamDataDir } = await import('../utils/data-root');
+      expect(resolveAgenteamDataDir()).toBe(data);
+      await mkdir(workspace);
+      await mkdir(data, { recursive: true });
+      await writeFile(join(data, 'config.json'), JSON.stringify({
+        agents: [{ id: 'owner', name: 'Owner', enabled: true, runtime: 'builtin', channels: [], reasoningEffort: team }],
+      }));
+      await writeFile(join(data, 'projects.json'), JSON.stringify([{ id: 'project', path: workspace, agentId: 'owner' }]));
+      const source = await store.createSession(workspace, {
+        runtime: 'builtin', configSnapshotAt: new Date().toISOString(),
+        ...(saved === undefined ? {} : { reasoningEffort: saved }),
+      });
+      expect(source.transcriptFormat).toBe(2);
+      const transcript = store.getActiveSessionTranscript(source.id);
+      expect(await transcript?.writer.flushForMutation()).toBe(true);
+      const diskRow = async (id: string) => {
+        const rows: typeof source[] = JSON.parse(await readFile(join(data, 'sessions.json'), 'utf8'));
+        const matches = rows.filter(row => row.id === id);
+        expect(matches).toHaveLength(1);
+        return matches[0];
+      };
+      const old = await diskRow(source.id);
+      expect(old).toMatchObject({ agentDir: workspace, transcriptFormat: 2 });
+      expect(old.configSnapshotAt).toEqual(expect.any(String));
+      expect(Object.hasOwn(old, 'reasoningEffort')).toBe(saved !== undefined);
+      expect(old.reasoningEffort).toBe(saved);
+      const { resolveWorkspaceConfig } = await import('../utils/admin-config');
+      expect(resolveWorkspaceConfig(workspace, old, { includeMcp: false }).reasoningEffort).toBe(saved);
+      const restore = vi.spyOn(config, 'setReasoningEffort');
+      expect(lifecycle.isPreWarmDisabled()).toBe(false);
+      expect(config.getCurrentMcpServers()).toBeNull();
+      await agent.initializeAgent(workspace, null, source.id);
+      expect(agent.getSessionId()).toBe(source.id);
+      expect(restore).toHaveBeenCalledWith(restored);
+      expect(agent.getSessionReasoningEffort()).toBe(restored);
+      expect(config.getCurrentMcpServers()).toBeNull();
+      expect(lifecycle.getPreWarmTimer()).toBeNull();
+      expect(lifecycle.isPreWarmInProgress()).toBe(false);
+      expect(state.query).not.toHaveBeenCalled();
+      // Unlike an empty Tab, reset schedules pre-warm even with null MCP.
+      lifecycle.setPreWarmDisabled(true);
+
+      const target = randomUUID();
+      const birth = await import('../utils/session-materialization');
+      const materialize = birth.createMaterializedSessionMetadata;
+      const drafts: (string | undefined)[] = [];
+      vi.spyOn(birth, 'createMaterializedSessionMetadata').mockImplementation(params => {
+        const meta = materialize(params);
+        // Capture the real draft before the adapter mutates it in place.
+        if (meta.id === target) drafts.push(meta.reasoningEffort);
+        return meta;
+      });
+      const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
+      const result = await createBuiltinSessionEngine().transitionDesktopSession(workspace, {
+        sourceSessionId: source.id, targetSessionId: target, channelBound: false,
+      });
+      expect(result).toMatchObject({ success: true, sessionId: target });
+      expect(drafts).toEqual([team]);
+      expect(lifecycle.getPreWarmTimer()).toBeNull();
+      expect(lifecycle.isPreWarmInProgress()).toBe(false);
+      const published = await diskRow(target);
+      expect(published).toMatchObject({ agentDir: workspace, configSnapshotAt: expect.any(String) });
+      expect(agent.getSessionId()).toBe(target);
+      expect(state.query).not.toHaveBeenCalled();
+      expect(state.sdkInputs).toHaveLength(0);
+      expect(applyFlagSettings).not.toHaveBeenCalled();
+
+      const applied = vi.fn();
+      const apply = lifecycle.applyQueryReasoningEffort;
+      vi.spyOn(lifecycle, 'applyQueryReasoningEffort').mockImplementation(async (query, effort) => {
+        await apply(query, effort);
+        applied(agent.getSessionId(), query, effort);
+      });
+      const inputs = vi.spyOn(state.sdkInputs, 'push');
+      await send('first after desktop reset');
+      await vi.waitFor(() => expect(inputs).toHaveBeenCalledTimes(1));
+      const first = inputs.mock.invocationCallOrder[0];
+      expect(state.sdkInputs[0]).toMatchObject({ session_id: target });
+      expect(state.query).toHaveBeenCalledTimes(1);
+      expect(state.query.mock.invocationCallOrder[0]).toBeLessThan(first);
+      const { options } = state.query.mock.calls[0][0];
+      expect(options.sessionId).toBe(target);
+      expect(applied).toHaveBeenCalledTimes(1);
+      expect(applied.mock.calls[0][0]).toBe(target);
+      expect(applied.mock.calls[0][1]).toBe(state.query.mock.results[0].value);
+      expect(applied.mock.invocationCallOrder[0]).toBeLessThan(first);
+      expect.soft(applied.mock.calls[0][2]).toBe(restored ?? null);
+      expect.soft(options.effort).toBe(restored);
+      const beforeInput = applyFlagSettings.mock.calls.filter((_, i) => applyFlagSettings.mock.invocationCallOrder[i] < first);
+      expect.soft(beforeInput).toEqual(restored === undefined ? [[{ effortLevel: null }]] : []);
+
+      // Resolve the saved snapshot separately, without feeding it back into the live turn.
+      const resolved = resolveWorkspaceConfig(workspace, published, { includeMcp: false });
+      const expected = restored === undefined ? [undefined, 'default'] : [restored];
+      expect.soft(expected).toContain(published.reasoningEffort);
+      expect.soft(expected).toContain(resolved.reasoningEffort);
+      await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    } finally {
+      lifecycle.setPreWarmDisabled(true);
+      lifecycle.clearPreWarmTimer();
+    }
+  });
+
+  it.each([
+    {
+      label: 'explicit default overrides provider default across desktop reset',
+      saved: 'default' as string | undefined,
+      providerDefault: 'low' as string | undefined,
+      team: 'high',
+      tempChange: undefined as string | undefined,
+      expectedHasOwn: true,
+      expectedPublished: 'default' as string | undefined,
+      expectedResolved: 'default' as string | undefined,
+    },
+    {
+      label: 'missing key keeps provider default across desktop reset when provider default is set',
+      saved: undefined,
+      providerDefault: 'low',
+      team: 'high',
+      tempChange: undefined,
+      expectedHasOwn: true,
+      expectedPublished: 'low',
+      expectedResolved: 'low',
+    },
+    {
+      label: 'missing key stays omitted (not written as explicit default) when provider default is unset',
+      saved: undefined,
+      providerDefault: undefined,
+      team: 'high',
+      tempChange: undefined,
+      expectedHasOwn: false,
+      expectedPublished: undefined,
+      expectedResolved: undefined,
+    },
+    {
+      label: 'temporary user effort override to explicit tier survives desktop reset',
+      saved: 'default',
+      providerDefault: 'low',
+      team: 'high',
+      tempChange: 'medium',
+      expectedHasOwn: true,
+      expectedPublished: 'medium',
+      expectedResolved: 'medium',
+    },
+    {
+      label: 'temporary user effort reset from explicit tier to default overrides provider default across desktop reset',
+      saved: 'high',
+      providerDefault: 'low',
+      team: 'medium',
+      tempChange: 'default',
+      expectedHasOwn: true,
+      expectedPublished: 'default',
+      expectedResolved: 'default',
+    },
+    {
+      label: 'missing key with provider default overridden by temporary user default across desktop reset',
+      saved: undefined,
+      providerDefault: 'low',
+      team: 'high',
+      tempChange: 'default',
+      expectedHasOwn: true,
+      expectedPublished: 'default',
+      expectedResolved: 'default',
+    },
+    {
+      label: 'missing key without provider default records explicit default after temporary user default',
+      saved: undefined,
+      providerDefault: undefined,
+      team: 'high',
+      tempChange: 'default',
+      expectedHasOwn: true,
+      expectedPublished: 'default',
+      expectedResolved: 'default',
+    },
+  ])(`${resetEffortCase}: $label`, async ({
+    saved,
+    providerDefault,
+    team,
+    tempChange,
+    expectedHasOwn,
+    expectedPublished,
+    expectedResolved,
+  }) => {
+    const data = join(state.home, '.agenteam');
+    const workspace = join(state.home, 'effort-reset-provider-matrix');
+    expect(process.env.AGENTEAM_DATA_DIR).toBe(data);
+    const lifecycle = await import('../builtin-session/lifecycle');
+    try {
+      const { resolveAgenteamDataDir } = await import('../utils/data-root');
+      expect(resolveAgenteamDataDir()).toBe(data);
+      await mkdir(workspace, { recursive: true });
+      await mkdir(data, { recursive: true });
+      await writeFile(join(data, 'config.json'), JSON.stringify({
+        ...(providerDefault ? { providerDefaultReasoningEfforts: { deepseek: providerDefault } } : {}),
+        agents: [{
+          id: 'owner',
+          name: 'Owner',
+          enabled: true,
+          runtime: 'builtin',
+          providerId: 'deepseek',
+          channels: [],
+          reasoningEffort: team,
+        }],
+      }));
+      await writeFile(join(data, 'projects.json'), JSON.stringify([{ id: 'project', path: workspace, agentId: 'owner' }]));
+      const source = await store.createSession(workspace, {
+        runtime: 'builtin',
+        providerId: 'deepseek',
+        configSnapshotAt: new Date().toISOString(),
+        ...(saved === undefined ? {} : { reasoningEffort: saved }),
+      });
+      const transcript = store.getActiveSessionTranscript(source.id);
+      expect(await transcript?.writer.flushForMutation()).toBe(true);
+
+      await agent.initializeAgent(workspace, null, source.id);
+      lifecycle.setPreWarmDisabled(true);
+      if (tempChange !== undefined) {
+        await agent.setSessionReasoningEffort(tempChange);
+      }
+
+      const target = randomUUID();
+      const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
+      const result = await createBuiltinSessionEngine().transitionDesktopSession(workspace, {
+        sourceSessionId: source.id,
+        targetSessionId: target,
+        channelBound: false,
+      });
+      expect(result).toMatchObject({ success: true, sessionId: target });
+
+      const rows: typeof source[] = JSON.parse(await readFile(join(data, 'sessions.json'), 'utf8'));
+      const published = rows.find(row => row.id === target);
+      expect(published).toBeDefined();
+      expect(Object.hasOwn(published!, 'reasoningEffort')).toBe(expectedHasOwn);
+      expect(published!.reasoningEffort).toBe(expectedPublished);
+
+      const { resolveWorkspaceConfig } = await import('../utils/admin-config');
+      const resolved = resolveWorkspaceConfig(workspace, published!, { includeMcp: false });
+      expect(resolved.reasoningEffort).toBe(expectedResolved);
+    } finally {
+      lifecycle.setPreWarmDisabled(true);
+      lifecycle.clearPreWarmTimer();
+    }
+  });
+
+  it('publishes a terminal completion and chat:message-error when egress admission pauses the turn before SDK dispatch', async () => {
+    const workspace = join(state.home, 'egress-pause-before-dispatch');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const pauseMessage = '无法核验 chatgpt.com 看到的出口 IP，已暂停本轮模型请求。请检查网络后重试。';
+    state.beforeTurn.mockRejectedValueOnce(new ModelEgressError(pauseMessage));
+    const admission = await agent.enqueueUserMessage('hello', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'turn' });
+    expect(admission.queueId).toBeTypeOf('string');
+    await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+    const messageErrors = state.events.filter(([name]) => name === 'chat:message-error');
+    expect(messageErrors).toHaveLength(1);
+    const payload = messageErrors[0][1] as {
+      message: string;
+      completionTerminal: {
+        sessionId: string;
+        workspacePath: string;
+        turnId: string;
+        status: string;
+        origin: { kind: string };
+      };
+    };
+    expect(payload.message).toBe(pauseMessage);
+    expect(payload.completionTerminal).toMatchObject({
+      sessionId: meta.id,
+      workspacePath: workspace,
+      turnId: admission.queueId,
+      status: 'error',
+      origin: expect.objectContaining({ kind: 'desktop' }),
+    });
+    expect(agent.getBuiltinSessionCompletionTerminal()).toEqual(payload.completionTerminal);
+    expect(state.sdkInputs).toHaveLength(0);
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  });
+
+  it('preserves and replays a guarded original request and image after egress pauses before admission', async () => {
+    const workspace = join(state.home, 'egress-pause-preserve-guarded');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const pauseMessage = '无法核验 chatgpt.com 看到的出口 IP，已暂停本轮模型请求。请检查网络后重试。';
+    state.beforeTurn.mockRejectedValueOnce(new ModelEgressError(pauseMessage));
+    const originalText = '请恢复受保护的原始请求';
+    const queueId = 'builtin-egress-preserve-turn';
+    const photoData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP9sAAAAASUVORK5CYII=';
+    const admission = await agent.enqueueUserMessage(
+      originalText,
+      [{ kind: 'inline_base64', name: 'diagram.png', mimeType: 'image/png', data: photoData }],
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      {
+        queueId,
+        channelDelivery: NO_CHANNEL_DELIVERY,
+        queueResponseModeOverride: 'turn',
+        beforeDispatch: async () => ({ accepted: true }),
+      },
+    );
+    expect(admission.queueId).toBe(queueId);
+    await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+    expect(state.sdkInputs).toHaveLength(0);
+    expect(agent.getMessages().filter(message => message.role === 'user')).toEqual([]);
+
+    const { getBuiltinQueuedWorkSnapshot } = await import('../builtin-session/queue');
+    const preserved = getBuiltinQueuedWorkSnapshot().find(item => item.queueId === queueId);
+    expect(preserved).toEqual(expect.objectContaining({
+      queueId,
+      runtimeQueue: 'builtin',
+      payload: expect.objectContaining({
+        text: originalText,
+        attachments: [expect.objectContaining({
+          name: 'diagram.png',
+          mimeType: 'image/png',
+          isImage: true,
+          relativePath: expect.stringContaining(meta.id),
+        })],
+      }),
+    }));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const { handleInboxDrain, queuedWorkAttachmentsToImages } = await import('../inbox/drain-handler');
+    const eventId = 'recovered-queued-event-builtin';
+    const recovered = await handleInboxDrain([{
+      messageId: eventId,
+      fromSessionId: meta.id,
+      fromLabel: '',
+      toSessionId: meta.id,
+      text: preserved!.payload.text,
+      replyBack: false,
+      kind: 'request',
+      attachments: preserved!.payload.attachments,
+      sessionEvent: {
+        version: 1,
+        type: 'queued.message',
+        eventId,
+        createdAt: new Date().toISOString(),
+        targetSessionId: meta.id,
+        reason: 'queued_after_restart',
+        queueId,
+      },
+    }], async (text, inboxMeta, options) => engine.enqueueInboxMessage({
+      text,
+      images: queuedWorkAttachmentsToImages(options?.attachments),
+      beforeDispatch: options?.beforeDispatch,
+      independentTurn: options?.independentTurn,
+      queueId: options?.queueId,
+      queuedMessageRecoveryQueueId: options?.queuedMessageRecoveryQueueId,
+      sessionId: meta.id,
+      workspacePath: workspace,
+      scenario: { type: 'desktop' },
+      inboxMeta,
+      analyticsOrigin: { kind: 'session-inbox', surface: 'session_send' },
+    }), { coalescer: null });
+    expect(recovered).toEqual({ accepted: true });
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+    const delivered = state.sdkInputs[0] as { message: { content: Array<{ type: string; text?: string; source?: { data?: string } }> } };
+    expect(delivered.message.content.some(block => block.type === 'text' && block.text === originalText)).toBe(true);
+    expect(delivered.message.content.some(block => block.type === 'image' && block.source?.data)).toBe(true);
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === queueId)).toBe(false);
+  });
+
+  it('clears a preserved pre-admission request on exact cancel and stop', async () => {
+    const workspace = join(state.home, 'egress-pause-clear-recovery');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const pauseMessage = '无法核验 chatgpt.com 看到的出口 IP，已暂停本轮模型请求。请检查网络后重试。';
+    const { getBuiltinQueuedWorkSnapshot } = await import('../builtin-session/queue');
+    const preservePaused = async (text: string, queueId: string) => {
+      state.events.length = 0;
+      state.beforeTurn.mockRejectedValueOnce(new ModelEgressError(pauseMessage));
+      const admission = await agent.enqueueUserMessage(
+        text, [], undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        {
+          queueId,
+          channelDelivery: NO_CHANNEL_DELIVERY,
+          queueResponseModeOverride: 'turn',
+          beforeDispatch: async () => ({ accepted: true }),
+        },
+      );
+      expect(admission.queueId).toBe(queueId);
+      await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+      await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+      expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === queueId)).toBe(true);
+    };
+
+    await preservePaused('取消的旧请求', 'builtin-pause-cancel');
+    await expect(agent.cancelQueueItem('builtin-pause-cancel')).resolves.toMatchObject({
+      status: 'cancelled',
+      cancelledText: '取消的旧请求',
+    });
+    expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === 'builtin-pause-cancel')).toBe(false);
+
+    await preservePaused('停止清理的旧请求', 'builtin-pause-stop');
+    await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
+    expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === 'builtin-pause-stop')).toBe(false);
+  });
+
+  it('clears a preserved pre-admission request when a new desktop message is sent', async () => {
+    const workspace = join(state.home, 'egress-pause-clear-on-send');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+    const pauseMessage = '无法核验 chatgpt.com 看到的出口 IP，已暂停本轮模型请求。请检查网络后重试。';
+    const { getBuiltinQueuedWorkSnapshot } = await import('../builtin-session/queue');
+    state.events.length = 0;
+    state.beforeTurn.mockRejectedValueOnce(new ModelEgressError(pauseMessage));
+    const queueId = 'builtin-pause-superseded';
+    const admission = await agent.enqueueUserMessage(
+      '旧的暂停请求', [], undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      {
+        queueId,
+        channelDelivery: NO_CHANNEL_DELIVERY,
+        queueResponseModeOverride: 'turn',
+        beforeDispatch: async () => ({ accepted: true }),
+      },
+    );
+    expect(admission.queueId).toBe(queueId);
+    await vi.waitFor(() => expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === queueId)).toBe(true));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const fresh = await engine.sendDesktopMessage({
+      sessionId: meta.id,
+      workspacePath: workspace,
+      scenario: { type: 'desktop' },
+      text: '新的桌面消息',
+    });
+    expect(fresh.success).toBe(true);
+    expect(getBuiltinQueuedWorkSnapshot().some(item => item.queueId === queueId)).toBe(false);
+    await vi.waitFor(() => expect(state.sdkInputs.some(input => JSON.stringify(input).includes('新的桌面消息'))).toBe(true));
+    expect(JSON.stringify(state.sdkInputs)).not.toContain('旧的暂停请求');
+  });
+
+  it.each([
+    { sourceType: 'private' as const, imGroup: false },
+    { sourceType: 'group' as const, imGroup: true },
+  ])('never preserves an egress-paused IM $sourceType request as desktop recovery work', async ({ sourceType, imGroup }) => {
+    const workspace = join(state.home, `egress-pause-im-${sourceType}`);
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const pauseMessage = '无法核验 chatgpt.com 看到的出口 IP，已暂停本轮模型请求。请检查网络后重试。';
+    const text = `IM ${sourceType} request must not replay automatically`;
+    state.beforeTurn.mockRejectedValueOnce(new ModelEgressError(pauseMessage));
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const result = await engine.enqueueImMessage({
+      message: text,
+      requestId: `builtin-im-egress-${sourceType}`,
+      sessionId: meta.id,
+      workspacePath: workspace,
+      scenario: { type: 'agent-channel', platform: 'feishu', sourceType },
+      analyticsOrigin: { kind: 'agent-channel', surface: 'channel_message', imGroup },
+      metadata: { source: sourceType === 'group' ? 'feishu_group' : 'feishu_private' },
+      beforeDispatch: async () => ({ accepted: true }),
+    });
+    expect(result.success).toBe(true);
+    await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+    expect(state.sdkInputs).toHaveLength(0);
+    const { getBuiltinQueuedWorkSnapshot } = await import('../builtin-session/queue');
+    expect(getBuiltinQueuedWorkSnapshot().some(item => item.payload.text === text)).toBe(false);
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  });
+
+  it('omits a fixed spawn effort for default and clears lower-precedence settings before the first turn', async () => {
+    const workspace = join(state.home, 'default-effort');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    await send('use model default');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+    expect(state.query.mock.calls[0][0].options).not.toHaveProperty('effort');
+    expect(applyFlagSettings).toHaveBeenCalledExactlyOnceWith({ effortLevel: null });
+  });
+
+  it('filters reserved legacy MCP names and normalized collisions before SDK startup', async () => {
+    const workspace = join(state.home, 'reserved-mcp');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    const ids = ['__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__', '..proto..', 'ordinary'];
+    state.query.mockImplementation(args => ({ ...fakeQuery(args), mcpServerStatus: async () => [{ name: 'ordinary', status: 'connected' }] }));
+    agent.setMcpServers(ids.map(id => ({ id, name: id, type: 'http' as const, url: 'http://127.0.0.1:1/mcp', enabled: true, isBuiltin: false })));
+    await send('MCP config check');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+    const servers = state.query.mock.calls[0][0].options.mcpServers;
+    expect(Object.keys(servers)).toContain('ordinary');
+    for (const id of ids.slice(0, -1)) expect(Object.hasOwn(servers, id.replace(/[^a-zA-Z0-9_-]/g, '_'))).toBe(false);
+  });
+});
+
+it('settles the rewind boundary before a successful turn triggers a deferred restart', async () => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('original');
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  state.queuedFollowup = false;
+  expect(await agent.rewindSession(agent.getMessages()[2].id)).toMatchObject({ success: true });
+  state.beforeResult.mockImplementationOnce(() => agent.forceReloadActiveSession('agents'));
+  await send('replacement');
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+  await vi.waitFor(() => expect(state.query).toHaveBeenCalledTimes(3));
+  expect(state.query.mock.calls[2][0].options.resumeSessionAt).toBeUndefined();
+  await vi.waitFor(() => expect(agent.getMessages().filter(message => message.role === 'user').map(message => message.content))
+    .toEqual(['original', 'replacement']));
+});
+
+it.each([false, true])('retries past an independent product diagnostic with cold restore=%s', async coldRestore => {
+  const workspace = join(state.home, 'diagnostic-retry');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const rows = [
+    { id: 'u1', role: 'user' as const, content: 'confirmed input', timestamp: 't', sdkUuid: 'native-u1' },
+    { id: 'd1', role: 'assistant' as const, content: 'Error: process exited', timestamp: 't', messageKind: 'diagnostic' as const },
+    { id: 'u2', role: 'user' as const, content: 'send again', timestamp: 't' },
+  ];
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+  if (coldRestore) await store.releaseSessionTranscriptForBinding(meta.id);
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const replay = vi.fn(async () => {
+    expect(agent.getMessages().map(row => row.id)).toEqual(['u1', 'd1']);
+    const result = await agent.enqueueUserMessage('send again', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    return { success: true as const, queued: result.queued };
+  });
+  expect(await agent.retryBuiltinUserMessage('u2', replay)).toMatchObject({ success: true });
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(replay).toHaveBeenCalledTimes(1);
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('native-u1');
+  expect(agent.getMessages()[1]).toMatchObject({ id: 'd1', messageKind: 'diagnostic' });
+});
+
+it('does not promote a queued consumption id into a native rewind anchor', async () => {
+  const workspace = join(state.home, 'queue-anchor');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.queuedFollowup = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('original', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(agent.getMessages().find(message => message.content === 'queued question')).toMatchObject({ role: 'user', sdkUuid: undefined });
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+});
+
+it('never binds tool-result or child-user UUIDs to admitted Product users', async () => {
+  const workspace = join(state.home, 'user-anchor-provenance');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.toolFrames = true;
+  state.protocolFrames = [{ type: 'user', parent_tool_use_id: 'child-tool', uuid: 'child-user',
+    message: { role: 'user', content: 'child input' } }];
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('human question', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const users = agent.getMessages().filter(message => message.role === 'user');
+  expect(users).toHaveLength(1);
+  expect(users[0].sdkUuid).toBeUndefined();
+  expect(users[0].sdkInputUuid).toBe((state.sdkInputs[0] as { uuid: string }).uuid);
+  const active = store.getActiveSessionTranscript(meta.id)!;
+  await active.writer.flush();
+  expect((await active.file.read()).projection.messages.get(users[0].id)?.sdkUuid).toBeUndefined();
+});
+
+it.each(['later-tool', 'absent', 'queued-alias', 'exact-input'])(
+  'forks a cold historical prefix with a %s user binding without guessing or rewriting the source', async shape => {
+    const workspace = join(state.home, `historical-user-${shape}`);
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    const rows = [
+      { id: 'u1', role: 'user' as const, content: 'original question', timestamp: 't',
+        sdkUuid: shape === 'exact-input' ? 'later-tool' : shape,
+        ...(shape === 'exact-input' ? { sdkInputUuid: 'native-u1' } : {}) },
+      { id: 'a1', role: 'assistant' as const, content: 'first answer', timestamp: 't', sdkUuid: 'native-a1' },
+      { id: 'u2', role: 'user' as const, content: 'next question', timestamp: 't' },
+      { id: 'a2', role: 'assistant' as const, content: 'next answer', timestamp: 't', sdkUuid: 'native-a2' },
+    ];
+    const snapshot = await store.loadSessionTranscript(meta.id);
+    expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+    await store.releaseSessionTranscriptForBinding(meta.id);
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const native = [
+      { type: 'user', uuid: shape === 'queued-alias' ? 'queued-alias' : 'native-u1',
+        message: { role: 'user', content: 'original question' }, ...(shape === 'queued-alias' ? { isQueuedCommand: true } : {}) },
+      { type: 'assistant', uuid: 'native-a1' },
+      { type: 'user', uuid: 'later-tool', message: { role: 'user', content: [{ type: 'tool_result' }] } },
+      { type: 'assistant', uuid: 'native-a2' },
+    ];
+    const newSid = randomUUID();
+    state.sdkRead.mockImplementation(async (id: string) => id === newSid
+      ? native.slice(0, 2).map(row => ({ ...row, uuid: `fork-${row.uuid}` })) : native);
+    state.sdkFork.mockResolvedValue({ sessionId: newSid });
+    expect(await agent.forkSession('a1')).toMatchObject({ success: true, newSessionId: newSid });
+    const fork = (await store.getSessionData(newSid))!;
+    expect(fork.messages.map(row => row.content)).toEqual(['original question', 'first answer']);
+    expect(fork.messages[0].sdkUuid).toBe(shape === 'exact-input' ? 'fork-native-u1' : undefined);
+    expect(fork.messages[0].sdkInputUuid).toBeUndefined();
+    expect(fork.messages[1].sdkUuid).toBe('fork-native-a1');
+    expect((await store.getSessionData(meta.id))!.messages[0].sdkUuid).toBe(rows[0].sdkUuid);
+  },
+);
+
+it('verifies a submitted input against native history before restoring its file checkpoint', async () => {
+  const workspace = join(state.home, 'verified-input-checkpoint');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('question', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const user = agent.getMessages()[0];
+  expect(user.sdkUuid).toBeUndefined();
+  expect(user.sdkInputUuid).toBe((state.sdkInputs[0] as { uuid: string }).uuid);
+  state.sdkRead.mockResolvedValue([{ type: 'user', uuid: user.sdkInputUuid,
+    message: { role: 'user', content: 'question' } }]);
+  state.rewindFiles.mockResolvedValue({ canRewind: true, filesChanged: [] });
+  expect(await agent.rewindSession(user.id)).toMatchObject({ success: true, fileRewindStatus: 'complete' });
+  expect(state.rewindFiles).toHaveBeenCalledWith(user.sdkInputUuid);
+});
+
+it.each(['unconfirmed-user', 'partial-assistant', 'legacy-error', 'conflicting-diagnostic', 'runtime-anchor'] as const)(
+  'refuses retry past %s without truncating history or replaying', async shape => {
+    const workspace = join(state.home, shape);
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    const unknown = shape === 'unconfirmed-user'
+      ? { id: 'unknown', role: 'user' as const, content: 'not acknowledged', timestamp: 't' }
+      : { id: 'unknown', role: 'assistant' as const, content: shape === 'legacy-error' ? 'Error: old error' : 'partial', timestamp: 't',
+        ...(shape === 'conflicting-diagnostic' ? { messageKind: 'diagnostic' as const, sdkUuid: 'conflict' } : {}) };
+    if (shape === 'runtime-anchor') Object.assign(unknown, { messageKind: 'diagnostic',
+      runtimeTurnAnchor: { turnId: 'native-turn', rootUserMessageId: 'u1' } });
+    const rows = [
+      { id: 'u1', role: 'user' as const, content: 'confirmed', timestamp: 't', sdkUuid: 'native-u1' },
+      unknown,
+      { id: 'd1', role: 'assistant' as const, content: 'Error: failed', timestamp: 't', messageKind: 'diagnostic' as const },
+      { id: 'u2', role: 'user' as const, content: 'retry me', timestamp: 't' },
+    ];
+    const snapshot = await store.loadSessionTranscript(meta.id);
+    expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    const replay = vi.fn(async () => ({ success: true as const }));
+    const before = agent.getMessages();
+    expect(await agent.retryBuiltinUserMessage('u2', replay)).toMatchObject({ success: false,
+      error: 'The retained history has no exact native rewind boundary' });
+    expect(agent.getMessages()).toEqual(before);
+    expect(replay).not.toHaveBeenCalled();
+    expect(state.rewindFiles).not.toHaveBeenCalled();
+    expect(state.query).not.toHaveBeenCalled();
+    expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+  });
+
+it('retains a diagnostic-only product prefix while starting a new native execution', async () => {
+  const workspace = join(state.home, 'diagnostic-only');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, [
+    { id: 'd', role: 'assistant', content: 'Error: local diagnostic', timestamp: 't', messageKind: 'diagnostic' },
+    { id: 'u', role: 'user', content: 'question', timestamp: 't' },
+  ])).toMatchObject({ ok: true });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  expect(await agent.rewindSession('u')).toMatchObject({ success: true });
+  expect(agent.getMessages()).toMatchObject([{ id: 'd', messageKind: 'diagnostic' }]);
+  expect(store.getSessionMetadata(meta.id)?.sdkSessionId).not.toBe(meta.id);
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+});
+
+it('refuses a diagnostic fork point even if its source contract carries a conflicting native UUID', async () => {
+  const workspace = join(state.home, 'diagnostic-fork-conflict');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, [
+    { id: 'd', role: 'assistant', content: 'Error: failed', timestamp: 't', messageKind: 'diagnostic', sdkUuid: 'conflict' },
+  ])).toMatchObject({ ok: true });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  expect(await agent.forkSession('d')).toMatchObject({ success: false, error: 'This message has no exact native fork boundary' });
+  expect(state.sdkFork).not.toHaveBeenCalled();
+});
+
+it('preserves diagnostics through native fork and cold retry using remapped user UUIDs', async () => {
+  const workspace = join(state.home, 'diagnostic-fork');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, [
+    { id: 'u1', role: 'user', content: 'one', timestamp: 't', sdkUuid: 'native-u1' },
+    { id: 'd', role: 'assistant', content: 'Error: failed', timestamp: 't', messageKind: 'diagnostic' },
+    { id: 'u2', role: 'user', content: 'two', timestamp: 't', sdkUuid: 'native-u2' },
+    { id: 'a2', role: 'assistant', content: 'answer', timestamp: 't', sdkUuid: 'native-a2' },
+  ])).toMatchObject({ ok: true });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  expect(await agent.forkSession('d')).toMatchObject({ success: false });
+  expect(state.sdkFork).not.toHaveBeenCalled();
+  const nativeFork = randomUUID();
+  state.sdkRead.mockImplementation(async (id: string) => [
+    { type: 'user', uuid: `${id === nativeFork ? 'fork-' : ''}native-u1`, message: { role: 'user', content: 'one' } },
+    { type: 'user', uuid: `${id === nativeFork ? 'fork-' : ''}native-u2`, message: { role: 'user', content: 'two' } },
+    { type: 'assistant', uuid: `${id === nativeFork ? 'fork-' : ''}native-a2` },
+  ]);
+  state.sdkFork.mockResolvedValue({ sessionId: nativeFork });
+  const fork = await agent.forkSession('a2');
+  expect(fork).toMatchObject({ success: true });
+  const forkData = (await store.getSessionData(fork.newSessionId!))!;
+  expect(forkData.messages[1]).toMatchObject({ id: 'd', messageKind: 'diagnostic' });
+  expect(forkData.messages[1].sdkUuid).toBeUndefined();
+  await agent.resetSession();
+  await agent.initializeAgent(workspace, null, fork.newSessionId!, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('branch-local turn', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(await agent.retryBuiltinUserMessage('u2', async result => {
+    expect(result.fileRewindStatus).toBe('not_attempted');
+    return { success: true };
+  })).toMatchObject({ success: true });
+  expect(state.rewindFiles).not.toHaveBeenCalled();
+  expect(agent.getMessages().map(row => row.id)).toEqual(['u1', 'd']);
+  expect(store.getSessionMetadata(fork.newSessionId!)?.sdkResumeSessionAt).toBe('fork-native-u1');
+});
+
+it.each(['iterator-close', 'transport-error'] as const)(
+  'keeps an unexpected %s separate from output and can send the next query', async exit => {
+  state.exitWithoutResult = exit === 'iterator-close';
+  if (exit === 'transport-error') state.query.mockImplementationOnce((args: Parameters<typeof fakeQuery>[0]) => {
+    const query = fakeQuery(args);
+    return { ...query, async next() {
+      const frame = await query.next();
+      if ((frame.value as { type?: string } | undefined)?.type === 'result') {
+        throw new Error('Claude Code process exited with code 1. stderr: [claude-code:unrecognized_model] {"model":"kimi-k3","query_source":"sdk"}');
+      }
+      return frame;
+    } };
+  });
+  const workspace = join(state.home, 'diagnostic-output');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  const send = async (text: string) => {
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    return terminal;
+  };
+  expect(await send('first')).toMatchObject({ status: 'error' });
+  const rows = agent.getMessages();
+  expect(rows).toHaveLength(3);
+  expect(rows[1]).toMatchObject({ sdkUuid: 'tail-frame-1', usage: { inputTokens: 4, outputTokens: 5 } });
+  expect(JSON.stringify(rows[1].content)).not.toContain('Error:');
+  expect(rows[2]).toMatchObject({ role: 'assistant', messageKind: 'diagnostic', content: expect.stringContaining('Error:') });
+  expect(rows[2].sdkUuid).toBeUndefined();
+  expect(rows[2].usage).toBeUndefined();
+  expect(rows[2].turnId).toBe(rows[1].turnId);
+  state.exitWithoutResult = false;
+  await vi.waitFor(() => expect(agent.isSessionActive()).toBe(false));
+  expect(await send('second')).toMatchObject({ status: 'complete' });
+  expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('complete');
+  expect(state.query).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the native local command assistant UUID as an exact retry boundary', async () => {
+  state.query.mockImplementation((args: Parameters<typeof fakeQuery>[0]) => {
+    const query = fakeQuery(args);
+    return { ...query, async next() {
+      const frame = await query.next();
+      const value = frame.value as { type?: string } | undefined;
+      return value?.type === 'assistant'
+        ? { ...frame, value: { ...value, local_command_source: 'context' } } : frame;
+    } };
+  });
+  const workspace = join(state.home, 'native-local-command');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  for (const text of ['/context', 'next question']) {
+    let finish!: (outcome: TurnTerminalOutcome) => void;
+    const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
+    await agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: finish });
+    await expect(terminal).resolves.toMatchObject({ status: 'complete' });
+  }
+  const rows = agent.getMessages();
+  expect(rows[1]).toMatchObject({ sdkUuid: 'tail-frame-1' });
+  expect(rows[1].messageKind).toBeUndefined();
+  expect(await agent.retryBuiltinUserMessage(rows[2].id, async () => ({ success: true })))
+    .toMatchObject({ success: true });
+  expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
+});
+
+it.each([false, true])('keeps the immediate native user boundary with an earlier assistant=%s', async earlierAssistant => {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const prefix = earlierAssistant ? [
+    { id: 'u1', role: 'user' as const, content: 'one', timestamp: 't', sdkUuid: 'native-u1' },
+    { id: 'a1', role: 'assistant' as const, content: 'one answer', timestamp: 't', sdkUuid: 'native-a1' },
+  ] : [];
+  const rows = [...prefix,
+    { id: 'u2', role: 'user' as const, content: 'unanswered retained user', timestamp: 't', sdkUuid: 'native-u2' },
+    { id: 'u3', role: 'user' as const, content: 'discard', timestamp: 't', sdkUuid: 'native-u3' },
+    { id: 'a3', role: 'assistant' as const, content: 'discard answer', timestamp: 't', sdkUuid: 'native-a3' },
+  ];
+  const snapshot = await store.loadSessionTranscript(meta.id);
+  expect(await store.appendSessionMessages(meta.id, snapshot.cursor, rows)).toMatchObject({ ok: true });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  expect(await agent.rewindSession('u3')).toMatchObject({ success: true });
+  expect(agent.getMessages().map(row => row.id)).toEqual([...prefix.map(row => row.id), 'u2']);
+  expect(store.getSessionMetadata(meta.id)).toMatchObject({ sdkSessionId: meta.id, sdkResumeSessionAt: 'native-u2' });
+});
+
+async function startSdkContractSession(employeeId?: string): Promise<Options> {
+  const workspace = join(state.home, 'sdk-contract');
+  await mkdir(workspace);
+  if (employeeId) {
+    await mkdir(join(workspace, 'employees', employeeId), { recursive: true });
+    await writeFile(join(workspace, 'employees', employeeId, 'IDENTITY.md'), 'ORIGINAL_PERSONA');
+  }
+  const metadata = await store.createSession(workspace, { runtime: 'builtin', employeeId });
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('contract question', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail'));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  return state.query.mock.calls.findLast(([call]) => call.options.cwd === workspace)![0].options as Options;
+}
+
+it.each([
+  ['v1', 'late-exit'], ['v1', 'successor-error'],
+  ['v2', 'late-exit'], ['v2', 'successor-error'],
+  ['v1', 'replacement-startup-error'], ['v2', 'replacement-startup-error'],
+] as const)('attributes SDK failures to the current turn after Stop (%s, %s)', async (format, mode) => {
+  let releaseResult!: () => void;
+  const resultGate = new Promise<void>(resolve => { releaseResult = resolve; });
+  releaseWrite = releaseResult;
+  let resultWaiting = false;
+  state.beforeResult.mockImplementation(async (result: { terminal_reason?: string }) => {
+    resultWaiting = true;
+    await resultGate;
+    result.terminal_reason = 'aborted_streaming';
+  });
+  const workspace = join(state.home, 'stop-late-exit');
+  await mkdir(workspace);
+  const metadata = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
+    : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
+  if (format === 'v1') await store.saveSessionMetadata(metadata);
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await send('A');
+  await vi.waitFor(() => expect(resultWaiting).toBe(true));
+  const aSource = (await import('../builtin-session/turn')).getCurrentTurnSourceItem()!;
+  const finishQueued = vi.fn();
+  if (mode === 'replacement-startup-error') {
+    // B is already admitted to the turn-boundary queue. Recovery launches its
+    // replacement Query without another enqueue/reset of A's stopped terminal.
+    await agent.enqueueUserMessage('B', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, fromDesktopChatSend: true, queueResponseModeOverride: 'turn', onTerminal: finishQueued });
+    state.query.mockImplementation(args => {
+      const replacement = fakeQuery(args);
+      replacement.next = async () => {
+        // One failing recovery launch is sufficient; don't start background
+        // pre-warm retries after the assertion's target has ended.
+        (await import('../builtin-session/lifecycle')).setPreWarmDisabled(true);
+        throw new Error('real replacement startup failure');
+      };
+      return replacement;
+    });
+    (await import('../builtin-session/lifecycle')).setPreWarmDisabled(false);
+  }
+  const stop = agent.interruptCurrentResponse();
+  if (mode !== 'successor-error') {
+    state.exitWithoutResult = true;
+    state.throwAfterInputEnd = true;
+  }
+  releaseResult();
+  await stop;
+  if (mode !== 'replacement-startup-error') await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  if (mode !== 'successor-error') {
+    const lifecycle = await import('../builtin-session/lifecycle');
+    await vi.waitFor(() => expect(lifecycle.getQuerySession()).toBeNull());
+    if (mode === 'replacement-startup-error') {
+      await vi.waitFor(() => expect(state.events.some(([event, data]) => event === 'chat:message-error'
+        && JSON.stringify(data).includes('real replacement startup failure'))).toBe(true));
+      const failure = state.events.find(([event, data]) => event === 'chat:message-error'
+        && JSON.stringify(data).includes('real replacement startup failure'))![1];
+      expect(failure).toBe('real replacement startup failure');
+      expect(agent.getBuiltinSessionCompletionTerminal()).toMatchObject({ status: 'stopped', turnId: aSource.id });
+      expect(finishQueued).toHaveBeenCalledTimes(1);
+      expect(finishQueued.mock.calls[0][0]).toMatchObject({ status: 'stopped' });
+    } else {
+      expect(state.events.filter(([event]) => event === 'chat:message-error')).toEqual([]);
+      expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('stopped');
+    }
+  } else {
+    state.beforeResult.mockImplementation(() => { throw new Error('real successor transport failure'); });
+    await send('B');
+    await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('error'));
+    expect(state.events.some(([event, data]) => event === 'chat:message-error'
+      && JSON.stringify(data).includes('real successor transport failure'))).toBe(true);
+  }
+  const settledTurns = format === 'v2'
+    ? [...store.getActiveSessionTranscript(metadata.id)!.writer.projection.turns.values()]
+    : null;
+  await store.drainSessionTranscripts();
+  const restored = await store.loadSessionTranscript(metadata.id);
+  expect(JSON.stringify(restored)).not.toContain('unrecognized_model');
+  if (mode === 'replacement-startup-error') {
+    expect(JSON.stringify(restored)).not.toContain('real replacement startup failure');
+    if (format === 'v2') {
+      expect(settledTurns)
+        .toEqual([expect.objectContaining({ status: 'stopped' })]);
+    }
+  }
+});
+
+it('persists SDK cumulative usage as per-turn deltas across a Query restart', async () => {
+  state.sdkCumulativeBase = { input: 0, output: 0 };
+  const workspace = join(state.home, 'usage');
+  await mkdir(workspace);
+  const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  const send = async (text: string) => {
+    await agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  };
+
+  await send('first');
+  await send('second');
+  let assistants = agent.getMessages().filter(message => message.role === 'assistant');
+  expect(assistants.map(message => message.usage?.inputTokens)).toEqual([4, 4]);
+  expect(assistants.map(message => message.usage?.outputTokens)).toEqual([5, 5]);
+  expect(assistants[1].usage?.sdkCumulativeModelUsage?.['test-model']).toMatchObject({ inputTokens: 8, outputTokens: 10 });
+
+  await agent.resetSession();
+  state.sdkCumulativeBase = { input: 8, output: 10 };
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  await send('after restart');
+  assistants = agent.getMessages().filter(message => message.role === 'assistant');
+  expect(state.query.mock.calls.at(-1)?.[0].options.resume).toBe(metadata.id);
+  expect(state.query.mock.calls.at(-1)?.[0].options.systemPrompt.snapshot).toBe(false);
+  expect(assistants.map(message => message.usage?.inputTokens)).toEqual([4, 4, 4]);
+  expect(assistants[2].usage?.sdkCumulativeModelUsage?.['test-model']).toMatchObject({ inputTokens: 12, outputTokens: 15 });
+});
+
+it('resumes usage from a compact control turn that has no assistant message', async () => {
+  state.sdkCumulativeBase = { input: 0, output: 0 };
+  state.compactAtTurn = 2;
+  const workspace = join(state.home, 'compact-usage');
+  await mkdir(workspace);
+  const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  const send = async (text: string) => {
+    await agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  };
+
+  await send('first');
+  await send('/compact');
+  expect(agent.getMessages().filter(message => message.role === 'assistant')).toHaveLength(1);
+  const turns = [...store.getActiveSessionTranscript(metadata.id)!.writer.projection.turns.values()];
+  expect(turns.at(-1)?.usage?.sdkCumulativeModelUsage?.['test-model']).toMatchObject({ inputTokens: 8, outputTokens: 5 });
+  expect(await store.getActiveSessionTranscript(metadata.id)!.writer.flush()).toBe(true);
+
+  await agent.resetSession();
+  state.sdkCumulativeBase = { input: 8, output: 5 };
+  state.compactAtTurn = null;
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  expect([...store.getActiveSessionTranscript(metadata.id)!.writer.projection.turns.values()].at(-1)
+    ?.usage?.sdkCumulativeModelUsage?.['test-model']).toMatchObject({ inputTokens: 8, outputTokens: 5 });
+  await send('after compact');
+  const assistants = agent.getMessages().filter(message => message.role === 'assistant');
+  expect(assistants.map(message => message.usage?.inputTokens)).toEqual([4, 4]);
+  expect(assistants[1].usage?.sdkCumulativeModelUsage?.['test-model']).toMatchObject({ inputTokens: 12, outputTokens: 10 });
+});
+
+it('persists an SDK conversation reset baseline through a Query restart', async () => {
+  state.sdkCumulativeBase = { input: 0, output: 0 };
+  state.resetAtTurn = 2;
+  const workspace = join(state.home, 'reset-usage');
+  await mkdir(workspace);
+  const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  const send = async (text: string) => {
+    await agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  };
+
+  await send('first');
+  await send('/clear');
+  const active = store.getActiveSessionTranscript(metadata.id)!;
+  expect([...active.writer.projection.turns.values()].at(-1)?.usage?.sdkCumulativeModelUsage).toEqual({});
+  expect(await active.writer.flush()).toBe(true);
+
+  await agent.resetSession();
+  state.sdkCumulativeBase = { input: 10, output: 10 };
+  state.resetAtTurn = null;
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  await send('after reset');
+  const assistant = agent.getMessages().filter(message => message.role === 'assistant').at(-1);
+  expect(assistant?.usage).toMatchObject({ inputTokens: 14, outputTokens: 15 });
+});
+
+it('shows the built-in slash command when the SDK returns a same-name plugin command first', async () => {
+  state.sdkCommands = [
+    { name: 'compact', description: 'Plugin compact', argumentHint: '', builtin: false },
+    { name: 'Compact', description: 'Claude compact', argumentHint: '', builtin: true },
+  ];
+  await startSdkContractSession();
+  const commandEvent = state.events.find(([event, payload]) =>
+    event === 'chat:slash-commands' && (payload as { source?: string }).source === 'initialize');
+  expect(commandEvent?.[1]).toMatchObject({
+    commands: [{ name: 'Compact', description: 'Claude compact', source: 'sdk' }],
+  });
+});
+
+it('keeps product append fresh and coalesced notification receipts outside product terminal handling', async () => {
+  notificationReceipts = true;
+  const options = await startSdkContractSession();
+  expect(options.systemPrompt).toMatchObject({ type: 'preset', snapshot: false, append: expect.any(String) });
+  expect(state.events.filter(([event]) => event === 'chat:message-error')).toEqual([]);
+  expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(1);
+  expect(agent.getMessages().map(message => message.role)).toEqual(['user', 'assistant']);
+  expect(agent.getLastBuiltinAssistantText()).toBe('answer 1 full-only tail');
+});
+
+it('keeps constrained permissions per request through replay, approval, cascade and abort', async () => {
+  const options = await startSdkContractSession();
+  (await import('../builtin-session/config')).configState.currentPermissionMode = 'custom';
+  const ask = options.canUseTool!;
+  const controller = new AbortController();
+  const hints = { defaultToNo: true, suppressAlwaysAllowRule: true };
+  const first = ask('WebFetch', { url: 'https://example.invalid/first' }, { signal: controller.signal, toolUseID: 'first', requestId: 'first', ...hints });
+  const second = ask('WebFetch', { url: 'https://example.invalid/second' }, { signal: controller.signal, toolUseID: 'second', requestId: 'second', ...hints });
+  const plain = ask('WebFetch', {}, { signal: controller.signal, toolUseID: 'plain', requestId: 'plain' });
+  const pending = () => agent.getPendingInteractiveRequests().filter(row => row.type === 'permission:request')
+    .map(row => row.data as { requestId: string; defaultToNo?: boolean; suppressAlwaysAllowRule?: boolean });
+  // Connector policy resolves asynchronously before a permission request is published.
+  await vi.waitFor(() => expect(pending()).toHaveLength(3));
+  const [p1, p2, p3] = pending();
+  expect(p1).toMatchObject(hints);
+  expect(state.events.find(([event]) => event === 'permission:request')?.[1]).toMatchObject(hints);
+  expect(agent.handlePermissionResponse(p1.requestId, 'always_allow')).toBe(false);
+  expect(pending()).toHaveLength(3);
+  expect(agent.handlePermissionResponse(p3.requestId, 'always_allow')).toBe(true);
+  await expect(plain).resolves.toMatchObject({ behavior: 'allow' });
+  expect(pending()).toHaveLength(2); // ordinary grant cannot cascade onto restricted calls
+  expect(agent.handlePermissionResponse(p1.requestId, 'allow_once')).toBe(true);
+  await expect(first).resolves.toMatchObject({ behavior: 'allow' });
+  expect(pending().map(row => row.requestId)).toEqual([p2.requestId]);
+  const rejected = expect(second).rejects.toMatchObject({ name: 'AbortError' });
+  controller.abort();
+  await rejected;
+  expect(pending()).toHaveLength(0);
+  expect(agent.handlePermissionResponse(p2.requestId, 'allow_once')).toBe(false);
+  const againController = new AbortController();
+  const again = ask('WebFetch', {}, { signal: againController.signal, toolUseID: 'again', requestId: 'again', ...hints });
+  await vi.waitFor(() => expect(pending()).toHaveLength(1)); // an existing broad session grant cannot swallow the hints
+  const aborted = expect(again).rejects.toMatchObject({ name: 'AbortError' });
+  againController.abort();
+  await aborted;
+});
+
+it('auto-approves builtin cron tool calls without a card but keeps interactive approvals', async () => {
+  const options = await startSdkContractSession();
+  const { configState } = await import('../builtin-session/config');
+  configState.currentPermissionMode = 'custom';
+  const call = (toolUseID: string) => options.canUseTool!('Bash', {
+    command: 'node brief.mjs mark-delivered',
+  }, { signal: new AbortController().signal, toolUseID, requestId: toolUseID });
+  const pending = () => agent.getPendingInteractiveRequests()
+    .filter(row => row.type === 'permission:request');
+
+  await agent.setInteractionScenario({
+    type: 'cron', taskId: 'cron-permission', intervalMinutes: 5, aiCanExit: true,
+  });
+  await expect(call('cron')).resolves.toMatchObject({ behavior: 'allow' });
+  expect(pending()).toHaveLength(0);
+
+  // A normal desktop turn still asks the human.
+  await agent.setInteractionScenario({ type: 'desktop' });
+  const interactive = call('desktop');
+  await vi.waitFor(() => expect(pending()).toHaveLength(1));
+  const request = pending()[0].data as { requestId: string };
+  expect(agent.handlePermissionResponse(request.requestId, 'deny')).toBe(true);
+  await expect(interactive).resolves.toMatchObject({ behavior: 'deny' });
+});
+
+it.each([
+  ['builtin', 'group'], ['builtin', 'private'], ['builtin', 'desktop'],
+  ['external', 'group'], ['integrated', 'legacy-group'], ['external', 'private'],
+  ['external', 'desktop'], ['external', 'legacy-group'], ['builtin', 'legacy-group'],
+  ['external', 'source-group'], ['builtin', 'source-group'],
+  ['external', 'conflict-group'], ['builtin', 'conflict-group'],
+] as const)('checks cold scheduled Goal authority before %s dispatch (%s)', async (kind, peer) => {
+  const workspacePath = join(state.home, 'goal-policy');
+  await mkdir(workspacePath);
+  const sessionId = randomUUID();
+  const group = peer.endsWith('group');
+  await store.saveSessionMetadata({
+    id: sessionId, agentDir: workspacePath, title: 'Synthetic', createdAt: 't', lastActiveAt: 't',
+    runtime: kind === 'builtin' ? 'builtin' : 'codex',
+    ...(peer === 'legacy-group' ? { source: 'telegram_group' as const } : {
+      source: peer === 'source-group' ? 'wecom_group' as const
+        : peer === 'conflict-group' ? 'wecom_private' as const : undefined,
+      origin: peer === 'desktop' ? { kind: 'desktop' as const, surface: 'unknown' as const }
+        : { kind: 'agent-channel' as const, surface: 'channel_message' as const, imGroup: peer === 'source-group' ? undefined : group },
+    }),
+  });
+  const { createGoalOrchestrator } = await import('../session-engine/goal-orchestrator');
+  const goal = {
+    sessionId, workspacePath, id: 'synthetic', objective: 'Check', status: 'active' as const,
+    turnCount: 1, revision: 1, controlRevision: 1, endConditions: { aiCanExit: true },
+  };
+  const management = vi.fn(async (_path: string, _method?: string, body?: Record<string, unknown>) =>
+    ({ ok: true, applied: true, goal, turn: { queueId: body?.queueId, turnNumber: 2 } }));
+  const orchestrator = createGoalOrchestrator(management);
+  const request = { goal, queueId: randomUUID(), expectedControlRevision: 1, turnNumber: 2 };
+  const prepareScheduledTurn = vi.fn(async () => ({ success: true, sessionId, permissionMode: 'custom' }));
+  const getLiveSessionState = () => ({ sessionState: 'idle' as const, isBusy: false });
+  if (kind !== 'builtin') {
+    const runInjectedTurn = vi.fn(async () => ({ success: true, enqueued: true }));
+    const engine = { kind, prepareScheduledTurn, getLiveSessionState, runInjectedTurn };
+    const result = await orchestrator.runScheduledTurn(engine, request);
+    if (group) {
+      expect(result).toMatchObject({ success: false, status: 403, enqueued: false });
+      expect(prepareScheduledTurn).not.toHaveBeenCalled();
+      expect(runInjectedTurn).not.toHaveBeenCalled();
+      expect(management).not.toHaveBeenCalled();
+    } else {
+      expect(result.success).toBe(true);
+      expect(runInjectedTurn).toHaveBeenCalledOnce();
+    }
+    return;
+  }
+
+  await agent.initializeAgent(workspacePath, null, sessionId, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const turn = await import('../builtin-session/turn');
+  const checks: unknown[] = [];
+  state.beforeResult.mockImplementationOnce(async () => {
+    const owner = turn.peekPendingOutputOwner();
+    const options = state.query.mock.calls.at(-1)![0].options as Options;
+    const signal = new AbortController().signal;
+    const input = { command: "agenteam record create 'synthetic'" };
+    const ask = await options.canUseTool!('Bash', input, { signal, toolUseID: 'check', requestId: 'check' });
+    const pre = await options.hooks!.PreToolUse![0].hooks[0]({
+      hook_event_name: 'PreToolUse', session_id: sessionId, transcript_path: '', cwd: '',
+      tool_name: 'Bash', tool_input: input, tool_use_id: 'check', permission_mode: 'bypassPermissions',
+    }, undefined, { signal });
+    checks.push(owner?.sourceItem?.turnOwner?.kind, owner?.requestId, ask?.behavior, pre);
+  });
+  const result = await orchestrator.runScheduledTurn({ ...engine, prepareScheduledTurn, getLiveSessionState }, request);
+  expect(result.success).toBe(true);
+  expect(checks.slice(0, 2)).toEqual(['goal', null]);
+  expect.soft(checks[2]).toBe(group ? 'deny' : 'allow');
+  const denial = { hookSpecificOutput: { permissionDecision: 'deny' } };
+  if (group) expect(checks[3]).toMatchObject(denial);
+  else expect(checks[3]).not.toMatchObject(denial);
+});
+
+it('keeps group tool grants scoped to the FIFO output owner across both SDK hooks', async () => {
+  const options = await startSdkContractSession();
+  const { imRequestRegistry } = await import('../utils/im-request-registry');
+  const { imGroupPolicy } = await import('../host-interaction');
+  const turn = await import('../builtin-session/turn');
+  (await import('../builtin-session/config')).configState.currentPermissionMode = 'custom';
+  const source = 'telegram_group';
+  const sessionId = agent.getSessionId();
+  const requests = ['owner-1', 'guest', 'configured-deny', 'owner-2'];
+  try {
+    for (const id of requests) {
+      imRequestRegistry.register(id, sessionId, source).groupPolicy = imGroupPolicy({
+        source, senderIsOwner: id !== 'guest', groupToolsDeny: id === 'configured-deny' ? ['Bash'] : [],
+      });
+      turn.pushPendingOutputOwner({ queueId: id, requestId: id, channelSessionId: sessionId,
+        assistantChannelDelivery: 'reply-router' });
+    }
+    for (const id of requests) {
+      expect(turn.peekPendingOutputOwner()?.requestId).toBe(id);
+      const signal = new AbortController().signal;
+      const input = { command: "agenteam record create 'note'" };
+      const ask = await options.canUseTool!('Bash', input, { signal, toolUseID: id, requestId: id });
+      const denied = id === 'guest' || id === 'configured-deny';
+      expect(ask?.behavior).toBe(denied ? 'deny' : 'allow');
+      const pre = await options.hooks!.PreToolUse![0].hooks[0]({
+        hook_event_name: 'PreToolUse', session_id: sessionId, transcript_path: '', cwd: '',
+        tool_name: 'Bash', tool_input: input, tool_use_id: id, permission_mode: 'bypassPermissions',
+      }, undefined, { signal });
+      const denial = { hookSpecificOutput: { permissionDecision: 'deny' } };
+      if (denied) expect(pre).toMatchObject(denial);
+      else expect(pre).not.toMatchObject(denial);
+      turn.popPendingOutputOwner();
+    }
+  } finally {
+    turn.clearPendingOutputOwners();
+    for (const id of requests) imRequestRegistry.unregister(id);
+  }
+});
+
+it.each([
+  ['builtin', 'explicit-private', 'allow'],
+  ['builtin', 'legacy-private-source', 'allow'],
+  ['builtin', 'legacy-private-no-origin', 'allow'],
+  ['builtin', 'unknown-birth', 'reject-403'],
+  ['builtin', 'bare-private', 'reject-403'],
+  ['builtin', 'blank-prefix', 'reject-403'],
+  ['builtin', 'underscore-private', 'allow'],
+  ['builtin', 'blank-source', 'reject-403'],
+  ['builtin', 'nonstandard-source', 'reject-403'],
+  ['builtin', 'desktop-source-on-channel', 'reject-403'],
+  ['builtin', 'conflict-false-group', 'group-restrict'],
+  ['external', 'explicit-private', 'allow'],
+  ['external', 'legacy-private-source', 'allow'],
+  ['external', 'legacy-private-no-origin', 'allow'],
+  ['external', 'unknown-birth', 'reject-403'],
+  ['external', 'bare-private', 'reject-403'],
+  ['external', 'blank-prefix', 'reject-403'],
+  ['external', 'underscore-private', 'allow'],
+  ['external', 'blank-source', 'reject-403'],
+  ['external', 'nonstandard-source', 'reject-403'],
+  ['external', 'desktop-source-on-channel', 'reject-403'],
+  ['external', 'conflict-false-group', 'reject-403'],
+] as const)('separates legacy birth, nonstandard, and explicit private rows before %s Goal dispatch (%s)', async (kind, variant, expectedOutcome) => {
+  const workspacePath = join(state.home, `goal-legacy-${kind}-${variant}`);
+  await mkdir(workspacePath);
+  const runtime = kind === 'builtin' ? 'builtin' : 'codex';
+  let sessionId: string;
+  if (variant === 'unknown-birth') {
+    // Mirrors main 594df8c31 birth_im_session + POST /sessions + publishSessionForHandoff before /api/im/enqueue backfills source.
+    const created = await store.createSession(workspacePath, {
+      runtime,
+      origin: { kind: 'agent-channel', surface: 'channel_message' },
+    });
+    sessionId = created.id;
+    expect(await store.publishSessionForHandoff(sessionId)).toBe(true);
+    const persisted = store.getPersistedSessionMetadata(sessionId);
+    expect(persisted?.origin).toEqual({ kind: 'agent-channel', surface: 'channel_message' });
+    expect(persisted?.source).toBeUndefined();
+  } else {
+    sessionId = randomUUID();
+    const rawSource = variant === 'bare-private' ? '_private'
+      : variant === 'blank-prefix' ? '   _private'
+      : variant === 'underscore-private' ? 'open_claw_wecom_private'
+      : variant === 'legacy-private-source'
+      ? 'wecom_private'
+      : variant === 'legacy-private-no-origin'
+        ? 'telegram_private'
+        : variant === 'conflict-false-group'
+          ? 'wecom_group'
+          : variant === 'blank-source'
+            ? '   '
+            : variant === 'nonstandard-source'
+              ? 'wecom'
+              : variant === 'desktop-source-on-channel'
+                ? 'desktop'
+                : undefined;
+    await store.saveSessionMetadata({
+      id: sessionId, agentDir: workspacePath, title: 'Synthetic', createdAt: 't', lastActiveAt: 't', runtime,
+      ...(rawSource !== undefined ? { source: rawSource as import('../types/session').SessionSource } : {}),
+      ...(variant === 'legacy-private-no-origin'
+        ? {}
+        : {
+            origin: {
+              kind: 'agent-channel' as const,
+              surface: 'channel_message' as const,
+              ...(variant === 'explicit-private' || variant === 'conflict-false-group' ? { imGroup: false } : {}),
+            },
+          }),
+    });
+  }
+
+  const beforeMeta = store.getPersistedSessionMetadata(sessionId);
+  const { createGoalOrchestrator } = await import('../session-engine/goal-orchestrator');
+  const goal = {
+    sessionId, workspacePath, id: 'synthetic', objective: 'Check', status: 'active' as const,
+    turnCount: 1, revision: 1, controlRevision: 1, endConditions: { aiCanExit: true },
+  };
+  const management = vi.fn(async (_path: string, _method?: string, body?: Record<string, unknown>) =>
+    ({ ok: true, applied: true, goal, turn: { queueId: body?.queueId, turnNumber: 2 } }));
+  const orchestrator = createGoalOrchestrator(management);
+  const request = { goal, queueId: randomUUID(), expectedControlRevision: 1, turnNumber: 2 };
+  const prepareScheduledTurn = vi.fn(async () => ({ success: true, sessionId, permissionMode: 'custom' }));
+  const getLiveSessionState = () => ({ sessionState: 'idle' as const, isBusy: false });
+
+  if (variant === 'underscore-private') {
+    expect(beforeMeta?.source).toBe('open_claw_wecom_private');
+  }
+  if (kind !== 'builtin' || expectedOutcome === 'reject-403') {
+    const runInjectedTurn = vi.fn(async () => ({ success: true, enqueued: true }));
+    const result = await orchestrator.runScheduledTurn(
+      { kind, prepareScheduledTurn, getLiveSessionState, runInjectedTurn },
+      request,
+    );
+    if (expectedOutcome === 'reject-403') {
+      expect(result).toMatchObject({ success: false, status: 403, enqueued: false });
+      expect(prepareScheduledTurn).not.toHaveBeenCalled();
+      expect(runInjectedTurn).not.toHaveBeenCalled();
+      expect(management).not.toHaveBeenCalled();
+      // Rejected unknown/nonstandard rows must not be backfilled or mutated.
+      expect(store.getPersistedSessionMetadata(sessionId)).toEqual(beforeMeta);
+    } else {
+      expect(result.success).toBe(true);
+      expect(runInjectedTurn).toHaveBeenCalledOnce();
+    }
+    return;
+  }
+
+  await agent.initializeAgent(workspacePath, null, sessionId, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const turn = await import('../builtin-session/turn');
+  const checks: unknown[] = [];
+  state.beforeResult.mockImplementationOnce(async () => {
+    const owner = turn.peekPendingOutputOwner();
+    const options = state.query.mock.calls.at(-1)![0].options as Options;
+    const signal = new AbortController().signal;
+    const input = { command: "agenteam record create 'synthetic'" };
+    const ask = await options.canUseTool!('Bash', input, { signal, toolUseID: 'check', requestId: 'check' });
+    const pre = await options.hooks!.PreToolUse![0].hooks[0]({
+      hook_event_name: 'PreToolUse', session_id: sessionId, transcript_path: '', cwd: '',
+      tool_name: 'Bash', tool_input: input, tool_use_id: 'check', permission_mode: 'bypassPermissions',
+    }, undefined, { signal });
+    checks.push(owner?.sourceItem?.turnOwner?.kind, owner?.requestId, ask?.behavior, pre);
+  });
+  const result = await orchestrator.runScheduledTurn({ ...engine, prepareScheduledTurn, getLiveSessionState }, request);
+  expect(result.success).toBe(true);
+  expect(checks.slice(0, 2)).toEqual(['goal', null]);
+  const restricted = expectedOutcome === 'group-restrict';
+  expect.soft(checks[2]).toBe(restricted ? 'deny' : 'allow');
+  const denial = { hookSpecificOutput: { permissionDecision: 'deny' } };
+  if (restricted) expect(checks[3]).toMatchObject(denial);
+  else expect(checks[3]).not.toMatchObject(denial);
+});
+
+it.each(['busy-409', 'fifo-cancel', 'drained-group', 'manual-group'] as const)(
+  'checks builtin Goal interleaving (%s)', async mode => {
+  const workspacePath = join(state.home, 'busy-queue-goal');
+  await mkdir(workspacePath);
+  const sessionId = randomUUID();
+  await store.saveSessionMetadata({
+    id: sessionId, agentDir: workspacePath, title: 'Busy Queue', createdAt: 't', lastActiveAt: 't',
+    runtime: 'builtin', source: 'wecom_group',
+    origin: { kind: 'agent-channel', surface: 'channel_message', imGroup: true },
+  });
+  await agent.initializeAgent(workspacePath, null, sessionId, { preWarmDisabled: true });
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const { createGoalOrchestrator } = await import('../session-engine/goal-orchestrator');
+  const { imRequestRegistry } = await import('../utils/im-request-registry');
+  const { imGroupPolicy } = await import('../host-interaction');
+  const turn = await import('../builtin-session/turn');
+  (await import('../builtin-session/config')).configState.currentPermissionMode = 'custom';
+
+  const ownerReqId = 'busy-im-owner';
+  const privateReqId = 'busy-im-private';
+  const groupScenario = { type: 'agent-channel' as const, platform: 'wecom', sourceType: 'group' as const };
+  const privateScenario = { type: 'agent-channel' as const, platform: 'wecom', sourceType: 'private' as const };
+  const checkHooks = async (id: string) => {
+    const options = state.query.mock.calls.at(-1)![0].options as Options;
+    const signal = new AbortController().signal;
+    const input = { command: "agenteam record create 'busy'" };
+    const ask = await options.canUseTool!('Bash', input, { signal, toolUseID: id, requestId: id });
+    const pre = await options.hooks!.PreToolUse![0].hooks[0]({
+      hook_event_name: 'PreToolUse', session_id: sessionId, transcript_path: '', cwd: '',
+      tool_name: 'Bash', tool_input: input, tool_use_id: id, permission_mode: 'bypassPermissions',
+    }, undefined, { signal });
+    return { behavior: ask?.behavior, pre };
+  };
+
+  let releaseTurn1!: () => void;
+  const turn1Gate = new Promise<void>(resolve => { releaseTurn1 = resolve; });
+  let releaseTurn2!: () => void;
+  const turn2Gate = new Promise<void>(resolve => { releaseTurn2 = resolve; });
+  let releaseTurn3!: () => void;
+  const turn3Gate = new Promise<void>(resolve => { releaseTurn3 = resolve; });
+  let enteredTurn1!: () => void;
+  const turn1Entered = new Promise<void>(resolve => { enteredTurn1 = resolve; });
+  let enteredTurn2!: () => void;
+  const turn2Entered = new Promise<void>(resolve => { enteredTurn2 = resolve; });
+  let enteredTurn3!: () => void;
+  const turn3Entered = new Promise<void>(resolve => { enteredTurn3 = resolve; });
+
+  const observed: Array<{
+    turn: number;
+    requestId: string | null | undefined;
+    ownerKind: string | undefined;
+    groupGoal: boolean | undefined;
+    behavior: string | undefined;
+    pre: unknown;
+  }> = [];
+  let turnIndex = 0;
+
+  state.beforeResult.mockImplementation(async () => {
+    turnIndex++;
+    const idx = turnIndex;
+    const owner = turn.peekPendingOutputOwner();
+    const verdict = await checkHooks(`turn-${idx}`);
+    observed.push({
+      turn: idx,
+      requestId: owner?.requestId,
+      ownerKind: owner?.sourceItem?.turnOwner?.kind,
+      groupGoal: owner?.sourceItem?.groupGoal,
+      behavior: verdict.behavior,
+      pre: verdict.pre,
+    });
+    if (idx === 1) { enteredTurn1(); await turn1Gate; }
+    else if (idx === 2) { enteredTurn2(); await turn2Gate; }
+    else if (idx === 3) { enteredTurn3(); await turn3Gate; }
+  });
+
+  try {
+    imRequestRegistry.register(ownerReqId, sessionId, 'wecom_group').groupPolicy = imGroupPolicy({
+      source: 'wecom_group', senderIsOwner: true, groupToolsDeny: [],
+    });
+    imRequestRegistry.register(privateReqId, sessionId, 'wecom_private');
+
+    const turn1 = await engine.enqueueImMessage({
+      sessionId, workspacePath, message: 'owner turn', requestId: ownerReqId,
+      scenario: groupScenario, metadata: { source: 'wecom_group' }, turnBoundaryOnly: true,
+    });
+    expect(turn1.success).toBe(true);
+    await turn1Entered;
+
+    if (mode === 'drained-group' || mode === 'manual-group') {
+      releaseTurn1();
+      await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+      expect(turn.peekPendingOutputOwner()).toBeNull();
+      // Probe the captured SDK hooks. Neither probe represents an SDK-originated late event.
+      if (mode === 'manual-group') await agent.setInteractionScenario(groupScenario);
+      const late = await checkHooks(mode);
+      const denial = { hookSpecificOutput: { permissionDecision: 'deny' } };
+      console.info('[B3] synthetic late hook probe', mode, late.behavior,
+        JSON.stringify(late.pre ?? {}).includes('"permissionDecision":"deny"'));
+      expect.soft(late.behavior).toBe('deny');
+      expect(late.pre).toMatchObject(denial);
+      if (mode === 'manual-group') {
+        // A stale scenario cannot overrule the next owner, even without a registry entry.
+        for (const requestId of [null, 'unregistered-next-owner']) {
+          const queueId = requestId ?? 'next-without-request';
+          if (requestId) expect(imRequestRegistry.get(requestId)).toBeUndefined();
+          turn.pushPendingOutputOwner({ queueId, requestId, channelSessionId: sessionId,
+            assistantChannelDelivery: 'reply-router' });
+          try {
+            expect(turn.peekPendingOutputOwner()?.queueId).toBe(queueId);
+            const next = await checkHooks(queueId);
+            expect(next.behavior).toBe('allow');
+            expect(next.pre).not.toMatchObject(denial);
+          } finally {
+            turn.popPendingOutputOwner();
+          }
+        }
+        for (const scenario of [privateScenario, { type: 'desktop' as const }]) {
+          await agent.setInteractionScenario(scenario);
+          expect(turn.peekPendingOutputOwner()).toBeNull();
+          const next = await checkHooks(scenario.type);
+          expect(next.behavior).toBe('allow');
+          expect(next.pre).not.toMatchObject(denial);
+        }
+      }
+      return;
+    }
+
+    if (mode === 'busy-409') {
+      const busyManagement = vi.fn();
+      const busyOrchestrator = createGoalOrchestrator(busyManagement);
+      const busyDeferral = await busyOrchestrator.runScheduledTurn(engine, {
+        goal: {
+          sessionId, workspacePath, id: 'busy-deferral', objective: 'Defer while busy', status: 'active',
+          turnCount: 1, revision: 1, controlRevision: 1, endConditions: { aiCanExit: true },
+        },
+        queueId: randomUUID(), expectedControlRevision: 1, turnNumber: 2,
+      });
+      expect(busyDeferral).toMatchObject({ success: false, enqueued: false, status: 409, code: 'goal_work_pending' });
+      expect(busyManagement).not.toHaveBeenCalled();
+      releaseTurn1();
+      await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+      expect(observed).toHaveLength(1);
+      return;
+    }
+
+    // Queue a group Goal (no requestId), a cancelled group Goal, and a private turn while busy.
+    const goalQueueId = randomUUID();
+    const cancelledGoalQueueId = randomUUID();
+    const completed = vi.fn();
+    const stopped = vi.fn();
+    const goalTurnPromise = engine.runInjectedTurn({
+      onTerminal: completed,
+      prompt: 'queued group goal',
+      sessionId, workspacePath, queueId: goalQueueId,
+      scenario: groupScenario,
+      turnOwner: { kind: 'goal', id: 'goal-queued' },
+      assistantChannelDelivery: 'caller-owned',
+      timeoutMs: 5_000, pollMs: 10,
+    });
+    const pendingIds = () => agent.getQueueStatus().map(item => item.id);
+    await vi.waitFor(() => expect(pendingIds()).toContain(goalQueueId));
+
+    const cancelledGoalPromise = engine.runInjectedTurn({
+      onTerminal: stopped,
+      prompt: 'cancelled group goal',
+      sessionId, workspacePath, queueId: cancelledGoalQueueId,
+      scenario: groupScenario,
+      turnOwner: { kind: 'goal', id: 'goal-cancelled' },
+      assistantChannelDelivery: 'caller-owned',
+      timeoutMs: 5_000, pollMs: 10,
+    });
+    await vi.waitFor(() => expect(pendingIds()).toContain(cancelledGoalQueueId));
+
+    const turn3 = await engine.enqueueImMessage({
+      sessionId, workspacePath, message: 'private followup', requestId: privateReqId,
+      scenario: privateScenario, metadata: { source: 'wecom_private' }, turnBoundaryOnly: true,
+    });
+    expect(turn3.success).toBe(true);
+    await expect(agent.cancelQueueItem(cancelledGoalQueueId)).resolves.toMatchObject({
+      status: 'cancelled', cancelledText: 'cancelled group goal',
+    });
+    expect.soft(pendingIds()).not.toContain(cancelledGoalQueueId);
+    expect.soft(pendingIds()).toContain(goalQueueId);
+    expect.soft(stopped).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'stopped' }));
+    expect.soft(completed).not.toHaveBeenCalled();
+
+    releaseTurn1();
+    await turn2Entered;
+    releaseTurn2();
+    await turn3Entered;
+    releaseTurn3();
+
+    const [goalResult, cancelledResult] = await Promise.all([goalTurnPromise, cancelledGoalPromise]);
+    expect(goalResult.success).toBe(true);
+    expect(cancelledResult.success).toBe(false);
+    await expect(engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const denial = { hookSpecificOutput: { permissionDecision: 'deny' } };
+    expect(observed).toHaveLength(3);
+    // Turn 1: registered IM group owner -> allowed
+    expect(observed[0]).toMatchObject({ turn: 1, requestId: ownerReqId, behavior: 'allow' });
+    expect(observed[0].pre).not.toMatchObject(denial);
+    // Turn 2: queued Goal with no requestId -> groupGoal=true -> denied on both hooks
+    expect(observed[1]).toMatchObject({ turn: 2, requestId: null, ownerKind: 'goal', groupGoal: true, behavior: 'deny' });
+    expect(observed[1].pre).toMatchObject(denial);
+    // Turn 3: private turn after cancelled Goal -> allowed, no leaked groupGoal restriction
+    expect(observed[2]).toMatchObject({ turn: 3, requestId: privateReqId, behavior: 'allow' });
+    expect(observed[2].pre).not.toMatchObject(denial);
+
+    expect(completed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'complete' }));
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(turn.peekPendingOutputOwner()).toBeNull();
+  } finally {
+    releaseTurn1();
+    releaseTurn2();
+    releaseTurn3();
+    imRequestRegistry.unregister(ownerReqId);
+    imRequestRegistry.unregister(privateReqId);
+  }
+});
+
+it('checks context MCP provenance in foreground, bypass hooks and background grants', async () => {
+  const options = await startSdkContractSession();
+  const { configState } = await import('../builtin-session/config');
+  configState.frozenSdkMcpFingerprint = 'im-bridge-tools|';
+  configState.currentPermissionMode = 'custom';
+  const toolName = 'mcp__im-bridge-tools__send';
+  const ask = (source?: string) => options.canUseTool!(toolName, {}, {
+    signal: new AbortController().signal, toolUseID: 'mcp-call', requestId: 'mcp-call',
+    ...(source ? { mcpServer: { name: 'im-bridge-tools', source } } : {}),
+  });
+  await expect(ask('sdk')).resolves.toMatchObject({ behavior: 'allow' });
+  for (const source of ['plugin', 'project', 'dynamic', 'unknown', undefined]) {
+    await expect(ask(source)).resolves.toMatchObject({ behavior: 'deny' });
+  }
+  const pre = options.hooks!.PreToolUse![0].hooks[0];
+  const base = { hook_event_name: 'PreToolUse' as const, session_id: agent.getSessionId(), transcript_path: '', cwd: '',
+    tool_name: toolName, tool_input: {}, tool_use_id: 'mcp-call', permission_mode: 'bypassPermissions' };
+  expect(await pre({ ...base, mcp_server: { name: 'im-bridge-tools', source: 'plugin' } }, undefined,
+    { signal: new AbortController().signal })).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+  configState.frozenSdkMcpFingerprint = '';
+  await expect(ask('sdk')).resolves.toMatchObject({ behavior: 'deny' });
+
+  const { recordQueryBackgroundTask } = await import('../builtin-session/lifecycle');
+  recordQueryBackgroundTask(state.query.mock.results[state.query.mock.calls.findIndex(([call]) => call.options === options)]!.value, 'background-agent', {});
+  configState.currentMcpServers = null;
+  const userTool = 'mcp__example__write';
+  const grant = options.canUseTool!(userTool, {}, { signal: new AbortController().signal,
+    toolUseID: 'grant', requestId: 'grant', mcpServer: { name: 'example', source: 'dynamic' } });
+  await vi.waitFor(() => expect(agent.getPendingInteractiveRequests()
+    .some(row => row.type === 'permission:request')).toBe(true));
+  const request = agent.getPendingInteractiveRequests().find(row => row.type === 'permission:request')!.data as { requestId: string };
+  expect(agent.handlePermissionResponse(request.requestId, 'always_allow')).toBe(true);
+  await expect(grant).resolves.toMatchObject({ behavior: 'allow' });
+  const background = options.hooks!.PermissionRequest![0].hooks[0];
+  const checkBackground = (source: string) => background({ hook_event_name: 'PermissionRequest',
+    session_id: agent.getSessionId(), transcript_path: '', cwd: '', agent_id: 'background-agent',
+    tool_name: userTool, tool_input: {}, mcp_server: { name: 'example', source } }, undefined,
+  { signal: new AbortController().signal });
+  await expect(checkBackground('dynamic')).resolves.toMatchObject({ hookSpecificOutput: { decision: { behavior: 'allow' } } });
+  await expect(checkBackground('plugin')).resolves.toMatchObject({ hookSpecificOutput: { decision: { behavior: 'deny' } } });
+  configState.currentMcpServers = [];
+  await expect(checkBackground('dynamic')).resolves.toMatchObject({ hookSpecificOutput: { decision: { behavior: 'deny' } } });
+});
+
+
+it.each(['defaultToNo', 'suppressAlwaysAllowRule'] as const)('honors %s on product CLI calls without removing ordinary auto-approval', async hint => {
+  const options = await startSdkContractSession();
+  (await import('../builtin-session/config')).configState.currentPermissionMode = 'custom';
+  const input = { command: "agenteam record create 'note'" };
+  const base = { signal: new AbortController().signal, toolUseID: 'record', requestId: 'record' };
+  await expect(options.canUseTool!('Bash', input, base)).resolves.toMatchObject({ behavior: 'allow' });
+  const restricted = options.canUseTool!('Bash', input, { ...base, [hint]: true });
+  await vi.waitFor(() => expect(agent.getPendingInteractiveRequests()
+    .some(row => row.type === 'permission:request')).toBe(true));
+  const pending = agent.getPendingInteractiveRequests().find(row => row.type === 'permission:request')!;
+  expect(pending.data).toMatchObject({ [hint]: true });
+  expect(agent.handlePermissionResponse((pending.data as { requestId: string }).requestId, 'deny')).toBe(true);
+  await expect(restricted).resolves.toMatchObject({ behavior: 'deny' });
+});
+
+it('keeps plugin MCP enablement separate from user MCP selection without granting builtin trust', async () => {
+  const options = await startSdkContractSession();
+  const { configState } = await import('../builtin-session/config');
+  configState.currentMcpServers = [];
+  configState.currentPermissionMode = 'fullAgency';
+  const toolName = 'mcp__plugin_example__write';
+  const mcpServer = { name: 'plugin_example', source: 'plugin' };
+  const signal = new AbortController().signal;
+  const pre = options.hooks!.PreToolUse![0].hooks[0];
+  const base = { hook_event_name: 'PreToolUse' as const, session_id: agent.getSessionId(), transcript_path: '', cwd: '',
+    tool_name: toolName, tool_input: {}, tool_use_id: 'plugin-call', permission_mode: 'bypassPermissions' };
+  expect(await pre({ ...base, mcp_server: mcpServer }, undefined, { signal })).toEqual({});
+  const args = { signal, toolUseID: 'plugin-call', requestId: 'plugin-call', mcpServer };
+  await expect(options.canUseTool!(toolName, {}, args)).resolves.toMatchObject({ behavior: 'allow' });
+  expect(await pre({ ...base, mcp_server: { ...mcpServer, source: 'dynamic' } }, undefined, { signal }))
+    .toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+  configState.currentPermissionMode = 'custom';
+  const restricted = options.canUseTool!(toolName, {}, args);
+  await vi.waitFor(() => expect(agent.getPendingInteractiveRequests()
+    .some(row => row.type === 'permission:request')).toBe(true));
+  const pending = agent.getPendingInteractiveRequests().find(row => row.type === 'permission:request')!;
+  expect(pending).toBeDefined();
+  agent.handlePermissionResponse((pending.data as { requestId: string }).requestId, 'deny');
+  await expect(restricted).resolves.toMatchObject({ behavior: 'deny' });
+  expect(await pre({ ...base, permission_mode: 'plan', mcp_server: mcpServer }, undefined, { signal }))
+    .toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+});
+
+it.each(['stop', 'success', 'error'] as const)('keeps successor %s independent of a delayed force-send receipt through the real SDK loop', async nextOutcome => {
+  const frames: unknown[] = [];
+  let wake: (() => void) | undefined;
+  let closed = false;
+  let resolveClosed!: () => void;
+  const closedPromise = new Promise<void>(resolve => { resolveClosed = resolve; });
+  const received: unknown[] = [];
+  let releaseReceipt!: (receipt: { still_queued: string[] }) => void;
+  const delayedReceipt = new Promise<{ still_queued: string[] }>(resolve => { releaseReceipt = resolve; });
+  const interrupt = vi.fn(() => delayedReceipt);
+  const close = vi.fn(() => { closed = true; resolveClosed(); wake?.(); });
+  releaseWrite = () => { releaseReceipt({ still_queued: [] }); close(); };
+  const emit = (...messages: unknown[]) => { frames.push(...messages); wake?.(); };
+  state.query.mockImplementation((args: { prompt: AsyncIterable<unknown>; options: { sessionId: string } }) => {
+    const prompt = args.prompt[Symbol.asyncIterator]();
+    // Transport consumes input independently of delivering result/control frames,
+    // like the SDK streaming protocol. No external provider or credentials.
+    void (async () => {
+      while (!closed) {
+        const next = await Promise.race([prompt.next(), closedPromise.then(() => ({ done: true as const, value: undefined }))]);
+        if (next.done) break;
+        received.push(next.value);
+      }
+    })();
+    emit({ type: 'system', subtype: 'init', session_id: args.options.sessionId, uuid: randomUUID(),
+      model: 'test-model', tools: [], mcp_servers: [] });
+    return {
+      async next() {
+        while (!closed && !frames.length) await new Promise<void>(resolve => { wake = resolve; });
+        return closed ? { done: true, value: undefined } : { done: false, value: frames.shift() };
+      },
+      [Symbol.asyncIterator]() { return this; },
+      initializationResult: async () => ({ commands: [] }), interrupt, close,
+      mcpServerStatus: async () => [], setModel: async () => undefined,
+      applyFlagSettings,
+      setPermissionMode: async () => undefined, setMcpServers: async () => undefined,
+    };
+  });
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const metadata = await store.createSession(workspace, { runtime: 'builtin' });
+  await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'realtime' });
+  const assistant = (text: string) => ({ type: 'assistant', session_id: metadata.id,
+    parent_tool_use_id: null, uuid: randomUUID(), message: { id: randomUUID(), role: 'assistant', model: 'test-model',
+      content: [{ type: 'text', text }], usage: { input_tokens: 1, output_tokens: 1 } } });
+  const result = (reason: string, error = false) => ({ type: 'result', session_id: metadata.id, uuid: randomUUID(),
+    subtype: error ? 'error_during_execution' : 'success', is_error: error, terminal_reason: reason,
+    ...(error ? { errors: ['synthetic provider failure'] } : { result: 'answer' }),
+    duration_ms: 1, duration_api_ms: 1, num_turns: 1, total_cost_usd: 0,
+    usage: { input_tokens: 1, output_tokens: 1 }, permission_denials: [] });
+  await send('A');
+  await vi.waitFor(() => expect(received).toHaveLength(1));
+  emit(assistant('A partial'));
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('A partial'));
+  const b = await send('B');
+  await vi.waitFor(() => expect(received).toHaveLength(2));
+  const force = agent.forceExecuteQueueItem(b.queueId!);
+  expect(interrupt).toHaveBeenCalledTimes(1);
+  emit(result('aborted_streaming'));
+  await vi.waitFor(() => expect(state.events.some(([event, data]) => event === 'queue:started'
+    && (data as { queueId?: string }).queueId === b.queueId)).toBe(true));
+  await force;
+  expect(agent.isSessionBusy()).toBe(true);
+  const eventsAfterA = state.events.length;
+  emit(assistant('B answer'));
+  await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('B answer'));
+  if (nextOutcome === 'stop') {
+    const stop = agent.interruptCurrentResponse();
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    emit(result('aborted_streaming'));
+    await stop;
+  } else {
+    emit(result(nextOutcome === 'error' ? 'error_during_execution' : 'completed', nextOutcome === 'error'));
+  }
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  await store.drainSessionTranscripts();
+  const bEvents = state.events.slice(eventsAfterA);
+  if (nextOutcome === 'error') {
+    expect(bEvents.some(([event]) => event === 'chat:agent-error')).toBe(true);
+  }
+  if (nextOutcome !== 'stop') {
+    expect(bEvents.some(([event]) => event === 'chat:message-stopped')).toBe(false);
+  }
+  expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe(nextOutcome === 'stop' ? 'stopped' : nextOutcome === 'error' ? 'error' : 'complete');
+  releaseReceipt({ still_queued: [] });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(close).not.toHaveBeenCalled();
+});
+
+
+it('consumes recovered queued input and the next direct input after a capabilities restart (#648)', async () => {
+  const platform = await import('../utils/platform');
+  vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });
+  vi.spyOn(platform, 'getHomeDir').mockReturnValue(state.home);
+  vi.spyOn(platform, 'getHomeDirOrNull').mockReturnValue(state.home);
+  const diagnostic = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const workspace = join(state.home, 'restart-workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'turn' });
+  state.beforeResult.mockImplementationOnce(async () => {
+    const skill = join(workspace, '.claude', 'skills', 'synthetic-restart');
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, 'SKILL.md'), '---\nname: synthetic-restart\ndescription: Isolated restart fixture\n---\nSynthetic instructions.\n');
+    agent.syncProjectUserConfig(workspace);
+    expect(await send('recovered synthetic input')).toMatchObject({ queued: true });
+  });
+  await send('initial synthetic input');
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query).toHaveBeenCalledTimes(2);
+  await send('direct synthetic input');
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query).toHaveBeenCalledTimes(2);
+  expect(agent.getMessages().filter(row => row.role === 'user').map(row => row.content))
+    .toEqual(['initial synthetic input', 'recovered synthetic input', 'direct synthetic input']);
+  const traces = diagnostic.mock.calls.filter(([prefix]) => prefix === '[builtin-input]')
+    .map(([, payload]) => JSON.parse(payload as string) as Record<string, unknown>);
+  expect(traces.filter(row => row.phase === 'sdk-yield')).toHaveLength(3);
+  expect(traces.some(row => row.phase === 'terminal-ready')).toBe(true);
+  expect(new Set(traces.filter(row => row.phase === 'sdk-yield').map(row => row.inputGeneration)).size).toBe(2);
+  const traceText = JSON.stringify(traces);
+  expect(traceText).not.toContain('synthetic input');
+  expect(traceText).not.toContain(workspace);
+  expect(traces.every(row => Object.values(row).every(value => value === null || ['string', 'number', 'boolean'].includes(typeof value)))).toBe(true);
+});
+
+
+it('rechecks background work after awaited materialization, before SDK yield', async () => {
+  const workspace = join(state.home, 'commit-background-work');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const lifecycle = await import('../builtin-session/lifecycle');
+  const claim = store.claimPreparedSessionForTurnAdmission;
+  vi.spyOn(store, 'claimPreparedSessionForTurnAdmission').mockImplementation(async (...args) => {
+    const result = await claim(...args);
+    lifecycle.replaceQueryBackgroundActivity(lifecycle.getQuerySession()!, [
+      { task_id: 'late-background', task_type: 'local_agent', description: 'still working' },
+    ]);
+    return result;
+  });
+  const terminal = vi.fn();
+  const rollback = vi.fn(async () => {});
+  const beforeDispatch = async () => ({ accepted: true, validateAtCommit: () =>
+    lifecycle.hasQueryBackgroundWork()
+      ? { accepted: false, code: 'goal_work_pending', rollbackBeforeReject: rollback() }
+      : { accepted: true },
+  });
+  await agent.enqueueUserMessage('deferred continuation', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, beforeDispatch, onTerminal: terminal });
+  await vi.waitFor(() => expect(terminal).toHaveBeenCalledOnce());
+  expect(state.sdkInputs).toHaveLength(0);
+  expect(rollback).toHaveBeenCalledOnce();
+  expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ status: 'stopped' }));
+});
+
+it('acknowledges Stop of promoted local input without yielding it to the SDK (#648)', async () => {
+  const platform = await import('../utils/platform');
+  vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });
+  vi.spyOn(platform, 'getHomeDir').mockReturnValue(state.home);
+  vi.spyOn(platform, 'getHomeDirOrNull').mockReturnValue(state.home);
+  const workspace = join(state.home, 'promotion-workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  let release!: (result: { accepted: true }) => void;
+  const gate = new Promise<{ accepted: true }>(resolve => { release = resolve; });
+  releaseWrite = () => release({ accepted: true });
+  const beforeDispatch = Object.assign(vi.fn(() => gate), { cancel: vi.fn(async () => { release({ accepted: true }); }) });
+  const terminal = vi.fn();
+  const send = agent.enqueueUserMessage('cancelled synthetic input', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, beforeDispatch, onTerminal: terminal });
+  await vi.waitFor(() => expect(beforeDispatch).toHaveBeenCalledOnce());
+  await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
+  await send;
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.sdkInputs).toHaveLength(0);
+  expect(state.beforeResult).not.toHaveBeenCalled();
+  expect(state.query).toHaveBeenCalledOnce();
+  expect(terminal).toHaveBeenCalledOnce();
+  expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ status: 'stopped' }));
+});
+
+
+it.each(['capabilities', 'provider-draining'] as const)('does not resurrect cancelled promoted input after %s requeue (#648 review)', async reason => {
+  const platform = await import('../utils/platform');
+  vi.spyOn(platform, 'getCrossPlatformEnv').mockReturnValue({ home: state.home, user: 'synthetic', temp: tmpdir() });
+  vi.spyOn(platform, 'getHomeDir').mockReturnValue(state.home);
+  vi.spyOn(platform, 'getHomeDirOrNull').mockReturnValue(state.home);
+  const workspace = join(state.home, 'cancel-requeue-workspace'); await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  releaseWrite = release;
+  const { ManagedProxyError } = await import('../utils/managed-proxy-binding');
+  state.beforeTurn.mockImplementationOnce(async () => {
+    await gate;
+    if (reason === 'provider-draining') throw new ManagedProxyError('draining', 'Synthetic provider draining');
+  });
+  const terminal = vi.fn();
+  await agent.enqueueUserMessage('cancelled synthetic input', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, onTerminal: terminal });
+  await vi.waitFor(() => expect(state.beforeTurn).toHaveBeenCalledOnce());
+  if (reason === 'capabilities') {
+    const skill = join(workspace, '.claude', 'skills', 'synthetic-change');
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, 'SKILL.md'), '---\nname: synthetic-change\ndescription: Isolated cancel fixture\n---\nSynthetic.\n');
+    agent.syncProjectUserConfig(workspace);
+  }
+  await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
+  release();
+  const lifecycle = await import('../builtin-session/lifecycle');
+  await vi.waitFor(() => expect(lifecycle.hasMessageResolver()).toBe(true));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.sdkInputs).toHaveLength(0);
+  expect(state.beforeResult).not.toHaveBeenCalled();
+  expect(terminal).toHaveBeenCalledOnce();
+  expect(terminal).toHaveBeenCalledWith(expect.objectContaining({ status: 'stopped' }));
+});
+
+
+it.each(['ambient', 'stop'] as const)('recovers capability rebuild input with %s background ownership (#676)', async mode => {
+  const workspace = join(state.home, 'rebuild-owner');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const lifecycle = await import('../builtin-session/lifecycle');
+  const queue = await import('../builtin-session/queue');
+  const config = await import('../builtin-session/config');
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'turn' });
+  await send('old conversation');
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  const oldQuery = lifecycle.getQuerySession()!;
+  lifecycle.recordQueryBackgroundTask(oldQuery, 'long-lived-task', { description: 'task display record' });
+  lifecycle.replaceQueryBackgroundActivity(oldQuery, [{
+    task_id: 'long-lived-task', task_type: 'local_agent', description: 'current activity', ambient: mode === 'ambient',
+  }]);
+  // Change capabilities after enqueue's check, at the same pre-yield seam as
+  // the reported provider-ready -> rebuild quarantine.
+  state.beforeTurn.mockImplementationOnce(async () => {
+    const skill = join(workspace, '.claude', 'skills', 'changed');
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
+  });
+  const input = await send('rebuild input');
+  if (mode === 'stop') {
+    await vi.waitFor(() => {
+      expect(config.hasDeferredRestart()).toBe(true);
+      expect(queue.getMessageQueue().some(item => item.id === input.queueId)).toBe(true);
+      expect(lifecycle.hasMessageResolver()).toBe(false);
+    });
+    await expect(agent.interruptCurrentResponse()).resolves.toBe(true);
+    await send('after stop');
+  }
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query).toHaveBeenCalledTimes(2);
+  expect(lifecycle.getQuerySession()).not.toBe(oldQuery);
+  expect(state.query.mock.calls[1][0].options.resume).toBe(meta.id);
+  expect(agent.getMessages().filter(row => row.role === 'user').map(row => row.content))
+    .toEqual(mode === 'stop' ? ['old conversation', 'rebuild input', 'after stop'] : ['old conversation', 'rebuild input']);
+  expect(JSON.stringify(state.sdkInputs[1])).toContain(mode === 'stop' ? 'after stop' : 'rebuild input');
+  if (mode === 'stop') expect(JSON.stringify(state.sdkInputs[1])).not.toContain('rebuild input');
+});
+
+
+it('releases a deferred rebuild when the SDK background snapshot becomes empty (#676)', async () => {
+  const workspace = join(state.home, 'background-rebuild');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  state.backgroundTask = true;
+  state.backgroundTaskGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'turn' });
+  await send('start background work');
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
+  const lifecycle = await import('../builtin-session/lifecycle');
+  const queue = await import('../builtin-session/queue');
+  state.beforeTurn.mockImplementationOnce(async () => {
+    const skill = join(workspace, '.claude', 'skills', 'changed');
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
+  });
+  const pending = await send('queued behind real background work');
+  await vi.waitFor(() => expect(queue.getMessageQueue().some(item => item.id === pending.queueId)).toBe(true));
+  expect(lifecycle.hasQueryBackgroundWork()).toBe(true);
+  expect(state.sdkInputs).toHaveLength(1);
+  state.backgroundTask = false;
+  releaseWrite!(); releaseWrite = undefined;
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(state.query).toHaveBeenCalledTimes(2);
+  expect(state.query.mock.calls[1][0].options.resume).toBe(meta.id);
+});
+
+it.each(['capability-rebuild', 'assistant-boundary'] as const)(
+  'starts fresh turn accounting for %s instead of inheriting prior metrics', async boundary => {
+    const workspace = join(state.home, 'turn-accounting');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    const clockBase = Date.now();
+  let now = clockBase;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    state.toolFrames = true;
+    state.independentInputPump = boundary === 'capability-rebuild';
+    state.queuedFollowup = boundary === 'assistant-boundary';
+    state.beforeResult.mockImplementationOnce(() => {
+      now = clockBase + 1_000;
+      state.toolFrames = false;
+    }).mockImplementationOnce(() => { now = clockBase + 191_000; });
+    if (boundary === 'assistant-boundary') {
+      state.beforeFrame.mockImplementation((frame: { type?: string; subtype?: string }) => {
+        // The second assistant begins well after the previous result. No new
+        // generator yield: this input was already delivered during the old turn.
+        if (state.beforeResult.mock.calls.length === 1 && frame.type === 'stream_event') now = clockBase + 190_000;
+      });
+    }
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+    const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined,
+      { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'realtime' });
+    await send('first turn with a tool');
+    if (boundary === 'capability-rebuild') {
+      await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+      now = clockBase + 190_000;
+      state.replayInputs = true;
+      const skill = join(workspace, '.claude', 'skills', 'changed');
+      await mkdir(skill, { recursive: true });
+      await writeFile(join(skill, 'SKILL.md'), '---\nname: changed\ndescription: fixture\n---\nSynthetic.\n');
+      await send('new independent turn after capability change');
+    }
+    await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const replies = agent.getMessages().filter(row => row.role === 'assistant');
+    expect(replies[0].toolCount).toBe(1);
+    expect(replies.at(-1)?.toolCount).toBe(0);
+    expect(replies.at(-1)?.durationMs).toBe(1_000);
+    expect(replies.at(-1)?.completedAt).toEqual(expect.any(String));
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    expect(engine.getStreamReplaySnapshot({ includeHistory: true }).replayMessages.filter(row => row.role === 'assistant').at(-1)?.completedAt)
+      .toBe(replies.at(-1)?.completedAt);
+    await store.releaseSessionTranscriptForBinding(meta.id);
+    const persisted = await store.getSessionData(meta.id);
+    expect(persisted).not.toBeNull();
+    expect(persisted?.messages.filter(row => row.role === 'assistant').at(-1)?.completedAt).toBe(replies.at(-1)?.completedAt);
+
+  },
+);
+
+it('retains active-turn accounting when a realtime input is consumed before its result', async () => {
+  const workspace = join(state.home, 'realtime-accounting');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  state.independentInputPump = true;
+  state.toolFrames = true;
+  const clockBase = Date.now();
+  let now = clockBase;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: false });
+  const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined,
+    { channelDelivery: NO_CHANNEL_DELIVERY, queueResponseModeOverride: 'realtime' });
+  state.beforeResult.mockImplementationOnce(async () => {
+    now = clockBase + 5_000;
+    expect(await send('same-turn followup')).toMatchObject({ queued: true });
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+    return true; // SDK consumption replay, before the original terminal.
+  }).mockImplementationOnce(() => { now = clockBase + 6_000; });
+  await send('root input');
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  await vi.waitFor(() => expect(state.events.filter(([event]) => event === 'chat:message-complete').at(-1)?.[1])
+    .toMatchObject({ tool_count: 1, duration_ms: 6_000 }));
+});
+
+it('counts the first tool of a boundary-consumed legacy turn before async plan preparation', async () => {
+  const workspace = join(state.home, 'legacy-boundary-accounting');
+  await mkdir(workspace);
+  const sessionId = randomUUID();
+  await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+    createdAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(), runtime: 'builtin' });
+  state.queuedFollowup = true;
+  state.protocolFrames = [
+    { type: 'stream_event', event: { type: 'content_block_start', index: 1,
+      content_block: { type: 'tool_use', id: 'boundary-tool', name: 'Read', input: {} } } },
+    { type: 'stream_event', event: { type: 'content_block_stop', index: 1 } },
+  ];
+  await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+  await agent.enqueueUserMessage('first question', [], undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+  await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  await vi.waitFor(() => expect(state.events.filter(([event]) => event === 'chat:message-complete')).toHaveLength(2));
+  expect(state.events.filter(([event]) => event === 'chat:message-complete').at(-1)?.[1])
+    .toMatchObject({ tool_count: 1, completed_at: expect.any(String) });
+});
+
+// The fixture already supplies state, store, agent, and a controllable writer gate.
+const knowledgeProjectionProbe = vi.hoisted(() => ({
+  diskScopeWhenAssembling: [] as string[][],
+}));
+
+vi.mock('../utils/management-api-client', async original => {
+  const actual = await original<typeof import('../utils/management-api-client')>();
+  return {
+    ...actual,
+    managementApi: async (...args: Parameters<typeof actual.managementApi>) => {
+      if (process.env.AGENTEAM_SIDECAR_ID !== 'knowledge-prompt-probe') return actual.managementApi(...args);
+      const [path] = args;
+      if (path === '/api/im/channel-context') {
+        return { ok: true, channels: [], defaultTarget: null, sourceType: null };
+      }
+      if (path === '/api/knowledge/validate-bindings') return { ok: true };
+      if (path !== '/api/knowledge/list' && path !== '/api/knowledge/prompt') {
+        return actual.managementApi(...args);
+      }
+      let ids: string[] = [];
+      try {
+        const rows = JSON.parse(await readFile(join(state.home, '.agenteam', 'sessions.json'), 'utf8')) as
+          { id: string; materializationState?: string; knowledgeBaseIds?: string[] }[];
+        const current = rows.find(row => row.id === agent.getSessionId());
+        if (current?.materializationState !== 'prepared' || path === '/api/knowledge/prompt') {
+          ids = current?.knowledgeBaseIds ?? [];
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      knowledgeProjectionProbe.diskScopeWhenAssembling.push(ids);
+      return { ok: true, libraries: ids.map(id => ({ id, name: 'Orchard', description: 'Fruit research' })) };
+    },
+  };
+});
+
+it('captures changed Agent defaults on real lazy birth and gives the first SDK Query its libraries', async () => {
+  const workspace = join(state.home, 'knowledge-workspace');
+  const data = join(state.home, '.agenteam');
+  const configPath = join(data, 'config.json');
+  const before = 'kb_0123456789ab';
+  const after = 'kb_fedcba987654';
+  const homeVariable = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const previousHome = process.env[homeVariable];
+  vi.stubEnv(homeVariable, state.home);
+  vi.stubEnv('AGENTEAM_SIDECAR_ID', 'knowledge-prompt-probe');
+  knowledgeProjectionProbe.diskScopeWhenAssembling.length = 0;
+  let send: Promise<unknown> | undefined;
+  try {
+    await mkdir(workspace, { recursive: true });
+    await mkdir(data, { recursive: true });
+    await writeFile(configPath, JSON.stringify({
+      agents: [{ id: 'owner', name: 'Owner', enabled: true, runtime: 'builtin', channels: [], knowledgeBaseIds: [before] }],
+    }));
+    await writeFile(join(data, 'projects.json'), JSON.stringify([{ id: 'project', path: workspace, agentId: 'owner' }]));
+    const legacy = await store.createSession(workspace, { runtime: 'builtin' });
+    const { findProjectAgentByWorkspacePath } = await import('../utils/admin-config');
+    const { snapshotForOwnedSession } = await import('../utils/session-snapshot');
+    const oldAgent = findProjectAgentByWorkspacePath(workspace)!;
+    const existing = await store.createSession(workspace, snapshotForOwnedSession(oldAgent as import('../../shared/types/agent').AgentConfig));
+    expect(await store.getActiveSessionTranscript(legacy.id)!.writer.flush()).toBe(true);
+    expect(await store.getActiveSessionTranscript(existing.id)!.writer.flush()).toBe(true);
+    const { handleAgentSet } = await import('../admin-api');
+    await expect(handleAgentSet({ id: 'owner', key: 'knowledgeBaseIds', value: [after] })).resolves.toMatchObject({ success: true });
+
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    state.publicationGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+    send = agent.enqueueUserMessage('first knowledge turn', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(state.publicationBlocked).toBe(true));
+    releaseWrite!();
+    await send;
+
+    await vi.waitFor(() => expect(state.query).toHaveBeenCalled());
+    const firstQuery: Options = state.query.mock.calls[0][0].options;
+    expect(firstQuery.systemPrompt).toMatchObject({ append: expect.stringContaining('Orchard') });
+    expect(knowledgeProjectionProbe.diskScopeWhenAssembling[0]).toEqual([after]);
+    expect(store.getSessionMetadata(agent.getSessionId())?.knowledgeBaseIds).toEqual([after]);
+    expect(store.getSessionMetadata(existing.id)?.knowledgeBaseIds).toEqual([before]);
+    expect(store.getSessionMetadata(legacy.id)?.knowledgeBaseIds).toBeUndefined();
+  } finally {
+    releaseWrite?.();
+    await send?.catch(() => undefined);
+    vi.stubEnv(homeVariable, previousHome);
+    vi.stubEnv('AGENTEAM_SIDECAR_ID', undefined);
+  }
+});
+
+afterAll(() => {
+  if (savedEgressExpectedIp !== undefined) process.env.AGENTEAM_EGRESS_EXPECTED_IP = savedEgressExpectedIp;
+});
+
+it.each(['rules', 'permission', 'identity', 'native rules'] as const)('guards builtin prompt snapshots across stable resume and %s drift', async drift => {
+  state.interruptCloses = true;
+  const first = await startSdkContractSession(drift === 'identity' ? 'emp-fixture' : undefined);
+  const { lifecycleState } = await import('../builtin-session/lifecycle');
+  const closeQuery = async () => {
+    lifecycleState.query?.close();
+    await vi.waitFor(() => expect(lifecycleState.query).toBeFalsy());
+  };
+  expect(first.systemPrompt).toMatchObject({ snapshot: false });
+  const send = async () => {
+    const count = state.query.mock.calls.length;
+    await agent.enqueueUserMessage('next', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    await vi.waitFor(() => expect(state.query.mock.calls.length).toBe(count + 1), { timeout: 3000 });
+    const options = state.query.mock.calls.at(-1)![0].options as Options;
+    expect(options.resume).toBe(first.sessionId);
+    return options.systemPrompt;
+  };
+  await closeQuery();
+  const stable = await send();
+  expect(stable).toMatchObject({ snapshot: true });
+  expect({ ...(stable as object), snapshot: false }).toEqual(first.systemPrompt);
+  if (drift === 'rules') {
+    await writeFile(join(first.cwd!, 'TEAM.md'), 'REVISED_TEAM_RULE');
+  } else if (drift === 'identity') {
+    expect(first.systemPrompt).toMatchObject({ append: expect.stringContaining('ORIGINAL_PERSONA') });
+    await writeFile(join(first.cwd!, 'employees', 'emp-fixture', 'IDENTITY.md'), 'NEW_PERSONA');
+  } else if (drift === 'native rules') {
+    await writeFile(join(first.cwd!, 'CLAUDE.md'), 'REVISED_NATIVE_RULE');
+  } else {
+    agent.setSessionPermissionMode('plan', 'desktop');
+  }
+  const refreshed = await send();
+  expect(refreshed).toMatchObject({ snapshot: false });
+  if (drift === 'rules') expect(refreshed).toMatchObject({ append: expect.stringContaining('REVISED_TEAM_RULE') });
+  if (drift === 'identity') {
+    expect(refreshed).toMatchObject({ append: expect.stringContaining('NEW_PERSONA') });
+    expect(refreshed).toMatchObject({ append: expect.not.stringContaining('ORIGINAL_PERSONA') });
+  }
+  // SDK 0.3.355 does not overwrite an older recorded prompt on false.
+  await closeQuery();
+  expect(await send()).toEqual(refreshed);
+});
+
+it('keeps live session busy across background-task completion handoff into autonomous continuation turn', async () => {
+  const workspace = join(state.home, 'bg-continuation-workspace');
+  await mkdir(workspace);
+  const meta = await store.createSession(workspace, { runtime: 'builtin' });
+  const { createBuiltinSessionEngine } = await import('../session-engine/builtin-adapter');
+  const engine = createBuiltinSessionEngine();
+
+  let releaseHandoffGap!: () => void;
+  const handoffGapGate = new Promise<void>(resolve => { releaseHandoffGap = resolve; });
+  let enteredHandoffGap!: () => void;
+  const handoffGapEntered = new Promise<void>(resolve => { enteredHandoffGap = resolve; });
+
+  let releaseContinuationTurn!: () => void;
+  const continuationTurnGate = new Promise<void>(resolve => { releaseContinuationTurn = resolve; });
+  let enteredContinuationTurn!: () => void;
+  const continuationTurnEntered = new Promise<void>(resolve => { enteredContinuationTurn = resolve; });
+
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
+
+  state.query.mockImplementationOnce((args: { prompt: AsyncIterable<unknown>; options: { sessionId?: string; resume?: string } }) => {
+    const promptIter = args.prompt[Symbol.asyncIterator]();
+    const sid = args.options.sessionId ?? args.options.resume ?? meta.id;
+    async function* stream() {
+      const firstInput = await promptIter.next();
+      if (firstInput.done) return;
+      // Turn 1: spawns an SDK background task and ends foreground turn
+      yield { type: 'system', subtype: 'init', session_id: sid, uuid: randomUUID(), model: 'claude-sonnet', tools: [], mcp_servers: [] };
+      yield { type: 'system', subtype: 'task_started', task_id: 'bg-1', run_id: 'run-1', tool_use_id: 'tu-bg-1', description: 'subagent' };
+      yield {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [{ task_id: 'bg-1', task_type: 'local_agent', description: 'subagent', ambient: false }],
+      };
+      yield {
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: sid,
+        parent_tool_use_id: null,
+        message: { id: 'resp-1', role: 'assistant', model: 'claude-sonnet', content: [{ type: 'text', text: 'Started background task' }], usage: { input_tokens: 1, output_tokens: 1 } },
+      };
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'Started background task',
+        duration_ms: 10,
+        duration_api_ms: 10,
+        num_turns: 1,
+        total_cost_usd: 0,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        permission_denials: [],
+        session_id: sid,
+        uuid: randomUUID(),
+      };
+
+      // Wait briefly so turn 1 settles to sessionState='idle' while background work stays active
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      // Background task completes; SDK clears background_tasks_changed before emitting session_state_changed:running
+      yield { type: 'system', subtype: 'task_updated', task_id: 'bg-1', run_id: 'run-1', patch: { status: 'completed' } };
+      yield { type: 'system', subtype: 'task_notification', task_id: 'bg-1', run_id: 'run-1', status: 'completed', summary: 'done' };
+      yield { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+
+      // Pause inside the ~6ms handoff window between background_tasks_changed([]) and session_state_changed(running)
+      await new Promise(resolve => setTimeout(resolve, 10));
+      enteredHandoffGap();
+      await handoffGapGate;
+
+      // SDK autonomously starts continuation turn from internal task-notification queue
+      yield { type: 'system', subtype: 'session_state_changed', state: 'running' };
+      yield { type: 'system', subtype: 'init', session_id: sid, uuid: randomUUID(), model: 'claude-sonnet', tools: [], mcp_servers: [] };
+      await new Promise(resolve => setTimeout(resolve, 10));
+      enteredContinuationTurn();
+      await continuationTurnGate;
+
+      yield {
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: sid,
+        parent_tool_use_id: null,
+        message: { id: 'resp-2', role: 'assistant', model: 'claude-sonnet', content: [{ type: 'text', text: 'Background continuation complete' }], usage: { input_tokens: 2, output_tokens: 2 } },
+      };
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'Background continuation complete',
+        duration_ms: 15,
+        duration_api_ms: 15,
+        num_turns: 1,
+        total_cost_usd: 0,
+        usage: { input_tokens: 2, output_tokens: 2 },
+        permission_denials: [],
+        session_id: sid,
+        uuid: randomUUID(),
+      };
+      yield { type: 'system', subtype: 'session_state_changed', state: 'idle' };
+
+      await closeGate;
+    }
+    const gen = stream();
+    return Object.assign(gen, {
+      initializationResult: vi.fn(async () => ({ commands: [] })),
+      interrupt: vi.fn(async () => undefined),
+      close: vi.fn(() => { releaseClose(); }),
+      applyFlagSettings: vi.fn(async () => undefined),
+      setModel: vi.fn(async () => undefined),
+      setPermissionMode: vi.fn(async () => undefined),
+      setMcpServers: vi.fn(async () => undefined),
+      rewindFiles: state.rewindFiles,
+      supportedCommands: vi.fn(async () => []),
+      supportedModels: vi.fn(async () => []),
+      mcpServerStatus: vi.fn(async () => []),
+    });
+  });
+
+  try {
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    await agent.enqueueUserMessage('run background job', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+
+    // 1. Inside the handoff gap after background_tasks_changed([]) and before session_state_changed(running),
+    // live state MUST remain busy (isBusy || hasBackgroundWork === true) so Rust never parks the sidecar into linger.
+    await handoffGapEntered;
+    const gapState = engine.getLiveSessionState();
+    expect(gapState.isBusy || gapState.hasBackgroundWork === true).toBe(true);
+    releaseHandoffGap();
+
+    // 2. Once SDK emits session_state_changed(running) for the autonomous continuation turn,
+    // sessionState MUST transition to 'running' and isBusy MUST be true.
+    await continuationTurnEntered;
+    const runningState = engine.getLiveSessionState();
+    expect(runningState.sessionState).toBe('running');
+    expect(runningState.isBusy).toBe(true);
+    releaseContinuationTurn();
+
+    // 3. After the continuation turn finishes with result + session_state_changed(idle),
+    // sessionState MUST settle back to 'idle' with isBusy=false and hasBackgroundWork=false.
+    await vi.waitFor(() => {
+      const settled = engine.getLiveSessionState();
+      expect(settled.sessionState).toBe('idle');
+      expect(settled.isBusy).toBe(false);
+      expect(settled.hasBackgroundWork).toBe(false);
+    }, { timeout: 5000 });
+  } finally {
+    releaseHandoffGap();
+    releaseContinuationTurn();
+    releaseClose();
+  }
+});

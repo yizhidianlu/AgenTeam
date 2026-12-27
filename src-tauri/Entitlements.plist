@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  AgenTeam Main App Hardened Runtime Entitlements (ISS-017 Phase 0A)
+
+  Minimal host entitlements for AgenTeam.app. JavaScript JIT / unsigned-memory /
+  library-validation exceptions live exclusively in Entitlements.sidecar.plist
+  and are applied only to the bundled Node.js and Claude Agent SDK binaries.
+-->
+<dict>
+    <!-- Allow the signed hardened app to request microphone access for meeting recording -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+
+    <!-- Match Info.plist NSAppleEventsUsageDescription so AI Bash / osascript automation prompts instead of failing with -1743 -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>
