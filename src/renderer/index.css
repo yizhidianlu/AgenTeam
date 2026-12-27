@@ -2342,6 +2342,7 @@ pre code {
   --ink-muted: var(--user-bubble-ink-muted);
   --ink-subtle: var(--user-bubble-ink-muted);
   --line: var(--user-bubble-line);
+  --line-subtle: var(--user-bubble-line);
   --line-strong: var(--user-bubble-line);
   --paper: var(--user-bubble-bg);
   --paper-inset: var(--user-bubble-code-bg);
@@ -2349,11 +2350,18 @@ pre code {
   --code-bg: var(--user-bubble-code-bg);
   --code-header-bg: var(--user-bubble-code-bg);
   --code-text: var(--user-bubble-ink);
+  --code-line-number: var(--user-bubble-ink-muted);
+  --file-icon-text: var(--user-bubble-ink-muted);
   --hover-bg: var(--user-bubble-line);
   --selected-bg: var(--user-bubble-accent-bg);
   --user-bubble-selection-bg: var(--user-bubble-accent-bg);
   background-color: var(--user-bubble-bg);
   color: var(--user-bubble-ink);
+}
+
+/* Prevent the attachment scroller from clipping dark page shadows into gray rectangles. */
+.user-message-bubble .shadow-lg {
+  box-shadow: none;
 }
 
 /* Leave Tailwind's delivery-failure ring intact when shadow is none. */

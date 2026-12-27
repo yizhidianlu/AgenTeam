@@ -1,6 +1,7 @@
 import { REQUIRED_THEME_CSS_TOKENS } from './registry-contract';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import { parse } from 'postcss';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -149,6 +150,22 @@ describe('Theme architecture guardrails', () => {
     expect(css).toContain("html[data-color-scheme='light']");
     expect(css).toContain("html[data-color-scheme='dark']");
     expect(css.match(/--theme-shadow-2xl:/g)).toHaveLength(2);
+  });
+
+  it.each([
+    ['.user-message-bubble', '--line-subtle', 'var(--user-bubble-line)'],
+    ['.user-message-bubble', '--code-line-number', 'var(--user-bubble-ink-muted)'],
+    ['.user-message-bubble', '--file-icon-text', 'var(--user-bubble-ink-muted)'],
+    ['.user-message-bubble .shadow-lg', 'box-shadow', 'none'],
+  ])('keeps %s %s independent of page colors and shadows', (selector, property, expected) => {
+    const css = parse(source('src/renderer/index.css'));
+    let value: string | undefined;
+    css.walkRules(selector, rule => {
+      rule.walkDecls(property, declaration => {
+        value = declaration.value;
+      });
+    });
+    expect(value).toBe(expected);
   });
 
   it('keeps Tailwind utility generation bridged to runtime Theme tokens', () => {
