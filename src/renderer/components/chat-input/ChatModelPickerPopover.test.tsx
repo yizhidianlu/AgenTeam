@@ -1,3 +1,4 @@
+import { syncHubLlmCatalog } from '@/config/services/hubAccountService';
 import { useRef, useState } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -708,5 +709,114 @@ describe('ChatModelPickerPopover', () => {
     const orchPanel = document.querySelector('[data-model-picker-panel="true"]') as HTMLElement;
     expect(orchPanel).not.toBeNull();
     await waitFor(() => expect(within(orchPanel).getByText('不可调节')).toBeVisible());
+  });
+});
+
+vi.mock('@/config/services/hubAccountService', () => ({
+  syncHubLlmCatalog: vi.fn().mockResolvedValue(undefined),
+}));
+
+describe('organization catalog', () => {
+  const sync = vi.mocked(syncHubLlmCatalog);
+  const refresh = () => document.querySelector<HTMLButtonElement>('[data-model-picker-catalog-refresh]');
+  const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+  function show(org = true, runtimeControl?: ModelPickerRuntimeControl, effort = false, hidden = false) {
+    const personal = buildGroups(vi.fn())[0]!;
+    const acme: ModelPickerGroup = {
+      id: 'org:acme', name: 'Acme', iconVendorHint: 'acme',
+      models: [{
+        id: 'acme-model', groupId: 'org:acme', groupName: 'Acme', name: 'Acme Model',
+        effortChoices: effort ? ['low', 'high'] : null,
+        hideReasoningEffort: hidden, select: vi.fn(),
+      }],
+    };
+    const selected = org ? acme : personal;
+    render(<PickerHarness groups={[personal, acme]} runtimeControl={runtimeControl}
+      selectedGroupId={selected.id} selectedModelId={selected.models[0]!.id}
+      reasoningEffort="medium" onReasoningEffortChange={vi.fn()} />);
+  }
+
+  beforeEach(async () => {
+    sync.mockReset().mockResolvedValue(undefined);
+    await i18n.changeLanguage('zh-CN');
+  });
+
+  it('forces sync on opening an organization', async () => {
+    show();
+    await waitFor(() => expect(sync).toHaveBeenCalledWith(true));
+  });
+
+  it('syncs on entering an organization and coalesces rapid tab changes', async () => {
+    show(false);
+    click('Claude');
+    expect(refresh()).toBeNull();
+    await vi.dynamicImportSettled();
+    expect(sync).not.toHaveBeenCalled();
+    click('Acme');
+    await waitFor(() => expect(sync).toHaveBeenCalledWith(true));
+    click('Claude');
+    click('Acme');
+    await vi.dynamicImportSettled();
+    expect(sync).toHaveBeenCalledTimes(1);
+  });
+
+  it('forces sync alongside runtime detection', async () => {
+    const onRuntimeDetectAgain = vi.fn();
+    show(false, { runtime: 'builtin', onRuntimeChange: vi.fn(), onRuntimeDetectAgain,
+      runtimeDetections: { builtin: { installed: true }, codex: { installed: false },
+        antigravity: { installed: false }, 'claude-code': { installed: false } } });
+    click('重新检测');
+    expect(onRuntimeDetectAgain).toHaveBeenCalledOnce();
+    await waitFor(() => expect(sync).toHaveBeenCalledWith(true));
+  });
+
+  it('lets Chat refresh immediately after automatic sync', async () => {
+    show();
+    expect(refresh()).toHaveAccessibleName('重新加载');
+    await waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    fireEvent.click(refresh()!);
+    await waitFor(() => expect(sync).toHaveBeenNthCalledWith(2, true));
+  });
+
+  it('shares pending requests and releases the spinner on completion', async () => {
+    let finish!: () => void;
+    sync.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    show();
+    await waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    fireEvent.click(refresh()!);
+    fireEvent.click(refresh()!);
+    await vi.dynamicImportSettled();
+    expect(sync).toHaveBeenCalledOnce();
+    expect(refresh()!.querySelector('.animate-spin')).toBeInTheDocument();
+    finish();
+    await waitFor(() => expect(refresh()!.querySelector('.animate-spin')).toBeNull());
+    fireEvent.click(refresh()!);
+    await waitFor(() => expect(sync).toHaveBeenCalledTimes(2));
+  });
+
+  it('keeps the picker usable after IPC rejection', async () => {
+    sync.mockRejectedValueOnce(new Error('offline'));
+    show();
+    await waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    await waitFor(() => expect(refresh()!.querySelector('.animate-spin')).toBeNull());
+    click('Claude');
+    expect(screen.getByRole('button', { name: 'Claude Opus 4.6' })).toBeVisible();
+  });
+
+  it('hides personal effort on an organization tab and restores it on return', async () => {
+    show(false);
+    const panel = document.querySelector('[data-model-picker-panel]');
+    click('Acme');
+    expect(panel).toHaveAttribute('data-right-column', 'collapsed');
+    expect(document.querySelector('[data-reasoning-column]')).toBeNull();
+    click('Claude');
+    expect(panel).toHaveAttribute('data-right-column', 'open');
+    await waitFor(() => expect(screen.getByRole('group', { name: '推理强度' })).toBeVisible());
+  });
+
+  it.each([true, false])('respects hideReasoningEffort=%s on capable organization models', hidden => {
+    show(true, undefined, true, hidden);
+    expect(document.querySelector('[data-model-picker-panel]')).toHaveAttribute(
+      'data-right-column', hidden ? 'collapsed' : 'open');
   });
 });
