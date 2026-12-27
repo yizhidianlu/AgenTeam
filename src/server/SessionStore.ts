@@ -1165,7 +1165,7 @@ function isDesktopOrUnknownOrigin(session: SessionMetadata): boolean {
     return true;
 }
 
-export function isLegacyPreQueryManagedCodexDraft(session: SessionMetadata): boolean {
+function needsDraftCheck(session: SessionMetadata): boolean {
     // Versioned births have an explicit lifecycle. Empty or lagging transcript
     // statistics cannot turn a committed V2 Session into a legacy draft.
     // Keep this boundary aligned with Rust via session-history-visibility.json.
@@ -1180,7 +1180,11 @@ export function isLegacyPreQueryManagedCodexDraft(session: SessionMetadata): boo
     if (session.lastMessagePreview) return false;
     if (session.lastContextUsage) return false;
     if (session.runtimeUsageTotals) return false;
-    if (statsShowActivity(session.stats)) return false;
+    return !statsShowActivity(session.stats);
+}
+
+export function isLegacyPreQueryManagedCodexDraft(session: SessionMetadata): boolean {
+    if (!needsDraftCheck(session)) return false;
     try {
         return !sessionHasUserMessages(session.id);
     } catch {
@@ -1189,10 +1193,20 @@ export function isLegacyPreQueryManagedCodexDraft(session: SessionMetadata): boo
 }
 
 export function isHistoryVisibleSession(session: SessionMetadata): boolean {
+    return eligibleForHistory(session) && !isLegacyPreQueryManagedCodexDraft(session);
+}
+
+// Defer the legacy draft user-row check to the streaming pass.
+export function usageScanMetadata() {
+    return getAllSessionMetadata().filter(eligibleForHistory).map(session => ({
+        ...session, needsUser: needsDraftCheck(session),
+    }));
+}
+
+function eligibleForHistory(session: SessionMetadata): boolean {
     return !isHiddenOrEphemeralSession(session)
         && session.materializationState !== 'prepared'
-        && !isSystemMaintenanceSession(session)
-        && !isLegacyPreQueryManagedCodexDraft(session);
+        && !isSystemMaintenanceSession(session);
 }
 
 /**
