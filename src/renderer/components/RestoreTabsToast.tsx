@@ -151,7 +151,7 @@ function Offer({ count, onRestore, onDismiss, activeSessionId, activeTabId }: Pr
             settled.current = true;
             void onRestore();
           }}
-          className="ml-1 inline-flex h-6.5 shrink-0 items-center gap-0.5 rounded-[6px] pl-2 pr-1.5 font-semibold text-[var(--accent-text)] transition-colors duration-[var(--duration-switch)] hover:bg-[var(--toast-hover)]"
+          className="ml-1 inline-flex h-6.5 shrink-0 items-center gap-0.5 rounded-[6px] pl-2 pr-1.5 font-semibold text-[var(--accent-text)] transition-colors duration-[var(--duration-switch)] hover:bg-[var(--toast-hover)] focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-[var(--accent)]"
         >
           {t('restoreTabsToast.restore')}
           <ArrowRightIcon className="size-3.5" />
@@ -161,7 +161,7 @@ function Offer({ count, onRestore, onDismiss, activeSessionId, activeTabId }: Pr
           data-restore-tabs-toast-action="dismiss"
           aria-label={t('restoreTabsToast.close')}
           onClick={dismiss}
-          className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--toast-close)] transition-colors duration-[var(--duration-switch)] hover:bg-[var(--toast-hover)] hover:text-[var(--toast-ink)]"
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[var(--toast-close)] transition-colors duration-[var(--duration-switch)] hover:bg-[var(--toast-hover)] hover:text-[var(--toast-ink)] focus-visible:outline-2 focus-visible:-outline-offset-1 focus-visible:outline-[var(--accent)]"
         >
           <CloseIcon className="size-3.5" />
         </button>

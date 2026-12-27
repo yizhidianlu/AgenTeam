@@ -49,6 +49,15 @@ it.each([
   expect(document.activeElement).toBe(document.body);
 });
 
+it.each(['restore', 'dismiss'])('shows the accent keyboard focus outline on %s', name => {
+  render(toast());
+  expect(action(name)).toHaveClass(
+    'focus-visible:outline-2',
+    'focus-visible:-outline-offset-1',
+    'focus-visible:outline-[var(--accent)]',
+  );
+});
+
 it('expires at 3000ms and ignores restore during exit', () => {
   render(toast());
   tick(2999);
