@@ -32,22 +32,31 @@ html[data-theme-id='agenteam-warm'] {
 html[data-color-scheme='light'],
 html[data-theme-id='agenteam-warm'][data-color-scheme='light'] {
   --user-bubble-bg: #2a2521;
-  --user-bubble-border: 1px solid #2a2521;
+  --user-bubble-border: none;
+  --user-bubble-shadow: 0 1px 2px rgb(25 25 25 / 0.14), 0 4px 12px rgb(25 25 25 / 0.08);
+  --user-bubble-ink: #f6f0e9;
+  --user-bubble-ink-secondary: #ede4da;
+  --user-bubble-ink-muted: #d2c6bb;
+  --user-bubble-line: rgb(255 245 235 / 0.22);
+  --user-bubble-link: #ffb799;
+  --user-bubble-accent-bg: rgb(255 183 153 / 0.18);
+  --user-bubble-accent-ink: #ffe1d3;
+  --user-bubble-code-bg: #3a332d;
   --user-quote-author: #ede4da;
   --user-quote-excerpt: #d2c6bb;
   --user-quote-rule: #c9886b;
-  --user-quote-rule-hover: #e0a084;
+  --channel-badge-bg: #3a332d;
+  --channel-badge-text: #ede4da;
+  --channel-badge-border: #4c443b;
+  --channel-badge-dot-feishu: #22b8cf;
+  --user-quote-rule-hover: #ffb799;
+  --channel-badge-dot-weixin: #4ade80;
+  --channel-badge-dot-wecom: #73abff;
+  --channel-badge-dot-other: #b8afa7;
   --composer-quote-author: #45403a;
   --composer-quote-excerpt: #675f57;
   --composer-quote-rule: #c97856;
   --composer-quote-rule-hover: #b8593a;
-  --channel-badge-bg: #3a332d;
-  --channel-badge-text: #ede4da;
-  --channel-badge-border: #4c443b;
-  --channel-badge-dot-weixin: #4ade80;
-  --channel-badge-dot-feishu: #22b8cf;
-  --channel-badge-dot-wecom: #73abff;
-  --channel-badge-dot-other: #b8afa7;
   --text-accent: #1757ac;
   --selected-bg: #eae6de;
   --ink: #2a2723;
@@ -181,34 +190,40 @@ html[data-theme-id='agenteam-warm'][data-color-scheme='light'] {
   --process-surface: #fdfcf9;
   --accent-text: #a34d31;
   --file-icon-folder: #968571;
-  --user-bubble-ink: #f6f0e9;
-  --user-bubble-link: #ffb799;
   --chat-surface-a0: var(--paper-a0);
   --chat-surface: var(--paper);
   --workspace-panel-bg: var(--global-sidebar-bg);
   --mode-slider-bg: #fffefb;
-  --user-bubble-shadow: 0 1px 2px rgb(25 25 25 / 0.14), 0 4px 12px rgb(25 25 25 / 0.08);
 }
 
 html[data-color-scheme='dark'],
 html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] {
-  --user-bubble-bg: #120f0d;
-  --user-bubble-border: 1px solid #4a433d;
-  --user-quote-author: #ede5db;
-  --user-quote-excerpt: #d2c6bb;
-  --user-quote-rule: #c67d5e;
-  --user-quote-rule-hover: #e09575;
+  --user-bubble-bg: #ede5db;
+  --user-bubble-border: none;
+  --user-bubble-shadow: none;
+  --user-bubble-ink: #241f1b;
+  --user-bubble-ink-secondary: #3d3630;
+  --user-bubble-ink-muted: #574e45;
+  --user-bubble-line: rgb(70 56 42 / 0.16);
+  --user-bubble-link: #93401f;
+  --user-bubble-accent-bg: rgb(184 89 58 / 0.15);
+  --user-bubble-accent-ink: #6e2f1b;
+  --user-bubble-code-bg: #f9f4ed;
+  --user-quote-author: #3d3630;
+  --user-quote-excerpt: #574e45;
+  --user-quote-rule: #b8593a;
+  --channel-badge-bg: #fffaf3;
+  --channel-badge-text: #45403a;
+  --channel-badge-border: rgb(70 56 42 / 0.16);
+  --channel-badge-dot-feishu: #0891a8;
+  --user-quote-rule-hover: #93401f;
+  --channel-badge-dot-weixin: #078844;
+  --channel-badge-dot-wecom: #2f6fe0;
+  --channel-badge-dot-other: #747a83;
   --composer-quote-author: #ede5db;
   --composer-quote-excerpt: #b8aea3;
   --composer-quote-rule: #b87458;
   --composer-quote-rule-hover: #d98b6c;
-  --channel-badge-bg: #292521;
-  --channel-badge-text: #ede5db;
-  --channel-badge-border: #4c453e;
-  --channel-badge-dot-weixin: #4ade80;
-  --channel-badge-dot-feishu: #22b8cf;
-  --channel-badge-dot-wecom: #73abff;
-  --channel-badge-dot-other: #b8afa7;
   --text-accent: #6aabf1;
   --selected-bg: #2e2a26;
   --ink: #f1ece5;
@@ -342,13 +357,10 @@ html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] {
   --process-surface: #1a1815;
   --accent-text: #df8262;
   --file-icon-folder: #ae9f8d;
-  --user-bubble-ink: #f6f0e9;
-  --user-bubble-link: #ffb799;
   --chat-surface-a0: var(--paper-a0);
   --chat-surface: var(--paper);
   --workspace-panel-bg: var(--global-sidebar-bg);
   --mode-slider-bg: #35312c;
-  --user-bubble-shadow: inset 0 1px 0 rgb(255 245 235 / 0.05);
 }
 
 .theme-product-wordmark,

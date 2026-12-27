@@ -2337,20 +2337,28 @@ pre code {
 .user-message-bubble {
   border: var(--user-bubble-border, none);
   --user-bubble-bg-a0: color-mix(in srgb, var(--user-bubble-bg) 0%, transparent);
-  --user-bubble-ink: var(--ink);
-  --user-bubble-ink-secondary: var(--ink-secondary);
-  --user-bubble-ink-muted: var(--ink-muted);
-  --user-bubble-line: var(--line);
-  --user-bubble-line-strong: var(--line-strong);
-  --user-bubble-surface-subtle: var(--hover-bg);
-  --user-bubble-surface-hover: var(--selected-bg);
-  --user-bubble-link: var(--accent-warm);
-  --user-bubble-link-hover: var(--ink);
-  --user-bubble-accent-bg: var(--accent-warm-subtle);
-  --user-bubble-accent-ink: var(--ink);
-  --user-bubble-selection-bg: color-mix(in srgb, var(--accent-warm) 25%, transparent);
+  --ink: var(--user-bubble-ink);
+  --ink-secondary: var(--user-bubble-ink-secondary);
+  --ink-muted: var(--user-bubble-ink-muted);
+  --ink-subtle: var(--user-bubble-ink-muted);
+  --line: var(--user-bubble-line);
+  --line-strong: var(--user-bubble-line);
+  --paper: var(--user-bubble-bg);
+  --paper-inset: var(--user-bubble-code-bg);
+  --paper-elevated: var(--user-bubble-code-bg);
+  --code-bg: var(--user-bubble-code-bg);
+  --code-header-bg: var(--user-bubble-code-bg);
+  --code-text: var(--user-bubble-ink);
+  --hover-bg: var(--user-bubble-line);
+  --selected-bg: var(--user-bubble-accent-bg);
+  --user-bubble-selection-bg: var(--user-bubble-accent-bg);
   background-color: var(--user-bubble-bg);
   color: var(--user-bubble-ink);
+}
+
+/* Leave Tailwind's delivery-failure ring intact when shadow is none. */
+.user-message-bubble:not(.ring-1) {
+  box-shadow: var(--user-bubble-shadow);
 }
 
 .user-message-bubble .channel-badge {
@@ -2380,19 +2388,21 @@ pre code {
   color: var(--user-bubble-ink);
 }
 
-/* Re-scope Markdown semantic tokens inside the dark user bubble so headings,
-   lists, blockquotes, links, inline code, tables, rules, kbd, and mark stay
-   high-contrast without touching assistant prose or attachment cards. */
+/* Keep shared Markdown components on the inverted surface. */
 .user-message-bubble .user-message-content {
   --ink: var(--user-bubble-ink);
-  --ink-secondary: var(--user-bubble-ink-secondary);
-  --ink-muted: var(--user-bubble-ink-muted);
-  --line: var(--user-bubble-line);
-  --line-strong: var(--user-bubble-line-strong);
-  --paper-inset: var(--user-bubble-surface-subtle);
   --accent-warm: var(--user-bubble-link);
-  --accent-warm-hover: var(--user-bubble-link-hover);
+  --accent-warm-hover: var(--user-bubble-ink);
   --accent-warm-subtle: var(--user-bubble-accent-bg);
+}
+
+.user-message-bubble .user-message-content .markdown-inline-code-chip {
+  background-color: var(--user-bubble-code-bg);
+}
+
+.user-message-bubble [data-session-mention] {
+  color: var(--user-bubble-accent-ink);
+  background-color: var(--user-bubble-accent-bg);
 }
 
 .user-message-bubble .user-message-content .markdown-code-block {
@@ -2403,34 +2413,11 @@ html[data-theme-id='agenteam-warm'] .process-group {
   background-color: var(--process-surface);
 }
 
-html[data-theme-id='agenteam-warm'] .user-message-bubble {
-  --user-bubble-ink: inherit;
-  --user-bubble-link: inherit;
-  --ink: var(--user-bubble-ink);
-  --ink-secondary: var(--user-quote-author);
-  --ink-muted: var(--user-quote-excerpt);
-  --ink-subtle: var(--ink-muted);
-  --line: rgb(255 245 235 / 0.22);
-  --line-strong: rgb(255 245 235 / 0.38);
-  --hover-bg: rgb(255 245 235 / 0.10);
-  --selected-bg: rgb(255 245 235 / 0.16);
-  --paper: var(--user-bubble-bg);
-  --paper-inset: var(--channel-badge-bg);
-  --paper-elevated: var(--channel-badge-bg);
-  --code-bg: var(--user-bubble-bg);
-  --code-header-bg: var(--channel-badge-bg);
-  --code-text: var(--ink);
-  --user-bubble-selection-bg: rgb(255 245 235 / 0.22);
-  --user-bubble-accent-bg: var(--hover-bg);
-  --tw-shadow: var(--user-bubble-shadow);
-  box-shadow: var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow);
-}
-
-/* Prism writes inline token colors for the page scheme, even on dark bubbles. */
-html[data-theme-id='agenteam-warm'] .user-message-bubble pre,
-html[data-theme-id='agenteam-warm'] .user-message-bubble pre * {
+/* Prism's inline colors follow the page scheme, opposite to the bubble. */
+.user-message-bubble pre,
+.user-message-bubble pre * {
   color: var(--user-bubble-ink) !important;
-  background: var(--code-bg) !important;
+  background: var(--user-bubble-code-bg) !important;
 }
 
 /* User message bubble */
@@ -4561,7 +4548,7 @@ html[data-color-scheme='dark'] {
 }
 
 /* ==========================================================================
-   Court ('法庭') Theme — Exact User-Calibrated Chrome & High-Contrast Bubbles
+   AgenTeam Ocean Theme — Exact User-Calibrated Chrome & High-Contrast Bubbles
    Scoped strictly to html[data-theme-id='court']; zero impact on other themes.
    ========================================================================== */
 html[data-theme-id='court'] {
@@ -4614,46 +4601,6 @@ html[data-theme-id='court'][data-color-scheme='dark'] {
   --file-icon-json: #96b0e6;
   --file-icon-archive: #9bb2e2;
   --file-icon-secure: #6a8dd8;
-}
-
-html[data-theme-id='court'][data-color-scheme='light'] .user-message-bubble {
-  --user-bubble-bg: #000000;
-  --user-bubble-bg-a0: rgb(0 0 0 / 0);
-  --user-bubble-ink: #ffffff;
-  --user-bubble-ink-secondary: #e5e7eb;
-  --user-bubble-ink-muted: #b8bfce;
-  --user-bubble-line: rgb(255 255 255 / 0.18);
-  --user-bubble-line-strong: rgb(255 255 255 / 0.34);
-  --user-bubble-surface-subtle: rgb(255 255 255 / 0.10);
-  --user-bubble-surface-hover: rgb(255 255 255 / 0.16);
-  --user-bubble-link: #8fb0f0;
-  --user-bubble-link-hover: #ffffff;
-  --user-bubble-accent-bg: rgb(106 141 216 / 0.24);
-  --user-bubble-accent-ink: #dbe6fb;
-  --user-bubble-selection-bg: rgb(106 141 216 / 0.42);
-}
-
-html[data-theme-id='court'][data-color-scheme='dark'] .user-message-bubble {
-  --user-bubble-bg: #f2f2f2;
-  --user-bubble-bg-a0: rgb(242 242 242 / 0);
-  --user-bubble-ink: #0a0a0a;
-  --user-bubble-ink-secondary: #262626;
-  --user-bubble-ink-muted: #525252;
-  --user-bubble-line: rgb(10 10 10 / 0.16);
-  --user-bubble-line-strong: rgb(10 10 10 / 0.28);
-  --user-bubble-surface-subtle: rgb(10 10 10 / 0.06);
-  --user-bubble-surface-hover: rgb(10 10 10 / 0.12);
-  --user-bubble-link: #002f9b;
-  --user-bubble-link-hover: #001d71;
-  --user-bubble-accent-bg: rgb(0 47 155 / 0.12);
-  --user-bubble-accent-ink: #002f9b;
-  --user-bubble-selection-bg: rgb(0 47 155 / 0.22);
-  border-color: #d4d4d4;
-}
-
-html[data-theme-id='court'][data-color-scheme='dark'] .meeting-bubble-right.has-tail::after {
-  border-top-color: #d4d4d4;
-  border-right-color: #d4d4d4;
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-mode-segmented {
