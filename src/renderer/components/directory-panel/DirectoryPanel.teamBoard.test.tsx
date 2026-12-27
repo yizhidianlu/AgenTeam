@@ -418,6 +418,19 @@ describe('TeamBoard', () => {
     expect(board).not.toHaveTextContent('New Chat');
   });
 
+  it.each(['zh-CN', 'en-US'])('omits the reply label on current and other member cards in %s', async locale => {
+    setActivity({ 'session-lead': 'running', 'session-worker': 'running' });
+    await openBoard({ onOpenSession: vi.fn() });
+    try {
+      await act(async () => { await i18n.changeLanguage(locale); });
+      for (const name of ['项目负责人', '开发一号']) {
+        expect(card(name)).not.toHaveTextContent(/定位回执|View reply/);
+      }
+    } finally {
+      await act(async () => { await i18n.changeLanguage('zh-CN'); });
+    }
+  });
+
   it('opens the member session through the existing navigation callback', async () => {
     const onOpenSession = vi.fn();
     setActivity({ 'session-lead': 'running', 'session-worker': 'running' });

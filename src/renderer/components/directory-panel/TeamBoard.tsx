@@ -170,7 +170,6 @@ export function TeamBoard({
               <span className={status === 'working' && preview ? 'sr-only' : status === 'error' ? 'text-[var(--error)]' : ''}>{label}</span>
               {preview && <span className={status === 'working' ? 'line-clamp-2' : 'mt-1 line-clamp-2'} title={preview}>{preview}</span>}
             </span>
-            {!current && onOpenSession && <span className="shrink-0 text-[var(--accent-text)]">{t(`${key}.locate`)}</span>}
           </span>
         )}
       </button>
