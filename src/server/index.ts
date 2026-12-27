@@ -122,8 +122,8 @@ import {
   runSidecarBootstrap,
   type SidecarComposition,
 } from './sidecar-composition';
+import { GlobalUsageStatsService } from './utils/global-stats-cache';
 import {
-  aggregateGlobalUsageStats,
   buildSessionDetailedUsageStats,
 } from './utils/usage-stats';
 import { toClientSessionMetadata } from './utils/session-metadata-wire';
@@ -521,7 +521,8 @@ import {
   deleteSession,
   getAllSessionMetadata,
   getSessionData,
-  getSessionDataFromMetadata,
+  getActiveSessionTranscript,
+  usageScanMetadata,
   getSessionMetadata,
   getPersistedSessionMetadata,
   getSessionsByAgentDir,
@@ -566,7 +567,7 @@ import {
   shrinkSessionMessagesForClient,
 } from './utils/session-message-preview';
 import type { AgentConfig } from '../shared/types/agent';
-import type { SessionData, SessionMetadata } from './types/session';
+import type { SessionMetadata } from './types/session';
 import { createConcreteProviderRoute, isConcreteProviderRoute, type ProviderRoute } from '../shared/providerRoute';
 import { initCredentialCapability } from './mcp-oauth/secret-vault';
 import { initLogger, getLoggerDiagnostics, withLogContext, setStdioBrokenProbe } from './logger';
@@ -710,7 +711,7 @@ import {
 } from './utils/cron-event-relay';
 import { stripHeartbeatToken } from './utils/heartbeat-response';
 import { readProactiveHeartbeatNotice } from './utils/proactive-heartbeat';
-import { DataRootConfigError, resolveAgenteamDataPath } from './utils/data-root';
+import { DataRootConfigError, resolveAgenteamDataDir, resolveAgenteamDataPath } from './utils/data-root';
 
 // Node v24 V8 compile cache. `server-dist.js` is a multi-megabyte bundle, so
 // caching compiled modules removes repeat parse/compile work from Sidecar
@@ -2548,6 +2549,11 @@ function startupBeacon(step: string): void {
   }
 }
 
+const globalUsage = new GlobalUsageStatsService(
+  resolveAgenteamDataDir, usageScanMetadata,
+  id => getActiveSessionTranscript(id)?.writer.projection.messages.values(),
+);
+
 async function main() {
   markManagementHostActive();
   startupBeacon(
@@ -3885,16 +3891,7 @@ async function main() {
             );
           }
 
-          const allSessions = getAllSessionMetadata();
-
-          const now = Date.now();
-          const rangeDays = range === '7d' ? 7 : range === '30d' ? 30 : 60;
-          const cutoff = now - rangeDays * 86400_000;
-          const sessions: SessionData[] = [];
-          for (const session of allSessions) {
-            if (isHistoryVisibleSession(session)) sessions.push(await getSessionDataFromMetadata(session));
-          }
-          const stats = aggregateGlobalUsageStats(sessions, cutoff);
+          const stats = await globalUsage.getStats(range === '7d' ? 7 : range === '30d' ? 30 : 60);
 
           return jsonResponse({
             success: true,

@@ -130,14 +130,40 @@ export function aggregateGlobalUsageStats(
   sessions: readonly SessionData[],
   cutoffMs: number,
 ): GlobalUsageStats {
+  return aggregateUsageRows(sessions.map(session => ({
+    providerId: session.providerId,
+    entries: session.messages.map(message => ({
+      timestampMs: Date.parse(message.timestamp),
+      role: message.role,
+      human: message.role === 'user' && isHumanUserMessage(message, session.origin),
+      usage: message.usage,
+    })),
+  })), cutoffMs);
+}
+
+export interface UsageRow {
+  timestampMs: number;
+  role: SessionMessage['role'];
+  human?: boolean;
+  usage?: MessageUsage;
+}
+
+export interface SessionUsage {
+  providerId?: string;
+  entries: UsageRow[];
+  maxTimestampMs?: number;
+}
+
+export function aggregateUsageRows(sessions: readonly SessionUsage[], cutoffMs: number): GlobalUsageStats {
   const summary = { ...emptySummary(), totalSessions: 0 };
   const dailyMap = new Map<string, GlobalUsageStats['daily'][number]>();
   const byModel: UsageByModel = {};
 
   for (const session of sessions) {
+    if (session.maxTimestampMs !== undefined && session.maxTimestampMs < cutoffMs) continue;
     let hasInRangeMessage = false;
-    for (const message of session.messages) {
-      const timestampMs = Date.parse(message.timestamp);
+    for (const message of session.entries) {
+      const { timestampMs } = message;
       if (!Number.isFinite(timestampMs) || timestampMs < cutoffMs) continue;
 
       hasInRangeMessage = true;
@@ -151,7 +177,7 @@ export function aggregateGlobalUsageStats(
       if (message.role === 'user') {
         summary.turnCount++;
         daily.turnCount++;
-        if (isHumanUserMessage(message, session.origin)) {
+        if (message.human) {
           summary.humanQueryCount++;
           daily.humanQueryCount++;
         }
