@@ -399,8 +399,8 @@ function ChatModelPickerContent({
         !item.hideReasoningEffort && (item.effortChoices?.length ?? 0) > 0,
       ) ?? false;
     }
-    // Keep the unavailable state for the selected provider in a mixed catalog.
-    if (inspectedItem && allItems.some(item => !item.hideReasoningEffort && (item.effortChoices?.length ?? 0) > 0)) return true;
+    // Preserve the mixed-catalog layout for same-provider and automatic selection.
+    if (allItems.some(item => (item.effortChoices?.length ?? 0) > 0)) return true;
     if (
       selectedItem
       && selectedItem.effortChoices !== null
