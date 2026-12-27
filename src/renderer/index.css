@@ -1160,8 +1160,8 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 .sidebar-tail:lang(en) { --tail-w: 5em; }
 .sidebar-badges { display: flex; justify-content: flex-end; gap: 4px; }
 :is(.sidebar-badges, .sidebar-dot):empty { display: none; }
-/* Center a 6px dot on the same axis as a 20px icon. */
-.sidebar-dot { display: grid; place-items: center; margin-right: 7px; }
+/* Occupy the same 20px track as a circular badge so column 1 and column 2+ both stay aligned. */
+.sidebar-dot { display: grid; place-items: center; width: 20px; }
 .sidebar-value {
   flex: none;
   width: var(--tail-w);
