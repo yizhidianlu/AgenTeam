@@ -5246,7 +5246,10 @@ it('aligns session, team and paging tails without moving titles on hover', () =>
   const tail = styles.slice(styles.indexOf('/* Pagination has no badges'), styles.indexOf('@container sidebar-list (max-width: 240px)')).replace(/\s+/g, ' ');
   expect(tail).toMatch(/\.sidebar-tail \{[^}]*display: flex; gap: 4px;/);
   expect(tail).toContain(':is(.sidebar-badges, .sidebar-dot):empty { display: none; }');
-  expect(tail).toMatch(/\.sidebar-dot \{[^}]*margin-right: 7px;/);
+  expect(tail).toMatch(/\.sidebar-badges \{[^}]*gap: 4px;/);
+  const dotRule = tail.match(/\.sidebar-dot \{[^}]*\}/)?.[0];
+  expect(dotRule).toContain('width: 20px;');
+  expect(dotRule).not.toMatch(/\bmargin(?:-[\w-]+)?:/);
   expect(tail).toContain('.sidebar-value { flex: none; width: var(--tail-w); margin-left: 2px; text-align: right; white-space: nowrap; }');
   expect(tail).toContain('[data-global-sidebar-load-more] .sidebar-value { width: auto; margin-left: 0; }');
   expect(tail).toContain('&[data-priority] > .sidebar-tail { order: 1; }');
