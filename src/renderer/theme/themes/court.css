@@ -16,10 +16,28 @@ html[data-theme-id='court'] {
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] {
+  --user-bubble-bg: #000000;
+  --user-bubble-border: none;
+  --user-bubble-shadow: none;
+  --user-bubble-ink: #ffffff;
+  --user-bubble-ink-secondary: #e5e7eb;
+  --user-bubble-ink-muted: #b8bfce;
+  --user-bubble-line: rgb(255 255 255 / 0.18);
+  --user-bubble-link: #8fb0f0;
+  --user-bubble-accent-bg: rgb(106 141 216 / 0.28);
+  --user-bubble-accent-ink: #dbe6fb;
+  --user-bubble-code-bg: #1c1f26;
   --user-quote-author: #e8edf7;
   --user-quote-excerpt: #c4cddf;
-  --user-quote-rule: #3b6fd8;
-  --user-quote-rule-hover: #5b8def;
+  --user-quote-rule: #5b8def;
+  --channel-badge-bg: #1c1f26;
+  --channel-badge-text: #e6ebf5;
+  --channel-badge-border: rgb(255 255 255 / 0.16);
+  --channel-badge-dot-feishu: #22b8cf;
+  --user-quote-rule-hover: #8fb0f0;
+  --channel-badge-dot-weixin: #4ade80;
+  --channel-badge-dot-wecom: #73abff;
+  --channel-badge-dot-other: #b8afa7;
   --composer-quote-author: #262933;
   --composer-quote-excerpt: #5c6375;
   --composer-quote-rule: #122b68;
@@ -153,9 +171,6 @@ html[data-theme-id='court'][data-color-scheme='light'] {
   --process-surface: #f7f9fc;
   --mode-slider-bg: #ffffff;
   --toast-bg: #ffffff;
-  --channel-badge-bg: #1c2638;
-  --channel-badge-text: #e8edf7;
-  --channel-badge-border: #2f3e59;
   --peer-review-active-bg: #dce6fa;
   --peer-review-active-ink: #122b68;
   --peer-review-active-border: #6a8dd8;
@@ -167,10 +182,28 @@ html[data-theme-id='court'][data-color-scheme='light'] {
 }
 
 html[data-theme-id='court'][data-color-scheme='dark'] {
+  --user-bubble-bg: #f2f2f2;
+  --user-bubble-border: none;
+  --user-bubble-shadow: none;
+  --user-bubble-ink: #0a0a0a;
+  --user-bubble-ink-secondary: #262626;
+  --user-bubble-ink-muted: #525252;
+  --user-bubble-line: rgb(10 10 10 / 0.16);
+  --user-bubble-link: #002f9b;
+  --user-bubble-accent-bg: rgb(0 47 155 / 0.12);
+  --user-bubble-accent-ink: #002f9b;
+  --user-bubble-code-bg: #ffffff;
   --user-quote-author: #1a1d24;
   --user-quote-excerpt: #4a5160;
   --user-quote-rule: #122b68;
-  --user-quote-rule-hover: #1d3c7c;
+  --channel-badge-bg: #ffffff;
+  --channel-badge-text: #262933;
+  --channel-badge-border: rgb(10 10 10 / 0.12);
+  --channel-badge-dot-feishu: #0891a8;
+  --user-quote-rule-hover: #002f9b;
+  --channel-badge-dot-weixin: #078844;
+  --channel-badge-dot-wecom: #2f6fe0;
+  --channel-badge-dot-other: #747a83;
   --composer-quote-author: #e6ebf5;
   --composer-quote-excerpt: #a6b0c3;
   --composer-quote-rule: #4a7ae0;
@@ -304,9 +337,6 @@ html[data-theme-id='court'][data-color-scheme='dark'] {
   --process-surface: #181a20;
   --mode-slider-bg: #24262e;
   --toast-bg: #303030;
-  --channel-badge-bg: #e2e7f2;
-  --channel-badge-text: #121929;
-  --channel-badge-border: #c5cfe3;
   --peer-review-active-bg: #1c2d52;
   --peer-review-active-ink: #dce6fa;
   --peer-review-active-border: #6a8dd8;

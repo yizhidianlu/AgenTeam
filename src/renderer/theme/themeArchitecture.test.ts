@@ -1,6 +1,7 @@
 import { REQUIRED_THEME_CSS_TOKENS } from './registry-contract';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import { parse } from 'postcss';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -151,6 +152,22 @@ describe('Theme architecture guardrails', () => {
     expect(css.match(/--theme-shadow-2xl:/g)).toHaveLength(2);
   });
 
+  it.each([
+    ['.user-message-bubble', '--line-subtle', 'var(--user-bubble-line)'],
+    ['.user-message-bubble', '--code-line-number', 'var(--user-bubble-ink-muted)'],
+    ['.user-message-bubble', '--file-icon-text', 'var(--user-bubble-ink-muted)'],
+    ['.user-message-bubble .shadow-lg', 'box-shadow', 'none'],
+  ])('keeps %s %s independent of page colors and shadows', (selector, property, expected) => {
+    const css = parse(source('src/renderer/index.css'));
+    let value: string | undefined;
+    css.walkRules(selector, rule => {
+      rule.walkDecls(property, declaration => {
+        value = declaration.value;
+      });
+    });
+    expect(value).toBe(expected);
+  });
+
   it('keeps Tailwind utility generation bridged to runtime Theme tokens', () => {
     const entry = source('src/renderer/index.css');
     const theme = source('src/renderer/theme/themes/agenteam-warm.css');
@@ -271,7 +288,7 @@ describe('Theme architecture guardrails', () => {
     expect(source('src/renderer/theme/bootstrap.ts')).toContain('THEME_BOOTSTRAP_VERSION = 2');
   });
 
-  it('prevents Warm global scheme fallbacks from leaking quote bar tokens into optional themes', () => {
+  function checkQuoteOverrides(themeId: string, scheme: string, css: string) {
     const quoteTokens = [
       '--composer-quote-author',
       '--composer-quote-excerpt',
@@ -284,52 +301,49 @@ describe('Theme architecture guardrails', () => {
     ] as const;
 
     const warmSheet = parseThemeStylesheet(source('src/renderer/theme/themes/agenteam-warm.css'));
-    const warmRuleColors = new Set<string>();
-    for (const scheme of ['light', 'dark'] as const) {
-      const warmSelector = `html[data-theme-id='agenteam-warm'][data-color-scheme='${scheme}']`;
-      const warmFallback = `html[data-color-scheme='${scheme}']`;
-      const warmTokens = collectDeclaredTokens(collectContractBlocks(
-        warmSheet.topLevelBlocks,
-        warmSelector,
-        [[warmFallback, warmSelector]],
-        warmSelector,
-      ));
-      for (const ruleKey of [
-        '--composer-quote-rule',
-        '--composer-quote-rule-hover',
-        '--user-quote-rule',
-        '--user-quote-rule-hover',
-      ]) {
-        const value = warmTokens.get(ruleKey)?.toLowerCase();
-        if (value) warmRuleColors.add(value);
-      }
+    const warmSelector = `html[data-theme-id='agenteam-warm'][data-color-scheme='${scheme}']`;
+    const warmFallback = `html[data-color-scheme='${scheme}']`;
+    const warmTokens = collectDeclaredTokens(collectContractBlocks(
+      warmSheet.topLevelBlocks,
+      warmFallback,
+      [[warmFallback, warmSelector]],
+      warmFallback,
+    ));
+    const selector = `html[data-theme-id='${themeId}'][data-color-scheme='${scheme}']`;
+    const themeTokens = collectDeclaredTokens(collectContractBlocks(
+      parseThemeStylesheet(css).topLevelBlocks,
+      selector,
+      [[selector]],
+      selector,
+    ));
 
-      for (const themeId of ['agenteam-light', 'court'] as const) {
-        const sheet = parseThemeStylesheet(source(`src/renderer/theme/themes/${themeId}.css`));
-        const selector = `html[data-theme-id='${themeId}'][data-color-scheme='${scheme}']`;
-        const themeTokens = collectDeclaredTokens(collectContractBlocks(
-          sheet.topLevelBlocks,
-          selector,
-          [[selector]],
-          selector,
-        ));
-        // Effective cascade when agenteam-warm.css is bundled in main CSS + optional theme stylesheet is active
-        const cascaded = new Map([...warmTokens, ...themeTokens]);
-        for (const token of quoteTokens) {
-          expect(themeTokens.get(token), `${themeId}.${scheme} must explicitly declare ${token} to override Warm global fallback`).toBeDefined();
-        }
-        for (const ruleKey of [
-          '--composer-quote-rule',
-          '--composer-quote-rule-hover',
-          '--user-quote-rule',
-          '--user-quote-rule-hover',
-        ]) {
-          expect(
-            warmRuleColors.has(cascaded.get(ruleKey)!.toLowerCase()),
-            `${themeId}.${scheme} ${ruleKey} (${cascaded.get(ruleKey)}) must not inherit Warm terracotta token`,
-          ).toBe(false);
-        }
+    // Scheme C intentionally shares #c97856, #b8593a and #93401f with Warm.
+    // The more specific theme selector wins even when the colors match.
+    const cascaded = new Map([...warmTokens, ...themeTokens]);
+    for (const token of quoteTokens) {
+      const label = `${themeId}.${scheme} ${token}`;
+      const fallback = warmTokens.get(token);
+      expect(fallback, `Missing Warm fallback for ${label}`).toBeTruthy();
+      const own = themeTokens.get(token);
+      expect(own?.trim(), `${label} would inherit Warm fallback ${fallback}`).toBeTruthy();
+      expect(own, label).not.toMatch(/var\s*\(/i);
+      expect(cascaded.get(token), label).toBe(own);
+    }
+  }
+
+  it('prevents Warm global scheme fallbacks from leaking quote bar tokens into optional themes', () => {
+    for (const themeId of ['agenteam-light', 'court']) {
+      const css = source(`src/renderer/theme/themes/${themeId}.css`);
+      for (const scheme of ['light', 'dark']) {
+        checkQuoteOverrides(themeId, scheme, css);
       }
     }
+  });
+
+  it('detects a missing override even when Warm supplies the same color', () => {
+    const css = source('src/renderer/theme/themes/agenteam-light.css')
+      .replace(/--user-quote-rule:\s*#b8593a;/i, '');
+    expect(() => checkQuoteOverrides('agenteam-light', 'dark', css))
+      .toThrow('agenteam-light.dark --user-quote-rule would inherit Warm fallback #b8593a');
   });
 });

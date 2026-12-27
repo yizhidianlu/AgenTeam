@@ -70,7 +70,7 @@ describe('ThemeRegistry', () => {
     expect(displayNames).toEqual([
       'AgenTeam Light',
       'AgenTeam Warm',
-      '法庭',
+      'AgenTeam Ocean',
     ]);
     for (const removedId of retiredThemeIds) {
       expect(themeRegistry.getProductionIds()).not.toContain(removedId);

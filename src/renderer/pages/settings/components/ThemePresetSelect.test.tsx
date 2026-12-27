@@ -11,7 +11,7 @@ describe('ThemePresetSelect', () => {
     const trigger = screen.getByRole('button', { name: 'AgenTeam Warm' });
     fireEvent.click(trigger);
     expect(screen.getAllByRole('button').filter(button => button !== trigger).map(button => button.textContent))
-      .toEqual(['AgenTeam Light', 'AgenTeam Warm', '法庭']);
+      .toEqual(['AgenTeam Light', 'AgenTeam Warm', 'AgenTeam Ocean']);
   });
 
   it('renders every accepted Theme in one flat list and persists only the selected Theme ID', async () => {
@@ -33,7 +33,7 @@ describe('ThemePresetSelect', () => {
     const swatches = lightOption.querySelector('span[aria-hidden="true"]');
     expect(swatches?.children[0]).toHaveStyle({ backgroundColor: '#191919' });
     expect(swatches?.children[1]).toHaveStyle({ backgroundColor: '#ba5b3c' });
-    expect(screen.getByRole('button', { name: '法庭' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'AgenTeam Ocean' })).toBeInTheDocument();
     for (const removedName of ['AgenTeam Classic', 'AgenTeam Classic2', 'Sage', 'Claude', 'Absolutely', 'Linear', 'Proof', 'Codex', 'Raycast']) {
       expect(screen.queryByRole('button', { name: removedName })).not.toBeInTheDocument();
     }
@@ -52,7 +52,7 @@ describe('ThemePresetSelect', () => {
     expect(indicator!.compareDocumentPosition(swatchGroup!) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '法庭' }));
+      fireEvent.click(screen.getByRole('button', { name: 'AgenTeam Ocean' }));
     });
     expect(onPersistTheme).toHaveBeenCalledWith('court');
   });

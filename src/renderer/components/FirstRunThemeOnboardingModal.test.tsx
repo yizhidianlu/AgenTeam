@@ -32,7 +32,7 @@ describe('FirstRunThemeOnboardingModal (Scheme A)', () => {
     expect(nightBtn).toHaveAttribute('aria-checked', 'false');
 
     // Court is folded inside "其他主题 (1)" by default
-    expect(screen.queryByRole('radio', { name: /法庭|Court/i })).toBeNull();
+    expect(screen.queryByRole('radio', { name: /AgenTeam Ocean/i })).toBeNull();
     const otherToggle = screen.getByRole('button', { name: /其他主题|Other themes/i });
     expect(otherToggle).toHaveAttribute('aria-expanded', 'false');
 
@@ -52,7 +52,7 @@ describe('FirstRunThemeOnboardingModal (Scheme A)', () => {
     // Expand Other Themes -> Court becomes selectable
     fireEvent.click(otherToggle);
     expect(otherToggle).toHaveAttribute('aria-expanded', 'true');
-    const courtRow = screen.getByRole('radio', { name: /法庭|Court/i });
+    const courtRow = screen.getByRole('radio', { name: /AgenTeam Ocean/i });
     fireEvent.click(courtRow);
     expect(courtRow).toHaveAttribute('aria-checked', 'true');
     expect(onPreviewChange).toHaveBeenLastCalledWith({

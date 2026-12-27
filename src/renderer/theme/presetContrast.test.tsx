@@ -161,32 +161,102 @@ describe('production Theme contrast', () => {
     }
   });
 
-  it.each(['light', 'dark'] as const)('uses the approved %s bubble and readable channel and quote text', scheme => {
-    const theme = themeRegistry.getAcceptedDefinitions().find(item => item.id === 'agenteam-light')!;
-    const tokens = tokensFor(theme.stylesheetText, theme.id, scheme);
-    const dark = scheme === 'dark';
-    expect(Object.fromEntries(tokens)).toMatchObject({
-      '--user-bubble-bg': dark ? '#2b2b2d' : 'color-mix(in srgb, var(--paper-inset) 30%, var(--paper))',
-      '--user-bubble-border': dark ? '1px solid rgb(255 255 255 / 0.10)' : '1px solid var(--line-subtle)',
-      '--user-quote-author': dark ? '#d6d6d8' : '#3d3d3d',
-      '--user-quote-excerpt': dark ? '#a8a8a8' : '#5c5c5c',
-      '--channel-badge-bg': dark ? '#1b1d21' : '#ffffff',
-      '--channel-badge-text': dark ? '#d5dbe4' : '#334155',
-      '--channel-badge-border': dark ? 'rgb(255 255 255 / 0.16)' : 'rgb(15 23 42 / 0.14)',
-      '--channel-badge-dot-weixin': dark ? '#07c160' : '#07a854',
-      '--channel-badge-dot-feishu': dark ? '#22b8cf' : '#0891a8',
-      '--channel-badge-dot-wecom': dark ? '#5b93f5' : '#2f6fe0',
-      '--channel-badge-dot-other': dark ? '#9ca3af' : '#747a83',
-    });
-    expect(contrast(tokens.get('--channel-badge-text')!, tokens.get('--channel-badge-bg')!)).toBeGreaterThanOrEqual(4.5);
-    const bubbleBg = dark
-      ? tokens.get('--user-bubble-bg')!
-      : '#' + [1, 3, 5].map(offset => Math.round(
-          Number.parseInt(tokens.get('--paper-inset')!.slice(offset, offset + 2), 16) * 0.3
-          + Number.parseInt(tokens.get('--paper')!.slice(offset, offset + 2), 16) * 0.7,
-        ).toString(16).padStart(2, '0')).join('');
-    for (const key of ['--user-quote-author', '--user-quote-excerpt']) {
-      expect(contrast(tokens.get(key)!, bubbleBg)).toBeGreaterThanOrEqual(4.5);
+  const bubbleKeys = [
+    '--user-bubble-bg',
+    '--user-bubble-border',
+    '--user-bubble-shadow',
+    '--user-bubble-ink',
+    '--user-bubble-ink-secondary',
+    '--user-bubble-ink-muted',
+    '--user-bubble-line',
+    '--user-bubble-link',
+    '--user-bubble-accent-bg',
+    '--user-bubble-accent-ink',
+    '--user-bubble-code-bg',
+    '--user-quote-author',
+    '--user-quote-excerpt',
+    '--user-quote-rule',
+    '--channel-badge-bg',
+    '--channel-badge-text',
+    '--channel-badge-border',
+    '--channel-badge-dot-feishu',
+  ];
+
+  it.each([
+    { id: 'agenteam-light', scheme: 'light', values: [
+      '#2b2b2d', 'none', '0 1px 2px rgb(25 25 25 / 0.12)',
+      '#f5f5f5', '#dcdcde', '#bcbcc0', 'rgb(255 255 255 / 0.16)', '#f2a88b',
+      'rgb(217 119 87 / 0.28)', '#ffe3d8', '#3d3d40',
+      '#e8e8ea', '#c4c4c8', '#c97856',
+      '#3d3d40', '#e8e8ea', 'rgb(255 255 255 / 0.12)', '#22b8cf',
+    ] },
+    { id: 'agenteam-light', scheme: 'dark', values: [
+      '#e6e6e6', 'none', 'none',
+      '#141414', '#2e2e2e', '#4d4d4d', 'rgb(0 0 0 / 0.14)', '#93401f',
+      'rgb(184 89 58 / 0.15)', '#6e2f1b', '#f7f7f7',
+      '#2a2a2a', '#4d4d4d', '#b8593a',
+      '#ffffff', '#334155', 'rgb(15 23 42 / 0.12)', '#0891a8',
+    ] },
+    { id: 'agenteam-warm', scheme: 'light', values: [
+      '#2a2521', 'none', '0 1px 2px rgb(25 25 25 / 0.14), 0 4px 12px rgb(25 25 25 / 0.08)',
+      '#f6f0e9', '#ede4da', '#d2c6bb', 'rgb(255 245 235 / 0.22)', '#ffb799',
+      'rgb(255 183 153 / 0.18)', '#ffe1d3', '#3a332d',
+      '#ede4da', '#d2c6bb', '#c9886b',
+      '#3a332d', '#ede4da', '#4c443b', '#22b8cf',
+    ] },
+    { id: 'agenteam-warm', scheme: 'dark', values: [
+      '#ede5db', 'none', 'none',
+      '#241f1b', '#3d3630', '#574e45', 'rgb(70 56 42 / 0.16)', '#93401f',
+      'rgb(184 89 58 / 0.15)', '#6e2f1b', '#f9f4ed',
+      '#3d3630', '#574e45', '#b8593a',
+      '#fffaf3', '#45403a', 'rgb(70 56 42 / 0.16)', '#0891a8',
+    ] },
+    { id: 'court', scheme: 'light', values: [
+      '#000000', 'none', 'none',
+      '#ffffff', '#e5e7eb', '#b8bfce', 'rgb(255 255 255 / 0.18)', '#8fb0f0',
+      'rgb(106 141 216 / 0.28)', '#dbe6fb', '#1c1f26',
+      '#e8edf7', '#c4cddf', '#5b8def',
+      '#1c1f26', '#e6ebf5', 'rgb(255 255 255 / 0.16)', '#22b8cf',
+    ] },
+    { id: 'court', scheme: 'dark', values: [
+      '#f2f2f2', 'none', 'none',
+      '#0a0a0a', '#262626', '#525252', 'rgb(10 10 10 / 0.16)', '#002f9b',
+      'rgb(0 47 155 / 0.12)', '#002f9b', '#ffffff',
+      '#1a1d24', '#4a5160', '#122b68',
+      '#ffffff', '#262933', 'rgb(10 10 10 / 0.12)', '#0891a8',
+    ] },
+  ] as const)('locks option C and contrast for $id $scheme without fallback tokens', ({ id, scheme, values }) => {
+    const theme = themeRegistry.getAcceptedDefinitions().find(item => item.id === id)!;
+    const tokens = tokensFor(theme.stylesheetText, id, scheme);
+    expect(bubbleKeys.map(key => tokens.get(key))).toEqual(values);
+    const color = (key: string) => resolvedColorToken(tokens, '--' + key);
+    const bg = color('user-bubble-bg');
+    const code = color('user-bubble-code-bg');
+    const badge = color('channel-badge-bg');
+    const lightness = (hex: string) => {
+      const y = luminance(hex);
+      return y > (6 / 29) ** 3 ? 116 * Math.cbrt(y) - 16 : (29 / 3) ** 3 * y;
+    };
+    for (const surface of ['paper', 'code-bg', 'paper-elevated']) {
+      expect(Math.abs(lightness(bg) - lightness(color(surface))), surface)
+        .toBeGreaterThanOrEqual(surface === 'paper' ? 6 : 4);
+    }
+    for (const key of ['ink', 'ink-secondary', 'ink-muted', 'link']) {
+      expect(contrast(color('user-bubble-' + key), bg), key).toBeGreaterThanOrEqual(4.5);
+    }
+    for (const key of ['user-quote-author', 'user-quote-excerpt', 'user-quote-rule', 'user-quote-rule-hover']) {
+      expect(contrast(color(key), bg), key).toBeGreaterThanOrEqual(key.includes('rule') ? 3 : 4.5);
+    }
+    for (const key of ['user-bubble-ink', 'user-bubble-ink-muted']) {
+      expect(contrast(color(key), code), key).toBeGreaterThanOrEqual(4.5);
+    }
+    const [r, g, b, alpha] = color('user-bubble-accent-bg').match(/[0-9.]+/g)!.map(Number);
+    const accent = '#' + [r, g, b].map((value, i) => Math.round(value * alpha
+      + Number.parseInt(bg.slice(1 + i * 2, 3 + i * 2), 16) * (1 - alpha)).toString(16).padStart(2, '0')).join('');
+    expect(contrast(color('user-bubble-accent-ink'), accent)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(color('channel-badge-text'), badge)).toBeGreaterThanOrEqual(4.5);
+    for (const platform of ['weixin', 'feishu', 'wecom', 'other']) {
+      expect(contrast(color('channel-badge-dot-' + platform), badge), platform).toBeGreaterThanOrEqual(3);
     }
   });
 
@@ -253,7 +323,7 @@ describe('production Theme contrast', () => {
     const theme = themeRegistry.getAcceptedDefinitions().find(item => item.id === 'agenteam-warm')!;
     const tokens = tokensFor(theme.stylesheetText, theme.id, scheme);
     const dark = scheme === 'dark';
-    expect(tokens.get('--user-bubble-bg')).toBe(dark ? '#120f0d' : '#2a2521');
+    expect(tokens.get('--user-bubble-bg')).toBe(dark ? '#ede5db' : '#2a2521');
     expect(tokens.get('--file-icon-folder')).toBe(dark ? '#ae9f8d' : '#968571');
     for (const key of ['--user-bubble-ink', '--user-quote-author', '--user-quote-excerpt', '--user-bubble-link']) {
       expect(contrast(tokens.get(key)!, tokens.get('--user-bubble-bg')!)).toBeGreaterThanOrEqual(4.5);
@@ -329,19 +399,10 @@ describe('production Theme contrast', () => {
       '--composer-quote-excerpt': dark ? '#a8a8a8' : '#5c5c5c',
       '--composer-quote-rule': dark ? '#6f7886' : '#a3abb8',
       '--composer-quote-rule-hover': dark ? '#a5acb8' : '#64748b',
-      '--user-quote-author': dark ? '#d6d6d8' : '#3d3d3d',
-      '--user-quote-excerpt': dark ? '#a8a8a8' : '#5c5c5c',
-      '--user-quote-rule': dark ? '#6f7886' : '#a3abb8',
-      '--user-quote-rule-hover': dark ? '#a5acb8' : '#64748b',
     });
 
     const lightComposerBg = lightCascaded.get('--paper-elevated')!;
-    const lightBubbleBg = dark
-      ? lightCascaded.get('--user-bubble-bg')!
-      : '#' + [1, 3, 5].map(offset => Math.round(
-          Number.parseInt(lightCascaded.get('--paper-inset')!.slice(offset, offset + 2), 16) * 0.3
-          + Number.parseInt(lightCascaded.get('--paper')!.slice(offset, offset + 2), 16) * 0.7,
-        ).toString(16).padStart(2, '0')).join('');
+    const lightBubbleBg = lightCascaded.get('--user-bubble-bg')!;
 
     expect(contrast(lightCascaded.get('--composer-quote-author')!, lightComposerBg)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(lightCascaded.get('--composer-quote-excerpt')!, lightComposerBg)).toBeGreaterThanOrEqual(4.5);
@@ -353,8 +414,6 @@ describe('production Theme contrast', () => {
     for (const ruleKey of [
       '--composer-quote-rule',
       '--composer-quote-rule-hover',
-      '--user-quote-rule',
-      '--user-quote-rule-hover',
     ]) {
       const hex = lightCascaded.get(ruleKey)!;
       const value = Number.parseInt(hex.slice(1), 16);
@@ -366,8 +425,7 @@ describe('production Theme contrast', () => {
     const courtTheme = definitions.find(item => item.id === 'court')!;
     const courtCascaded = new Map([...warmFallback, ...tokensFor(courtTheme.stylesheetText, courtTheme.id, scheme)]);
     const courtComposerBg = courtCascaded.get('--paper-elevated')!;
-    // index.css defines Court high-contrast user bubble backgrounds: #000000 (light) and #f2f2f2 (dark)
-    const courtBubbleBg = dark ? '#f2f2f2' : '#000000';
+    const courtBubbleBg = courtCascaded.get('--user-bubble-bg')!;
 
     expect(contrast(courtCascaded.get('--composer-quote-author')!, courtComposerBg)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(courtCascaded.get('--composer-quote-excerpt')!, courtComposerBg)).toBeGreaterThanOrEqual(4.5);
@@ -437,41 +495,6 @@ describe('production Theme contrast', () => {
         const tokens = tokensFor(definition.stylesheetText, definition.id, scheme);
         expect(tokens.get('--message-user-bg')).toBe('var(--global-sidebar-bg)');
         expect(tokens.get('--message-user-bg-a0')).toBe('var(--global-sidebar-bg-a0)');
-      }
-    }
-  });
-  it('keeps the dark-ink user bubble readable and distinct from chat surfaces in every theme and scheme', () => {
-    const mixSrgb = (first: string, second: string, firstWeight: number) => `#${[1, 3, 5].map(offset => Math.round(
-      Number.parseInt(first.slice(offset, offset + 2), 16) * firstWeight
-      + Number.parseInt(second.slice(offset, offset + 2), 16) * (1 - firstWeight),
-    ).toString(16).padStart(2, '0')).join('')}`;
-
-    for (const definition of themeRegistry.getAcceptedDefinitions()) {
-      for (const scheme of ['light', 'dark'] as const) {
-        const tokens = tokensFor(definition.stylesheetText, definition.id, scheme);
-        const ink = tokens.get('--ink')!;
-        const paper = tokens.get('--paper')!;
-        const paperElevated = tokens.get('--paper-elevated')!;
-        const paperInset = tokens.get('--paper-inset')!;
-        const label = `${definition.id}.${scheme} user-bubble`;
-
-        if (scheme === 'light') {
-          const bg = mixSrgb(ink, paper, 0.92);
-          const fg = paper;
-          const muted = mixSrgb(paper, ink, 0.74);
-          expect(contrast(fg, bg), `${label} primary`).toBeGreaterThanOrEqual(7);
-          expect(contrast(muted, bg), `${label} muted`).toBeGreaterThanOrEqual(4.5);
-          expect(luminance(bg), `${label} vs paper`).toBeLessThan(luminance(paper));
-          expect(luminance(bg), `${label} vs paper-inset`).toBeLessThan(luminance(paperInset));
-        } else {
-          const bg = mixSrgb(paperElevated, composite(ink, paperElevated), 0.86);
-          const fg = composite(ink, bg);
-          const muted = mixSrgb(composite(ink, paperElevated), paperElevated, 0.76);
-          expect(contrast(fg, bg), `${label} primary`).toBeGreaterThanOrEqual(7);
-          expect(contrast(muted, bg), `${label} muted`).toBeGreaterThanOrEqual(4.5);
-          expect(luminance(bg), `${label} vs paper`).toBeGreaterThan(luminance(paper));
-          expect(luminance(bg), `${label} vs paper-elevated`).toBeGreaterThan(luminance(paperElevated));
-        }
       }
     }
   });
