@@ -143,8 +143,21 @@ export default function WorkspaceSelector({
                 className="w-72 rounded-xl bg-[var(--paper)]"
             >
                 {/* Header — fixed at the top above the scroll region. */}
-                <div className="border-b border-[var(--line)] px-3 py-2 text-xs font-semibold text-[var(--ink-muted)]">
-                    {t('workspaceSelector.title')}
+                <div className="flex items-center justify-between gap-2 whitespace-nowrap border-b border-[var(--line)] px-3 py-2 text-xs font-semibold text-[var(--ink-muted)]">
+                    <span className="truncate">{t('workspaceSelector.title')}</span>
+                    {onAddFolder && (
+                        <button
+                            type="button"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                            onClick={() => {
+                                setIsOpen(false);
+                                onAddFolder();
+                            }}
+                        >
+                            <PlusIcon className="h-3 w-3" />
+                            {t('rightRail.addFolder')}
+                        </button>
+                    )}
                 </div>
                 {/* Scroll region — see CustomSelect.tsx pit-of-failure note:
                  *  Popover's DEFAULT_CHROME ships `overflow-hidden` for
