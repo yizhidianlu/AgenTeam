@@ -141,6 +141,12 @@
     "dragPopoutRelease": "Release to pop out",
     "dragPopoutKeepDragging": "Drag outside to pop out"
   },
+  "restoreTabsToast": {
+    "label_one": "1 tab left open last time",
+    "label_other": "{{count}} tabs left open last time",
+    "restore": "Restore",
+    "close": "Close"
+  },
   "titlebar": {
     "helper": "ATM Assistant",
     "feedbackTitle": "Help & feedback",
@@ -149,9 +155,6 @@
     "taskCenterTitle": "Task Center ({{shortcut}})",
     "settings": "Settings",
     "settingsTitle": "Settings ({{shortcut}})",
-    "restorePrevious": "Restore previous tabs",
-    "restoreTitle": "{{count}} previous tab(s) were not closed. Click to restore.",
-    "dismiss": "Dismiss",
     "installingUpdate": "Installing update...",
     "updateToVersion": "Update to v{{version}}",
     "newVersionPill": "New v{{version}}",
