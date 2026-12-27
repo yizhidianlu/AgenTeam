@@ -57,6 +57,19 @@ describe('member points', () => {
     p.orgQuota!.exhaustedScope = 'team_daily';
     expect(orgPoints(p)?.alternative).toBeUndefined();
   });
+  it('keeps names intact and strips routing and legacy amounts from bucket labels', () => {
+    const p = provider({ ...bucket('a', 10), label: '混元 ¥120 120 元 CNY 120 (ZenMux)' });
+    p.name = '元智科技研究院';
+    expect(orgPoints(p)?.org).toBe('元智科技研究院');
+    expect(safeLabel('腾讯混元 T2')).toBe('腾讯混元 T2');
+    expect(safeLabel('海外旗舰 (ZenMux)')).toBe('海外旗舰');
+    expect(orgPoints(p)?.rows[0].label).toBe('混元');
+  });
+  it('prioritizes explicit exhaustion over a higher percentage', () => {
+    const points = orgPoints(provider({ ...bucket('a', 1), exhausted: true }, bucket('a', 90, 'month'), bucket('b', 95)));
+    expect(points?.current.empty).toBe(true);
+    expect(points?.compact.map(row => row.percent)).toEqual([1, 95]);
+  });
   it('uses the local reset clock and integer points', () => {
     const now = Date.parse('2026-12-26T15:35:00Z');
     expect(countdown('2026-12-27T00:00:00+08:00', now)).toEqual(countdown('2026-12-26T16:00:00Z', now));

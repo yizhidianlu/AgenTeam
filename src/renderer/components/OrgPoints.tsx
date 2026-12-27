@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { Trans, useTranslation } from 'react-i18next';
 import { RefreshIcon } from '@/components/icons';
 import type { Provider } from '@/config/types';
 import { countdown, formatPoints, orgPoints, safeLabel, type Points, type PointRow } from '../../shared/orgPoints';
@@ -18,17 +18,19 @@ function Rows({ points, mode }: { points: Points; mode: 'panel' | 'compact' | 'r
     <ul className={`org-points org-${mode} tabular-nums`}>
       {points[mode].map(row => {
         const active = mode === 'panel' && points.current === row;
-        const short = mode === 'compact' && row.period === 'day' &&
-          !points.rows.some(other => other.group === row.group && other.period === 'month');
+        const compact = mode === 'compact';
+        const label = compact && row.name ? t(`orgPoints.compact.${row.name}`) : name(row);
+        const unit = compact ? t(`orgPoints.compact.${row.period}`) : period(row);
         const title = row.group
-          ? short ? name(row) : `${name(row)} · ${period(row)}`
+          ? `${label} · ${unit}`
           : t(row.period === 'day' ? 'orgPoints.daily' : 'orgPoints.monthly');
         const values = { used: formatPoints(row.used), cap: formatPoints(row.cap), left: formatPoints(row.left) };
         return (
           <li key={JSON.stringify([row.group, row.period])} data-level={row.level} aria-current={active || undefined}>
             <span>{title}</span>
-            <span className="ml-auto whitespace-nowrap text-xs text-[var(--level-text)]">
-              {mode === 'panel' ? t('orgPoints.balance', values) : t('orgPoints.remaining', values)}
+            <span className="ml-auto whitespace-nowrap text-xs text-[var(--ink-secondary)]">
+              <Trans t={t} i18nKey={mode === 'panel' ? 'orgPoints.balance' : 'orgPoints.remaining'}
+                values={values} components={{ amount: <strong /> }} />
             </span>
             <div className="usage-bar" aria-hidden="true">
               <i style={{ width: Math.min(100, Math.max(0, row.percent)) + '%' }} />
@@ -61,12 +63,13 @@ export function PointRefresh({ points, panel = false, summary = false }: { point
   return <>
     {panel || summary ? <>
       {panel && <b className="min-w-0 truncate">{points.org}</b>}
-      <span className="usage-muted mr-auto shrink-0">
+      {panel && reset && <span aria-hidden="true" className="usage-muted">·</span>}
+      <span role={summary ? 'status' : undefined} className={summary ? 'usage-muted text-right' : 'usage-muted mr-auto shrink-0'}>
         {summary && state !== 'idle' ? status : reset && (reset.hours ? t('orgPoints.hours', reset) : t('orgPoints.minutes', reset))}
       </span>
     </> : <span role="status" className="order-first mr-1 text-xs text-[var(--usage-muted)]">{points.pool && state === 'idle' ? t('orgPoints.pool') : status}</span>}
     <button type="button" title={status} aria-label={t('orgPoints.refresh')} aria-busy={state === 'busy'}
-      className={`flex shrink-0 items-center justify-center rounded-lg hover:bg-[var(--hover-bg)] ${panel ? 'size-7' : 'size-8'}`}
+      className={`flex shrink-0 items-center justify-center rounded-lg text-[var(--usage-muted)] hover:bg-[var(--hover-bg)] ${panel || summary ? 'size-7' : 'size-8'}`}
       onClick={() => { if (state !== 'busy') void sync(true); }}>
       <RefreshIcon className={`${panel ? 'size-3.5' : 'size-4'} ${state === 'busy' ? 'animate-spin' : ''}`} />
     </button>
@@ -90,7 +93,7 @@ export function PointsPanel({ points, onSwitch }: { points: Points; onSwitch?: (
             : alternative && empty && <>
               <span>{t('orgPoints.switch', { name: name(empty), period: period(empty),
                 model: safeLabel(alternative.modelName || alternative.model) })}</span>
-              <button type="button" className="shrink-0 rounded-full border border-[var(--line-strong)] px-2.5 py-1 text-xs"
+              <button type="button" className="org-switch shrink-0 rounded-full border border-[var(--line-strong)] px-2.5 py-1 text-xs"
                 onClick={onSwitch}>{t('subscriptionQuota.switchModelShort')}</button>
             </>}
         </div>
@@ -111,17 +114,17 @@ export function PointsSummary({ providers }: { providers: Provider[] }) {
     return points ? [{ provider, points }] : [];
   });
   const sections = balances.map(({ provider, points }) => {
-    return <section key={provider.id} className="mt-3">
+    return <section key={provider.id} className="mt-3 border-[var(--line)] [&+section]:border-t [&+section]:pt-3">
       <div className="mb-2 flex flex-wrap justify-between gap-1 text-xs tabular-nums">
-        <b className="truncate">{points.org}</b>
+        <span className="truncate">{points.org}</span>
         {points.pool ? <span className="text-[var(--usage-warning-text)]">{t('orgPoints.pool')}</span>
-          : points.daily && <span>{t('orgPoints.today', { left: formatPoints(points.daily.left) })}</span>}
+          : points.daily && <span><Trans t={t} i18nKey="orgPoints.today" values={{ left: formatPoints(points.daily.left) }} components={{ amount: <b /> }} /></span>}
       </div>
       <Rows points={points} mode="rows" />
     </section>;
   });
-  return sections.length ? <section className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4">
-    <div className="flex flex-wrap items-center gap-2">
+  return sections.length ? <section aria-label={t('orgPoints.title')} className="org-summary rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4">
+    <div className="flex items-center gap-1.5">
       <h3 className="mr-auto text-sm font-semibold">{t('orgPoints.title')}</h3>
       <PointRefresh points={balances[0].points} summary />
     </div>

@@ -77,7 +77,9 @@ describe('UsageStatsPanel range refresh', () => {
         render(<UsageStatsPanel providers={[provider]} />);
         expect(screen.getByText('组织积分余额')).toBeVisible();
         await act(async () => pending.resolve(null));
-        expect(screen.getByText('余 3,800 / 5,000 积分')).toBeVisible();
+        const summary = screen.getByRole('region', { name: '组织积分余额' });
+        expect(summary).toHaveTextContent('余 3,800 / 5,000 积分');
+        expect(summary.querySelector('strong')).toHaveTextContent('余 3,800');
     });
 
     it('keeps prior data visible while refreshing and loads provider labels only once', async () => {

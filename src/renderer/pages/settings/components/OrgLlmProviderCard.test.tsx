@@ -40,7 +40,8 @@ describe('OrgLlmProviderCard', () => {
         usedPoints: 6800, capPoints: 8000, remainingPoints: 1200, usedPct: 85, exhausted: false,
       }] },
     })} />);
-    expect(container).toHaveTextContent('海外旗舰');
+    expect(container).toHaveTextContent('海外旗舰 · 今日');
+    expect(container.querySelector('.org-compact strong')).toHaveTextContent('余 1,200');
     expect(container).toHaveTextContent('余 1,200 / 8,000 积分');
     expect(container.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);
     expect(container.textContent).not.toContain('%');

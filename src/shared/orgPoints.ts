@@ -3,7 +3,13 @@ import type { OrgQuotaBucket, Provider } from './config-types';
 const integer = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 export const formatPoints = (points: number) => integer.format(points);
 export const safeLabel = (label = '') =>
-  label.replace(/[(（]?\s*ZenMux\s*[)）]?|[¥￥元]|CNY/gi, '').trim();
+  label.replace(/[(（]\s*ZenMux\s*[)）]|ZenMux/gi, '').trim();
+
+function bucketLabel(label?: string) {
+  return safeLabel(label)
+    .replace(/(?:[¥￥]|CNY)\s*\d[\d,]*(?:\.\d+)?(?:\s*元)?|\d[\d,]*(?:\.\d+)?\s*(?:元|CNY|[¥￥])/gi, '')
+    .trim();
+}
 
 export function isOrgPoolExhausted(scope?: string | null) {
   return ['org', 'team_daily', 'team_monthly', 'group'].includes(scope ?? '');
@@ -27,7 +33,7 @@ function limitedRow(bucket: OrgQuotaBucket) {
   const level = empty || percent >= 95 ? 'critical' : percent >= 80 ? 'warning' : 'steady';
   const group = bucket.groupKey;
   const name = group === 'overseas_premium' ? 'premium' : group === '__other__' ? 'other' : undefined;
-  return [{ period, group, name, label: safeLabel(bucket.label), used, cap, left, percent, empty, level } as const];
+  return [{ period, group, name, label: bucketLabel(bucket.label), used, cap, left, percent, empty, level } as const];
 }
 
 export type PointRow = ReturnType<typeof limitedRow>[number];
@@ -50,7 +56,7 @@ export function orgPoints(provider?: Provider | null, modelId?: string) {
   const models = provider.models;
   const key = models.find(m => m.model === (modelId ?? provider.primaryModel))?.quotaGroupKey;
   const matched = buckets.filter(b => b.group === key);
-  const descending = (a: PointRow, b: PointRow) => b.percent - a.percent;
+  const descending = (a: PointRow, b: PointRow) => Number(b.empty) - Number(a.empty) || b.percent - a.percent;
   const current = [...matched, ...totals].sort(descending)[0];
   const panel = current && !rows.includes(current) ? [...rows, current] : rows;
   const highest = [...rows].sort(descending).slice(0, 2);

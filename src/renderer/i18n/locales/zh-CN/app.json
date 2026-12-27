@@ -900,9 +900,15 @@
     "monthly": "本月积分",
     "hours": "距 {{time}} 重置 {{hours}} 小时",
     "minutes": "距 {{time}} 重置 {{minutes}} 分钟",
-    "balance": "{{used}} / {{cap}} 积分（余 {{left}}）",
-    "remaining": "余 {{left}} / {{cap}} 积分",
-    "today": "今日余 {{left}} 积分",
+    "compact": {
+      "premium": "海外旗舰",
+      "other": "其余上游",
+      "day": "今日",
+      "month": "本月"
+    },
+    "balance": "{{used}} / {{cap}} 积分（<amount>余 {{left}}</amount>）",
+    "remaining": "<amount>余 {{left}}</amount> / {{cap}} 积分",
+    "today": "今日余 <amount>{{left}}</amount> 积分",
     "pool": "组织今日总池已达上限",
     "switch": "{{name}}{{period}}积分已用完，可切换 {{model}} 等其他模型",
     "busy": "同步中",

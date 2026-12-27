@@ -906,9 +906,15 @@
     "monthly": "Monthly points",
     "hours": "Reset at {{time}} in {{hours}} h",
     "minutes": "Reset at {{time}} in {{minutes}} min",
-    "balance": "{{used}} / {{cap}} pts ({{left}} left)",
-    "remaining": "{{left}} / {{cap}} pts left",
-    "today": "{{left}} points left today",
+    "compact": {
+      "premium": "Premium",
+      "other": "Other",
+      "day": "Day",
+      "month": "Mo."
+    },
+    "balance": "{{used}} / {{cap}} pts (<amount>{{left}} left</amount>)",
+    "remaining": "<amount>{{left}}</amount> / {{cap}} pts left",
+    "today": "<amount>{{left}}</amount> points left today",
     "pool": "Organization daily limit reached",
     "switch": "{{name}} ({{period}}) points used up. Try {{model}} or another model.",
     "busy": "Syncing",
