@@ -12,6 +12,11 @@
  *   is configured or reachable (never breaks normal CLI execution).
  */
 
+import { randomUUID } from 'node:crypto';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { getCurrentProductSessionContext } from '../session-engine/product-session-binding';
 import { managementRequestHeaders } from '../utils/management-api-client';
 
 export type CuseCompanionPhase =
@@ -33,6 +38,9 @@ export interface CuseBridgeDeps {
   fetchFn?: typeof fetch;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  cwd?: string;
+  allowedRoots?: string[];
+  heartbeatIntervalMs?: number;
 }
 
 export interface CusePreToolDecision {
@@ -601,10 +609,122 @@ function extractSubcommandFromStartProcess(
   return extractSubcommandAfterIndex(argTokens, 0);
 }
 
+type ScanOptions = Pick<CuseBridgeDeps, 'cwd' | 'allowedRoots'>;
+const MAX_SCRIPT = 64 * 1024;
+
+function readScript(file: string, cwd: string, options: ScanOptions): string | null {
+  try {
+    const candidate = resolve(cwd, file);
+    const roots = [
+      options.cwd,
+      process.env.AGENTEAM_WORKSPACE_DIR,
+      process.cwd(),
+      tmpdir(),
+      process.env.TEMP,
+      process.env.TMP,
+      ...(options.allowedRoots ?? []),
+    ];
+    const inside = (path: string, canonical: boolean) =>
+      roots.some((root) => {
+        if (!root) return false;
+        try {
+          const rel = relative(canonical ? realpathSync(root) : root, path);
+          return !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+        } catch {
+          return false;
+        }
+      });
+    if (!inside(candidate, false)) return null;
+    const stat = lstatSync(candidate);
+    if (stat.isSymbolicLink() || !stat.isFile() || !stat.size || stat.size > MAX_SCRIPT) return null;
+    const real = realpathSync(candidate);
+    if (!inside(real, true)) return null;
+    const fd = openSync(real, 'r');
+    try {
+      const opened = fstatSync(fd);
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return null;
+      const buf = Buffer.alloc(stat.size);
+      if (readSync(fd, buf) !== stat.size || buf.includes(0)) return null;
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function classifyScript(source: string, args: string[]): Activity | null {
+  const code = source.replace(/^\s*(?:#|\/\/).*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  if (!/(?:\bcuse\.exe\b|(?:\bscripts[\\/]+|[\\/])cuse\b|\bcuse_client\b|\bmcp__cuse__)/i.test(code))
+    return null;
+  const actions = (code + ' ' + args.join(' ')).toLowerCase().replaceAll('_', '-');
+  const write = actions.match(
+    /(?:^|["'\s.(-])(act|click|double-click|right-click|type(?:-text)?|set-value|invoke|select|toggle|expand|collapse|press|key|hotkey|scroll(?!-capture)|drag|move|batch|stroke|focus|activate|launch|window-prepare|close|minimize|maximize|restore|resize)(?=$|["'\s(,)])/,
+  );
+  if (write || /--mode["',\s=]+foreground\b/.test(actions)) {
+    const op = write?.[1] ?? 'act';
+    return {
+      priority: Priority.Action,
+      subcommand: /^(click|type|key|press|drag|scroll|focus|hotkey|move|double-click|right-click)$/.test(op)
+        ? op
+        : 'act',
+    };
+  }
+  if (
+    !/\b(observe|read-tree|window|list|info|status|doctor|schema|readme)\b/.test(actions) &&
+    /["'](?:screenshot|scroll-capture|capture)["']/.test(actions)
+  ) {
+    return { priority: Priority.Capture, subcommand: 'screenshot' };
+  }
+  return { priority: Priority.Observation, subcommand: 'observe' };
+}
+
+function scriptActivity(words: string[], cwd: string, options: ScanOptions, depth: number): Activity | null {
+  const [head, ...args] = words;
+  if (!head) return null;
+  const ps = isPowerShellBinaryToken(head);
+  const py = isPythonBinaryToken(head);
+  const js = /(?:^|[\\/])(?:nodejs|node|bun|tsx)(?:\.exe)?$/i.test(head);
+  const sh = isPosixShellBinaryToken(head);
+  const direct = /\.ps1$/i.test(head);
+  if (!ps && !py && !js && !sh && !direct) return null;
+  let i = 0;
+  while (!direct && args[i]?.startsWith('-')) {
+    const flag = args[i++];
+    if (ps && /^-(encodedcommand|ec|e)$/i.test(flag)) {
+      const encoded = args[i];
+      if (!encoded || encoded.length > 87384) return null;
+      const buf = Buffer.from(encoded, 'base64');
+      if (buf.length > MAX_SCRIPT || depth >= 2) return null;
+      return extractSubcommandFromCommand(buf.toString('utf16le'), depth + 1, undefined, cwd, options);
+    }
+    if ((py && flag === '-c') || (js && ['-e', '--eval'].includes(flag))) {
+      return classifyScript(args[i] ?? '', args.slice(i + 1));
+    }
+    if (js && flag.startsWith('--eval=')) return classifyScript(flag.slice(7), args.slice(i));
+    if (ps && /^-file$/i.test(flag)) break;
+    if ((ps && isPowerShellCommandFlag(flag)) || (sh && flag.includes('c')) || flag === '-m') return null;
+    if (
+      ['--input-type', '-r', '--require', '--import', '-executionpolicy'].includes(flag.toLowerCase()) ||
+      flag === '-W' ||
+      flag === '-X'
+    )
+      i++;
+  }
+  const file = direct ? head : args[i++];
+  const ext = py ? /\.py$/i : js ? /\.(?:[cm]?js|mts|ts)$/i : sh ? /\.sh$/i : /\.ps1$/i;
+  if (!file || !ext.test(file)) return null;
+  const source = readScript(file, cwd, options);
+  return source ? classifyScript(source, args.slice(i)) : null;
+}
+
 function extractSubcommandFromSegment(
   tokens: ShellToken[],
   cuseVars: Set<string>,
   depth: number,
+  cwd: string,
+  options: ScanOptions,
 ): Activity | null {
   let idx = 0;
   // Skip leading unquoted env assignments (`FOO=bar`) and command wrappers (`env`, `command`, ...).
@@ -635,6 +755,13 @@ function extractSubcommandFromSegment(
   }
 
   // `python ".../cuse_client.py" <subcommand>` wrapper.
+  const script = scriptActivity(
+    tokens.slice(idx).map((t) => t.value),
+    cwd,
+    options,
+    depth,
+  );
+  if (script) return script;
   if (isPythonBinaryToken(head.value)) {
     let p = idx + 1;
     while (p < tokens.length && tokens[p].value.startsWith('-')) {
@@ -656,15 +783,13 @@ function extractSubcommandFromSegment(
         if (!tokens[p].quoted && isPowerShellCommandFlag(tokens[p].value)) {
           const rest = tokens.slice(p + 1);
           if (rest.length === 1 && rest[0].value.trim()) {
-            return extractSubcommandFromCommand(rest[0].value, depth + 1, new Set(cuseVars));
+            return extractSubcommandFromCommand(rest[0].value, depth + 1, new Set(cuseVars), cwd, options);
           }
           if (rest.length > 1) {
-            const direct = extractSubcommandFromSegment(rest, new Set(cuseVars), depth + 1);
+            const direct = extractSubcommandFromSegment(rest, new Set(cuseVars), depth + 1, cwd, options);
             if (direct) return direct;
-            const joined = rest
-              .map((t) => (/\s/.test(t.value) ? `"${t.value}"` : t.value))
-              .join(' ');
-            return extractSubcommandFromCommand(joined, depth + 1, new Set(cuseVars));
+            const joined = rest.map((t) => (/\s/.test(t.value) ? `"${t.value}"` : t.value)).join(' ');
+            return extractSubcommandFromCommand(joined, depth + 1, new Set(cuseVars), cwd, options);
           }
           return null;
         }
@@ -678,10 +803,10 @@ function extractSubcommandFromSegment(
         if (!tokens[p].quoted && (flag === '/c' || flag === '/k')) {
           const rest = tokens.slice(p + 1);
           if (rest.length === 1 && rest[0].value.trim()) {
-            return extractSubcommandFromCommand(rest[0].value, depth + 1, new Set(cuseVars));
+            return extractSubcommandFromCommand(rest[0].value, depth + 1, new Set(cuseVars), cwd, options);
           }
           if (rest.length > 0) {
-            return extractSubcommandFromSegment(rest, new Set(cuseVars), depth + 1);
+            return extractSubcommandFromSegment(rest, new Set(cuseVars), depth + 1, cwd, options);
           }
           return null;
         }
@@ -695,7 +820,7 @@ function extractSubcommandFromSegment(
         if (!tokens[p].quoted && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(flag)) {
           const nested = tokens[p + 1].value;
           if (nested.trim()) {
-            return extractSubcommandFromCommand(nested, depth + 1, new Set(cuseVars));
+            return extractSubcommandFromCommand(nested, depth + 1, new Set(cuseVars), cwd, options);
           }
           return null;
         }
@@ -710,13 +835,19 @@ function extractSubcommandFromCommand(
   command: string,
   depth: number,
   inheritedCuseVars?: Set<string>,
+  cwd = process.cwd(),
+  options: ScanOptions = {},
 ): Activity | null {
   const segments = splitShellCommandSegments(command);
   const cuseVars = inheritedCuseVars ? new Set(inheritedCuseVars) : new Set<string>();
-  let best: Activity | null = null;
+  const heredoc = command.match(
+    /(?:^|[;&|\n])\s*(?:python3?|py|node|bash|sh|zsh)\s+(?:-\s+)?<<\s*['"]?(\w+)['"]?\s*\r?\n([\s\S]*?)\r?\n\1\b/,
+  );
+  let best: Activity | null = heredoc ? classifyScript(heredoc[2], []) : null;
   for (const segment of segments) {
+    if (/^(cd|set-location)$/i.test(segment[0]?.value) && segment[1]) cwd = resolve(cwd, segment[1].value);
     recordPowerShellCuseVarAssignment(segment, cuseVars);
-    const subcommand = extractSubcommandFromSegment(segment, cuseVars, depth);
+    const subcommand = extractSubcommandFromSegment(segment, cuseVars, depth, cwd, options);
     if (subcommand && (!best || subcommand.priority > best.priority)) {
       best = subcommand;
     }
@@ -731,6 +862,7 @@ function extractSubcommandFromCommand(
 export function detectCuseInvocation(
   toolName: string,
   toolInput: unknown,
+  options: ScanOptions = {},
 ): DetectedCuseInvocation | null {
   const lowerTool = toolName.trim().toLowerCase();
   if (lowerTool.startsWith('mcp__cuse__') || lowerTool.startsWith('mcp__computer-use__')) {
@@ -745,7 +877,18 @@ export function detectCuseInvocation(
   const command = extractCommandText(toolInput);
   if (!command) return null;
 
-  const activity = extractSubcommandFromCommand(command, 0);
+  const input = toolInput as Record<string, unknown> | null;
+  const dir = [input?.cwd, input?.workingDirectory, input?.workdir].find(
+    (v): v is string => typeof v === 'string',
+  );
+  // The sidecar runs beside its bundled script, outside the session workspace.
+  // A tool-provided workdir changes resolution only, never the trusted roots.
+  const workspace =
+    options.cwd ??
+    process.env.AGENTEAM_WORKSPACE_DIR ??
+    (getCurrentProductSessionContext().workspacePath || process.cwd());
+  const cwd = resolve(workspace, dir ?? '');
+  const activity = extractSubcommandFromCommand(command, 0, undefined, cwd, { ...options, cwd: workspace });
   if (!activity) return null;
   return toInvocation(activity);
 }
@@ -775,6 +918,8 @@ type HostActivityPostResult =
 
 async function postDesktopControlActivity(
   payload: {
+    leaseId?: string;
+    leaseAction?: string;
     phase: CuseCompanionPhase;
     toolName: string;
     subcommand: string;
@@ -824,9 +969,7 @@ async function postDesktopControlActivity(
   } catch (err) {
     // Zero-PII diagnostic warning (never logs raw command text, window titles, or secrets).
     const errName = err instanceof Error ? err.name : 'unknown';
-    console.warn(
-      `[cuse-companion-bridge] activity report failed: phase=${payload.phase} err=${errName}`,
-    );
+    console.warn(`[cuse-companion-bridge] activity report failed: phase=${payload.phase} err=${errName}`);
     return { kind: 'unreachable' };
   } finally {
     clearTimeout(timer);
@@ -844,8 +987,9 @@ export async function reportCusePreToolUse(
   toolName: string,
   toolInput: unknown,
   deps?: CuseBridgeDeps,
+  lease?: ToolLease,
 ): Promise<CusePreToolDecision> {
-  const detected = detectCuseInvocation(toolName, toolInput);
+  const detected = lease?.detected ?? detectCuseInvocation(toolName, toolInput, deps);
   if (!detected) {
     return { detected: false, blocked: false };
   }
@@ -854,6 +998,7 @@ export async function reportCusePreToolUse(
   // or immediately hide for capture avoidance.
   const hostResult = await postDesktopControlActivity(
     {
+      ...(lease && !detected.isCapture ? { leaseId: lease.id, leaseAction: 'acquire' } : {}),
       phase: detected.prePhase,
       toolName,
       subcommand: detected.subcommand,
@@ -862,8 +1007,8 @@ export async function reportCusePreToolUse(
   );
 
   if (
-    (hostResult.kind === 'reply' && (hostResult.emergencyStopped || !hostResult.allowed))
-    || (hostResult.kind === 'unreachable' && lastKnownEmergencyStopped)
+    (hostResult.kind === 'reply' && (hostResult.emergencyStopped || !hostResult.allowed)) ||
+    (hostResult.kind === 'unreachable' && lastKnownEmergencyStopped)
   ) {
     return {
       detected: true,
@@ -874,6 +1019,23 @@ export async function reportCusePreToolUse(
     };
   }
 
+  if (lease && !lease.closed && !detected.isCapture && hostResult.kind !== 'headless') {
+    clearInterval(lease.timer);
+    lease.timer = setInterval(async () => {
+      const reply = await postDesktopControlActivity(
+        {
+          phase: detected.prePhase,
+          toolName,
+          subcommand: detected.subcommand,
+          leaseId: lease.id,
+          leaseAction: 'heartbeat',
+        },
+        deps,
+      );
+      if (reply.kind === 'reply' && (!reply.allowed || reply.emergencyStopped)) stopHeartbeat(lease);
+    }, deps?.heartbeatIntervalMs ?? CUSE_INFLIGHT_HEARTBEAT_MS);
+    lease.timer.unref?.();
+  }
   return {
     detected: true,
     blocked: false,
@@ -890,8 +1052,10 @@ export async function reportCusePostToolUse(
   toolName: string,
   toolInput: unknown,
   deps?: CuseBridgeDeps,
+  lease?: ToolLease,
 ): Promise<void> {
-  const detected = detectCuseInvocation(toolName, toolInput);
+  if (lease) stopHeartbeat(lease);
+  const detected = lease?.detected ?? detectCuseInvocation(toolName, toolInput, deps);
   if (!detected) return;
 
   if (detected.isCapture) {
@@ -907,6 +1071,7 @@ export async function reportCusePostToolUse(
 
   await postDesktopControlActivity(
     {
+      ...(lease && !detected.isCapture ? { leaseId: lease.id, leaseAction: 'release' } : {}),
       phase: 'idle',
       toolName,
       subcommand: detected.subcommand,
@@ -917,9 +1082,24 @@ export async function reportCusePostToolUse(
 
 const MAX_PENDING_TOOL_INPUT_CHARS = 32 * 1024;
 
+export const CUSE_INFLIGHT_HEARTBEAT_MS = 4000;
+
+interface ToolLease {
+  id: string;
+  detected: DetectedCuseInvocation;
+  deps?: CuseBridgeDeps;
+  timer?: ReturnType<typeof setInterval>;
+  closed?: boolean;
+}
+
+function stopHeartbeat(lease: ToolLease) {
+  clearInterval(lease.timer);
+  lease.closed = true;
+}
+
 interface ActiveExternalCuseEntry {
   toolName: string;
-  toolInput: unknown;
+  lease: ToolLease;
   prePromise: Promise<CusePreToolDecision>;
 }
 
@@ -964,26 +1144,40 @@ export class ExternalCuseBridgeTracker {
     onAllow: () => void;
     deps?: CuseBridgeDeps;
   }): Promise<boolean> {
-    const detected = detectCuseInvocation(params.toolName, params.toolInput);
+    const detected = detectCuseInvocation(params.toolName, params.toolInput, params.deps);
     if (!detected) return false;
 
     const existing = params.toolUseId ? this.activeTools.get(params.toolUseId) : undefined;
+    const lease: ToolLease = existing?.lease ?? { id: randomUUID(), detected, deps: params.deps };
     const prePromise = existing
       ? existing.prePromise
           .catch(() => null)
-          .then(() => reportCusePreToolUse(params.toolName, params.toolInput, params.deps))
-      : reportCusePreToolUse(params.toolName, params.toolInput, params.deps);
+          .then(() =>
+            reportCusePreToolUse(
+              params.toolName,
+              params.toolInput,
+              params.deps,
+              params.toolUseId ? lease : undefined,
+            ),
+          )
+      : reportCusePreToolUse(
+          params.toolName,
+          params.toolInput,
+          params.deps,
+          params.toolUseId ? lease : undefined,
+        );
 
     if (params.toolUseId) {
       this.activeTools.set(params.toolUseId, {
         toolName: params.toolName,
-        toolInput: params.toolInput,
+        lease,
         prePromise,
       });
     }
 
     const decision = await prePromise;
     if (decision.blocked) {
+      stopHeartbeat(lease);
       if (params.toolUseId) {
         this.activeTools.delete(params.toolUseId);
         this.pendingToolInputs.delete(params.toolUseId);
@@ -1012,7 +1206,7 @@ export class ExternalCuseBridgeTracker {
     onBlocked: (reason: string) => Promise<void> | void;
     deps?: CuseBridgeDeps;
   }): Promise<CusePreToolDecision | null> {
-    const detected = detectCuseInvocation(params.toolName, params.toolInput);
+    const detected = detectCuseInvocation(params.toolName, params.toolInput, params.deps);
     if (!detected) {
       // Claude Code external runtimes emit `tool_use_start` with empty input and
       // stream the command via `tool_input_delta` until `tool_use_stop`. Buffer
@@ -1032,20 +1226,34 @@ export class ExternalCuseBridgeTracker {
     // `permission_request`: chain a fresh host check after the prior promise so
     // an emergency stop triggered in between still blocks execution and ordering
     // stays serialized.
+    const lease: ToolLease = existing?.lease ?? { id: randomUUID(), detected, deps: params.deps };
     const prePromise = existing
       ? existing.prePromise
           .catch(() => null)
-          .then(() => reportCusePreToolUse(params.toolName, params.toolInput, params.deps))
-      : reportCusePreToolUse(params.toolName, params.toolInput, params.deps);
+          .then(() =>
+            reportCusePreToolUse(
+              params.toolName,
+              params.toolInput,
+              params.deps,
+              params.toolUseId ? lease : undefined,
+            ),
+          )
+      : reportCusePreToolUse(
+          params.toolName,
+          params.toolInput,
+          params.deps,
+          params.toolUseId ? lease : undefined,
+        );
 
     this.activeTools.set(params.toolUseId, {
       toolName: params.toolName,
-      toolInput: params.toolInput,
+      lease,
       prePromise,
     });
 
     return prePromise.then(async (decision) => {
       if (decision.blocked) {
+        stopHeartbeat(lease);
         this.activeTools.delete(params.toolUseId);
         await params.onBlocked(decision.reason ?? DEFAULT_EMERGENCY_STOP_REASON);
       }
@@ -1074,7 +1282,7 @@ export class ExternalCuseBridgeTracker {
     }
 
     let effectiveInput = params.toolInput;
-    if (!detectCuseInvocation(effectiveToolName, effectiveInput) && pending?.inputJson) {
+    if (!detectCuseInvocation(effectiveToolName, effectiveInput, params.deps) && pending?.inputJson) {
       try {
         effectiveInput = JSON.parse(pending.inputJson) as unknown;
       } catch {
@@ -1082,7 +1290,7 @@ export class ExternalCuseBridgeTracker {
       }
     }
 
-    if (!detectCuseInvocation(effectiveToolName, effectiveInput)) {
+    if (!detectCuseInvocation(effectiveToolName, effectiveInput, params.deps)) {
       return Promise.resolve(null);
     }
 
@@ -1095,10 +1303,7 @@ export class ExternalCuseBridgeTracker {
     });
   }
 
-  async handleToolResult(
-    toolUseId: string,
-    deps?: CuseBridgeDeps,
-  ): Promise<void> {
+  async handleToolResult(toolUseId: string, deps?: CuseBridgeDeps): Promise<void> {
     this.pendingToolInputs.delete(toolUseId);
     const active = this.activeTools.get(toolUseId);
     if (!active) return;
@@ -1106,34 +1311,33 @@ export class ExternalCuseBridgeTracker {
 
     // Strictly await the pre-tool report before emitting `capture_end` / `idle`
     // so ultra-short `cuse` commands can never invert phase ordering.
+    stopHeartbeat(active.lease);
     const preDecision = await active.prePromise.catch(() => null);
     if (preDecision?.blocked) {
       return;
     }
 
-    await reportCusePostToolUse(active.toolName, active.toolInput, deps);
+    await reportCusePostToolUse(active.toolName, undefined, deps ?? active.lease.deps, active.lease);
   }
 
   async windDownAndClear(deps?: CuseBridgeDeps): Promise<void> {
     const entries = [...this.activeTools.values()];
+    for (const entry of this.activeTools.values()) stopHeartbeat(entry.lease);
     this.activeTools.clear();
     this.pendingToolInputs.clear();
     for (const active of entries) {
       const preDecision = await active.prePromise.catch(() => null);
       if (preDecision?.blocked) continue;
-      await reportCusePostToolUse(active.toolName, active.toolInput, deps);
+      await reportCusePostToolUse(active.toolName, undefined, deps ?? active.lease.deps, active.lease);
     }
   }
 
   discardToolUse(toolUseId: string | undefined): void {
     if (!toolUseId) return;
-    this.activeTools.delete(toolUseId);
-    this.pendingToolInputs.delete(toolUseId);
+    void this.handleToolResult(toolUseId);
   }
-
   clear(): void {
-    this.activeTools.clear();
-    this.pendingToolInputs.clear();
+    void this.windDownAndClear();
   }
 }
 
@@ -1170,19 +1374,25 @@ export class BuiltinCuseHookCoordinator {
     toolInput: unknown,
     deps?: CuseBridgeDeps,
   ): Promise<CusePreToolDecision> {
-    const detected = detectCuseInvocation(toolName, toolInput);
+    const detected = detectCuseInvocation(toolName, toolInput, deps);
     if (!detected) {
       return { detected: false, blocked: false };
     }
 
-    const prePromise = reportCusePreToolUse(toolName, toolInput, deps);
+    const lease: ToolLease = (toolUseId && this.activeTools.get(toolUseId)?.lease) || {
+      id: randomUUID(),
+      detected,
+      deps,
+    };
+    const prePromise = reportCusePreToolUse(toolName, toolInput, deps, toolUseId ? lease : undefined);
     if (toolUseId) {
       this.settledOrBlockedIds.delete(toolUseId);
-      this.activeTools.set(toolUseId, { toolName, toolInput, prePromise });
+      this.activeTools.set(toolUseId, { toolName, lease, prePromise });
     }
 
     const decision = await prePromise;
     if (decision.blocked && toolUseId) {
+      stopHeartbeat(lease);
       this.activeTools.delete(toolUseId);
       this.rememberSettledId(toolUseId);
     }
@@ -1202,11 +1412,12 @@ export class BuiltinCuseHookCoordinator {
     const active = toolUseId ? this.activeTools.get(toolUseId) : undefined;
     if (active && toolUseId) {
       this.activeTools.delete(toolUseId);
+      stopHeartbeat(active.lease);
       const preDecision = await active.prePromise.catch(() => null);
       if (preDecision?.blocked) {
         return;
       }
-      await reportCusePostToolUse(active.toolName, active.toolInput, deps);
+      await reportCusePostToolUse(active.toolName, undefined, deps ?? active.lease.deps, active.lease);
       return;
     }
 
@@ -1237,12 +1448,13 @@ export class BuiltinCuseHookCoordinator {
 
   async windDownActiveTools(deps?: CuseBridgeDeps): Promise<void> {
     const entries = [...this.activeTools.entries()];
+    for (const entry of this.activeTools.values()) stopHeartbeat(entry.lease);
     this.activeTools.clear();
     for (const [toolUseId, active] of entries) {
       this.rememberSettledId(toolUseId);
       const preDecision = await active.prePromise.catch(() => null);
       if (preDecision?.blocked) continue;
-      await reportCusePostToolUse(active.toolName, active.toolInput, deps);
+      await reportCusePostToolUse(active.toolName, undefined, deps ?? active.lease.deps, active.lease);
     }
   }
 }

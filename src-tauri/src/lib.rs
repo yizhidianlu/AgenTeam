@@ -1266,6 +1266,9 @@ pub fn run() {
             updater::initialize_runtime(app.handle());
             let qa_sandbox_mode = qa_sandbox::is_qa_sandbox();
             if !qa_sandbox_mode {
+                desktop_control_runtime::global_coordinator().start_cuse_observer(app.handle().clone());
+            }
+            if !qa_sandbox_mode {
                 // Team Skills from AgenTeam Hub: periodic check while signed in (lazy,
                 // never blocks startup).
                 hub_account::start_background_skill_sync();

@@ -19,6 +19,9 @@ use crate::companion_overlay::{
     OverlayActionOutcome, DEFAULT_AVOIDANCE_MARGIN_PX,
 };
 use serde::{Deserialize, Serialize};
+#[path = "desktop_control_cuse_observer.rs"]
+mod observer;
+use std::time::Instant;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Runtime};
@@ -84,6 +87,18 @@ pub struct DesktopControlActivityRequest {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub subcommand: Option<String>,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub lease_action: Option<DesktopControlLeaseAction>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopControlLeaseAction {
+    Acquire,
+    Heartbeat,
+    Release,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +126,9 @@ pub struct DesktopControlStatus {
 }
 
 struct CoordinatorInner {
+    observer: Option<(std::sync::mpsc::Sender<observer::Signal>, observer::Scan)>,
+    leases: std::collections::HashMap<String, Instant>,
+    capture: Option<(Instant, bool)>,
     controller: Option<CompanionOverlayController>,
     initializing: bool,
     shutting_down: bool,
@@ -124,9 +142,36 @@ struct CoordinatorInner {
     hotkey_active: bool,
 }
 
+impl CoordinatorInner {
+    fn prune(&mut self) {
+        self.leases.retain(|_, last| last.elapsed() < Duration::from_secs(600));
+    }
+
+    fn wake(&self) {
+        if let Some((tx, _)) = &self.observer {
+            let _ = tx.send(observer::Signal::Wake);
+        }
+    }
+
+    fn reply(&self) -> DesktopControlActivityResponse {
+        DesktopControlActivityResponse {
+            ok: true,
+            allowed: !self.emergency_stopped && !self.shutting_down,
+            emergency_stopped: self.emergency_stopped,
+            generation: self.generation,
+            mode: self.phase.to_overlay_mode(),
+            phase: self.phase,
+            overlay_active: DesktopControlCoordinator::is_overlay_active(self),
+        }
+    }
+}
+
 impl Default for CoordinatorInner {
     fn default() -> Self {
         Self {
+            observer: None,
+            leases: Default::default(),
+            capture: None,
             controller: None,
             initializing: false,
             shutting_down: false,
@@ -364,6 +409,29 @@ impl DesktopControlCoordinator {
         app: Option<&AppHandle<R>>,
         req: DesktopControlActivityRequest,
     ) -> DesktopControlActivityResponse {
+        self.apply_activity(app, req, None)
+    }
+
+    fn apply_activity<R: Runtime>(
+        &self,
+        app: Option<&AppHandle<R>>,
+        req: DesktopControlActivityRequest,
+        observed_seq: Option<u64>,
+    ) -> DesktopControlActivityResponse {
+        use DesktopControlLeaseAction::*;
+        // A delayed heartbeat must never resurrect a released tool or replace
+        // the phase of a more recent native step.
+        if let Ok(mut inner) = self.inner.lock() {
+            if observed_seq.is_some_and(|seq| seq != inner.idle_hide_seq) {
+                return inner.reply();
+            }
+            if req.lease_action == Some(Heartbeat) {
+                if let Some(last) = req.lease_id.as_ref().and_then(|id| inner.leases.get_mut(id)) {
+                    *last = Instant::now();
+                }
+                return inner.reply();
+            }
+        }
         // P0-1: For active phases that may lazily construct the overlay window
         // (including CaptureEnd when a session opens with a capture step),
         // check initialization need under a short lock and run main-thread window
@@ -462,6 +530,38 @@ impl DesktopControlCoordinator {
                 };
             }
 
+            if observed_seq.is_some_and(|seq| seq != inner.idle_hide_seq) {
+                return inner.reply();
+            }
+            inner.prune();
+            if let Some(id) = req.lease_id.as_ref().filter(|id| !id.is_empty() && id.len() <= 128) {
+                match req.lease_action {
+                    Some(Acquire) => {
+                        inner.leases.insert(id.clone(), Instant::now());
+                        inner.wake();
+                    }
+                    Some(Release) => {
+                        if inner.leases.remove(id).is_none() {
+                            return inner.reply();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if req.phase == DesktopControlActivityPhase::Idle && !inner.leases.is_empty() {
+                return inner.reply();
+            }
+            if req.phase == DesktopControlActivityPhase::CaptureStart {
+                inner.capture = Some((Instant::now(), observed_seq.is_some()));
+                if observed_seq.is_none() {
+                    inner.wake();
+                }
+            } else if req.phase == DesktopControlActivityPhase::CaptureEnd {
+                inner.capture = None;
+            } else if observed_seq.is_some() && inner.capture.is_some() {
+                return inner.reply();
+            }
+
             let prev_phase = inner.phase;
             let mut action_ack: Option<companion_overlay::OverlayActionAck> = None;
 
@@ -510,7 +610,10 @@ impl DesktopControlCoordinator {
                 }
                 DesktopControlActivityPhase::Idle => {
                     inner.idle_hide_seq = inner.idle_hide_seq.saturating_add(1);
-                    schedule_idle_seq = Some(inner.idle_hide_seq);
+                    // Native inactivity has already consumed the settle delay.
+                    if observed_seq.is_none() {
+                        schedule_idle_seq = Some(inner.idle_hide_seq);
+                    }
                     if inner.controller.is_some() {
                         inner.phase = DesktopControlPhase::Idle;
                         let snap = Self::build_snapshot(inner.phase, inner.generation, 1);
@@ -580,7 +683,8 @@ impl DesktopControlCoordinator {
             let Ok(mut inner) = self.inner.lock() else {
                 return false;
             };
-            if inner.idle_hide_seq != expected_seq
+            inner.prune();
+            if !inner.leases.is_empty() || inner.idle_hide_seq != expected_seq
                 || inner.emergency_stopped
                 || inner.shutting_down
             {
@@ -618,7 +722,7 @@ impl DesktopControlCoordinator {
         source: CompanionStopSource,
     ) -> DesktopControlStatus {
         let mut unregister_hotkey = false;
-        let (status, snapshot) = {
+        let (status, snapshot, observer) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return DesktopControlStatus {
                     ok: false,
@@ -632,6 +736,8 @@ impl DesktopControlCoordinator {
             };
 
             inner.emergency_stopped = true;
+            inner.leases.clear();
+            inner.capture = None;
             inner.last_stop_source = Some(source);
             inner.idle_hide_seq = inner.idle_hide_seq.saturating_add(1);
             inner.phase = DesktopControlPhase::EmergencyStopped;
@@ -671,8 +777,13 @@ impl DesktopControlCoordinator {
                 overlay_active: Self::is_overlay_active(&inner),
                 last_stop_source: inner.last_stop_source,
             };
-            (status, snap)
+            (status, snap, inner.observer.clone())
         };
+
+        if let Some((tx, scan)) = observer {
+            scan(true);
+            let _ = tx.send(observer::Signal::Wake);
+        }
 
         if unregister_hotkey {
             if let Some(app_handle) = app {
@@ -774,6 +885,10 @@ impl DesktopControlCoordinator {
                 return;
             };
             inner.shutting_down = true;
+            if let Some((tx, _)) = inner.observer.take() {
+                let _ = tx.send(observer::Signal::Shutdown);
+            }
+            inner.leases.clear();
             inner.idle_hide_seq = inner.idle_hide_seq.saturating_add(1);
             inner.phase = DesktopControlPhase::Hidden;
             let had_hotkey = inner.hotkey_active;
@@ -821,6 +936,8 @@ mod tests {
     fn req(phase: DesktopControlActivityPhase) -> DesktopControlActivityRequest {
         DesktopControlActivityRequest {
             phase,
+            lease_id: None,
+            lease_action: None,
             session_id: Some("sess-1".to_string()),
             tool_name: Some("Bash".to_string()),
             subcommand: Some("click".to_string()),
@@ -1035,6 +1152,8 @@ mod tests {
             None,
             DesktopControlActivityRequest {
                 phase: DesktopControlActivityPhase::CaptureStart,
+                lease_id: None,
+                lease_action: None,
                 session_id: Some("sess-2".to_string()),
                 tool_name: Some("Bash".to_string()),
                 subcommand: Some("screenshot".to_string()),
@@ -1047,6 +1166,8 @@ mod tests {
             None,
             DesktopControlActivityRequest {
                 phase: DesktopControlActivityPhase::CaptureEnd,
+                lease_id: None,
+                lease_action: None,
                 session_id: Some("sess-2".to_string()),
                 tool_name: Some("Bash".to_string()),
                 subcommand: Some("screenshot".to_string()),
@@ -1095,5 +1216,182 @@ mod tests {
         assert_eq!(stopped.phase, DesktopControlPhase::EmergencyStopped);
 
         coord.shutdown::<tauri::Wry>(None);
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::*;
+    use DesktopControlPhase::*;
+    fn wait(c: &DesktopControlCoordinator, phase: DesktopControlPhase) {
+        for _ in 0..150 {
+            if c.status().phase == phase {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(c.status().phase, phase);
+    }
+    fn lease(c: &DesktopControlCoordinator, action: &str, phase: &str) {
+        c.report_activity::<tauri::Wry>(
+            None,
+            serde_json::from_value(serde_json::json!({
+                "phase":phase,"leaseId":"one","leaseAction":action
+            }))
+            .unwrap(),
+        );
+    }
+    #[test]
+    fn lease_guards_idle() {
+        let c = DesktopControlCoordinator::new(Duration::from_millis(80));
+        lease(&c, "acquire", "acting");
+        c.report_activity::<tauri::Wry>(
+            None,
+            serde_json::from_value(serde_json::json!({"phase":"idle"})).unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(180));
+        assert_eq!(c.status().phase, Acting);
+        lease(&c, "release", "idle");
+        wait(&c, Hidden);
+    }
+    #[test]
+    fn cold_then_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("session-old");
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        std::fs::write(dir.join("session-aaa.json"), r#"{"next_sequence":5}"#).unwrap();
+        std::fs::write(dir.join("images/old.png"), "old").unwrap();
+        let c = DesktopControlCoordinator::new(Duration::from_millis(550));
+        c.observe::<tauri::Wry>(None, vec![tmp.path().into()], None, |_| None);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!c.status().overlay_active);
+        let file = dir.join("session-bbb.json");
+        std::fs::write(&file, r#"{"next_sequence":1}"#).unwrap();
+        wait(&c, Observing);
+        assert!(c.status().overlay_active);
+        std::fs::write(file, r#"{"status":{"next_sequence":2}}"#).unwrap();
+        wait(&c, Acting);
+        std::fs::write(dir.join("images/frame2.png"), "new").unwrap();
+        wait(&c, Observing);
+        wait(&c, Hidden);
+        c.shutdown::<tauri::Wry>(None);
+    }
+
+    #[test]
+    fn stop_rechecks_until_resume() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STOPS: AtomicUsize = AtomicUsize::new(0);
+        let tmp = tempfile::tempdir().unwrap();
+        let c = DesktopControlCoordinator::default();
+        c.observe::<tauri::Wry>(None, vec![tmp.path().into()], None, |stop| {
+            if stop {
+                STOPS.fetch_add(1, Ordering::SeqCst);
+            }
+            None
+        });
+        c.emergency_stop::<tauri::Wry>(None, CompanionStopSource::HostTray);
+        assert!(STOPS.load(Ordering::SeqCst) >= 1);
+        std::fs::write(tmp.path().join("session-1.json"), "{}").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(STOPS.load(Ordering::SeqCst) > 1);
+        assert_eq!(c.status().phase, EmergencyStopped);
+        c.resume_after_stop::<tauri::Wry>(None);
+        std::fs::write(tmp.path().join("session-2.json"), "{}").unwrap();
+        wait(&c, Observing);
+        c.shutdown::<tauri::Wry>(None);
+    }
+
+    #[test]
+    fn capture_and_overlapping_leases() {
+        let c = DesktopControlCoordinator::new(Duration::from_millis(100));
+        let report = |phase: &str, id: &str, action: &str| {
+            c.report_activity::<tauri::Wry>(
+                None,
+                serde_json::from_value(serde_json::json!({
+                    "phase":phase,"leaseId":id,"leaseAction":action
+                }))
+                .unwrap(),
+            );
+        };
+        lease(&c, "acquire", "acting");
+        report("observing", "two", "acquire");
+        lease(&c, "release", "idle");
+        assert_eq!(c.status().phase, Observing);
+        let send =
+            |phase: &str| serde_json::from_value(serde_json::json!({"phase":phase})).unwrap();
+        c.report_activity::<tauri::Wry>(None, send("capture_start"));
+        let seq = c.inner.lock().unwrap().idle_hide_seq;
+        c.apply_activity::<tauri::Wry>(None, send("observing"), Some(seq));
+        assert_eq!(c.status().phase, Hidden);
+        c.report_activity::<tauri::Wry>(None, send("capture_end"));
+        report("idle", "two", "release");
+        wait(&c, Hidden);
+        report("acting", "two", "heartbeat");
+        assert_eq!(c.status().phase, Hidden);
+    }
+
+    #[test]
+    #[ignore = "local Python timeline"]
+    fn python_timeline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = DesktopControlCoordinator::default();
+        c.observe::<tauri::Wry>(None, vec![tmp.path().into()], None, |_| None);
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        lease(&c, "acquire", "observing");
+        let mut child = crate::process_cmd::new("python")
+            .current_dir(tmp.path())
+            .args([
+                "-c",
+                r#"
+import pathlib,time
+d=pathlib.Path("session-1")
+(d/"images").mkdir(parents=True)
+f=d/"session-a.json"
+f.write_text('{"next_sequence":1}')
+time.sleep(13)
+f.write_text('{"status":{"next_sequence":2}}')
+time.sleep(1)
+(d/"images"/"2.png").write_bytes(b'image')
+time.sleep(1)
+"#,
+            ])
+            .spawn()
+            .unwrap();
+        let mut timeline = vec![];
+        loop {
+            let st = c.status();
+            assert!(st.overlay_active);
+            if timeline.last() != Some(&st.phase) {
+                timeline.push(st.phase);
+                println!(
+                    "{:?} {:?} active={}",
+                    start.elapsed(),
+                    st.phase,
+                    st.overlay_active
+                );
+            }
+            if let Some(result) = child.try_wait().unwrap() {
+                assert!(result.success());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(timeline, [Observing, Acting, Observing]);
+        lease(&c, "release", "idle");
+        assert_eq!(c.status().phase, Idle);
+        println!(
+            "{:?} Idle active={}",
+            start.elapsed(),
+            c.status().overlay_active
+        );
+        std::thread::sleep(Duration::from_secs(12));
+        wait(&c, Hidden);
+        println!(
+            "{:?} Hidden active={}",
+            start.elapsed(),
+            c.status().overlay_active
+        );
+        c.shutdown::<tauri::Wry>(None);
     }
 }
