@@ -1,3 +1,4 @@
+import { antigravityQuotaFamilyForModel, type SubscriptionQuotaReading } from "../../shared/subscriptionQuota";
 import { traceRuntimePhase, nowMs as benchmarkNow } from '../utils/perf-trace';
 import {
   ClientApp,
@@ -508,8 +509,186 @@ interface ModelState {
   availableModels: { modelId: string; name: string }[];
 }
 
+const quotaLabel = /^(?:⚠️?\s*|(?:warning|error)\s*:\s*)+/i;
+const quotaOpenings = [
+  "individual quota", "team quota", "organization quota", "account quota",
+  "daily quota", "weekly quota", "5h quota", "model quota", "usage quota",
+  "quota reached", "quota limit", "quota exceeded", "quota exhausted",
+  ...["you have", "you've"].flatMap(prefix =>
+    ["hit", "reached", "exceeded"].map(verb => prefix + " " + verb + " your")),
+];
+const quotaHeadline = /^(?:(?:(?:individual|team|organization|account|daily|weekly|5h|model|usage)\s+)?quota(?:\s+limit)?\s+(?:reached|exceeded|exhausted)|you(?:'ve|\s+have)\s+(?:hit|reached|exceeded)\s+your(?:\s+[a-z0-9_-]+){1,7}\s+(?:quota|limit)s?)(?:[.!]|$)/i;
+const quotaTail = /^\s+(?:please\s+upgrade\s+your\s+(?:subscription|plan)[^.\n!]{0,100}[.!]|(?:resets?\s+(?:in|at)|(?:please\s+)?try\s+again)\s+[a-z0-9:._\s-]{1,60}\.?)$/i;
+
+export function isAntigravityQuotaReachedReply(text: string, options?: { toolCount?: number }) {
+  const value = text.trim();
+  if (options?.toolCount || !value || value.length > 320 || value.includes("`") || value.split("\n").length > 3) return false;
+  const body = value.replace(quotaLabel, "");
+  const headline = quotaHeadline.exec(body);
+  if (!headline) return false;
+  const tail = body.slice(headline[0].length);
+  if (!tail) return true;
+  const sentences = tail.split(/(?<=[.!])(?=\s)/);
+  return sentences.length <= 2 && sentences.every(sentence => quotaTail.test(sentence));
+}
+
+export function couldBeAntigravityQuotaReachedPrefix(text: string) {
+  if (text.length > 320 || text.includes("`") || text.split("\n").length > 3) return false;
+  const rest = text.trimStart().replace(quotaLabel, "").toLowerCase().replace(/\s+/g, " ");
+  if ("warning:".startsWith(rest) || "error:".startsWith(rest)) return true;
+  return /^[ -~]*$/.test(rest) && quotaOpenings.some(p => p.startsWith(rest) || rest.startsWith(p));
+}
+
+export function isAntigravityQuotaRpcError(error: unknown) {
+  return error instanceof RequestError && /quota|capacity|resource.exhausted|rate.limit|429/i.test(error.message);
+}
+
+type QuotaSnapshot = SubscriptionQuotaReading[] | null;
+
+function readQuotaSnapshot(path?: string): QuotaSnapshot {
+  if (process.env.VITEST && !path) return null;
+  try {
+    const file = path ?? resolveAgenteamDataPath("usage", "subscription-quota.json");
+    const state = JSON.parse(readFileSync(file, "utf8"));
+    if (state?.version !== 1 || !Array.isArray(state.readings)) return null;
+    const rows = state.readings.filter((r: SubscriptionQuotaReading) => r?.provider === "antigravity");
+    if (!rows.length || rows.some((r: SubscriptionQuotaReading) =>
+      typeof r.windowKey !== "string" || !Number.isFinite(r.observedAt) ||
+      (r.resetsAt !== null && !Number.isFinite(r.resetsAt)) ||
+      (r.utilization !== null && !Number.isFinite(r.utilization)) ||
+      !["allowed", "warning", "rejected", null].includes(r.status))) return null;
+    return rows;
+  } catch {
+    return null; // Missing or partially written dashboard data cannot justify replay.
+  }
+}
+
+function quotaWindows(snapshot: QuotaSnapshot, model?: string) {
+  const rows = snapshot ?? [];
+  const family = antigravityQuotaFamilyForModel(model);
+  const matching = family && rows.filter(r => r.windowKey.startsWith(family + "-"));
+  return matching?.length ? matching : rows;
+}
+
+function exhausted(r: SubscriptionQuotaReading) {
+  return r.status === "rejected" || (r.utilization ?? 0) >= 100;
+}
+
+function quotaChanged(previous: QuotaSnapshot, current: QuotaSnapshot, model?: string) {
+  return quotaWindows(current, model).some(r => {
+    const old = previous?.find(p => p.windowKey === r.windowKey);
+    if (!old) return false;
+    return (old.resetsAt !== null && (r.resetsAt === null || Math.abs(old.resetsAt - r.resetsAt) > 60_000)) ||
+      (exhausted(old) && !exhausted(r)) ||
+      (old.utilization !== null && r.utilization !== null && r.utilization + 1 < old.utilization);
+  });
+}
+
+function canRetryQuota(previous: QuotaSnapshot, current: QuotaSnapshot, model?: string) {
+  const rows = quotaWindows(current, model);
+  if (!rows.length || rows.some(r => exhausted(r) || (r.status === null && r.utilization === null))) return false;
+  const observed = (windows: SubscriptionQuotaReading[]) => Math.max(...windows.map(r => r.observedAt));
+  return !previous || quotaChanged(previous, current, model) ||
+    observed(rows) > observed(quotaWindows(previous, model));
+}
+
+type ResumeTarget = { model?: string; effort?: string; mode: string };
+
 class AntigravitySession implements RuntimeProcess {
-  readonly connection: ClientConnection;
+  connection!: ClientConnection;
+  private retired = false;
+  private retirement?: Promise<void>;
+  private recycle?: Promise<void>;
+  private needsQuotaRecycle = false;
+  private interrupted = false;
+  private interactive = false;
+  private restoring = false;
+  private restoreTarget?: ResumeTarget;
+  private spawnedQuota: QuotaSnapshot = null;
+  private quotaSnapshot: QuotaSnapshot = null;
+
+  recordSpawn(snapshot: QuotaSnapshot) {
+    this.spawnedQuota = snapshot;
+    this.quotaSnapshot = snapshot;
+  }
+
+  readQuota = (): QuotaSnapshot => null;
+  resumeChild!: (target: ResumeTarget) => Promise<void>;
+  unsubscribe?: () => void;
+
+  private retireChild() {
+    if (this.retirement) return this.retirement;
+    const child = this.child;
+    const connection = this.connection;
+    this.retired = true;
+    this.retirement = (async () => {
+      try {
+        if (!connection.signal.aborted)
+          await connection.agent.request("session/close", { sessionId: this.sessionId }, rpcDeadline(500));
+      } catch { /* The old connection may already have closed. */ }
+      connection.close();
+      const result = await killWithEscalation({
+        pid: child.pid, kill: signal => child.kill(signal), waitForExit: () => child.exited,
+      }, { gracefulMs: 500, hardMs: 500, killTree: true });
+      if (!result.exited) throw new Error("Antigravity CLI 尚未退出");
+    })().catch(error => {
+      // A slow exit must not poison every later attempt with a cached rejection.
+      this.retirement = undefined;
+      throw error;
+    });
+    return this.retirement;
+  }
+
+  async stopRecycling() {
+    this.unsubscribe?.();
+    if (this.restoring && !this.retired) this.connection.close();
+    await this.recycle?.catch(() => {});
+    if (!this.retired) return false;
+    await this.retireChild();
+    this.exited = true;
+    return true;
+  }
+
+  ensureLiveChild() {
+    if (this.recycle) return this.recycle;
+    if (this.closing || this.exited) throw new Error("Antigravity CLI 正在停止");
+    if (!this.initialized || this.active || this.hasPendingBackgroundWork()) return;
+    const latest = this.readQuota();
+    if (!this.needsQuotaRecycle && !quotaChanged(this.quotaSnapshot, latest, this.getCurrentModel())) {
+      // Track first use and normal consumption so later drops are compared to the latest balance.
+      if (latest) this.quotaSnapshot = latest;
+      return;
+    }
+    return this.recycleChild();
+  }
+
+  private recycleChild() {
+    if (this.recycle) return this.recycle;
+    this.needsQuotaRecycle = true;
+    this.restoreTarget ??= {
+      model: this.getCurrentModel(),
+      effort: this.selectedOption("thought_level"),
+      mode: this.getEffectivePermissionMode(),
+    };
+    const target = this.restoreTarget;
+    this.recycle = (async () => {
+      await this.retireChild();
+      if (this.closing || this.exited) throw new Error("Antigravity CLI 正在停止");
+      this.restoring = true;
+      try {
+        await this.resumeChild(target);
+        if (this.connection.signal.aborted || this.closing) throw new Error("Antigravity CLI 已退出");
+        this.needsQuotaRecycle = false;
+        this.restoreTarget = undefined;
+      } catch (error) {
+        await this.retireChild();
+        throw error;
+      } finally {
+        this.restoring = false;
+      }
+    })().finally(() => { this.recycle = undefined; });
+    return this.recycle;
+  }
   sessionId = "";
   image = false;
   models?: ModelState;
@@ -587,7 +766,7 @@ class AntigravitySession implements RuntimeProcess {
   private turnScenario?: SessionStartOptions["scenario"];
   readonly pending = new Map<string, Pending>();
   constructor(
-    private readonly child: SubprocessHandle,
+    private child: SubprocessHandle,
     readonly emit: UnifiedEventCallback,
     readonly sessionMcpFingerprint: string,
     readonly scenario: SessionStartOptions["scenario"],
@@ -596,8 +775,18 @@ class AntigravitySession implements RuntimeProcess {
     private readonly brainDirectory: string,
     readonly enforceReadOnlyGuardrail = false,
   ) {
+    this.attachChild(child);
+  }
+
+  attachChild(child: SubprocessHandle) {
+    this.child = child;
+    this.retired = false;
+    this.retirement = undefined;
+    const stale = () => this.retired || this.child !== child;
     const app = new ClientApp();
     app.onNotification("session/update", ({ params }) => {
+      if (stale()) return;
+      if (this.restoring && params.update.sessionUpdate !== "config_option_update") return;
       if (
         params.update.sessionUpdate === "available_commands_update" &&
         !this.initialized
@@ -629,6 +818,8 @@ class AntigravitySession implements RuntimeProcess {
       } else this.receiveUpdate(params.update);
     });
     app.onRequest("session/request_permission", ({ params, signal }) => {
+      if (stale() || this.restoring) return { outcome: { outcome: "cancelled" } };
+      this.interactive = true;
       const scenario = this.turnScenario ?? this.scenario;
       if (
         this.closing || signal.aborted || params.sessionId !== this.sessionId ||
@@ -793,6 +984,8 @@ class AntigravitySession implements RuntimeProcess {
       });
     });
     app.onRequest("elicitation/create", ({ params, signal }) => {
+      if (stale() || this.restoring) return { action: "cancel" };
+      this.interactive = true;
       const scenario = this.turnScenario ?? this.scenario;
       if (
         !(
@@ -875,13 +1068,19 @@ class AntigravitySession implements RuntimeProcess {
       }),
     });
     void child.exited.then(() => {
+      if (stale()) return;
+      if (this.restoring) {
+        this.connection.close();
+        return;
+      }
+      this.unsubscribe?.();
       this.exited = true;
       this.catalogEvents.dispatchEvent(new Event("ready"));
       void this.closeLoopbackGateway();
       this.finishBackgroundWork("failed");
       this.connection.close();
       this.cancelPending();
-      if (this.initialized)
+      if (this.initialized && !this.closing)
         this.emit({
           kind: "session_complete",
           subtype: "error",
@@ -1099,6 +1298,8 @@ class AntigravitySession implements RuntimeProcess {
     return true;
   }
   private beginTurn(kind: 'prompt' | 'continuation') {
+    this.interrupted = false;
+    this.interactive = false;
     if (kind === 'prompt' && !this.hasPendingBackgroundWork()) {
       this.finishBackgroundWork();
       this.parentPlannerStep = readAntigravityParentTailStep(this.brainDirectory, this.sessionId);
@@ -1128,7 +1329,13 @@ class AntigravitySession implements RuntimeProcess {
     if (this.canContinue && this.childLaunches.size && this.lastReplyText.trim()) {
       this.settledParentReplies.push(this.lastReplyText);
     }
+    if (this.needsQuotaRecycle && !this.hasPendingBackgroundWork() && !this.closing && !this.exited)
+      void this.retireChild().catch(error => console.warn("[antigravity] quota retirement failed", error));
     this.emit({ kind: "turn_complete", status, error });
+  }
+  interruptRecycle() {
+    this.interrupted = true;
+    return Boolean(this.recycle);
   }
   cancelTurn() {
     if (this.turnKind === "continuation") this.finishTurn("cancelled");
@@ -1250,7 +1457,8 @@ class AntigravitySession implements RuntimeProcess {
         }
         if (this.safetyPrefixBuffering) {
           const candidate = this.pendingSafetyPrefixBuffer + update.content.text;
-          if (couldBeAntigravitySafetyFilterPrefix(candidate)) {
+          if (couldBeAntigravitySafetyFilterPrefix(candidate) ||
+              (!this.tools.size && couldBeAntigravityQuotaReachedPrefix(candidate))) {
             this.pendingSafetyPrefixBuffer = candidate;
             return;
           }
@@ -1290,7 +1498,10 @@ class AntigravitySession implements RuntimeProcess {
     }
   }
   async prompt(message: string, images: ResolvedImagePayload[] = []) {
-    if (this.active || this.connection.signal.aborted)
+    if (this.active || this.closing || this.exited) throw new Error("Antigravity 会话当前无法接收消息");
+    const ready = this.ensureLiveChild();
+    if (ready) await ready;
+    if (this.active || this.closing || this.exited || this.connection.signal.aborted)
       throw new Error("Antigravity 会话当前无法接收消息");
     if (images.length && !this.image)
       throw new Error("当前 Antigravity CLI 不支持图片输入");
@@ -1327,11 +1538,39 @@ class AntigravitySession implements RuntimeProcess {
       this.dispatched = { resolve, reject };
     });
     traceRuntimePhase("antigravity", "prompt_dispatched");
-    void this.connection.agent
-      .request<PromptResponse>("session/prompt", {
-        sessionId: this.sessionId,
-        prompt: promptBlocks,
-      })
+
+    // Keep the original admission and dispatch promise across at most one replay.
+    const run = async () => {
+      for (let attempt = 0; ; attempt++) {
+        let result: PromptResponse | undefined;
+        let failure: unknown;
+        try {
+          result = await this.connection.agent.request<PromptResponse>("session/prompt", {
+            sessionId: this.sessionId, prompt: promptBlocks,
+          });
+          if (result.stopReason !== "end_turn" ||
+              !isAntigravityQuotaReachedReply(this.pendingSafetyPrefixBuffer, { toolCount: this.tools.size })) return result;
+        } catch (error) {
+          if (!isAntigravityQuotaRpcError(error)) throw error;
+          failure = error;
+        }
+
+        this.needsQuotaRecycle = true;
+        const latest = this.readQuota();
+        if (attempt !== 0 || this.interrupted || this.closing || this.exited ||
+            this.tools.size || this.interactive || this.hasReplyText || !this.safetyPrefixBuffering ||
+            this.hasPendingBackgroundWork() || !canRetryQuota(this.spawnedQuota, latest, this.getCurrentModel())) {
+          if (result) return result;
+          throw failure;
+        }
+        this.discardSafetyPrefixBuffer();
+        this.closeBlock();
+        await this.recycleChild();
+        if (this.interrupted || this.closing) return { stopReason: "cancelled" } as PromptResponse;
+        this.safetyPrefixBuffering = true;
+      }
+    };
+    void run()
       .then(
         (result) => {
           if (result.usage)
@@ -1381,7 +1620,8 @@ class AntigravitySession implements RuntimeProcess {
           }
         },
         (e) => {
-          const error = nativeError(e, "session/prompt", this.sessionId);
+          const error = e instanceof Error && !(e instanceof RequestError) && this.retired
+            ? e : nativeError(e, "session/prompt", this.sessionId);
           this.dispatched?.reject(error);
           if (!this.exited) {
             this.finishTurn(
@@ -1982,7 +2222,7 @@ function nativeError(error: unknown, method: string, runtimeSessionId = "") {
         code: "CONTENT_SAFETY_FILTERED",
       });
     }
-    if (/quota|capacity|resource.exhausted|rate.limit|429/i.test(error.message))
+    if (isAntigravityQuotaRpcError(error))
       return new Error("Antigravity 账号额度不足或请求过于频繁，请稍后重试");
     if (/network|unavailable|connection|timeout/i.test(error.message))
       return new Error("Antigravity 服务暂时无法连接，请检查网络后重试");
@@ -2010,6 +2250,7 @@ function session(process: RuntimeProcess) {
 }
 
 export class AntigravityRuntime implements AgentRuntime {
+  constructor(private readonly subscriptionQuotaPath?: string) {}
   readonly type = "antigravity";
   getPermissionModes() {
     return ANTIGRAVITY_PERMISSION_MODES;
@@ -2138,45 +2379,50 @@ export class AntigravityRuntime implements AgentRuntime {
       ...(options.additionalDirectories ?? []),
       resolveAgenteamDataPath("skills"),
     ];
-    const args = buildAntigravitySpawnArgs(path, trustedAdditionalDirs);
-    const spawnStart = benchmarkNow();
-    options.prewarmSignal?.throwIfAborted();
-    const child = spawn(args, {
-      env: { ...env, AGENTEAM_SESSION_ID: options.sessionId },
-      cwd: effectiveCwd,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "ignore",
-      detached: process.platform !== "win32",
-    });
-    traceRuntimePhase("antigravity", "process_spawn", spawnStart);
-    if (child.pid) {
-      const pid = child.pid;
-      // An exit listener cannot await session/close. killWithEscalation issues
-      // the process-group signal / detached taskkill before its first await.
-      if (process.env.AGENTEAM_ANTIGRAVITY_PREWARM === "1") {
-        function shutdownAgyTree() {
-          void killWithEscalation({ pid, kill: () => child.kill(), waitForExit: () => child.exited }, {
-            killTree: true, gracefulSignal: "SIGKILL", gracefulMs: 0, hardMs: 0,
-          });
-        }
-        process.once("exit", shutdownAgyTree);
-        void child.exited.finally(() => process.off("exit", shutdownAgyTree));
-      }
-      const registered = await registerExternalCliProcessOrTerminate(pid, () => {
-        try {
-          child.kill();
-        } catch {
-          // best-effort termination; startup aborts below
-        }
-      }, "antigravity-cli");
-      if (!registered) {
-        throw new Error("Antigravity CLI 未能完成网络限制注册，已终止进程");
-      }
-      void child.exited.finally(() => {
-        void reportExternalCliProcess(pid, "unregister");
+    const launch = async ({ path, env }: Awaited<ReturnType<typeof executable>>) => {
+      const snapshot = readQuotaSnapshot(this.subscriptionQuotaPath);
+      const args = buildAntigravitySpawnArgs(path, trustedAdditionalDirs);
+      const spawnStart = benchmarkNow();
+      options.prewarmSignal?.throwIfAborted();
+      const child = spawn(args, {
+        env: { ...env, AGENTEAM_SESSION_ID: options.sessionId },
+        cwd: effectiveCwd,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "ignore",
+        detached: process.platform !== "win32",
       });
-    }
+      traceRuntimePhase("antigravity", "process_spawn", spawnStart);
+      if (child.pid) {
+        const pid = child.pid;
+        // An exit listener cannot await session/close. killWithEscalation issues
+        // the process-group signal / detached taskkill before its first await.
+        if (process.env.AGENTEAM_ANTIGRAVITY_PREWARM === "1") {
+          function shutdownAgyTree() {
+            void killWithEscalation({ pid, kill: () => child.kill(), waitForExit: () => child.exited }, {
+              killTree: true, gracefulSignal: "SIGKILL", gracefulMs: 0, hardMs: 0,
+            });
+          }
+          process.once("exit", shutdownAgyTree);
+          void child.exited.finally(() => process.off("exit", shutdownAgyTree));
+        }
+        const registered = await registerExternalCliProcessOrTerminate(pid, () => {
+          try {
+            child.kill();
+          } catch {
+            // best-effort termination; startup aborts below
+          }
+        }, "antigravity-cli");
+        if (!registered) {
+          throw new Error("Antigravity CLI 未能完成网络限制注册，已终止进程");
+        }
+        void child.exited.finally(() => {
+          void reportExternalCliProcess(pid, "unregister");
+        });
+      }
+      return { child, snapshot };
+    };
+    const { child, snapshot } = await launch({ path, env });
     const s = new AntigravitySession(
       child,
       emit,
@@ -2197,36 +2443,40 @@ export class AntigravityRuntime implements AgentRuntime {
     options.prewarmSignal?.addEventListener("abort", cancelWarm, { once: true });
     try {
       options.prewarmSignal?.throwIfAborted();
-      const handshakeStart = benchmarkNow();
-      const hello = await agent.request(
-        "initialize",
-        {
-          protocolVersion: 1,
-          clientInfo: { name: "AgenTeam", version: "1" },
-          clientCapabilities:
-            options.scenario.type === "desktop" ||
-            supportsHostAskUserQuestion(options.scenario)
-              ? { elicitation: { form: {} } }
-              : {},
-        },
-        rpcDeadline(),
-      );
-      traceRuntimePhase("antigravity", "handshake", handshakeStart);
-      if (hello.protocolVersion !== 1)
-        throw new Error("Antigravity 需要 ACP v1");
-      const caps = hello.agentCapabilities ?? {};
-      s.image = caps.promptCapabilities?.image === true;
-      if (options.resumeSessionId && !caps.sessionCapabilities?.resume)
-        throw new Error("当前 Antigravity CLI 不支持恢复会话");
-      if (
-        options.systemPromptAppend &&
-        !(
-          caps._meta?.antigravity as
-            | { systemPrompt?: { append?: boolean } }
-            | undefined
-        )?.systemPrompt?.append
-      )
-        throw new Error("当前 Antigravity CLI 不支持 AgenTeam 场景指令");
+      const initialize = async (resume: boolean) => {
+        const handshakeStart = benchmarkNow();
+        const hello = await s.connection.agent.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientInfo: { name: "AgenTeam", version: "1" },
+            clientCapabilities:
+              options.scenario.type === "desktop" ||
+              supportsHostAskUserQuestion(options.scenario)
+                ? { elicitation: { form: {} } }
+                : {},
+          },
+          rpcDeadline(),
+        );
+        traceRuntimePhase("antigravity", "handshake", handshakeStart);
+        if (hello.protocolVersion !== 1)
+          throw new Error("Antigravity 需要 ACP v1");
+        const caps = hello.agentCapabilities ?? {};
+        s.image = caps.promptCapabilities?.image === true;
+        if (resume && !caps.sessionCapabilities?.resume)
+          throw new Error("当前 Antigravity CLI 不支持恢复会话");
+        if (
+          options.systemPromptAppend &&
+          !(
+            caps._meta?.antigravity as
+              | { systemPrompt?: { append?: boolean } }
+              | undefined
+          )?.systemPrompt?.append
+        )
+          throw new Error("当前 Antigravity CLI 不支持 AgenTeam 场景指令");
+        return caps;
+      };
+      const caps = await initialize(Boolean(options.resumeSessionId));
       const servers: McpServer[] = [];
       const projected: McpEffectiveServerSnapshot[] = [];
       const needsLoopbackGateway =
@@ -2478,10 +2728,43 @@ export class AntigravityRuntime implements AgentRuntime {
           .map((server) => server.id),
       );
       const unsubscribe = onOAuthCredentialChange(({ serverId }) => {
-        if (remote.has(serverId) && !s.connection.signal.aborted)
+        if (remote.has(serverId) && !s.closing && !s.exited)
           emit({ kind: "mcp_runtime_replacement_required", serverId });
       });
-      void s.connection.closed.then(unsubscribe);
+      s.unsubscribe = unsubscribe;
+      s.readQuota = () => readQuotaSnapshot(this.subscriptionQuotaPath);
+      s.recordSpawn(snapshot);
+      s.resumeChild = async ({ model, effort, mode }) => {
+        const cli = await executable(options.envPolicy);
+        if (s.closing) throw new Error("Antigravity CLI 正在停止");
+        const next = await launch(cli);
+        s.attachChild(next.child);
+        let step = "initialize";
+        try {
+          if (s.closing) throw new Error("Antigravity CLI 正在停止");
+          await initialize(true);
+          step = "session/resume";
+          const resumed = await s.connection.agent.request<ResumeSessionResponse>(
+            "session/resume", { ...params, sessionId: s.sessionId }, rpcDeadline(60_000),
+          );
+          s.models = (resumed as { models?: ModelState }).models;
+          s.selectedModel = undefined;
+          s.bindConfig(resumed.configOptions);
+          s.defaultModel = s.getCurrentModel();
+          s.captureDefaultThoughtLevel();
+          step = "session/config";
+          if (model) await this.applySessionModel(s, model, { isResume: true, explicitEffort: effort });
+          if (effort) await this.applyEffort(s, effort);
+          await s.setPermissionMode(mode);
+          const reported = s.selectedOption("model");
+          if (model && reported && splitAntigravityModelSlug(model).familyId.toLowerCase() !==
+              splitAntigravityModelSlug(reported).familyId.toLowerCase())
+            throw new AntigravityModelBlockedError(model, "ACP reported " + reported);
+          s.recordSpawn(next.snapshot);
+        } catch (error) {
+          throw error instanceof RequestError ? nativeError(error, step, s.sessionId) : error;
+        }
+      };
       if (options.initialTurn)
         await s.prompt(options.initialTurn.message, options.initialTurn.images);
       return s;
@@ -2502,7 +2785,10 @@ export class AntigravityRuntime implements AgentRuntime {
     }
   }
   async setModel(process: RuntimeProcess, model?: string) {
-    await this.applySessionModel(session(process), model, { isResume: false });
+    const s = session(process);
+    const ready = s.ensureLiveChild();
+    if (ready) await ready;
+    await this.applySessionModel(s, model, { isResume: false });
   }
   private availableVariant(s: AntigravitySession, id: string, explicitEffort?: string) {
     const requested = splitAntigravityModelSlug(id);
@@ -2641,6 +2927,11 @@ export class AntigravityRuntime implements AgentRuntime {
   }
   async setReasoningEffort(process: RuntimeProcess, effort?: string) {
     const s = session(process);
+    const ready = s.ensureLiveChild();
+    if (ready) await ready;
+    await this.applyEffort(s, effort);
+  }
+  private async applyEffort(s: AntigravitySession, effort?: string) {
     // PoC-4: some model families (e.g. Orchestrator) remove `thought_level` from
     // `configOptions` after `set_config_option("model", ...)`. Never issue an invalid RPC.
     const supported = s.selectOptions("thought_level");
@@ -2653,7 +2944,10 @@ export class AntigravityRuntime implements AgentRuntime {
     }
   }
   async setPermissionMode(process: RuntimeProcess, mode?: string) {
-    await session(process).setPermissionMode(mode);
+    const s = session(process);
+    const ready = s.ensureLiveChild();
+    if (ready) await ready;
+    await s.setPermissionMode(mode);
   }
   setTurnScenario(process: RuntimeProcess, scenario: SessionStartOptions["scenario"]) {
     session(process).setTurnScenario(scenario);
@@ -2690,7 +2984,7 @@ export class AntigravityRuntime implements AgentRuntime {
   }
   async interruptTurn(process: RuntimeProcess) {
     const s = session(process);
-    if (s.active) {
+    if (s.active && !s.interruptRecycle()) {
       await s.connection.agent.notify("session/cancel", {
         sessionId: s.sessionId,
       });
@@ -2701,6 +2995,15 @@ export class AntigravityRuntime implements AgentRuntime {
     const s = session(process);
     s.closing = true;
     s.catalogEvents.dispatchEvent(new Event("ready"));
+    try {
+      if (await s.stopRecycling()) {
+        await s.closeLoopbackGateway();
+        return;
+      }
+    } catch (error) {
+      await s.closeLoopbackGateway();
+      throw error;
+    }
     // Classify children before cancel/close can race the process-exit callback.
     s.finishBackgroundWork(reason === "failure" ? "failed" : "interrupted");
     try {
