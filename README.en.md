@@ -1,195 +1,131 @@
 <div align="center">
 
-<img src="src/renderer/assets/brand/agenteam-mark.svg" width="72" alt="AgenTeam">
+<img src="src/renderer/assets/brand/agenteam-mark.svg" width="76" alt="AgenTeam">
 
 # AgenTeam
 
-**Focus Your Attention on Valuable Things.**
+**One folder, one team.**
 
-Every folder is a team. You set the direction and make the calls; the team's Agents get the work done in your local workspace.
+[简体中文](README.md) · **English**
 
-[中文](README.md) · **English**
+[![Stars](https://img.shields.io/github/stars/yizhidianlu/AgenTeam)](https://github.com/yizhidianlu/AgenTeam/stargazers) [![Test](https://img.shields.io/github/actions/workflow/status/yizhidianlu/AgenTeam/test.yml?branch=main&label=Test)](https://github.com/yizhidianlu/AgenTeam/actions/workflows/test.yml) [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE) ![Desktop](https://img.shields.io/badge/desktop-Windows%20%7C%20macOS-555) ![Node](https://img.shields.io/badge/node-%3E%3D24.14-339933)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Features](#features) · [What's new](#whats-new-in-v080) · [Memory](#memory-how-a-team-remembers-you) · [Development guide](DEVELOPMENT.md)
-
-[![stars](https://img.shields.io/github/stars/yizhidianlu/AgenTeam?style=flat&logo=github)](https://github.com/yizhidianlu/AgenTeam/stargazers) [![Tests](https://img.shields.io/github/actions/workflow/status/yizhidianlu/AgenTeam/test.yml?branch=main&label=tests)](https://github.com/yizhidianlu/AgenTeam/actions/workflows/test.yml) [![license](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE) ![platform](https://img.shields.io/badge/platform-Windows%2010%2B%20%7C%20macOS%2013%2B-informational) ![node](https://img.shields.io/badge/node-%E2%89%A524.14-339933)
-
-<img src="specs/assets/readme/agenteam-team-skins.png" width="860" alt="AgenTeam Agent Overview in the Modern office, Imperial court and Starship skins">
+[Quick start](#quick-start) · [Collaboration](#collaboration) · [Integrations](#integrations) · [Security](#security) · [Development](#development) · [Changelog](CHANGELOG.md)
 
 </div>
 
-## How it works
-
-| ① New team | ② Set up its Agents | ③ Agents do the work | ④ You decide |
-| --- | --- | --- | --- |
-| Pick a folder and start from a blank team or a built-in template (Project Execution Team, Advisory Team) | Team Soul sets a shared identity and memory; in the Agent roster each Agent can have its own role, Runtime and model | Claude Agent SDK, Codex, Claude Code or the Antigravity CLI read and write files and run commands on your machine | Steer at any time; hand recurring work to automations |
-
-The sidebar lists **teams → Agents**. In the **Agent Overview**, each team hangs its department sign and every Agent acts out what it is really doing (working, on schedule, on chat duty, standing by, resting), with the team's memory on the blackboard.
-
-> The structure is **team → Team Soul → Agents**. An Agent is a conversation that carries the team's context; you can reset its current turn and start over at any time.
-
-## Who it is for
-
-- ✅ You want to organise many Agents by team instead of scrolling one long thread
-- ✅ You already have Claude / Codex subscriptions or model APIs and want them working on your own computer
-- ✅ You want daily checks, tidying and reports to run on a schedule and only wake you when needed
-- ❌ Not a multi-user SaaS: one install per computer, with workspaces and sessions stored locally
-
-## Features
-
-| | |
-| --- | --- |
-| 🗂️ **Teams** A team is a folder with a Team Soul, an Agent roster and its own avatar (6 styles × 12 characters); 2 built-in team templates | 👥 **Agent Overview** A pixel office showing every team's Agents, with Modern office / Imperial court / Starship skins |
-| 🤖 **Runtimes** Built-in Claude Agent SDK and managed Codex, or the Claude Code / Codex / Antigravity CLI on your system; four permission modes (Plan, Ask, Auto, Full Auto) behave the same across Runtimes | 🔑 **Subscriptions and APIs** Sign in with a subscription or use any model API, chosen per Agent; model lists show official vendor icons, and remaining Claude / Codex subscription quota shows beside the composer |
-| ⏰ **Automations** One-off, interval and Cron schedules; run a script first and wake the Agent only when a condition is met | 🧰 **Skills and tools** Skills capture your methods; MCP connects tools and data; the Plugins hub, split into Team Plugins and Org Plugins, connects Slack, Google and more with one-click OAuth |
-| 💬 **Chat bots** Built-in Feishu, DingTalk and Telegram, plus WeChat, WeCom and QQ via plugins; messages get delivery receipts and safe retries, and session tags show the platform logo | 🛰️ **Multi-device network** Self-hosted AgentNet hands work across devices, end-to-end encrypted |
-| 🧠 **Team memory** Workspace files as memory: a user profile, long-lived sessions that notice updates, sharing across teams, optional proactive reminders | 📚 **Knowledge bases** Local conversion and full-text indexing with `kb://` citations, maintainable by a curator Agent |
-| 📮 **Mail** An official plugin: Agents can only search, read, save attachments and save reply drafts; they cannot send or delete, and credentials stay in the system keychain | 🎙️ **Recording and transcription** Desktop recordings are archived locally; sign in to an AgenTeam account and consent to upload for cloud transcription |
-| 🔍 **Full-text search** Sidebar search finds any session; @ another conversation in chat to pick up where it left off | 🧑‍💻 **CLI** Agents use the `agenteam` CLI to create tasks, manage teams and Agents, and call other Agents; authorised external Agents can too |
-| 👤 **AgenTeam account** Sign in to subscribe to team skills with automatic updates, and to use cloud transcription | 🌐 **Resume after network loss** Turns interrupted by a network error or a restricted-mode restart continue once you are back |
-
-## What's new in v0.8.0
-
-**Added**
-
-- Teams and Agents: the sidebar is now "team → Agent"; a new team gets a Team Soul and an Agent roster, and each Agent can pick its own Runtime and model; two built-in templates, Project Execution Team and Advisory Team, with chat bots bound to the lead by default.
-- Plugins hub: split into Team Plugins and Org Plugins (unlocked with an organisation code); chat bots now live here too; built-in OAuth connectors (Slack, Google and more); destructive calls need confirmation and tool changes are quarantined for review.
-- Mail is now an official plugin: Gmail (OAuth) and IMAP mailboxes are configured in the plugin; Agents get exactly four abilities: search, read, save attachments and save reply drafts.
-- AgenTeam account: sign in with an SMS or email code, subscribe to team skills that update automatically; recordings now use cloud transcription.
-- The Antigravity CLI Runtime, and Claude / Codex subscription quota beside the composer.
-- @ another conversation or task output and continue it in a new conversation.
-- Team avatars: each team picks its own style and character, defaulting to the pixel-style Lead; session tags are now connector-style logo tiles.
-- Switch models across Runtimes: `/model` on the desktop and in IM moves the conversation to another engine in place.
-- Capability catalog: recommends and installs optional external tools on demand (`agenteam capability`).
-
-**Removed**
-
-- The DeepSeek Harness Runtime: retired; earlier sessions can still be opened read-only.
-- Local speech recognition models: replaced by cloud transcription; document OCR stays.
-- The TokenDance, OpenCode Go and Antigravity subscription model providers: keys and selections for the first two are purged on startup, and Agents that used them need a new model.
-- The legacy Team AI: replaced by Team Soul and the Agent roster.
-- The old project icon library: existing teams show the default avatar, and config files are not rewritten.
-
-**Renamed**
-
-- The remaining legacy internal identifiers (environment variables, protocols, storage keys and more) are now AgenTeam, and old values are still read; the legacy attachments folder in your workspaces is renamed to `agenteam_files` automatically.
-
-**Merged into main, not yet released**
-
-- Four permission modes (Plan, Ask, Auto, Full Auto) unified across Runtimes.
-- Chat bot delivery receipts and safe retries; incoming messages get received, typing and reaction feedback.
-- Agent Overview rework: department signs and a memory blackboard; finished automations no longer take up desks.
-- Interface wording unified to Agent; model vendor icons use the official @lobehub icons; background sessions show a progress ring and a done check.
-
-The full record is in the [CHANGELOG](CHANGELOG.md).
-
-## Memory: how a team remembers you
-
-With Team Soul on, the team's memory is a few Markdown files in the workspace: no hidden database. You can read and edit them, and they survive a change of Runtime.
-
-```text
-Chat / IM / scheduled tasks
-   │  Daily learning: 30 minutes after a session goes idle, a background memory-update
-   │  appends what it learned to "Recent observations"
-   ▼
-.claude/rules/            ← loaded into every session
-  01-IDENTITY  02-SOUL    identity and character
-  03-USER                 who you are: eight fixed chapters (Basics / Background /
-                          Communication / Working style / Preferences / Writing style /
-                          Recent observations / Sources)
-  04-MEMORY               long-term lessons and rules
-memory/topics/ · logs     ← read on demand, not in every turn
-   ▲
-   │  Gardener (about every 3 days): merges "Recent observations", trims what is
-   │  auto-loaded, demotes rather than deletes
-   │  Molt (about every 2 weeks): reflects on and revises judgements and principles
-```
-
-| Capability | What it does |
-| --- | --- |
-| **Profile from your materials** | Give the team a résumé, a personal site or a few documents; a background task reads them and writes `03-USER`, keeping understanding rather than source text |
-| **Chapter ownership + checked writes** | Each chapter can be written only by designated flows, and only through `section_edit.py`: it changes just the named chapters, refuses if the file changed since it was read, limits chapters and size, and writes atomically |
-| **Long-lived sessions notice updates** | After memory changes, Desktop / IM / Inbox sessions get one tiny hidden reminder on the next turn (which files and chapters changed, never the content) and re-read if needed |
-| **Profile shared across teams** | The earliest-created team leads; its background, communication, working style, preferences and writing style sync one way to the other teams (their own basics and recent observations stay; a backup is kept before each change; `shareUserProfile` in `config.json` turns it off) |
-| **Proactive reminders (off by default)** | Set `enabled: true` in `memory/PROACTIVE_RULES.md`, or tell an Agent to turn it on. On each heartbeat it decides: tell now / prepare first / follow up later / stay silent. Quiet hours, the daily cap and judging each item once a day are enforced by a script; email and calendar are read only through MCP tools or local CLIs you configure, and AgenTeam stores no credentials |
-
-Principles: workspace files are the only authority for memory; background upkeep reuses the task system; hidden context reuses `system-reminder`. See [Profile and memory](specs/tech_docs/assistant_profile.md).
-
-## Knowledge bases
-
-Turn documents, PDFs and images into a searchable library: sources are converted to normalised Markdown on your machine, indexed for full-text search and cited precisely as `kb://library/source#chunk`. Bind a library to a team and it searches with `agenteam kb` and answers with citations; each library can name a curator Agent that fills in metadata, maintains wiki pages and proposes categories on a schedule, while physical reorganisation needs your approval. See the [knowledge base contract](specs/tech_docs/knowledge_base.md).
+AgenTeam is a local-first desktop app for working with a team of AI agents. Open a project folder, pick different models for research, writing and review, and come back to the same roster, roles and work history.
 
 ## Quick start
 
-You need Node.js 24.14+ and npm 11.15+ (see [package.json](package.json)). Native builds also need the Visual Studio C++ desktop workload with the Windows SDK, Rustup and CMake; see the [Windows build guide](specs/guides/windows_build_guide.md).
+| Platform | Installation and builds |
+| --- | --- |
+| Windows 10+ x64 | Primary release platform. Check [Releases](https://github.com/yizhidianlu/AgenTeam/releases) for installers. If none are listed, follow the [Windows build guide](specs/guides/windows_build_guide.md). |
+| macOS 13+ · Apple Silicon / Intel | Separate test builds. See the [build workflow](.github/workflows/macos-unsigned-dmg.yml) and [development guide](DEVELOPMENT.md). |
 
-```powershell
-git clone https://github.com/yizhidianlu/AgenTeam.git
-cd AgenTeam
-.\setup_windows.ps1     # prepare Node, dependencies and build resources (slow the first time, cached afterwards)
-npm run tauri:dev       # start the desktop dev build
+Packaged builds include Node.js. This page describes the main branch. Check Unreleased in the [changelog](CHANGELOG.md) for changes pending release.
+
+1. [Connect a model provider](bundled-skills/agenteam-docs/references/models-providers-runtimes.md) in Settings. Sign in or supply an API key as prompted.
+2. Use **+** in the sidebar to [create a team](bundled-skills/agenteam-docs/references/workspaces-sessions-files.md). Start with a blank folder, choose a project or advisory template, or import a local directory.
+3. Choose an agent and try a request in Plan mode that you can check against the files.
+
+> Read the project docs in this folder. Identify three open decisions. Cite a file path and a passage for each, and flag any gaps in the evidence.
+
+## Collaboration
+
+| Stage | What you can do |
+| --- | --- |
+| [Assign roles](specs/tech_docs/multi_agent_runtime.md) | Give each persistent agent a runtime of its own. Choose the built-in Claude Agent SDK, Claude Code, Codex or Antigravity CLI. Switch compatible models in a session or fork the conversation to carry context across runtimes. |
+| [Review a proposal](CHANGELOG.md) | Reviewers work in read-only sessions. Each gives a first opinion without seeing the others’ replies. Allow additional rounds for discussion. The host counts votes and presents a decision card. |
+| [Inspect the work](CHANGELOG.md) | TeamBoard shows active members and past decisions. Open files from artifact cards at the end of a turn, or switch between HTML preview and source. |
+| [Track delivery](src-tauri/src/matter/) | Project management tracks deliverables as Matters. The Rust host is the sole writer to the ledger. Red dots flag decisions that need your input. |
+| [Check quotas](specs/tech_docs/subscription_quota.md) | See reported usage windows, reset times and quota alerts for Claude, Codex and Antigravity subscriptions. |
+
+### Team memory
+
+App data and default team folders live under `~/.agenteam` on your machine. Imported projects can keep team settings separate from working files. The [bundled template](bundled-workspaces/atmer/CLAUDE.md) uses plain Markdown for the team’s identity, working conventions and three layers of memory.
+
+| Location | What belongs here |
+| --- | --- |
+| `.claude/rules/` | Identity, working style, user preferences and core memory in `04-MEMORY.md` |
+| `memory/topics/` | Project decisions, rationale and next steps |
+| `memory/YYYY-MM-DD.md` | A chronological journal of the day’s work |
+
+### Keeping work moving
+
+- [Goal mode](bundled-skills/agenteam-docs/references/automation.md) keeps a session working toward one objective until paused or a stop condition is met. Use scheduled tasks for recurring work.
+- A [command detector](specs/tech_docs/task_center.md) runs a local check first. A `quiet` result uses zero model tokens. An `activate` result passes evidence of the change to the agent.
+- After [connectivity returns](specs/tech_docs/network_interruption_resume.md), eligible interrupted desktop chats get one automatic attempt to resume.
+
+## Integrations
+
+| Entry point | Capabilities and limits |
+| --- | --- |
+| [Knowledge bases](specs/tech_docs/knowledge_base.md) | On main, the knowledge feed groups material by day. Choose what to include and bind a knowledge base to agents so they can search and cite it. |
+| [Recording and transcription](specs/tech_docs/recording_and_speech_recognition.md) | Send recordings for cloud transcription or use the [Plaud connector](specs/tech_docs/plaud_connector.md) to sync transcripts into Records. You control knowledge base inclusion separately. |
+| [Literature search](src/shared/literatureConfig.ts) | The v2 downloader supports Crossref, PubMed, Europe PMC, arXiv and OpenAlex. It looks for open or institutionally authorized full text. [PDF checks](src/server/plugins/literature-verifier.ts) distinguish verified, unconfirmed and mismatched papers. |
+| [Messaging](bundled-skills/agenteam-docs/references/agents-channels.md) | Connect WeChat, Feishu, WeCom, DingTalk, QQ and Telegram through built-in channels or the [OpenClaw bridge](specs/tech_docs/plugin_bridge_architecture.md). |
+| [Mail](specs/tech_docs/mail_connector.md) | Connect Gmail or IMAP. Delegate read-only search and reading one hop within a team from desktop chat. Only direct desktop chats can save reply drafts. Agents cannot send, delete or move mail. |
+| [Plugin center](bundled-skills/agenteam-docs/references/tools-skills-plugins.md) | Team plugins include official tools and community extensions. Join an organization to unlock its plugins and skill packs. Official skills can update independently of the app. |
+| [AgenTeam Hub](specs/tech_docs/hub_account.md) | Each organization can expose a read-only `org:<slug>` model catalog alongside personal providers. The gateway checks access and quotas per organization. |
+| [AgentNet](specs/tech_docs/agent_network.md) · [CLI](specs/tech_docs/cli_architecture.md) | Reach agents on connected devices. Local programs can call the public subset of `agenteam` commands once you enable external access. |
+
+## Security
+
+- **Data flow** · Files live on your machine. Remote models, cloud transcription and messaging channels receive the content needed for each request. Mail and Plaud credentials use the OS keychain.
+- **[Permissions](bundled-skills/agenteam-docs/references/settings-safety.md)** · Plan, request approval, smart approval and full autonomy map to runtime-specific controls. Full autonomy can skip confirmation for file changes. Managed Codex uses unattended read-only access under the [advisory policy](src/shared/advisoryTeamPolicy.ts).
+- **HTML previews** · Artifacts open in a sandboxed iframe with an opaque origin. The first line of the preview document sets a static Content Security Policy (CSP).
+- **[Desktop control](specs/tech_docs/cuse_bundle.md)** · The desktop companion shows activity. Cuse favors background input where available to preserve focus. macOS supports background targeting. Windows requires foreground control. Use the system tray’s emergency stop to halt desktop control.
+
+## Development
+
+```mermaid
+flowchart TD
+  UI["React 19 · src/renderer"] --> Host["Tauri v2 / Rust · src-tauri"]
+  CLI["agenteam CLI"] --> API["Admin / Management API"]
+  API --> Host
+  API --> Node["Node.js Sidecar · src/server"]
+  Host --> Node
+  Host --> Store["Local stores"]
+  Node --> Engine["SessionEngine"]
+  Engine --> SDK["Claude Agent SDK"]
+  Engine --> Claude["Claude Code"]
+  Engine --> Codex["Codex"]
+  Engine --> AGY["Antigravity CLI"]
 ```
 
-| Goal | Command |
+The [architecture guide](specs/ARCHITECTURE.md) covers process boundaries. Rust owns the desktop lifecycle and persistence. The sidecar routes sessions through SessionEngine. [Shared types](src/shared/) define cross-process contracts.
+
+Install [Node.js ≥24.14 and npm ≥11.15](package.json) and use rustup for the [pinned Rust toolchain](rust-toolchain.toml). A cold build of native inference resources requires CMake 3.28+ and a platform C/C++ toolchain.
+
+```bash
+git clone https://github.com/yizhidianlu/AgenTeam.git
+cd AgenTeam
+```
+
+| Platform | Run in order from the repository root |
 | --- | --- |
-| Tweak the UI only | `preview_windows.cmd`: browser preview with hot reload; desktop features such as search and files are unavailable |
-| Debug desktop features | `.\setup_windows.ps1`, then `npm run tauri:dev` |
-| Build an installer | `.\build_windows.ps1 -Candidate -SkipPortable`; output in `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/` |
+| Windows PowerShell · MSVC | `.\setup_windows.ps1` → `.\build_windows.ps1` |
+| macOS · Apple Clang | `./setup.sh` → `./start_dev.sh` |
+| [Ubuntu 24.04 x64](specs/guides/linux_build_guide.md) | `./setup.sh` → `./build_dev_linux.sh` |
 
-On macOS run `./setup.sh` then `./start_dev.sh`; on Ubuntu 24.04 run `./setup.sh` and `./build_dev_linux.sh`. See the [development guide](DEVELOPMENT.md) for details.
-
-Once it is running:
-
-1. **Connect a model**: Settings → Model settings, sign in to a subscription or enter an API, then pick the Runtime and model. See the [models and Runtime guide](bundled-skills/agenteam-docs/references/models-providers-runtimes.md).
-2. **Create a team**: click **New team** in the sidebar, pick a blank team or a template and a folder location, then set up the Team Soul and Agents.
-3. **Hand it to an Agent**: create an Agent in the team, share the material and the goal; for ongoing work, ask the Agent to set up an automation.
-
-App data lives in `~/.agenteam`.
-
-## Where to change things
-
-- **Settings → Model settings**: subscription sign-in, API keys, Runtime and default model.
-- **Settings → External calls**: authorise other Agents to use AgenTeam through the CLI; see the [external Agent guide](bundled-guides/external-agenteam-cli/SKILL.md). Settings also has General, Usage, Proxy, Multi-device network and Shortcuts.
-- **Team settings**: overview and working directories, Team Soul, Agent roster, Team Plugins; click the avatar left of the name to pick a style and character.
-- **Plugins hub**: Team Plugins and Org Plugins; chat bots (Feishu / DingTalk / Telegram and plugin platforms), mail (Gmail or IMAP, credentials in the system keychain) and OAuth connectors are all configured here.
-- **Agent Overview**: switch skins at the top right.
-- **Account at the bottom of the sidebar**: sign in to an AgenTeam account to manage your profile, organisation, team skills and cloud transcription.
-- **Team memory**: edit `.claude/rules/03-USER.md` any time to correct the profile; turn off cross-team sharing with `shareUserProfile: false` in `config.json`; toggle proactive reminders in `memory/PROACTIVE_RULES.md`.
-
-## Architecture
-
-| Path | Contents |
+| Command | Purpose |
 | --- | --- |
-| `src/renderer/` | React 19 + Vite desktop UI; `features/team-office/` holds the Agent Overview and its skins |
-| `src/server/` | Node.js Sidecar: SessionEngine and Runtime adapters, one process per session |
-| `src-tauri/` | Tauri v2 Rust shell: processes, persistence, HTTP/SSE proxy, automation store |
-| `src/cli/` | The `agenteam` CLI |
-| `src/shared/` | Types and pure logic shared by the UI and the Sidecar |
-| `src-tauri/src/profile_sync.rs` `memory_*.rs` | Profile sync, and scheduling of memory update and Gardener / Molt |
-| `src-tauri/src/mail_service/` `hub_account/` `recording/` | The four mail abilities, AgenTeam account, recording and cloud transcription |
-| `bundled-workspaces/` `bundled-skills/` | Built-in team templates and system skills (memory, profile, knowledge, proactive and more) |
-| `specs/` | Architecture, design system, module tech docs and build guides |
+| `npm run dev` | Launch the development environment via `start_dev.sh` |
+| `npm run tauri:dev` | Prepare native resources and start Tauri in development mode |
+| `npm test` | Run test classification, build script, unit, DOM and integration suites |
+| `npm run typecheck` · `npm run lint` | Check types, lint rules, dependency boundaries and documentation |
 
-## Documentation
+### Documentation and contributions
 
-- [Development guide](DEVELOPMENT.md): environment, builds, checks and tests
-- [Architecture](specs/ARCHITECTURE.md) · [Design system](specs/DESIGN.md)
-- [Profile and memory](specs/tech_docs/assistant_profile.md) · [Knowledge bases](specs/tech_docs/knowledge_base.md) · [system-reminder protocol](specs/tech_docs/system_reminder_protocol.md)
-- [Mail connector](specs/tech_docs/mail_connector.md) · [AgenTeam account](specs/tech_docs/hub_account.md) · [Recording and cloud transcription](specs/tech_docs/recording_and_speech_recognition.md) · [Subscription quota](specs/tech_docs/subscription_quota.md) · [Capability catalog](specs/tech_docs/capability_catalog.md)
-- [Tasks and automation](bundled-skills/agenteam-docs/references/automation.md) · [Skills, tools and plugins](bundled-skills/agenteam-docs/references/tools-skills-plugins.md) · [Agents and chat bots](bundled-skills/agenteam-docs/references/agents-channels.md) · [Multi-device network](bundled-skills/agenteam-docs/references/agent-network.md)
-- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[Development guide](DEVELOPMENT.md) · [Product guides](bundled-skills/agenteam-docs/references/) · [Technical notes](specs/tech_docs/) · [Windows release pipeline](docs/release.md) · [Contributing](CONTRIBUTING.md) · [Security reports](SECURITY.md)
+
+The development guide includes an English section. Most product and architecture references are in Chinese.
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=yizhidianlu/AgenTeam&type=Date)](https://star-history.com/#yizhidianlu/AgenTeam&Date)
+[Star History · yizhidianlu/AgenTeam](https://star-history.com/#yizhidianlu/AgenTeam&Date)
 
-## Acknowledgements
+## Acknowledgements and license
 
-AgenTeam stands on the shoulders of these projects; full third-party licences are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-- [claude-code-pixel-pet](https://github.com/zhizunbao-studio/claude-code-pixel-pet): the DeepSeek whale silhouette
-- Cormorant Garamond (SIL OFL 1.1): wordmark font
-
-## License
-
-This repository is licensed under the [GNU AGPL v3.0](LICENSE) (`AGPL-3.0-only`). If you distribute a modified version or offer one to users over a network, you must provide the corresponding source under the AGPL. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
+Thanks to the maintainers of Tauri, React, Node.js and the runtimes that power AgenTeam. AgenTeam is licensed under [AGPL-3.0-only](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and credits.
