@@ -891,3 +891,145 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     expect(phases).toEqual(['capture_start', 'capture_end', 'idle']);
   });
 });
+
+describe('nested Cuse', () => {
+  it('scans only bounded regular scripts and normalizes operations', async () => {
+    const fs = await import('node:fs');
+    const cwd = fs.mkdtempSync(resolve((await import('node:os')).tmpdir(), 'nav-'));
+    const scan = (command: string) => detectCuseInvocation('Bash', { command }, { cwd })?.prePhase;
+    const body = 'subprocess.run(["scripts/cuse.exe", "observe", "SECRET"])';
+    try {
+      for (const [name, source] of Object.entries({
+        'nav.py': body + '\nplan={"op":"invoke"}',
+        'plain.py': '"click"',
+        'inspect.py': body,
+        'run.mjs': 'exec("scripts/cuse observe")',
+        'nav.ps1': '& cuse.exe click',
+        'big.py': body.repeat(2000),
+        'binary.py': body + '\0',
+      }))
+        fs.writeFileSync(resolve(cwd, name), source);
+      expect(scan('python nav.py step1')).toBe('acting');
+      const binding = await import('../session-engine/product-session-binding');
+      const before = binding.getCurrentProductSessionContext();
+      try {
+        binding.setCurrentProductSessionContext({ workspacePath: cwd, hasInitialPrompt: false });
+        expect(detectCuseInvocation('Bash', { command: 'python nav.py' })?.prePhase).toBe('acting');
+      } finally {
+        binding.setCurrentProductSessionContext(before);
+      }
+      expect(detectCuseInvocation('Bash', { command: 'cd "' + cwd + '" && python nav.py' })?.subcommand).toBe(
+        'act',
+      );
+      for (const cmd of ['python -u inspect.py', 'node run.mjs', "python3 - <<'PY'\n" + body + '\nPY'])
+        expect(scan(cmd)).toBe('observing');
+      for (const cmd of [
+        'pwsh -File nav.ps1',
+        "python -c \"run(['cuse.exe','click'])\"",
+        'node -e "exec(\'cuse.exe click\')"',
+      ])
+        expect(scan(cmd)).toBe('acting');
+      for (const file of ['big.py', 'binary.py', 'plain.py', '../../outside.py'])
+        expect(scan('python ' + file)).toBeUndefined();
+      if (process.platform !== 'win32') {
+        fs.symlinkSync(resolve(cwd, 'nav.py'), resolve(cwd, 'link.py'));
+        expect(scan('python link.py')).toBeUndefined();
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false])('keeps leases through long calls, builtin=%s', async (builtin) => {
+    vi.useFakeTimers();
+    const bodies: string[] = [];
+    const deps = {
+      managementPort: '43123',
+      headers: {},
+      fetchFn: (async (_url, init) => {
+        bodies.push(String(init?.body));
+        return Response.json({ ok: true, allowed: true });
+      }) as typeof fetch,
+    };
+    const b = new BuiltinCuseHookCoordinator();
+    const e = new ExternalCuseBridgeTracker();
+    const input = { command: 'cuse.exe observe SECRET' };
+    try {
+      if (builtin) await b.handlePreToolUse('nav', 'Bash', input, deps);
+      else
+        await e.handleToolUseStart({
+          toolUseId: 'nav',
+          toolName: 'Bash',
+          toolInput: input,
+          deps,
+          onBlocked: vi.fn(),
+        });
+      await vi.advanceTimersByTimeAsync(17000);
+      if (builtin) await b.handlePostToolUseFailure('nav', 'Bash', input, deps);
+      else await e.handleToolResult('nav', deps);
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(bodies.join('')).not.toContain('SECRET');
+      expect(bodies.map((x) => JSON.parse(x).leaseAction)).toEqual([
+        'acquire',
+        ...Array(4).fill('heartbeat'),
+        'release',
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('nested scripts and cancellation', () => {
+  it('recognizes encoded and inline actions without exposing arguments', () => {
+    const encoded = Buffer.from('& cuse.exe click SECRET', 'utf16le').toString('base64');
+    for (const command of [
+      'pwsh -ec ' + encoded,
+      "node --input-type=module --eval=\"spawn('cuse.exe',['click','SECRET'])\"",
+      "python -X utf8 -c \"run(['scripts/cuse','click','SECRET'])\"",
+    ]) {
+      expect(detectCuseInvocation('Bash', { command })).toEqual({
+        prePhase: 'acting',
+        subcommand: 'click',
+        isCapture: false,
+      });
+    }
+  });
+
+  it.each(['discard', 'clear', 'windDown', 'stop'])('ends timers on %s', async (how) => {
+    vi.useFakeTimers();
+    try {
+      const actions: string[] = [];
+      const deps = {
+        managementPort: '43123',
+        headers: {},
+        heartbeatIntervalMs: 50,
+        fetchFn: (async (_url, init) => {
+          const { leaseAction } = JSON.parse(String(init?.body));
+          actions.push(leaseAction);
+          return Response.json({ allowed: how !== 'stop' || leaseAction !== 'heartbeat' });
+        }) as typeof fetch,
+      };
+      const e = new ExternalCuseBridgeTracker();
+      await e.handleToolUseStart({
+        toolUseId: 't',
+        toolName: 'Bash',
+        toolInput: { command: 'cuse.exe act' },
+        deps,
+        onBlocked: vi.fn(),
+      });
+      await vi.advanceTimersByTimeAsync(55);
+      if (how === 'discard') e.discardToolUse('t');
+      else if (how === 'clear') e.clear();
+      else if (how === 'windDown') await e.windDownAndClear();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(actions).toEqual(
+        how === 'stop' ? ['acquire', 'heartbeat'] : ['acquire', 'heartbeat', 'release'],
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
