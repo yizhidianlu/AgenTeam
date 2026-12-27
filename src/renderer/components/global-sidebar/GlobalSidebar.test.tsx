@@ -5243,7 +5243,17 @@ it('aligns session, team and paging tails without moving titles on hover', () =>
   const source = readFileSync('src/renderer/components/global-sidebar/GlobalSidebar.tsx', 'utf8');
   const narrow = styles.split('@container sidebar-list (max-width: 240px) {')[1].split('\n}')[0];
   expect(narrow).toContain('[data-global-sidebar-session-row][data-priority] > [data-global-sidebar-session-action-overlay] > :not(:first-child) { display: none; }');
-  for (const rule of ['auto 6px var(--tail-w)', '--tail-w: 3.4em', '--tail-w: 5em', 'column-gap: 6px', 'gap: 4px', 'visibility: hidden', 'max-width: 240px', 'nth-last-child(n + 2)', 'nth-last-child(n + 3)']) expect(styles).toContain(rule);
+  const tail = styles.slice(styles.indexOf('/* Pagination has no badges'), styles.indexOf('@container sidebar-list (max-width: 240px)')).replace(/\s+/g, ' ');
+  expect(tail).toMatch(/\.sidebar-tail \{[^}]*display: flex; gap: 4px;/);
+  expect(tail).toContain(':is(.sidebar-badges, .sidebar-dot):empty { display: none; }');
+  expect(tail).toMatch(/\.sidebar-dot \{[^}]*margin-right: 7px;/);
+  expect(tail).toContain('.sidebar-value { flex: none; width: var(--tail-w); margin-left: 2px; text-align: right; white-space: nowrap; }');
+  expect(tail).toContain('[data-global-sidebar-load-more] .sidebar-value { width: auto; margin-left: 0; }');
+  expect(tail).toContain('&[data-priority] > .sidebar-tail { order: 1; }');
+  expect(tail).toContain('&[data-priority] .sidebar-value { margin-left: 0; }');
+  expect(styles).not.toContain('auto 6px var(--tail-w)');
+  expect(styles).not.toContain('column-gap: 6px');
+  for (const rule of ['--tail-w: 3.4em', '--tail-w: 5em', 'gap: 4px', 'visibility: hidden', 'max-width: 240px', 'nth-last-child(n + 2)', 'nth-last-child(n + 3)']) expect(styles).toContain(rule);
   expect(source).toContain('${pagingInset} pr-2');
   expect(source).toContain('pl-4 pr-2');
   expect(source).toContain('pl-2.5 pr-2');

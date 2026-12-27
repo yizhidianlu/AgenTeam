@@ -1142,17 +1142,16 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 }
 
 /* Pagination has no badges or unread dot. Give their space to the label. */
-[data-global-sidebar-load-more] .sidebar-tail {
-  grid-template-columns: 0 0 auto;
-  column-gap: 0;
+[data-global-sidebar-load-more] .sidebar-value {
+  width: auto;
+  margin-left: 0;
 }
 
 .sidebar-tail {
   --tail-w: 3.4em;
   flex: none;
-  display: grid;
-  grid-template-columns: auto 6px var(--tail-w);
-  column-gap: 6px;
+  display: flex;
+  gap: 4px;
   align-items: center;
   font-variant-numeric: tabular-nums;
   color: var(--ink-muted);
@@ -1160,8 +1159,16 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 
 .sidebar-tail:lang(en) { --tail-w: 5em; }
 .sidebar-badges { display: flex; justify-content: flex-end; gap: 4px; }
-.sidebar-dot { display: grid; place-items: center; }
-.sidebar-value { text-align: right; white-space: nowrap; grid-column: -2 / -1; }
+:is(.sidebar-badges, .sidebar-dot):empty { display: none; }
+/* Center a 6px dot on the same axis as a 20px icon. */
+.sidebar-dot { display: grid; place-items: center; margin-right: 7px; }
+.sidebar-value {
+  flex: none;
+  width: var(--tail-w);
+  margin-left: 2px;
+  text-align: right;
+  white-space: nowrap;
+}
 .sidebar-status-text { display: inline-block; }
 .sidebar-status-pill { padding: 2px 5px; margin-inline: -5px; }
 .global-sidebar-capsule { position: relative; white-space: nowrap; }
@@ -1184,7 +1191,8 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 [data-global-sidebar-session-row]:is(:hover, :focus-within, [data-menu-open='true']) {
   & > [data-global-sidebar-session-action-overlay] { display: inline-flex; }
   &:not([data-priority]) > .sidebar-tail { visibility: hidden; }
-  &[data-priority] > .sidebar-tail { grid-template-columns: var(--tail-w); order: 1; }
+  &[data-priority] > .sidebar-tail { order: 1; }
+  &[data-priority] .sidebar-value { margin-left: 0; }
   &[data-priority] :is(.sidebar-badges, .sidebar-dot) { display: none; }
   &[data-priority] > [data-global-sidebar-session-action-overlay] { position: static; z-index: 1; }
 }
