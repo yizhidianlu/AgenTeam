@@ -1,3 +1,5 @@
+import type { Provider } from '@/config/types';
+import { orgPoints } from '../../shared/orgPoints';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -79,6 +81,37 @@ describe('ContextUsageIndicator (unified single ring + white card)', () => {
       source: 'codex',
       windowSource: 'runtime',
     };
+  });
+
+  it('follows the model in a fresh session, refreshes, and protects private details', async () => {
+    const provider = {
+      id: 'org:test', name: 'Test',
+      models: [{ model: 'a', quotaGroupKey: 'overseas_premium' },
+        { model: 'b', modelName: 'DeepSeek', quotaGroupKey: '__other__' }],
+      orgQuota: { pointsPerCny: 100, observedAt: NOW - 180000, buckets: [
+        { groupKey: 'overseas_premium', period: 'day', label: '海外旗舰 (ZenMux)', usedPoints: 100, capPoints: 100, remainingPoints: 0 },
+        { groupKey: '__other__', period: 'day', usedPoints: 80, capPoints: 100, remainingPoints: 20 },
+      ] },
+    } as Provider;
+    const view = (id: string) => <LauncherQuotaRingIndicator points={orgPoints(provider, id)} onSwitchModel={vi.fn()} />;
+    const { container, rerender } = render(view('a'));
+    const trigger = screen.getByRole('button', { name: '组织积分余额' });
+    expect(container.querySelector('[data-gauge-dot]')).toBeTruthy();
+    fireEvent.click(trigger);
+    const panel = await screen.findByRole('region', { name: '组织积分余额' });
+    expect(panel).toHaveTextContent('海外旗舰今日积分已用完，可切换 DeepSeek 等其他模型');
+    expect(panel.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('cmd_hub_llm_catalog_sync', { force: false }));
+    rerender(view('b'));
+    expect(trigger).toHaveAttribute('data-high', 'true');
+    expect(container.querySelector('[data-gauge-dot]')).toBeNull();
+    expect(panel.querySelector('[aria-current]')).toHaveTextContent('其余上游 · 今日');
+    expect(panel).not.toHaveTextContent('换模型');
+    mocks.invoke.mockRejectedValueOnce(new Error('ZenMux'));
+    fireEvent.click(within(panel).getByRole('button', { name: '刷新积分' }));
+    expect(await screen.findByText('同步失败，当前为 3 分钟前数据')).toBeVisible();
+    expect(mocks.invoke).toHaveBeenCalledWith('cmd_hub_llm_catalog_sync', { force: true });
+    expect(panel).toHaveTextContent('80 / 100 积分（余 20）');
   });
 
   it('keeps quota labels, reset times and percentages on one line', () => {

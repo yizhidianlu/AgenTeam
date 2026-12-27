@@ -1,3 +1,4 @@
+import type { Provider } from '@/config/types';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -64,6 +65,23 @@ beforeEach(() => {
 });
 
 describe('UsageStatsPanel range refresh', () => {
+    it('shows member balances before statistics settle and after a failed request', async () => {
+        const pending = deferred<GlobalStats | null>();
+        mocks.getGlobalStats.mockReturnValueOnce(pending.promise);
+        const provider = { id: 'org:test', name: 'Test', models: [], vendor: 'test', cloudProvider: 'test',
+            primaryModel: 'test', isBuiltin: false, type: 'api', config: {}, orgQuota: {
+            day: '2026-12-27', currency: 'CNY', exhausted: false,
+            pointsPerCny: 100, memberDailyCapPoints: 5000, memberDailyUsedPoints: 1200,
+            memberDailyRemainingPoints: 3800, memberDailyUsedPct: 24,
+        } } as Provider;
+        render(<UsageStatsPanel providers={[provider]} />);
+        expect(screen.getByText('组织积分余额')).toBeVisible();
+        await act(async () => pending.resolve(null));
+        const summary = screen.getByRole('region', { name: '组织积分余额' });
+        expect(summary).toHaveTextContent('余 3,800 / 5,000 积分');
+        expect(summary.querySelector('strong')).toHaveTextContent('余 3,800');
+    });
+
     it('keeps prior data visible while refreshing and loads provider labels only once', async () => {
         const initial = deferred<GlobalStats | null>();
         const sevenDays = deferred<GlobalStats | null>();

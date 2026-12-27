@@ -121,6 +121,7 @@ export type ModelCategory = 'chat' | 'embedding';
  */
 export interface ModelEntity extends Pick<RuntimeModelInfo, 'supportedReasoningEfforts' | 'defaultReasoningEffort'> {
   // === 核心字段（必填）===
+  quotaGroupKey?: string;
   model: string; // API 代码，如 "claude-sonnet-4-6"
   modelName: string; // 显示名称，如 "Claude Sonnet 4.6"
   modelSeries: string; // 品牌系列，如 "claude" | "deepseek" | "zhipu"
@@ -559,11 +560,31 @@ export function orgLlmSlugFromProviderId(providerId: string): string | undefined
 }
 
 /** Today's quota snapshot carried by the Rust catalogue projection. */
+export interface OrgQuotaBucket {
+  groupKey?: string;
+  label?: string;
+  period?: 'day' | 'month';
+  usedPoints?: number;
+  capPoints?: number;
+  remainingPoints?: number;
+  usedPct?: number;
+  exhausted?: boolean;
+}
+
 export interface OrgLlmQuotaProjection {
   day: string;
   currency: string;
   memberDailyUsedPct: number;
-  teamDailyUsedPct: number;
+  observedAt?: number;
+  pointsPerCny?: number;
+  resetsAt?: string;
+  memberDailyUsedPoints?: number;
+  memberDailyCapPoints?: number;
+  memberDailyRemainingPoints?: number;
+  memberMonthlyUsedPoints?: number;
+  memberMonthlyCapPoints?: number;
+  memberMonthlyRemainingPoints?: number;
+  buckets?: OrgQuotaBucket[];
   exhausted: boolean;
   exhaustedScope?: string | null;
 }

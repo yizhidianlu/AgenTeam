@@ -895,6 +895,34 @@
     "noExcerpt": "No excerpt available.",
     "resolveFailed": "Could not resolve knowledge base citation."
   },
+  "orgPoints": {
+    "title": "Organization points balance",
+    "refresh": "Refresh points",
+    "premium": "Global premium",
+    "other": "Other providers",
+    "day": "Today",
+    "month": "This month",
+    "daily": "Daily points",
+    "monthly": "Monthly points",
+    "hours": "Reset at {{time}} in {{hours}} h",
+    "minutes": "Reset at {{time}} in {{minutes}} min",
+    "compact": {
+      "premium": "Premium",
+      "other": "Other",
+      "day": "Day",
+      "month": "Mo."
+    },
+    "balance": "{{used}} / {{cap}} pts (<amount>{{left}} left</amount>)",
+    "remaining": "<amount>{{left}}</amount> / {{cap}} pts left",
+    "today": "<amount>{{left}}</amount> points left today",
+    "pool": "Organization daily limit reached",
+    "switch": "{{name}} ({{period}}) points used up. Try {{model}} or another model.",
+    "busy": "Syncing",
+    "now": "Just synced",
+    "ago": "Synced {{age}} min ago",
+    "failed": "Sync failed",
+    "stale": "Sync failed. Data is {{age}} min old."
+  },
   "subscriptionQuota": {
     "title": "Subscription limits",
     "providerLimits": "{{provider}} limits",

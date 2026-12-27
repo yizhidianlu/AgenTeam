@@ -1,3 +1,4 @@
+import { orgPoints } from '../../../shared/orgPoints';
 import { insertMention } from '@/utils/insertMention';
 import { activeAgentSnapshots, type AgentMentionSnapshot, type QueryMentionContext } from '../../../shared/agentMentions';
 import { findSessionMentions } from '../../../shared/sessionMentions';
@@ -291,6 +292,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // in-place target group or a residual model from another family must never
   // show Claude/Codex/Antigravity quota for DeepSeek, org, or custom providers.
   const quotaModel = selectedModel ?? (usesExternalRuntimeControls ? undefined : provider?.primaryModel);
+  // Builtin selections can retain a stale picker group after switching sessions.
+  const pointsProvider = !usesExternalRuntimeControls && provider
+    ? provider
+    : providers?.find(p => p.id === activeProviderGroupId);
+  const points = orgPoints(pointsProvider, quotaModel);
   const quotaProvider = subscriptionQuotaProviderFor({
     runtime,
     providerId: provider?.id,
@@ -2337,9 +2343,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
               {/* 统一单环（外环=最紧订阅额度，中心点=上下文；自取数不打穿 memo） */}
               {contextIndicator ?? (
                 isLauncherMode
-                  ? (quotaProvider && (
+                  ? ((quotaProvider || points) && (
                       <LauncherQuotaRingIndicator
-                        quotaProvider={quotaProvider}
+                        points={points}
+                        quotaProvider={points ? null : quotaProvider}
                         quotaModel={quotaModel}
                         onSwitchModel={() => {
                           if (showConfigLockedReason()) return;
@@ -2353,7 +2360,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                   : (
                       <ContextUsageIndicator
                         key={sessionId ?? 'none'}
-                        quotaProvider={quotaProvider}
+                        points={points}
+                        quotaProvider={points ? null : quotaProvider}
                         quotaModel={quotaModel}
                         onCompact={onCompactContext}
                         onSwitchModel={() => {

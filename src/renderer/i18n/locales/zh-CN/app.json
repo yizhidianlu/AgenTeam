@@ -889,6 +889,34 @@
     "noExcerpt": "暂无可展示的片段摘要。",
     "resolveFailed": "无法解析知识库引用，请稍后重试。"
   },
+  "orgPoints": {
+    "title": "组织积分余额",
+    "refresh": "刷新积分",
+    "premium": "海外旗舰",
+    "other": "其余上游",
+    "day": "今日",
+    "month": "本月",
+    "daily": "今日积分",
+    "monthly": "本月积分",
+    "hours": "距 {{time}} 重置 {{hours}} 小时",
+    "minutes": "距 {{time}} 重置 {{minutes}} 分钟",
+    "compact": {
+      "premium": "海外旗舰",
+      "other": "其余上游",
+      "day": "今日",
+      "month": "本月"
+    },
+    "balance": "{{used}} / {{cap}} 积分（<amount>余 {{left}}</amount>）",
+    "remaining": "<amount>余 {{left}}</amount> / {{cap}} 积分",
+    "today": "今日余 <amount>{{left}}</amount> 积分",
+    "pool": "组织今日总池已达上限",
+    "switch": "{{name}}{{period}}积分已用完，可切换 {{model}} 等其他模型",
+    "busy": "同步中",
+    "now": "刚刚同步",
+    "ago": "{{age}} 分钟前同步",
+    "failed": "同步失败",
+    "stale": "同步失败，当前为 {{age}} 分钟前数据"
+  },
   "subscriptionQuota": {
     "title": "订阅额度",
     "providerLimits": "{{provider}} 额度",

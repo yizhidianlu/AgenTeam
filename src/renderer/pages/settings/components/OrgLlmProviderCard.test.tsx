@@ -25,7 +25,6 @@ function orgProvider(overrides: Partial<Provider> = {}): Provider {
       day: '2026-12-08',
       currency: 'CNY',
       memberDailyUsedPct: 12.4,
-      teamDailyUsedPct: 4,
       exhausted: false,
       exhaustedScope: null,
     },
@@ -34,6 +33,25 @@ function orgProvider(overrides: Partial<Provider> = {}): Provider {
 }
 
 describe('OrgLlmProviderCard', () => {
+  it('shows points and refresh without routing or currency data', () => {
+    const { container } = render(<OrgLlmProviderCard provider={orgProvider({
+      orgQuota: { ...orgProvider().orgQuota!, pointsPerCny: 100, buckets: [{
+        groupKey: 'overseas_premium', label: '海外旗舰 (ZenMux)', period: 'day',
+        usedPoints: 6800, capPoints: 8000, remainingPoints: 1200, usedPct: 85, exhausted: false,
+      }] },
+    })} />);
+    expect(container).toHaveTextContent('海外旗舰 · 今日');
+    expect(container.querySelector('.org-compact strong')).toHaveTextContent('余 1,200');
+    expect(container).toHaveTextContent('余 1,200 / 8,000 积分');
+    expect(container.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);
+    expect(container.textContent).not.toContain('%');
+    for (const element of container.querySelectorAll('[aria-label], [title]')) {
+      expect(element.getAttribute('aria-label') ?? '').not.toContain('%');
+      expect(element.getAttribute('title') ?? '').not.toContain('%');
+    }
+    expect(screen.getByRole('button', { name: '刷新积分' })).toBeVisible();
+  });
+
   beforeEach(async () => {
     await i18n.changeLanguage('zh-CN');
   });
@@ -61,7 +79,6 @@ describe('OrgLlmProviderCard', () => {
             day: '2026-12-08',
             currency: 'CNY',
             memberDailyUsedPct: 100,
-            teamDailyUsedPct: 80,
             exhausted: true,
             exhaustedScope: 'member_daily',
           },
