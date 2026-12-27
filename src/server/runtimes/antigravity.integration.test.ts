@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -6,6 +6,8 @@ import * as catalogCache from "./runtime-model-catalog-cache";
 import * as subprocess from "../utils/subprocess";
 import type { UnifiedEvent } from "./types";
 import {
+  isAntigravityQuotaReachedReply,
+  couldBeAntigravityQuotaReachedPrefix,
   AntigravityModelQueryError,
   AntigravityRuntime,
   catalogRetryDelay,
@@ -1981,3 +1983,123 @@ lines.on('line', line => {
     error: expect.stringContaining("[ANTIGRAVITY_PLAN_DENIED]"),
   });
 });
+
+it("buffers only possible agy quota warnings and rejects explanations", () => {
+  for (const message of [
+    "⚠️ Individual quota reached. Resets in 4h10m.",
+    "Quota limit reached. Please upgrade your plan. Resets in 12m.",
+    "You have hit your usage limit. Resets in 2h.",
+    "Warning: Individual quota reached",
+  ]) {
+    expect(isAntigravityQuotaReachedReply(message)).toBe(true);
+    expect(isAntigravityQuotaReachedReply(message, { toolCount: 1 })).toBe(false);
+    for (let i = 0; i <= message.length; i++)
+      expect(couldBeAntigravityQuotaReachedPrefix(message.slice(0, i))).toBe(true);
+  }
+  for (const text of ["中文", "Sure, let's", "I found", "The issue is", "Individual quota reached 是因为旧进程", "Individual quota reached. " + "x".repeat(320)]) {
+    expect(isAntigravityQuotaReachedReply(text)).toBe(false);
+    expect(couldBeAntigravityQuotaReachedPrefix(text)).toBe(false);
+  }
+});
+
+it.each([
+  "text", "rpc", "rpc race", "config", "observed", "preflight", "race", "exhausted",
+  "ordinary", "tool", "quote", "bounded", "resume failure", "recovered", "drop", "jitter",
+])(
+  "quota recycle / %s", async scenario => {
+    const warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 82h42m20s.";
+    const snapshot = (reset: number, used: number, weekly: number | null = reset) => JSON.stringify({
+      version: 1,
+      readings: [["gemini-5h", used, reset], ["gemini-weekly", weekly ? 23.51 : 0, weekly],
+        ["3p-weekly", 100, reset]].map(([windowKey, utilization, resetsAt]) => ({
+        provider: "antigravity", windowKey, utilization, resetsAt, observedAt: reset - 1000,
+        source: "antigravity-cli", status: utilization === 100 ? "rejected" : "allowed",
+      })),
+    });
+    const reset = Date.now() + 1000000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro")
+      .replace("const f = JSON.parse(line);", `
+        const f = JSON.parse(line);
+        const fs = require('node:fs');
+        const scenario = '${scenario}';
+        fs.appendFileSync('calls', JSON.stringify([process.pid, f.method, f.params?.sessionId])+'\\n');
+        if (f.method === 'session/resume') {
+          if (scenario === 'resume failure' && !fs.existsSync('failed')) {
+            fs.writeFileSync('failed','1');
+            return send({id:f.id,error:{code:-32000,message:'login required'}});
+          }
+          live = true;
+          return send({id:f.id,result:{configOptions:configOptions()}});
+        }
+        if (f.method === 'session/prompt') {
+          const update = update => send({method:'session/update',params:{sessionId:'native',update}});
+          const text = text => update({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
+          if (live && scenario !== 'bounded') text([model, mode, thought].join('/'));
+          else if (scenario === 'rpc race') {
+            fs.writeFileSync('subscription-quota.json', '${snapshot(reset + 120000, 0.09)}');
+            return send({id:f.id,error:{code:-32000,message:'429 rate limit'}});
+          } else if (scenario === 'rpc') return send({id:f.id,error:{code:-32000,message:'Resource exhausted: quota exceeded'}});
+          else if (['ordinary','preflight','recovered','drop','jitter'].includes(scenario)) text('ok');
+          else {
+            if (scenario === 'race' || scenario === 'bounded')
+              fs.writeFileSync('subscription-quota.json', '${snapshot(reset + 120000, 0.09)}');
+            if (scenario === 'tool') update({sessionUpdate:'tool_call',toolCallId:'r',title:'Read',kind:'read',status:'completed'});
+            if (scenario === 'quote') text('When you see ');
+            text('⚠ Ind');
+            text('${warning.slice(5)}');
+          }
+          return send({id:f.id,result:{stopReason:'end_turn'}});
+        }
+      `);
+    const { options, events, receive } = await setupWithFixture(script);
+    const path = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(path, snapshot(reset, ["exhausted", "recovered"].includes(scenario) ? 100 : 10.5, scenario === "ordinary" ? null : reset));
+    const client = new AntigravityRuntime(path);
+    const handle = processHandle = await client.startSession({ ...options, model: "gemini-2.5-pro", permissionMode: "plan" }, receive);
+    const turn = async () => {
+      events.length = 0;
+      await client.sendMessage(handle, "额度已恢复");
+      await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(1);
+      expect(events.some(e => e.kind === "session_complete")).toBe(false);
+      return events.flatMap(e => e.kind === "text_delta" ? [e.text] : []).join("");
+    };
+    const calls = async () => (await readFile(join(options.workspacePath, "calls"), "utf8"))
+      .trim().split("\n").map(line => JSON.parse(line) as [number, string, string]);
+    if (scenario === "observed") await writeFile(path, snapshot(reset + 1, 11));
+    const first = await turn();
+    const success = "gemini-2.5-pro/plan/low";
+    if (["race", "rpc race", "observed"].includes(scenario)) expect(first).toBe(success);
+    else if (scenario === "bounded") expect(first).toBe(warning);
+    else {
+      expect((await calls()).filter(c => c[1] === "session/prompt")).toHaveLength(1);
+      if (scenario === "rpc") expect(JSON.stringify(events)).toContain("账号额度不足");
+      if (["text", "exhausted"].includes(scenario)) expect(first).toBe(warning);
+      if (scenario === "config") {
+        await client.setModel(handle, "gemini-2.5-pro");
+        await client.setReasoningEffort(handle, "low");
+        await client.setPermissionMode(handle, "plan");
+      }
+      if (scenario === "preflight") await writeFile(path, snapshot(reset + 61000, 11));
+      if (scenario === "recovered") await writeFile(path, snapshot(reset, 99.9));
+      if (scenario === "drop") await writeFile(path, snapshot(reset, 9.4));
+      if (scenario === "jitter") await writeFile(path, snapshot(reset, 9.5));
+      if (scenario === "ordinary") await writeFile(path, snapshot(reset + 60000, 35.2));
+      if (scenario === "resume failure") await expect(turn()).rejects.toThrow();
+      const second = await turn();
+      if (["ordinary", "tool", "quote", "jitter"].includes(scenario)) {
+        expect(second).toBe(first);
+        expect(vi.mocked(subprocess.spawn)).toHaveBeenCalledTimes(1);
+        return;
+      }
+      expect(second).toBe(success);
+    }
+    expect(vi.mocked(subprocess.spawn)).toHaveBeenCalledTimes(scenario === "resume failure" ? 3 : 2);
+    const log = await calls();
+    expect(log.filter(c => c[1] === "session/new")).toHaveLength(1);
+    expect(log.filter(c => c[1] === "session/resume").map(c => c[2]))
+      .toEqual(scenario === "resume failure" ? ["native", "native"] : ["native"]);
+    const prompts = log.filter(c => c[1] === "session/prompt");
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0][0]).not.toBe(prompts[1][0]);
+  },
+);
