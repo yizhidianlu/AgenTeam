@@ -90,6 +90,24 @@ describe('workspace avatars', () => {
     expect(line.style.color).toBe('var(--agent-avatar-sprout)');
   });
 
+  it.each([undefined, 'clay-rose'])('keeps character names in tooltips and out of the header for %s', (value) => {
+    const { container, getByText, queryByRole } = render(<WorkspaceIconGrid value={value} onSelect={vi.fn()} />);
+    const header = getByText(/^agentSettings\.basics\.avatarCharacter/, { selector: 'span' }).textContent;
+    expect(header).toBe('agentSettings.basics.avatarCharacter');
+    expect(header).not.toContain('·');
+    expect(header).not.toContain('agentSettings.basics.avatarCharacters.');
+
+    const lead = container.querySelector('[data-avatar-character="lead"]');
+    const reset = queryByRole('button', { name: 'agentSettings.basics.resetIcon' });
+    if (value === undefined) {
+      expect(lead).toHaveAttribute('title', 'agentSettings.basics.avatarCharacters.lead · agentSettings.basics.defaultIcon');
+      expect(reset).toBeNull();
+    } else {
+      expect(lead).toHaveAttribute('title', 'agentSettings.basics.avatarCharacters.lead');
+      expect(reset).toBeInTheDocument();
+    }
+  });
+
   it('picks style and character independently and always reports a full avatar ID', () => {
     const onSelect = vi.fn();
     const { container, rerender } = render(<WorkspaceIconGrid value={undefined} onSelect={onSelect} />);
