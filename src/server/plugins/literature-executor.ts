@@ -32,7 +32,14 @@ import type {
   LiteratureBatchResolvedWork,
   LiteratureBatchResolveFailure,
   LiteratureBatchResolveResult,
+  LiteratureSupplementRecord,
 } from '../../shared/literatureV3';
+import {
+  extractSupplementCandidatesFromHtml,
+  extractSupplementCandidatesFromJats,
+  type SupplementCandidate,
+} from './literature-adapters';
+import { archivePaperSupplement } from './literature-supplements';
 import { isValidLiteratureContactEmail, type LiteratureConfig } from '../../shared/literatureConfig';
 import {
   collectLiteratureSecrets,
@@ -86,6 +93,8 @@ export interface LiteratureItemExecutionOutcome {
   journal?: string;
   landingUrl?: string;
   candidates?: LiteratureDisambiguationCandidate[];
+  supplementsCount?: number;
+  supplements?: LiteratureSupplementRecord[];
 }
 
 export type LiteratureItemExecutor = (
@@ -1282,26 +1291,35 @@ export function createProductionLiteratureItemExecutor(
       pmcid: meta.pmcid,
       arxivId: meta.arxivId,
     });
-    if (cached) {
+    const needsMissingSupplements =
+      Boolean(item.includeSource || item.includeSupplements) &&
+      !(cached?.supplements && cached.supplements.length > 0);
+    if (cached && !needsMissingSupplements) {
       return {
         status: 'completed',
         bibKey: cached.bibKey,
         localPdfPath: cached.localPdfPath || undefined,
         localMdPath: cached.localMdPath || undefined,
         verificationStatus: cached.verificationStatus ?? 'verified',
+        ...(cached.supplements?.length
+          ? { supplementsCount: cached.supplements.length, supplements: cached.supplements }
+          : {}),
         ...pickMetadataFields(meta),
       };
     }
 
     const safeStem = buildSafeFileStem(meta, item);
-    let localMdPath: string | undefined;
-    let localPdfPath: string | undefined;
-    let pdfSha256: string | undefined;
+    let localMdPath: string | undefined = cached?.localMdPath || undefined;
+    let localPdfPath: string | undefined = cached?.localPdfPath || undefined;
+    let pdfSha256: string | undefined = cached?.sha256 || undefined;
     let mdSha256: string | undefined;
-    let pdfVerificationStatus: Exclude<LiteratureVerificationState, 'mismatch'> | undefined;
-    let fulltextOrigin: 'pmc_jats' | 'pdf_only' = 'pdf_only';
-    let sourceTier = 'open_access';
-    let sourceName = 'Open Access';
+    let pdfVerificationStatus: Exclude<LiteratureVerificationState, 'mismatch'> | undefined =
+      cached?.verificationStatus;
+    let fulltextOrigin: 'pmc_jats' | 'pdf_only' =
+      cached?.fulltextOrigin === 'pmc_jats' ? 'pmc_jats' : 'pdf_only';
+    let sourceTier = cached?.sourceTier || 'open_access';
+    let sourceName = cached?.sourceName || 'Open Access';
+    let capturedJatsXml: string | undefined;
 
     // Helper to validate & persist a downloaded PDF buffer
     const handleDownloadedPdf = (
@@ -1392,6 +1410,7 @@ export function createProductionLiteratureItemExecutor(
         if (jatsResp.ok) {
           const xmlText = await jatsResp.text();
           if (/<article\b/i.test(xmlText)) {
+            capturedJatsXml = xmlText;
             const md = convertJatsXmlToMarkdown(xmlText, {
               title: meta.title,
               doi: meta.doi,
@@ -1416,6 +1435,7 @@ export function createProductionLiteratureItemExecutor(
           if (efetchResp.ok) {
             const xmlText = await efetchResp.text();
             if (/<article\b/i.test(xmlText)) {
+              capturedJatsXml = xmlText;
               const md = convertJatsXmlToMarkdown(xmlText, {
                 title: meta.title,
                 doi: meta.doi,
@@ -1653,8 +1673,117 @@ export function createProductionLiteratureItemExecutor(
       }
     }
 
-    // Step 4: Persist verified/unconfirmed artifact to single-writer LiteratureLedgerService
+    // Step 4: Optional supplements & arXiv e-print source archival, then persist to ledger
     if (localPdfPath || localMdPath) {
+      const archivedSupplements: LiteratureSupplementRecord[] = [
+        ...(cached?.supplements ?? []),
+      ];
+
+      // 4A. arXiv LaTeX e-print source package (`includeSource: true`)
+      if (item.includeSource && meta.arxivId) {
+        try {
+          const eprintUrl = `https://arxiv.org/e-print/${encodeURIComponent(meta.arxivId)}`;
+          const eprintResp = await safeExternalFetch(eprintUrl, {
+            'User-Agent': userAgent,
+            Accept: '*/*',
+          });
+          if (eprintResp.ok) {
+            const ct = (eprintResp.headers.get('content-type') ?? '').toLowerCase();
+            if (!ct.includes('text/html')) {
+              const eprintBuf = await readResponseBytesLimited(eprintResp, MAX_DOWNLOAD_BYTES);
+              if (eprintBuf && eprintBuf.length > 0) {
+                const isGzip = eprintBuf.length >= 2 && eprintBuf[0] === 0x1f && eprintBuf[1] === 0x8b;
+                const safeArxivStem = meta.arxivId.replace(/[^A-Za-z0-9._-]/g, '_');
+                const ext = isGzip || ct.includes('gzip') || ct.includes('tar') ? '.tar.gz' : '.tex';
+                const archived = archivePaperSupplement(
+                  job.papersDir,
+                  safeStem,
+                  `${safeArxivStem}_source${ext}`,
+                  eprintBuf,
+                  {
+                    mimeType: ct || 'application/gzip',
+                    sourceUrl: eprintUrl,
+                    allowOverwrite: true,
+                  },
+                );
+                if (!archivedSupplements.some((s) => s.fileName === archived.record.fileName)) {
+                  archivedSupplements.push(archived.record);
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: primary fulltext already succeeded
+        }
+      }
+
+      // 4B. Supplementary materials (`includeSupplements: true`) from JATS XML or landing HTML
+      if (item.includeSupplements) {
+        const candidates: SupplementCandidate[] = [];
+        const seenSuppUrls = new Set<string>();
+        const pushSupp = (c: SupplementCandidate) => {
+          if (candidates.length >= 10 || seenSuppUrls.has(c.url)) return;
+          seenSuppUrls.add(c.url);
+          candidates.push(c);
+        };
+
+        if (capturedJatsXml) {
+          const jatsBase = meta.pmcid
+            ? `https://europepmc.org/articles/${meta.pmcid}/`
+            : meta.landingUrl;
+          for (const c of extractSupplementCandidatesFromJats(capturedJatsXml, jatsBase)) {
+            pushSupp(c);
+          }
+        } else if (meta.landingUrl) {
+          try {
+            const htmlResp = await safeExternalFetch(meta.landingUrl, {
+              'User-Agent': userAgent,
+              Accept: 'text/html,application/xhtml+xml,*/*',
+            });
+            if (htmlResp.ok) {
+              const htmlBuf = await readResponseBytesLimited(htmlResp, MAX_PROBE_BYTES);
+              if (htmlBuf) {
+                for (const c of extractSupplementCandidatesFromHtml(htmlBuf.toString('utf8'), meta.landingUrl)) {
+                  pushSupp(c);
+                }
+              }
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        for (const cand of candidates) {
+          try {
+            const suppResp = await safeExternalFetch(cand.url, {
+              'User-Agent': userAgent,
+              Accept: '*/*',
+            });
+            if (!suppResp.ok) continue;
+            const ct = (suppResp.headers.get('content-type') ?? '').toLowerCase();
+            if (ct.includes('text/html')) continue;
+            const suppBuf = await readResponseBytesLimited(suppResp, MAX_DOWNLOAD_BYTES);
+            if (!suppBuf || suppBuf.length === 0) continue;
+            const archived = archivePaperSupplement(
+              job.papersDir,
+              safeStem,
+              cand.fileName,
+              suppBuf,
+              {
+                mimeType: cand.mimeType || ct || undefined,
+                sourceUrl: cand.url,
+                allowOverwrite: true,
+              },
+            );
+            if (!archivedSupplements.some((s) => s.fileName === archived.record.fileName)) {
+              archivedSupplements.push(archived.record);
+            }
+          } catch {
+            // Individual supplement failure never fails the primary article
+          }
+        }
+      }
+
       const upserted = await ledger.upsertEntry(job.papersDir, {
         title: meta.title || item.rawQuery,
         year: meta.year ?? null,
@@ -1674,6 +1803,7 @@ export function createProductionLiteratureItemExecutor(
         verificationStatus: pdfVerificationStatus ?? 'verified',
         fulltextOrigin,
         abstractOnly: false,
+        ...(archivedSupplements.length > 0 ? { supplements: archivedSupplements } : {}),
       });
 
       return {
@@ -1682,6 +1812,9 @@ export function createProductionLiteratureItemExecutor(
         localPdfPath,
         localMdPath,
         verificationStatus: pdfVerificationStatus ?? 'verified',
+        ...(archivedSupplements.length > 0
+          ? { supplementsCount: archivedSupplements.length, supplements: archivedSupplements }
+          : {}),
         ...pickMetadataFields(meta),
       };
     }

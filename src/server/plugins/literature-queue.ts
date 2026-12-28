@@ -76,6 +76,10 @@ export interface CreateLiteratureJobItemInput {
   candidates?: LiteratureDisambiguationCandidate[];
   /** Explicit initial lane override (e.g. `login_needed` when known paywall requires school SSO). */
   requiresInstitutionLogin?: boolean;
+  /** Download & archive arXiv `e-print` source tarball into `papers/<stem>/supplements/`. */
+  includeSource?: boolean;
+  /** Download & archive JATS/Crossref/HTML supplementary files into `papers/<stem>/supplements/`. */
+  includeSupplements?: boolean;
 }
 
 export interface CreateLiteratureJobInput {
@@ -86,6 +90,10 @@ export interface CreateLiteratureJobInput {
   items: CreateLiteratureJobItemInput[];
   /** For `search` candidate confirmation flows, caller can explicitly approve execution. */
   confirmed?: boolean;
+  /** Job-level default to archive arXiv LaTeX source packages for items. */
+  includeSource?: boolean;
+  /** Job-level default to archive supplementary materials for items. */
+  includeSupplements?: boolean;
 }
 
 export type LiteratureJobBroadcast = (
@@ -364,6 +372,8 @@ export class LiteratureJobQueueService {
         ...(raw.publisher ? { publisher: normalizePublisherKey(raw.publisher) } : {}),
         ...(raw.landingUrl ? { landingUrl: raw.landingUrl } : {}),
         ...(raw.candidates ? { candidates: raw.candidates } : {}),
+        ...(raw.includeSource ?? input.includeSource ? { includeSource: true } : {}),
+        ...(raw.includeSupplements ?? input.includeSupplements ? { includeSupplements: true } : {}),
         status: initialStatus,
         ...(initialStatus === 'login_needed'
           ? {
@@ -780,13 +790,19 @@ export class LiteratureJobQueueService {
             arxivId: nextItem.arxivId,
           });
           if (isCancelled()) break;
-          if (cached) {
+          const needsMissingSupplements =
+            Boolean(nextItem.includeSource || nextItem.includeSupplements) &&
+            !(cached?.supplements && cached.supplements.length > 0);
+          if (cached && !needsMissingSupplements) {
             nextItem.status = 'completed';
             nextItem.reusedCache = true;
             nextItem.localPdfPath = cached.localPdfPath || undefined;
             nextItem.localMdPath = cached.localMdPath || undefined;
             nextItem.bibKey = cached.bibKey;
             nextItem.verificationStatus = cached.verificationStatus ?? 'verified';
+            if (cached.supplements && cached.supplements.length > 0) {
+              nextItem.supplementsCount = cached.supplements.length;
+            }
             nextItem.updatedAt = new Date().toISOString();
             job.updatedAt = nextItem.updatedAt;
             job.status = computeJobStatus(job.items, false, job.requiresConfirmation);
@@ -847,6 +863,11 @@ export class LiteratureJobQueueService {
             nextItem.quarantinePath = outcome.quarantinePath;
             nextItem.bibKey = outcome.bibKey;
             nextItem.verificationStatus = outcome.verificationStatus;
+            if (outcome.accessState) nextItem.accessState = outcome.accessState;
+            if (outcome.reviewRequired !== undefined) nextItem.reviewRequired = outcome.reviewRequired;
+            if (typeof outcome.supplementsCount === 'number') {
+              nextItem.supplementsCount = outcome.supplementsCount;
+            }
             nextItem.failureCode = outcome.failureCode;
             nextItem.failureMessage =
               outcome.failureMessage ??

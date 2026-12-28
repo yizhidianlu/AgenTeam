@@ -117,9 +117,11 @@ export async function queryZoteroLocalItems(
       key?: string;
       data?: {
         itemType?: string;
+        parentItem?: string;
         title?: string;
         DOI?: string;
         date?: string;
+        contentType?: string;
         creators?: Array<{ firstName?: string; lastName?: string; name?: string }>;
         path?: string;
       };
@@ -128,6 +130,19 @@ export async function queryZoteroLocalItems(
       ?.trim()
       .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
       .toLowerCase();
+
+    const attachmentsByParent = new Map<string, string[]>();
+    for (const row of Array.isArray(rawList) ? rawList : []) {
+      const d = row.data;
+      if (d?.itemType === 'attachment' && d.parentItem && d.path) {
+        const isPdf = !d.contentType || d.contentType.toLowerCase().includes('pdf') || d.path.toLowerCase().endsWith('.pdf');
+        if (isPdf) {
+          const list = attachmentsByParent.get(d.parentItem) ?? [];
+          list.push(d.path);
+          attachmentsByParent.set(d.parentItem, list);
+        }
+      }
+    }
 
     const items: LiteratureZoteroItem[] = [];
     for (const row of Array.isArray(rawList) ? rawList : []) {
@@ -138,6 +153,7 @@ export async function queryZoteroLocalItems(
       const creators = (d.creators ?? [])
         .map((c) => c.name || [c.firstName, c.lastName].filter(Boolean).join(' ').trim())
         .filter(Boolean);
+      const localPdfPaths = attachmentsByParent.get(row.key);
       items.push({
         key: row.key,
         itemType: d.itemType || 'journalArticle',
@@ -145,6 +161,7 @@ export async function queryZoteroLocalItems(
         ...(d.DOI ? { doi: d.DOI } : {}),
         ...(d.date ? { date: d.date } : {}),
         creators,
+        ...(localPdfPaths && localPdfPaths.length > 0 ? { localPdfPaths } : {}),
       });
     }
     return { available: true, items };
@@ -181,7 +198,13 @@ export function buildZoteroConnectorPayload(entries: readonly LiteratureLedgerEn
     const isPreprint =
       entry.versionKind === 'preprint' ||
       (Boolean(entry.arxivId) && !entry.journal);
-    const itemType = isPreprint ? 'preprint' : 'journalArticle';
+    const isConference =
+      !isPreprint &&
+      (entry.metrics?.venueType === 'proceedings-article' ||
+        /proceedings|conference|symposium|workshop|neurips|icml|iclr|cvpr|acl|emnlp|aaai|sigcomm|sigmod/i.test(
+          entry.journal || '',
+        ));
+    const itemType = isPreprint ? 'preprint' : isConference ? 'conferencePaper' : 'journalArticle';
     const extraLines: string[] = [];
     if (entry.pmid) extraLines.push(`PMID: ${entry.pmid}`);
     if (entry.pmcid) extraLines.push(`PMCID: ${entry.pmcid}`);
@@ -196,6 +219,9 @@ export function buildZoteroConnectorPayload(entries: readonly LiteratureLedgerEn
     if (entry.retractionAlert?.isRetracted) {
       tags.push({ tag: 'retracted-warning' });
     }
+    if (entry.retractionAlert?.hasCorrection) {
+      tags.push({ tag: 'correction-notice' });
+    }
     if (entry.bibKey) {
       tags.push({ tag: `agenteam:${entry.bibKey}` });
     }
@@ -209,7 +235,12 @@ export function buildZoteroConnectorPayload(entries: readonly LiteratureLedgerEn
       }),
       ...(entry.doi ? { DOI: entry.doi } : {}),
       ...(entry.year ? { date: String(entry.year) } : {}),
-      ...(entry.journal ? { publicationTitle: entry.journal } : {}),
+      ...(entry.journal
+        ? isConference
+          ? { proceedingsTitle: entry.journal }
+          : { publicationTitle: entry.journal }
+        : {}),
+      ...(entry.abstract ? { abstractNote: entry.abstract } : {}),
       ...(entry.landingUrl ? { url: entry.landingUrl } : {}),
       ...(extraLines.length > 0 ? { extra: extraLines.join('\n') } : {}),
       ...(tags.length > 0 ? { tags } : {}),
@@ -306,11 +337,24 @@ function isSafeRegularPaperFile(papersDir: string, candidatePath: string | undef
   if (isHiddenLiteratureInternalPath(candidatePath)) return null;
   const resolvedBase = path.resolve(papersDir);
   const resolvedFile = path.resolve(candidatePath);
-  if (!resolvedFile.startsWith(`${resolvedBase}${path.sep}`)) return null;
+  const rel = path.relative(resolvedBase, resolvedFile);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   if (!fs.existsSync(resolvedFile)) return null;
   try {
-    const stat = fs.lstatSync(resolvedFile);
-    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    // Walk every intermediate segment under papersDir to reject directory symlinks / junctions
+    let cursor = resolvedBase;
+    const segments = rel.split(path.sep).filter(Boolean);
+    for (let i = 0; i < segments.length; i += 1) {
+      cursor = path.join(cursor, segments[i]);
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) return null;
+      if (i === segments.length - 1 && !st.isFile()) return null;
+    }
+    const realBase = fs.realpathSync(resolvedBase);
+    const realFile = fs.realpathSync(resolvedFile);
+    const cmpBase = process.platform === 'win32' ? realBase.toLowerCase() : realBase;
+    const cmpFile = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
+    if (!cmpFile.startsWith(`${cmpBase}${path.sep}`)) return null;
     return resolvedFile;
   } catch {
     return null;

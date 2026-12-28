@@ -5,7 +5,7 @@
 
 export const OFFICIAL_LITERATURE_PLUGIN_ID = 'literature';
 
-export type LiteratureDiscipline = 'all' | 'medicine' | 'cs' | 'general';
+export type LiteratureDiscipline = 'all' | 'medicine' | 'cs' | 'general' | 'humanities_cn';
 
 export type LiteratureChannelGroupId =
   | 'general'
@@ -218,7 +218,8 @@ export function isLiteratureDiscipline(value: unknown): value is LiteratureDisci
     value === 'all' ||
     value === 'medicine' ||
     value === 'cs' ||
-    value === 'general'
+    value === 'general' ||
+    value === 'humanities_cn'
   );
 }
 

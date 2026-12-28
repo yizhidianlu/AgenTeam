@@ -432,7 +432,7 @@ export interface LogicalHostExtraction {
  */
 export function extractLogicalHostFromProxyUrl(
   rawUrl: string | undefined | null,
-  _institution?: LiteratureInstitutionConfig,
+  institution?: LiteratureInstitutionConfig,
 ): LogicalHostExtraction {
   if (!rawUrl || !rawUrl.trim()) {
     return { logicalHost: '', networkHost: '', isProxied: false };
@@ -445,9 +445,33 @@ export function extractLogicalHostFromProxyUrl(
   }
   const networkHost = parsed.hostname.toLowerCase();
 
-  // 1. Prefix EZProxy: https://ezproxy.school.edu/login?url=https://www.nature.com/...
-  const embedded = parsed.searchParams.get('url') || parsed.searchParams.get('qurl');
-  if (embedded && (networkHost.includes('ezproxy') || networkHost.includes('proxy'))) {
+  // Derive custom institution proxy host if configured (e.g. libproxy.school.edu.cn)
+  let configuredProxyHost = '';
+  if (institution?.ezproxyPrefix) {
+    try {
+      configuredProxyHost = new URL(institution.ezproxyPrefix).hostname.toLowerCase();
+    } catch {
+      // ignore invalid prefix
+    }
+  }
+  let configuredHostRewriteSuffix = '';
+  if (institution?.ezproxyHostPattern && institution.ezproxyHostPattern.includes('{host_dashed}.')) {
+    const m = institution.ezproxyHostPattern.match(/\{host_dashed\}\.([a-z0-9.-]+)/i);
+    if (m) configuredHostRewriteSuffix = `.${m[1].toLowerCase()}`;
+  }
+
+  // 1. Prefix EZProxy / custom library proxy query param: url / qurl / target / dest
+  const embedded =
+    parsed.searchParams.get('url') ||
+    parsed.searchParams.get('qurl') ||
+    parsed.searchParams.get('target') ||
+    parsed.searchParams.get('dest');
+  const isKnownProxyHost =
+    networkHost.includes('ezproxy') ||
+    networkHost.includes('proxy') ||
+    (Boolean(configuredProxyHost) &&
+      (networkHost === configuredProxyHost || networkHost.endsWith(`.${configuredProxyHost}`)));
+  if (embedded && isKnownProxyHost) {
     try {
       const inner = new URL(embedded);
       return {
@@ -461,7 +485,18 @@ export function extractLogicalHostFromProxyUrl(
     }
   }
 
-  // 2. Host-rewrite EZProxy: https://www-nature-com.ezproxy.lib.pku.edu.cn/...
+  // 2. Host-rewrite EZProxy: configured `{host_dashed}.<suffix>` or standard `.ezproxy.`
+  if (configuredHostRewriteSuffix && networkHost.endsWith(configuredHostRewriteSuffix)) {
+    const dashed = networkHost.slice(0, networkHost.length - configuredHostRewriteSuffix.length);
+    if (dashed) {
+      return {
+        logicalHost: dashed.includes('-') ? dashed.replace(/-/g, '.') : dashed,
+        networkHost,
+        isProxied: true,
+        proxyKind: 'ezproxy_host_rewrite',
+      };
+    }
+  }
   const ezIdx = networkHost.indexOf('.ezproxy.');
   if (ezIdx > 0) {
     const dashed = networkHost.slice(0, ezIdx);
