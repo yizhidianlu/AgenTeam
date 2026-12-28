@@ -28,6 +28,7 @@ mod tests;
 
 #[derive(Clone)]
 struct Inbound {
+    account_id: Option<String>,
     nonce: String,
     channel: String,
     platform: ImPlatform,
@@ -78,6 +79,9 @@ impl Inbound {
         let Some(root) = crate::app_dirs::agenteam_data_dir() else {
             return false;
         };
+        self.authorized_in(&root)
+    }
+    fn authorized_in(&self, root: &std::path::Path) -> bool {
         let Ok(cfg) = crate::config_io::read_config_json(&root.join("config.json")) else {
             return false;
         };
@@ -107,6 +111,7 @@ pub(crate) fn admit_inbound(msg: &ImMessage, bot_id: Option<&str>) -> Option<Str
         channel: bot_id?.to_owned(),
         platform: msg.platform.clone(),
         sender: msg.sender_id.clone(),
+        account_id: msg.account_id.clone(),
         owner: msg
             .access_admission
             .as_ref()
@@ -152,7 +157,9 @@ fn is_owner(session: &str, turn: &str) -> bool {
             })
             .cloned()
     });
-    proof.is_some_and(|p| p.authorized())
+    proof.is_some_and(|p| {
+        !matches!(&p.platform, ImPlatform::OpenClaw(id) if id.contains("weixin")) && p.authorized()
+    })
 }
 
 /// This turn came from a channel that cannot tell its owner from anyone else.
@@ -167,7 +174,79 @@ fn deferred(session: &str, turn: &str) -> bool {
     })
 }
 
+pub(crate) fn wechat_candidates(channel: &str) -> Vec<Value> {
+    let Ok(q) = INBOUND.lock() else { return vec![] };
+    let mut rows = Vec::new();
+    for p in q.iter().rev().filter(|p| {
+        p.channel == channel
+            && matches!(&p.platform,ImPlatform::OpenClaw(id) if id.contains("weixin"))
+    }) {
+        let row = json!({"senderId":p.sender,"accountId":p.account_id});
+        if !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn observe_private(data: &std::path::Path, session: &str, turn: &str) -> Result<(), Reason> {
+    let proof = INBOUND
+        .lock()
+        .ok()
+        .and_then(|q| {
+            q.iter()
+                .find(|p| {
+                    p.bound
+                        .as_ref()
+                        .is_some_and(|(s, t)| s == session && t == turn)
+                })
+                .cloned()
+        })
+        .ok_or(Reason::OwnerUnverified)?;
+    if !proof.authorized_in(data) {
+        return Err(Reason::OwnerUnverified);
+    }
+    if matches!(&proof.platform,ImPlatform::OpenClaw(id) if id.contains("weixin"))
+        && !crate::matter::wechat_owners::verified(
+            data,
+            &proof.channel,
+            &proof.sender,
+            proof.account_id.as_deref(),
+        )
+        .map_err(|_| Reason::OwnerUnverified)?
+    {
+        return Err(Reason::PrivateDeferred);
+    }
+    Ok(())
+}
+
+fn can_observe_trace(
+    data: &std::path::Path,
+    s: &SessionProcessSource,
+) -> Result<(String, String), Reason> {
+    if s.active_task_id.is_some() {
+        return Err(Reason::AutomationTurn);
+    }
+    if s.active_delegation.is_some() {
+        return Err(Reason::HopLimit);
+    }
+    let turn = s
+        .active_turn_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+        .ok_or(Reason::TurnMissing)?;
+    match s.active_turn_origin.ok_or(Reason::OriginUnreported)? {
+        TurnOriginKind::Desktop if s.is_desktop_turn_attended() || s.has_desktop_surface => (),
+        TurnOriginKind::ImPrivate => observe_private(data, &s.product_session_id, turn)?,
+        other => return Err(refused_origin(other)),
+    }
+    Ok((s.product_session_id.clone(), turn.clone()))
+}
+
 fn root_for_delegation(source: &SessionProcessSource) -> Result<(String, String), Reason> {
+    can_act_on_matter(source)
+}
+fn can_act_on_matter(source: &SessionProcessSource) -> Result<(String, String), Reason> {
     if source.active_task_id.is_some() {
         return Err(Reason::AutomationTurn);
     }
@@ -291,6 +370,49 @@ fn dispatch_in(
         human: grant.is_some(),
     };
     let result = match (grant, source) {
+        (grant, Some(s))
+            if matches!(
+                s.active_turn_origin,
+                Some(TurnOriginKind::Desktop | TurnOriginKind::ImPrivate)
+            ) && (grant.is_none()
+                || (s.active_turn_origin == Some(TurnOriginKind::ImPrivate)
+                    && can_act_on_matter(s).is_err())) =>
+        {
+            trace.team_id = team_of(&s.workspace_path);
+            if s.active_turn_origin == Some(TurnOriginKind::Desktop) {
+                let surface = if s.active_task_id.is_some() {
+                    "task"
+                } else if s.has_desktop_surface {
+                    "desktop_surface"
+                } else {
+                    "no_desktop_surface"
+                };
+                crate::ulog_debug!("[matter] dispatch owner category={}", surface);
+            }
+            (|| {
+                if msg.source_kind != crate::inbox::InboxSourceKind::InternalSession {
+                    return Err(Reason::NotInternalSession);
+                }
+                if msg.from_session_id.as_deref() != Some(&s.product_session_id) {
+                    return Err(Reason::SenderMismatch);
+                }
+                let data = data.ok_or(Reason::HostUnavailable)?;
+                let (session, turn) = can_observe_trace(data, s)?;
+                let team = trace.team_id.as_deref().ok_or(Reason::TeamUnresolved)?;
+                trace.human = true;
+                check_target(data, team, &session, msg)?;
+                candidate_input(
+                    data,
+                    roster,
+                    team,
+                    (&session, &turn),
+                    s.active_turn_origin == Some(TurnOriginKind::ImPrivate),
+                    None,
+                    Some(&msg.text),
+                )
+                .map(Plan::Open)
+            })()
+        }
         (Some(grant), Some(source)) => {
             trace.team_id = Some(grant.origin_team_agent_id.clone());
             // No matter grant for the legacy desktop-origin fallback. The root must
@@ -341,7 +463,14 @@ fn dispatch_in(
 }
 
 /// Applies the plan once the outcome of the delivery is known.
-pub(super) fn dispatched(plan: Plan, trace: &Trace, id: &str, target: &str, delivered: bool, keys: &[String]) {
+pub(super) fn dispatched(
+    plan: Plan,
+    trace: &Trace,
+    id: &str,
+    target: &str,
+    delivered: bool,
+    keys: &[String],
+) {
     if !delivered {
         return trace.undelivered();
     }
@@ -449,7 +578,7 @@ pub(super) fn fresh_session(
             )
             .map(Plan::Continue);
         }
-        let (session, turn) = root_for_delegation(&s)?;
+        let (session, turn) = can_observe_trace(&data, &s)?;
         trace.human = true;
         candidate_input(
             &data,
@@ -719,6 +848,12 @@ pub(crate) fn evaluate_sessions(data: &std::path::Path, ids: &[String]) -> Vec<V
             return Err(Reason::SessionStoreUnreadable);
         }
         let row = (*index.get(id).ok_or(Reason::SessionUnknown)?)?;
+        if row["employeeId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(Reason::EmployeeSession);
+        }
         check_session_row(row, false, bound.is_some())?;
         let origin = row["origin"]["kind"].as_str();
         let private = bound.is_some()
@@ -1292,7 +1427,8 @@ pub(crate) async fn verify_desktop(input: &Value) -> Option<()> {
     let kind = a["sourceKind"].as_str().unwrap_or("chat");
     let session = a["sessionId"].as_str().unwrap_or_default();
     if !session.is_empty() {
-        let verdict = evaluate_sessions(&crate::app_dirs::agenteam_data_dir()?, &[session.into()]).pop()?;
+        let verdict =
+            evaluate_sessions(&crate::app_dirs::agenteam_data_dir()?, &[session.into()]).pop()?;
         if verdict["admitted"] != true || verdict["teamId"] != team {
             return None;
         }
@@ -1339,11 +1475,8 @@ fn candidate_input(
     task: Option<&str>,
 ) -> Result<Value, Reason> {
     live_session(data, session)?;
-    if private && deferred(session, turn) {
-        return Err(Reason::PrivateDeferred);
-    }
-    if private && !is_owner(session, turn) {
-        return Err(Reason::OwnerUnverified);
+    if private {
+        observe_private(data, session, turn)?;
     }
     let caller = Caller {
         session_id: session.into(),
@@ -1470,22 +1603,13 @@ fn goal_input(goal: &crate::session_goal::SessionGoal) -> Result<Value, Reason> 
     {
         return Err(Reason::AutomationTurn);
     }
-    let private = match source.active_turn_origin.ok_or(Reason::OriginUnreported)? {
-        TurnOriginKind::Desktop
-            if owners
-                .iter()
-                .any(|o| matches!(o, SidecarOwner::Tab(_) | SidecarOwner::Companion(_))) =>
-        {
-            false
-        }
-        TurnOriginKind::ImPrivate => true,
-        other => return Err(refused_origin(other)),
-    };
+    let private = source.active_turn_origin == Some(TurnOriginKind::ImPrivate);
     let team = team_of(&source.workspace_path).ok_or(Reason::TeamUnresolved)?;
     if team_of(std::path::Path::new(&goal.workspace_path)).ok_or(Reason::TeamUnresolved)? != team {
         return Err(Reason::CrossTeam);
     }
     let data = crate::app_dirs::agenteam_data_dir().ok_or(Reason::HostUnavailable)?;
+    can_observe_trace(&data, &source)?;
     candidate_input(
         &data,
         identities,

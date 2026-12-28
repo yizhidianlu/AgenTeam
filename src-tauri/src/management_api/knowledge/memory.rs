@@ -105,6 +105,7 @@ fn desktop_completion_keeps_memory_access() {
         product_session_id: "s-1".into(),
         workspace_path: PathBuf::from("/ws"),
         interactive: true,
+        has_desktop_surface: false,
         attended_desktop: false,
         background_desktop_completion: true,
         active_turn_origin: Some(TurnOriginKind::Desktop),

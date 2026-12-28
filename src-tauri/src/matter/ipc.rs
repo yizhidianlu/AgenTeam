@@ -93,6 +93,9 @@ async fn drain_retirements() -> Result<(), String> {
 
 pub(crate) async fn recover() {
     if let Ok(store) = store() {
+        if let Err(e) = projection::reconcile_pending(store).await {
+            crate::ulog_warn!("[matter] startup reconciliation deferred: {}", e);
+        }
         tauri::async_runtime::spawn(async move {
             loop {
                 if let Err(error) = waits::run(store).await {
@@ -131,6 +134,7 @@ pub(crate) async fn dispatch(
     }
     let _control = CONTROL.lock().await;
     let before = store()?.lock()?.snapshot.sequence;
+    let live = LiveActivityEvidence::collect(store()?).await?;
     let close = matches!(action.as_str(), "deliver" | "archive");
     let result = tauri::async_runtime::spawn_blocking(move || {
         let store = store()?;
@@ -152,7 +156,7 @@ pub(crate) async fn dispatch(
                 required(&input, "decisionId")?,
                 required(&input, "actionId")?,
             ),
-            _ => store.execute(&action, input, caller.as_ref()),
+            _ => store.execute_live(&action, input, caller.as_ref(), &live),
         }
     })
     .await
@@ -188,6 +192,7 @@ pub(super) fn broadcast() {
 #[tauri::command]
 pub(crate) async fn cmd_matter_list(
     include_archived: Option<bool>,
+    include_history: Option<bool>,
     interactive_only: Option<bool>,
 ) -> Result<Value, String> {
     if interactive_only == Some(true) {
@@ -195,7 +200,7 @@ pub(crate) async fn cmd_matter_list(
     }
     dispatch(
         "list".into(),
-        json!({"includeArchived":include_archived}),
+        json!({"includeArchived":include_archived,"includeHistory":include_history}),
         None,
     )
     .await
@@ -254,6 +259,9 @@ pub(crate) async fn cmd_matter_create_watcher(
     {
         let state = matters.lock()?;
         for parent in parents {
+            if state.legacy_history_ids.contains(&parent.id) {
+                return Err("Read-only matter".into());
+            }
             let row = state.get(&parent.id)?;
             row.check_revision(parent.expected_revision)?;
             if !matches!(row.status, Status::InProgress | Status::NeedsMe)
@@ -315,4 +323,25 @@ pub(crate) async fn cmd_matter_evaluate_sessions(
     })
     .await
     .map_err(|_| "Session admission unavailable".to_string())
+}
+
+#[tauri::command]
+pub(crate) fn cmd_matter_list_wechat_confirmations() -> Result<Value, String> {
+    wechat_owners::list(&store()?.root)
+}
+#[tauri::command]
+pub(crate) fn cmd_matter_confirm_wechat_sender(
+    channel_id: String,
+    sender_id: String,
+    account_id: Option<String>,
+) -> Result<(), String> {
+    wechat_owners::change(&store()?.root, channel_id, Some((sender_id, account_id)))?;
+    broadcast();
+    Ok(())
+}
+#[tauri::command]
+pub(crate) fn cmd_matter_revoke_wechat_sender(channel_id: String) -> Result<(), String> {
+    wechat_owners::change(&store()?.root, channel_id, None)?;
+    broadcast();
+    Ok(())
 }

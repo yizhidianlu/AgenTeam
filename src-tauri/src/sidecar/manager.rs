@@ -281,6 +281,7 @@ pub(crate) struct SessionProcessSource {
     #[cfg(test)]
     pub(crate) interactive: bool,
     /// Only desktop surfaces hold the Sidecar: see [`owners_are_attended_desktop`].
+    pub(crate) has_desktop_surface: bool,
     pub(crate) attended_desktop: bool,
     /// Only a transient `BackgroundCompletion` (with optional desktop surfaces)
     /// and ZERO unattended (`Task`/`Goal`/`Agent`) owners hold the Sidecar:
@@ -739,6 +740,7 @@ impl SidecarManager {
                 interactive: sidecar.owners.iter().any(|owner| {
                     matches!(owner, SidecarOwner::Tab(_) | SidecarOwner::Companion(_))
                 }),
+                has_desktop_surface: sidecar.owners.iter().any(|o| matches!(o, SidecarOwner::Tab(_) | SidecarOwner::Companion(_) | SidecarOwner::BackgroundCompletion(_))) && !sidecar.owners.iter().any(|o| matches!(o, SidecarOwner::Task(_))),
                 attended_desktop: owners_are_attended_desktop(&sidecar.owners),
                 background_desktop_completion: owners_are_background_desktop_completion(
                     &sidecar.owners,
