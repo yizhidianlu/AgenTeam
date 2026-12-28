@@ -2115,7 +2115,7 @@
         "fromLocal": "导入本地文件夹或压缩包",
         "customService": "自定义服务 (高级)"
       },
-      "localSourcePlaceholder": "/Users/me/my-plugin · C:\\dev\\my-plugin · plugin.zip",
+      "localSourcePlaceholder": "/Users/me/my-plugin · C:\\dev\\my-plugin · /Users/me/plugin.zip",
       "systemBadge": "系统底座",
       "coreName": "AgenTeam 核心",
       "coreShortStatus": "语音 · 视觉 · 知识库",
@@ -2299,11 +2299,11 @@
         "supportsGithub": "支持 GitHub 仓库（",
         "githubSeparator": "、",
         "orFullUrl": " 或完整 URL）、直链 ",
-        "localPathPrefix": "、本地文件夹绝对路径（如 ",
+        "localPathPrefix": "、本地文件夹或 .zip 压缩包绝对路径（如 ",
         "or": " 或 ",
         "localPathSuffix": "）",
         "sourceLabel": "来源地址",
-        "sourcePlaceholder": "anthropics/example-plugin · github.com/... · /Users/me/plugin · C:\\dev\\plugin",
+        "sourcePlaceholder": "anthropics/example-plugin · github.com/... · /Users/me/plugin · C:\\dev\\plugin.zip",
         "trustWarning": "插件以你的用户权限运行任意代码、启动 MCP 进程、触发 hook 脚本。仅安装可信来源。",
         "cancel": "取消",
         "start": "开始安装"
