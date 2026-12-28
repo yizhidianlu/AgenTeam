@@ -116,6 +116,20 @@ describe('Message — user bubble spacing', () => {
     expect(content?.querySelector('p')).toHaveTextContent('你可以帮我写个 v3');
   });
 
+  it('stops bare autolinks before fullwidth Chinese punctuation inside user bubbles', () => {
+    const url = 'https://github.com/Hoper-J/AI-Guide-and-Demos-zh_CN/blob/master/Guide/Agents/Sub2API%20...%20Key.md';
+    const tail = '。先阅读这篇文章，如果我要反代 GPT 订阅最合适的方式是什么，当前的香港服务器能满足吗。';
+    const { container } = render(
+      <Message message={userMsg(`热更放行。${url}${tail}`)} />,
+    );
+
+    const links = container.querySelectorAll('.user-message-content a');
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute('href', url);
+    expect(links[0]).toHaveTextContent(url);
+    expect(container.querySelector('.user-message-content p')).toHaveTextContent(`热更放行。${url}${tail}`);
+  });
+
   it('applies a soft neutral bubble with consistent corners and a matching collapse fade', () => {
     const { container } = render(
       <Message message={userMsg('长消息内容')} initialUserCollapsed />,

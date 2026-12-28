@@ -1,5 +1,6 @@
 import type { ComponentProps } from 'react';
-import type { Root, Nodes, PhrasingContent } from 'mdast';
+import type { Root, Nodes, PhrasingContent, Link, Text } from 'mdast';
+import type { Point } from 'unist';
 import type { VFile } from 'vfile';
 import type { Processor } from 'unified';
 import { defaultUrlTransform, type UrlTransform, type default as ReactMarkdown } from 'react-markdown';
@@ -261,8 +262,268 @@ export function remarkDisableSetextHeadings(this: Processor) {
   extensions.push({ disable: { null: ['setextUnderline'] } });
 }
 
+const CJK_FULLWIDTH_PUNCT_RE =
+  /[\u3000-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u2018-\u201D\u2026\u2014\u2013\u00B7\u30FB]/;
+const CJK_IDEOGRAPH_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u;
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
+const WWW_PREFIX_RE = /^www\./i;
+const TRAILING_BARE_URL_RE = /(?:https?:\/\/|www\.)[^\s<>]+/gi;
+const GFM_TRAILING_PUNCT_RE = /[?!.,:*_~]$/;
+
+function trimGfmTrailingAsciiPunct(candidate: string): string {
+  let result = candidate;
+  while (result.length > 0) {
+    if (GFM_TRAILING_PUNCT_RE.test(result)) {
+      result = result.slice(0, -1);
+      continue;
+    }
+    if (result.endsWith(')')) {
+      const opens = (result.match(/\(/g) ?? []).length;
+      const closes = (result.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        result = result.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return result;
+}
+
+function hasValidAutolinkHost(candidate: string): boolean {
+  const schemeMatch = SCHEME_PREFIX_RE.exec(candidate);
+  const afterPrefix = schemeMatch ? candidate.slice(schemeMatch[0].length) : candidate;
+  const host = afterPrefix.split(/[/?#]/, 1)[0];
+  return host.length > 0 && host.includes('.') && !host.startsWith('.') && !host.endsWith('.');
+}
+
+function splitTrailingBareUrls(trailingText: string, startPoint: Point, endPoint: Point): PhrasingContent[] {
+  if (!/https?:\/\/|www\./i.test(trailingText)) {
+    return [{ type: 'text', value: trailingText, position: { start: startPoint, end: endPoint } }];
+  }
+
+  const nodes: PhrasingContent[] = [];
+  let cursor = 0;
+  let cursorPoint = startPoint;
+  TRAILING_BARE_URL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = TRAILING_BARE_URL_RE.exec(trailingText)) !== null) {
+    const startIdx = match.index;
+    if (WWW_PREFIX_RE.test(match[0]) && startIdx > 0 && /[A-Za-z0-9./_]/.test(trailingText[startIdx - 1])) {
+      continue;
+    }
+
+    let candidate = match[0];
+    const cjkCut = findCjkAutolinkCut(candidate);
+    if (cjkCut > 0) {
+      candidate = candidate.slice(0, cjkCut);
+    }
+    candidate = trimGfmTrailingAsciiPunct(candidate);
+    if (!candidate || !hasValidAutolinkHost(candidate)) {
+      continue;
+    }
+
+    if (startIdx > cursor) {
+      const before = trailingText.slice(cursor, startIdx);
+      const nextPoint = advancePoint(cursorPoint, before);
+      nodes.push({ type: 'text', value: before, position: { start: cursorPoint, end: nextPoint } });
+      cursorPoint = nextPoint;
+    }
+
+    const linkEndPoint = advancePoint(cursorPoint, candidate);
+    const linkTextNode: Text = {
+      type: 'text',
+      value: candidate,
+      position: { start: cursorPoint, end: linkEndPoint },
+    };
+    const linkNode: Link = {
+      type: 'link',
+      url: WWW_PREFIX_RE.test(candidate) ? `http://${candidate}` : candidate,
+      children: [linkTextNode],
+      position: { start: cursorPoint, end: linkEndPoint },
+    };
+    nodes.push(linkNode);
+
+    cursor = startIdx + candidate.length;
+    cursorPoint = linkEndPoint;
+    TRAILING_BARE_URL_RE.lastIndex = cursor;
+  }
+
+  if (cursor < trailingText.length) {
+    nodes.push({
+      type: 'text',
+      value: trailingText.slice(cursor),
+      position: { start: cursorPoint, end: endPoint },
+    });
+  }
+
+  return nodes;
+}
+
+function findCjkAutolinkCut(rawText: string): number {
+  let cut = -1;
+
+  const punctIdx = rawText.search(CJK_FULLWIDTH_PUNCT_RE);
+  if (punctIdx >= 0) {
+    cut = punctIdx;
+  }
+
+  let hostStart = -1;
+  let schemePrefixLen = 0;
+  const schemeMatch = SCHEME_PREFIX_RE.exec(rawText);
+  if (schemeMatch) {
+    schemePrefixLen = schemeMatch[0].length;
+    hostStart = schemePrefixLen;
+  } else if (WWW_PREFIX_RE.test(rawText)) {
+    hostStart = 0;
+  }
+
+  if (hostStart >= 0) {
+    const slashIdx = rawText.indexOf('/', hostStart);
+    const queryIdx = rawText.indexOf('?', hostStart);
+    const hashIdx = rawText.indexOf('#', hostStart);
+    let pathStart = rawText.length;
+    if (slashIdx >= 0 && slashIdx < pathStart) pathStart = slashIdx;
+    if (queryIdx >= 0 && queryIdx < pathStart) pathStart = queryIdx;
+    if (hashIdx >= 0 && hashIdx < pathStart) pathStart = hashIdx;
+
+    const hostSlice = rawText.slice(hostStart, pathStart);
+    const ideographMatch = CJK_IDEOGRAPH_RE.exec(hostSlice);
+    if (ideographMatch && ideographMatch.index > 0) {
+      const hostCut = hostStart + ideographMatch.index;
+      if (cut < 0 || hostCut < cut) {
+        cut = hostCut;
+      }
+    }
+  }
+
+  if (cut <= 0 || cut >= rawText.length) return -1;
+  if (schemePrefixLen > 0 && cut <= schemePrefixLen) return -1;
+  return cut;
+}
+
+function advancePoint(start: Point, segment: string): Point {
+  let line = start.line;
+  let column = start.column;
+  for (let i = 0; i < segment.length; i += 1) {
+    if (segment.charCodeAt(i) === 10) {
+      line += 1;
+      column = 1;
+    } else {
+      column += 1;
+    }
+  }
+  return {
+    line,
+    column,
+    offset: typeof start.offset === 'number' ? start.offset + segment.length : undefined,
+  };
+}
+
+/** Trim GFM bare autolinks at CJK/fullwidth punctuation or CJK ideographs
+ * attached directly to a bare host/domain, returning the trailing text as a
+ * sibling text node. Explicit `[text](url)`, `<url>`, and reference links are
+ * verified via raw source slices and left untouched. */
+export function remarkCjkAutolinkBoundaries() {
+  return (tree: Root, file: VFile) => {
+    const source = typeof file.value === 'string' ? file.value : null;
+    if (!source) return;
+
+    const visit = (node: Nodes) => {
+      if (
+        node.type === 'code' ||
+        node.type === 'inlineCode' ||
+        node.type === 'html' ||
+        node.type === 'link' ||
+        node.type === 'linkReference'
+      ) {
+        return;
+      }
+      if (!('children' in node) || !Array.isArray(node.children)) return;
+
+      const nextChildren: Nodes[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (child.type !== 'link') {
+          visit(child);
+          nextChildren.push(child);
+          continue;
+        }
+
+        const start = child.position?.start;
+        const end = child.position?.end;
+        const startOffset = start?.offset;
+        const endOffset = end?.offset;
+        if (
+          !start ||
+          !end ||
+          typeof startOffset !== 'number' ||
+          typeof endOffset !== 'number' ||
+          startOffset < 0 ||
+          endOffset <= startOffset ||
+          endOffset > source.length ||
+          child.children.length !== 1 ||
+          child.children[0].type !== 'text'
+        ) {
+          nextChildren.push(child);
+          continue;
+        }
+
+        const raw = source.slice(startOffset, endOffset);
+        const rawText = child.children[0].value;
+        if (
+          raw.length === 0 ||
+          raw.startsWith('[') ||
+          raw.startsWith('<') ||
+          raw.startsWith('!') ||
+          raw !== rawText ||
+          !child.url.endsWith(rawText)
+        ) {
+          nextChildren.push(child);
+          continue;
+        }
+
+        const cut = findCjkAutolinkCut(rawText);
+        if (cut <= 0 || cut >= rawText.length) {
+          nextChildren.push(child);
+          continue;
+        }
+
+        const urlPrefixLen = child.url.length - rawText.length;
+        const keptText = rawText.slice(0, cut);
+        const trailingText = rawText.slice(cut);
+        const cutPoint = advancePoint(start, keptText);
+
+        const trimmedTextNode: Text = {
+          type: 'text',
+          value: keptText,
+          position: { start, end: cutPoint },
+        };
+        const trimmedLink: Link = {
+          ...child,
+          url: child.url.slice(0, urlPrefixLen) + keptText,
+          children: [trimmedTextNode],
+          position: { start, end: cutPoint },
+        };
+
+        nextChildren.push(trimmedLink, ...splitTrailingBareUrls(trailingText, cutPoint, end));
+        changed = true;
+      }
+
+      if (changed) {
+        (node as { children: Nodes[] }).children = nextChildren;
+      }
+    };
+
+    visit(tree);
+  };
+}
+
 export const MARKDOWN_REMARK_PLUGINS_DEFAULT: NonNullable<ComponentProps<typeof ReactMarkdown>['remarkPlugins']> = [
   remarkGfm,
+  remarkCjkAutolinkBoundaries,
   remarkMath,
   remarkRuntimeCitations,
   remarkKnowledgeCitations,

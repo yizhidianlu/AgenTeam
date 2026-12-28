@@ -68,4 +68,19 @@ describe('Markdown web links', () => {
     expect(mocks.openExternal).toHaveBeenCalledWith('https://example.com');
     expect(mocks.openUrl).not.toHaveBeenCalled();
   });
+
+  it('keeps CJK path in bare autolink while excluding trailing fullwidth punctuation', () => {
+    const { container } = render(
+      <BrowserPanelContext.Provider value={{ openUrl: mocks.openUrl }}>
+        <Markdown>https://zh.wikipedia.org/wiki/人工智能，请看</Markdown>
+      </BrowserPanelContext.Provider>,
+    );
+
+    const link = screen.getByRole('link', { name: 'https://zh.wikipedia.org/wiki/人工智能' });
+    expect(link).toHaveAttribute('href', 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD');
+    expect(container.querySelector('p')?.textContent).toBe('https://zh.wikipedia.org/wiki/人工智能，请看');
+
+    fireEvent.click(link);
+    expect(mocks.openUrl).toHaveBeenCalledWith('https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD');
+  });
 });

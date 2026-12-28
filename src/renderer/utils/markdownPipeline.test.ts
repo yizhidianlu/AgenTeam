@@ -6,15 +6,16 @@ import { describe, expect, it } from 'vitest';
 import {
   MARKDOWN_REHYPE_PLUGINS,
   MARKDOWN_REMARK_PLUGINS_DEFAULT,
+  MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   MARKDOWN_URL_TRANSFORM,
 } from './markdownPipeline';
 
-function renderMarkdown(markdown: string): string {
+function renderMarkdown(markdown: string, withBreaks = false): string {
   return renderToStaticMarkup(
     React.createElement(
       ReactMarkdown,
       {
-        remarkPlugins: MARKDOWN_REMARK_PLUGINS_DEFAULT,
+        remarkPlugins: withBreaks ? MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : MARKDOWN_REMARK_PLUGINS_DEFAULT,
         rehypePlugins: MARKDOWN_REHYPE_PLUGINS,
         urlTransform: MARKDOWN_URL_TRANSFORM,
       },
@@ -113,5 +114,96 @@ describe('markdownPipeline sanitization', () => {
     expect(html).toContain('class="katex"');
     expect(html).toContain('class="katex-mathml"');
     expect(html).toContain('class="katex-html"');
+  });
+});
+
+describe('markdownPipeline CJK autolink boundaries', () => {
+  it('stops bare autolink before fullwidth Chinese punctuation in the user report sentence', () => {
+    const url = 'https://github.com/Hoper-J/AI-Guide-and-Demos-zh_CN/blob/master/Guide/Agents/Sub2API%20...%20Key.md';
+    const tail = '。先阅读这篇文章，如果我要反代 GPT 订阅最合适的方式是什么，当前的香港服务器能满足吗。';
+    const source = `热更放行。${url}${tail}`;
+
+    for (const withBreaks of [false, true]) {
+      const html = renderMarkdown(source, withBreaks);
+      expect(html).toBe(`<p>热更放行。<a href="${url}">${url}</a>${tail}</p>`);
+    }
+  });
+
+  it('keeps surrounding fullwidth brackets and CJK punctuation outside bare autolinks', () => {
+    expect(renderMarkdown('（https://a.com/x）')).toBe(
+      '<p>（<a href="https://a.com/x">https://a.com/x</a>）</p>',
+    );
+    expect(renderMarkdown('【https://a.com/x】、看《https://b.com/y》；「https://c.com/z」\u3000后续')).toBe(
+      '<p>【<a href="https://a.com/x">https://a.com/x</a>】、看《<a href="https://b.com/y">https://b.com/y</a>》；「<a href="https://c.com/z">https://c.com/z</a>」\u3000后续</p>',
+    );
+  });
+
+  it('preserves unencoded CJK path segments while splitting trailing CJK punctuation', () => {
+    const encodedWiki = 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD';
+    expect(renderMarkdown('https://zh.wikipedia.org/wiki/人工智能，请看')).toBe(
+      `<p><a href="${encodedWiki}">https://zh.wikipedia.org/wiki/人工智能</a>，请看</p>`,
+    );
+    expect(renderMarkdown('https://zh.wikipedia.org/wiki/人工智能')).toBe(
+      `<p><a href="${encodedWiki}">https://zh.wikipedia.org/wiki/人工智能</a></p>`,
+    );
+    expect(renderMarkdown('https://example.com/看下')).toBe(
+      '<p><a href="https://example.com/%E7%9C%8B%E4%B8%8B">https://example.com/看下</a></p>',
+    );
+  });
+
+  it('splits CJK ideographs attached directly to a bare host or www domain', () => {
+    expect(renderMarkdown('https://example.com帮我查')).toBe(
+      '<p><a href="https://example.com">https://example.com</a>帮我查</p>',
+    );
+    expect(renderMarkdown('www.example.com看下')).toBe(
+      '<p><a href="http://www.example.com">www.example.com</a>看下</p>',
+    );
+    expect(renderMarkdown('https://example.com:8080看下')).toBe(
+      '<p><a href="https://example.com:8080">https://example.com:8080</a>看下</p>',
+    );
+  });
+
+  it('leaves explicit Markdown links and angle-bracket autolinks untouched', () => {
+    expect(renderMarkdown('[https://a.com。](https://a.com。)')).toBe(
+      '<p><a href="https://a.com%E3%80%82">https://a.com。</a></p>',
+    );
+    expect(renderMarkdown('[https://a.com](https://a.com)')).toBe(
+      '<p><a href="https://a.com">https://a.com</a></p>',
+    );
+    expect(renderMarkdown('<https://a.com。>')).toBe(
+      '<p><a href="https://a.com%E3%80%82">https://a.com。</a></p>',
+    );
+  });
+
+  it('preserves email autolinks and mailto text followed by CJK punctuation', () => {
+    expect(renderMarkdown('foo@bar.com然后')).toBe(
+      '<p><a href="mailto:foo@bar.com">foo@bar.com</a>然后</p>',
+    );
+    expect(renderMarkdown('mailto:foo@example.com。请看')).toBe(
+      '<p>mailto:<a href="mailto:foo@example.com">foo@example.com</a>。请看</p>',
+    );
+  });
+
+  it('keeps standard ASCII bare autolinks and trailing ASCII punctuation unchanged', () => {
+    expect(renderMarkdown('https://example.com/path')).toBe(
+      '<p><a href="https://example.com/path">https://example.com/path</a></p>',
+    );
+    expect(renderMarkdown('https://example.com/a.')).toBe(
+      '<p><a href="https://example.com/a">https://example.com/a</a>.</p>',
+    );
+  });
+
+  it('trims bare autolinks inside bold, list, blockquote, and table cells', () => {
+    expect(renderMarkdown('**https://a.com/x。说明**')).toBe(
+      '<p><strong><a href="https://a.com/x">https://a.com/x</a>。说明</strong></p>',
+    );
+    expect(renderMarkdown('- https://a.com/x，说明')).toContain(
+      '<li><a href="https://a.com/x">https://a.com/x</a>，说明</li>',
+    );
+    expect(renderMarkdown('> https://a.com/x！说明')).toContain(
+      '<p><a href="https://a.com/x">https://a.com/x</a>！说明</p>',
+    );
+    const tableHtml = renderMarkdown('| 链接 |\n| --- |\n| https://a.com/x；说明 |');
+    expect(tableHtml).toContain('<td><a href="https://a.com/x">https://a.com/x</a>；说明</td>');
   });
 });
