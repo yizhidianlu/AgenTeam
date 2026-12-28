@@ -12,6 +12,7 @@ import {
   type LiteratureConfig,
   type LiteratureDiscipline,
 } from './literatureConfig';
+import type { LiteratureAccessState, LiteratureSupplementRecord } from './literatureV3';
 
 export const LITERATURE_EXIT_CODES = {
   OK: 0,
@@ -201,6 +202,9 @@ export interface LiteratureLedgerEntry {
   verificationStatus?: Exclude<LiteratureVerificationState, 'mismatch'>;
   fulltextOrigin?: 'pmc_jats' | 'pdf_converted' | 'pdf_only';
   abstractOnly?: boolean;
+  /** v3 additive fields */
+  reviewRequired?: boolean;
+  supplements?: LiteratureSupplementRecord[];
 }
 
 export interface LiteratureLedgerIndex {
@@ -275,6 +279,12 @@ export interface LiteratureJobItem {
   quarantinePath?: string;
   bibKey?: string;
   reusedCache?: boolean;
+  /** v3 additive fields */
+  accessState?: LiteratureAccessState;
+  reviewRequired?: boolean;
+  authEpoch?: number;
+  ephemeralSession?: boolean;
+  supplementsCount?: number;
   updatedAt: string;
 }
 
@@ -360,7 +370,7 @@ export function requiresAgentCandidateConfirmation(
  */
 export function isHiddenLiteratureInternalPath(filePath: string | undefined | null): boolean {
   if (!filePath) return false;
-  return /(?:^|[\\/])(?:_quarantine|jobs\.json|index\.json|library\.json)(?:[\\/]|$)/i.test(
+  return /(?:^|[\\/])(?:_quarantine|jobs\.json|index\.json|library\.json|literature\.sqlite(?:-wal|-shm)?|\.staging-[^\\/]+\.part|supplements[\\/]manifest\.json)(?:[\\/]|$)/i.test(
     filePath,
   );
 }

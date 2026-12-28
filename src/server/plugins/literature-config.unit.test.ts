@@ -88,12 +88,14 @@ describe('literature plugin config & connectivity', () => {
         springerApiKey: { configured: true, last4: '9876' },
       });
 
-      // Internal host reader & disk store still hold the full values for proxy use.
+      // Internal host reader still holds full values via vault, while disk config.json NEVER contains plaintext secrets.
       const diskPath = getLiteratureConfigPath(userDir);
       expect(existsSync(diskPath)).toBe(true);
-      expect(JSON.parse(readFileSync(diskPath, 'utf8'))).toEqual(
-        readLiteratureConfigInternal(userDir).config,
-      );
+      const diskRaw = readFileSync(diskPath, 'utf8');
+      expect(diskRaw).not.toContain('ncbi-secret-1234');
+      expect(diskRaw).not.toContain('els-secret-4321');
+      expect(diskRaw).not.toContain('spr-secret-9876');
+      expect(diskRaw).not.toContain('oa-key-5678');
       expect(readLiteratureConfigInternal(userDir).config.tdm?.elsevierApiKey).toBe('els-secret-4321');
 
       // Partial update omitting secret fields preserves existing stored secrets,

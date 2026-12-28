@@ -118,6 +118,7 @@ import { fetchWithGeneralProxy } from './utils/cancellation';
 import { startOAuthMaintenanceForSidecarRole } from './mcp-oauth';
 import {
   composeSidecarRequestHandler,
+  hasSidecarCapability,
   resolveSidecarComposition,
   runSidecarBootstrap,
   type SidecarComposition,
@@ -185,6 +186,10 @@ import {
   toggleSessionUnifiedPlugin,
 } from './plugins/session-plugin-selection';
 import { handleLiteratureRoutes } from './plugins/literature-routes';
+import { shutdownAllLiteratureBrowserManagers } from './plugins/literature-browser';
+import { ensureLiteratureSecretsHydrated } from './plugins/literature-config';
+import { initializeGlobalLiteratureQueueOnStartup } from './plugins/literature-queue';
+import { closeAllLiteratureSqliteStores } from './plugins/literature-sqlite';
 import { buildCorsPreflightResponse } from './plugins/literature-security';
 import { shouldLogHttpRequest } from './http-log-policy';
 
@@ -2760,6 +2765,11 @@ async function main() {
     await Promise.all([
       drainSessionTranscripts(),
       browserHostPromise?.then(browserHost => browserHost.shutdown()),
+      hasSidecarCapability(sidecarComposition, 'global')
+        ? shutdownAllLiteratureBrowserManagers().finally(() => {
+            closeAllLiteratureSqliteStores();
+          })
+        : Promise.resolve(),
     ]);
   };
 
@@ -8680,11 +8690,13 @@ async function main() {
         }
       }
 
-      // Literature v2.0 routes (/api/plugins/literature/*): origin-guarded, redacted secrets,
-      // strict connectivity probe, single-writer ledger, global publisher rate-limiter,
-      // official-domain proxy, and unified Sidecar job queue.
+      // Literature v3 routes (/api/plugins/literature/*): origin-guarded, Global Sidecar exclusive
+      // (Session Sidecars forward statelessly to Global Sidecar without touching local SQLite/config).
       if (pathname.startsWith('/api/plugins/literature')) {
-        const literatureResponse = await handleLiteratureRoutes(request, url, { broadcast });
+        const literatureResponse = await handleLiteratureRoutes(request, url, {
+          broadcast,
+          isGlobalExecutor: hasSidecarCapability(sidecarComposition, 'global'),
+        });
         if (literatureResponse) return literatureResponse;
       }
 
@@ -12256,6 +12268,22 @@ description: >
             };
             runLogRetentionSweep({ activeFilePaths: collectActivePaths() });
             startPeriodicSweep(collectActivePaths);
+            // Literature v3 Stage A: Global Sidecar only — hydrate keychain secrets
+            // (with Single-Flight barrier) and run unified startup crash recovery
+            // so on-disk verified PDFs backfill index.json, library.bib & SQLite ledger.
+            try {
+              await ensureLiteratureSecretsHydrated();
+            } catch {
+              // Non-fatal; next Literature request will retry hydration.
+            }
+            try {
+              await initializeGlobalLiteratureQueueOnStartup({ onBroadcast: broadcast });
+            } catch (err) {
+              console.warn(
+                '[literature] startup queue reconciliation failed (non-fatal):',
+                err instanceof Error ? err.message : String(err),
+              );
+            }
             try {
               const { scrubStaleRuntimeConfig } = await import(
                 './migrations/scrub-stale-runtime-config'

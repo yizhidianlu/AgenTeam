@@ -1,23 +1,42 @@
 /**
  * Unified HTTP route handler for `/api/plugins/literature/*` in the Global Sidecar
- * (ISS-042 Wave 1).
+ * (ISS-042 Wave 1 + ISS-048 Stage A #137-A):
  *
- * Every endpoint enforces `guardLiteratureRequestOrigin` (blocks cross-origin /
- * cross-site browser requests) and NEVER returns plaintext API secrets.
+ * - Global Sidecar exclusivity: when `isGlobalExecutor === false` (production
+ *   Session Sidecar), strictly validates Origin + anti-loop header and performs
+ *   stateless loopback HTTP forwarding to the Global Sidecar without touching
+ *   local SQLite, config files, queues, or `playwright-core`. Fails closed with
+ *   `503 GLOBAL_SIDECAR_UNAVAILABLE` if Global Sidecar cannot be reached.
+ * - Every endpoint enforces `guardLiteratureRequestOrigin` and NEVER returns
+ *   plaintext API secrets.
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   resolveLiteratureSourcesPlan,
   type LiteratureLedgerEntry,
 } from '../../shared/literatureV2';
 import { isLiteratureDiscipline } from '../../shared/literatureConfig';
+import { getAgenTeamUserDir } from '../utils/project-user-config-sync';
+import {
+  getGlobalLiteratureBrowserManager,
+  validateExternalBrowserUrlAsync,
+  type LiteratureBrowserEngineManager,
+} from './literature-browser';
 import {
   collectLiteratureSecrets,
-  readLiteratureConfig,
+  ensureLiteratureSecretsHydrated,
+  readLiteratureConfigAsync,
   readLiteratureConfigInternal,
   testLiteratureConnectivity,
-  writeLiteratureConfig,
+  writeLiteratureConfigAsync,
+  type LiteratureSecretVaultAdapter,
 } from './literature-config';
+import {
+  batchResolveDoisWithOpenAlex,
+  createProductionLiteratureItemExecutor,
+} from './literature-executor';
 import {
   getGlobalLiteratureLedger,
   resolvePapersDir,
@@ -33,7 +52,6 @@ import {
   LiteratureJobQueueService,
   type CreateLiteratureJobInput,
 } from './literature-queue';
-import { createProductionLiteratureItemExecutor } from './literature-executor';
 import {
   getGlobalLiteratureRateLimiter,
   type GlobalLiteratureRateLimiter,
@@ -42,7 +60,12 @@ import {
   guardLiteratureRequestOrigin,
   scrubSecretsFromText,
 } from './literature-security';
+import { archivePaperSupplement } from './literature-supplements';
 import { verifyPdfContent, type ExpectedPaperIdentity } from './literature-verifier';
+
+const FORWARD_LOOP_HEADER = 'x-agenteam-literature-forwarded';
+const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB cap
+const FORWARD_TIMEOUT_MS = 30_000;
 
 export interface LiteratureRouteDeps {
   broadcast?: (event: string, data: unknown) => void;
@@ -50,7 +73,19 @@ export interface LiteratureRouteDeps {
   ledger?: LiteratureLedgerService;
   rateLimiter?: GlobalLiteratureRateLimiter;
   jobQueue?: LiteratureJobQueueService;
+  browserManager?: LiteratureBrowserEngineManager;
+  secretVault?: LiteratureSecretVaultAdapter;
   fetchImpl?: typeof fetch;
+  /**
+   * True when running in the Global Sidecar (or `--dev-union` / unit tests).
+   * False in production Session Sidecar: triggers stateless loopback forwarding
+   * to the Global Sidecar without initializing any local state.
+   */
+  isGlobalExecutor?: boolean;
+  /** Optional explicit Global Sidecar base URL override (primarily for tests). */
+  globalSidecarUrl?: string;
+  /** Optional external browser opener hook for Cloudflare fallback. */
+  openExternalImpl?: (url: string) => Promise<void> | void;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -67,6 +102,133 @@ function safeErrorMessage(error: unknown, userDir?: string): string {
     return scrubSecretsFromText(raw, secrets);
   } catch {
     return scrubSecretsFromText(raw);
+  }
+}
+
+function resolveGlobalSidecarBaseUrl(
+  url: URL,
+  deps: LiteratureRouteDeps,
+): string | null {
+  const explicit =
+    deps.globalSidecarUrl?.trim() ||
+    process.env.AGENTEAM_GLOBAL_SIDECAR_URL?.trim();
+  if (explicit) {
+    try {
+      const parsed = new URL(explicit);
+      if (parsed.port && parsed.port === url.port) return null;
+      return parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+
+  const userDir = deps.userDir ?? getAgenTeamUserDir();
+  const portFile = join(userDir, 'sidecar.port');
+  if (!existsSync(portFile)) return null;
+  try {
+    const raw = readFileSync(portFile, 'utf8').trim();
+    if (!/^\d{1,5}$/.test(raw)) return null;
+    const portNum = Number(raw);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    if (url.port && String(portNum) === url.port) return null;
+    return `http://127.0.0.1:${portNum}`;
+  } catch {
+    return null;
+  }
+}
+
+async function forwardToGlobalSidecar(
+  request: Request,
+  url: URL,
+  deps: LiteratureRouteDeps,
+): Promise<Response> {
+  if (request.headers.get(FORWARD_LOOP_HEADER)) {
+    return json(
+      {
+        success: false,
+        code: 'FORWARD_LOOP_DETECTED',
+        error: 'Literature request forwarding loop detected',
+      },
+      508,
+    );
+  }
+
+  const globalOrigin = resolveGlobalSidecarBaseUrl(url, deps);
+  if (!globalOrigin) {
+    return json(
+      {
+        success: false,
+        code: 'GLOBAL_SIDECAR_UNAVAILABLE',
+        error: 'Global Sidecar port is unavailable for Literature forwarding',
+      },
+      503,
+    );
+  }
+
+  const targetUrl = `${globalOrigin}${url.pathname}${url.search}`;
+  const forwardHeaders = new Headers();
+  for (const headerName of ['content-type', 'accept', 'origin']) {
+    const val = request.headers.get(headerName);
+    if (val) forwardHeaders.set(headerName, val);
+  }
+  forwardHeaders.set(FORWARD_LOOP_HEADER, '1');
+
+  const method = request.method.toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  try {
+    const contentLengthRaw = request.headers.get('content-length');
+    if (contentLengthRaw) {
+      const declared = Number(contentLengthRaw);
+      if (Number.isFinite(declared) && declared > MAX_FORWARD_BODY_BYTES) {
+        return json(
+          {
+            success: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: 'Literature forwarded request body exceeds 32 MiB limit',
+          },
+          413,
+        );
+      }
+    }
+
+    const bodyBuffer = hasBody ? await request.arrayBuffer() : undefined;
+    if (bodyBuffer && bodyBuffer.byteLength > MAX_FORWARD_BODY_BYTES) {
+      return json(
+        {
+          success: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Literature forwarded request body exceeds 32 MiB limit',
+        },
+        413,
+      );
+    }
+
+    const upstream = await fetchImpl(targetUrl, {
+      method,
+      headers: forwardHeaders,
+      signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
+      ...(hasBody && bodyBuffer ? { body: bodyBuffer } : {}),
+    });
+    const respBytes = await upstream.arrayBuffer();
+    const outHeaders = new Headers();
+    const ct = upstream.headers.get('content-type');
+    if (ct) outHeaders.set('Content-Type', ct);
+    return new Response(respBytes, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return json(
+      {
+        success: false,
+        code: 'GLOBAL_SIDECAR_UNAVAILABLE',
+        error: `Failed to forward Literature request to Global Sidecar: ${scrubSecretsFromText(msg)}`,
+      },
+      503,
+    );
   }
 }
 
@@ -100,10 +262,10 @@ function resolveRouteJobQueue(
     const cacheKey = deps.userDir ?? '__default_scoped__';
     let cached = scopedJobQueues.get(cacheKey);
     if (
-      !cached
-      || cached.ledger !== ledger
-      || cached.rateLimiter !== rateLimiter
-      || cached.fetchImpl !== deps.fetchImpl
+      !cached ||
+      cached.ledger !== ledger ||
+      cached.rateLimiter !== rateLimiter ||
+      cached.fetchImpl !== deps.fetchImpl
     ) {
       const executor = createProductionLiteratureItemExecutor({
         userDir: deps.userDir,
@@ -144,15 +306,25 @@ export async function handleLiteratureRoutes(
     return originBlocked;
   }
 
+  // Session Sidecar (isGlobalExecutor === false): stateless loopback forwarding only!
+  if (deps.isGlobalExecutor === false) {
+    return forwardToGlobalSidecar(request, url, deps);
+  }
+
   const userDir = deps.userDir;
+  if (!deps.secretVault) {
+    await ensureLiteratureSecretsHydrated(userDir);
+  }
   const ledger = deps.ledger ?? getGlobalLiteratureLedger();
   const rateLimiter = deps.rateLimiter ?? getGlobalLiteratureRateLimiter();
-  const jobQueue = resolveRouteJobQueue(deps, ledger, rateLimiter);
+  const getJobQueue = () => resolveRouteJobQueue(deps, ledger, rateLimiter);
 
   // GET /api/plugins/literature/config — redacted view only (never returns plaintext secrets!)
   if (pathname === '/api/plugins/literature/config' && request.method === 'GET') {
     try {
-      const state = readLiteratureConfig(userDir);
+      const state = await readLiteratureConfigAsync(userDir, {
+        secretVault: deps.secretVault,
+      });
       return json({ success: true, ...state });
     } catch (error) {
       const message = safeErrorMessage(error, userDir);
@@ -161,17 +333,28 @@ export async function handleLiteratureRoutes(
     }
   }
 
-  // PUT /api/plugins/literature/config — atomic persist, returns redacted view only
+  // PUT /api/plugins/literature/config — atomic persist (zero plaintext secrets on disk)
   if (pathname === '/api/plugins/literature/config' && request.method === 'PUT') {
     try {
       const body = (await request.json()) as unknown;
-      const state = writeLiteratureConfig(body, userDir, { preserveOmittedSecrets: true });
+      const state = await writeLiteratureConfigAsync(body, userDir, {
+        preserveOmittedSecrets: true,
+        secretVault: deps.secretVault,
+      });
       deps.broadcast?.('plugins:changed', { reason: 'literature-config', pluginId: 'literature' });
       return json({ success: true, ...state });
     } catch (error) {
       const message = safeErrorMessage(error, userDir);
+      const isKeychainErr = message.includes('KEYCHAIN_UNAVAILABLE');
       console.error('[api/plugins/literature/config] PUT error:', message);
-      return json({ success: false, error: message }, 500);
+      return json(
+        {
+          success: false,
+          ...(isKeychainErr ? { code: 'KEYCHAIN_UNAVAILABLE' } : {}),
+          error: message,
+        },
+        isKeychainErr ? 503 : 500,
+      );
     }
   }
 
@@ -192,9 +375,184 @@ export async function handleLiteratureRoutes(
     }
   }
 
+  // POST /api/plugins/literature/resolve-batch — OpenAlex >50 DOI chunked resolver (zero truncation)
+  if (pathname === '/api/plugins/literature/resolve-batch' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as { dois?: unknown };
+      if (!Array.isArray(body?.dois) || body.dois.length === 0) {
+        return json({ success: false, error: 'non-empty dois array is required' }, 400);
+      }
+      const dois = body.dois.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const result = await batchResolveDoisWithOpenAlex(dois, {
+        email: internal.email,
+        openAlexApiKey: internal.openAlexApiKey,
+        fetchImpl: deps.fetchImpl,
+        rateLimiter,
+      });
+      const status =
+        result.rateLimited && result.resolved.length === 0 ? 429 : 200;
+      return json({ success: !result.rateLimited || result.resolved.length > 0, ...result }, status);
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // GET /api/plugins/literature/institution/session?schoolId=...
+  if (pathname === '/api/plugins/literature/institution/session' && request.method === 'GET') {
+    try {
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const schoolId =
+        url.searchParams.get('schoolId')?.trim() ||
+        internal.institution?.schoolId ||
+        internal.institution?.schoolName ||
+        'default';
+      const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      const status = mgr.getSessionStatus(schoolId, internal.preferredBrowserEngine);
+      return json({ success: true, session: status });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/institution/session/clear
+  if (
+    pathname === '/api/plugins/literature/institution/session/clear' &&
+    request.method === 'POST'
+  ) {
+    try {
+      const body = (await request.json().catch(() => ({}))) as { schoolId?: string };
+      const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      const cleared = await mgr.clearInstitutionSession(body.schoolId);
+      deps.broadcast?.('plugins:changed', {
+        reason: 'literature-institution-session-cleared',
+        pluginId: 'literature',
+      });
+      return json({ success: true, ...cleared });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/institution/open-login — open visible persistent browser for school login (P2-7)
+  if (
+    pathname === '/api/plugins/literature/institution/open-login' &&
+    request.method === 'POST'
+  ) {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        schoolId?: string;
+        persistence?: 'shared' | 'ephemeral';
+        batchSessionId?: string;
+        loginUrl?: string;
+      };
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const schoolId =
+        body.schoolId?.trim() ||
+        internal.institution?.schoolId ||
+        internal.institution?.schoolName ||
+        'default';
+      const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      const opened = await mgr.openVisibleContext({
+        schoolId,
+        preferredEngine: internal.preferredBrowserEngine,
+        persistence: body.persistence ?? internal.institution?.sessionPersistence ?? 'shared',
+        batchSessionId: body.batchSessionId,
+      });
+      if (body.loginUrl) {
+        const validated = await validateExternalBrowserUrlAsync(body.loginUrl);
+        const page = await opened.context.newPage();
+        await page.goto(validated.toString(), { waitUntil: 'domcontentloaded' });
+      }
+      return json({
+        success: true,
+        schoolId,
+        engine: opened.engine,
+        profileDir: opened.profileDir,
+      });
+    } catch (error) {
+      const message = safeErrorMessage(error, userDir);
+      const unavailable = message.includes('BROWSER_KERNEL_UNAVAILABLE');
+      return json(
+        {
+          success: false,
+          ...(unavailable ? { code: 'BROWSER_KERNEL_UNAVAILABLE' } : {}),
+          error: message,
+        },
+        unavailable ? 503 : 400,
+      );
+    }
+  }
+
+  // POST /api/plugins/literature/institution/open-external — Cloudflare fallback external browser URL validation (with DNS private IP guard)
+  if (
+    pathname === '/api/plugins/literature/institution/open-external' &&
+    request.method === 'POST'
+  ) {
+    try {
+      const body = (await request.json()) as { url?: string };
+      if (!body?.url || typeof body.url !== 'string') {
+        return json({ success: false, error: 'url is required' }, 400);
+      }
+      const validated = await validateExternalBrowserUrlAsync(body.url);
+      if (deps.openExternalImpl) {
+        await deps.openExternalImpl(validated.toString());
+      }
+      return json({
+        success: true,
+        url: validated.toString(),
+        opened: Boolean(deps.openExternalImpl),
+      });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 400);
+    }
+  }
+
+  // POST /api/plugins/literature/supplements/archive — safe supplement archival
+  if (pathname === '/api/plugins/literature/supplements/archive' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as {
+        workspace?: string;
+        papersDir?: string;
+        paperStem?: string;
+        fileName?: string;
+        dataBase64?: string;
+        mimeType?: string;
+        sourceUrl?: string;
+      };
+      const papersDir = body.papersDir?.trim()
+        ? body.papersDir.trim()
+        : body.workspace?.trim()
+          ? resolvePapersDir(body.workspace.trim())
+          : '';
+      if (!papersDir || !body.paperStem || !body.fileName || typeof body.dataBase64 !== 'string') {
+        return json(
+          { success: false, error: 'workspace/papersDir, paperStem, fileName, and dataBase64 are required' },
+          400,
+        );
+      }
+      const buf = Buffer.from(body.dataBase64, 'base64');
+      const archived = archivePaperSupplement(papersDir, body.paperStem, body.fileName, buf, {
+        mimeType: body.mimeType,
+        sourceUrl: body.sourceUrl,
+      });
+      return json({ success: true, ...archived });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 400);
+    }
+  }
+
   // GET /api/plugins/literature/sources — effective default search sources & fulltext pipeline order
   if (pathname === '/api/plugins/literature/sources' && request.method === 'GET') {
-    const internal = readLiteratureConfigInternal(userDir).config;
+    const internal = readLiteratureConfigInternal(userDir, {
+      secretVault: deps.secretVault,
+    }).config;
     const rawDiscipline = url.searchParams.get('discipline');
     const discipline = isLiteratureDiscipline(rawDiscipline) ? rawDiscipline : undefined;
     const plan = resolveLiteratureSourcesPlan(internal, discipline);
@@ -252,6 +610,7 @@ export async function handleLiteratureRoutes(
         extractedText?: string;
         pageCount?: number;
         contentType?: string;
+        contentRange?: string;
         status?: number;
         quarantineDir?: string;
         quarantineFileName?: string;
@@ -264,6 +623,7 @@ export async function handleLiteratureRoutes(
         extractedText: body.extractedText,
         pageCount: body.pageCount,
         contentType: body.contentType,
+        contentRange: body.contentRange,
         status: body.status,
         quarantineDir: body.quarantineDir,
         quarantineFileName: body.quarantineFileName,
@@ -333,7 +693,7 @@ export async function handleLiteratureRoutes(
 
   // GET /api/plugins/literature/jobs
   if (pathname === '/api/plugins/literature/jobs' && request.method === 'GET') {
-    return json({ success: true, jobs: jobQueue.listJobs() });
+    return json({ success: true, jobs: getJobQueue().listJobs() });
   }
 
   // POST /api/plugins/literature/jobs
@@ -343,7 +703,7 @@ export async function handleLiteratureRoutes(
       if (!body?.workspaceDir || !Array.isArray(body.items) || body.items.length === 0) {
         return json({ success: false, error: 'workspaceDir and non-empty items are required' }, 400);
       }
-      const created = await jobQueue.createJob(body);
+      const created = await getJobQueue().createJob(body);
       return json({ success: true, ...created }, 201);
     } catch (error) {
       return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
@@ -353,6 +713,7 @@ export async function handleLiteratureRoutes(
   // Match /api/plugins/literature/jobs/:id[/:action]
   const jobMatch = pathname.match(/^\/api\/plugins\/literature\/jobs\/([^/]+)(?:\/([^/]+))?$/);
   if (jobMatch) {
+    const jobQueue = getJobQueue();
     const jobId = decodeURIComponent(jobMatch[1]);
     const action = jobMatch[2];
 
@@ -401,6 +762,33 @@ export async function handleLiteratureRoutes(
       const updated = await jobQueue.skipLoginNeededItems(jobId, body);
       if (!updated) return json({ success: false, error: 'Job not found' }, 404);
       return json({ success: true, ...updated });
+    }
+    if (action === 'claim-file' && request.method === 'POST') {
+      const body = (await request.json()) as { itemId?: string; filePath?: string };
+      if (!body?.itemId || !body?.filePath) {
+        return json({ success: false, error: 'itemId and filePath are required' }, 400);
+      }
+      const result = await jobQueue.claimItemFile(jobId, body.itemId, body.filePath);
+      if (!result) return json({ success: false, error: 'Job or item not found' }, 404);
+      if (!result.claim.ok) {
+        return json(
+          {
+            success: false,
+            failureCode: result.claim.failureCode,
+            quarantinePath: result.claim.quarantinePath,
+            error: result.claim.reason,
+            job: result.job,
+            counts: result.counts,
+          },
+          422,
+        );
+      }
+      return json({
+        success: true,
+        claim: result.claim,
+        job: result.job,
+        counts: result.counts,
+      });
     }
     if (action === 'cancel' && request.method === 'POST') {
       const updated = jobQueue.cancelJob(jobId);

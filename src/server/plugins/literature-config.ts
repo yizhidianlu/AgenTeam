@@ -6,9 +6,10 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_LITERATURE_CONFIG,
@@ -23,57 +24,429 @@ import {
   type LiteratureRedactedSecrets,
   type LiteratureSecretFieldName,
 } from '../../shared/literatureConfig';
+import {
+  isManagementHostAvailable,
+  managementApi,
+} from '../utils/management-api-client';
 import { getAgenTeamUserDir } from '../utils/project-user-config-sync';
 import { scrubSecretsFromText } from './literature-security';
 
 const PROBE_TIMEOUT_MS = 5000;
 
+export const ALL_LITERATURE_SECRET_FIELDS: readonly LiteratureSecretFieldName[] = [
+  'ncbiApiKey',
+  'openAlexApiKey',
+  'elsevierApiKey',
+  'wileyTdmToken',
+  'springerApiKey',
+  'ieeeApiKey',
+  'coreApiKey',
+  'semanticScholarApiKey',
+] as const;
+
+export interface LiteratureSecretVaultUpdateRequest {
+  set?: Partial<Record<LiteratureSecretFieldName, string>>;
+  delete?: LiteratureSecretFieldName[];
+  migrateLegacy?: boolean;
+}
+
+export interface LiteratureSecretVaultResult {
+  ok: boolean;
+  secrets: Partial<Record<LiteratureSecretFieldName, string>>;
+  error?: string;
+}
+
+export interface LiteratureSecretVaultAdapter {
+  isAvailable(): boolean;
+  /**
+   * True only for durable backing vaults (e.g. OS Keychain or an explicitly
+   * injected durable test vault). Ephemeral in-process memory caches MUST
+   * return `false` so sync reads NEVER delete legacy plaintext from disk!
+   */
+  isDurable?(): boolean;
+  getSecrets(): LiteratureSecretVaultResult;
+  updateSecrets(req: LiteratureSecretVaultUpdateRequest): LiteratureSecretVaultResult;
+}
+
+/**
+ * In-memory vault scoped per `userDir`. Defaults to `durable: false` so sync
+ * reads never wipe legacy plaintext keys from `config.json` before Rust OS
+ * Keychain migration succeeds.
+ */
+export class MemoryLiteratureSecretVault implements LiteratureSecretVaultAdapter {
+  private readonly store = new Map<LiteratureSecretFieldName, string>();
+  private readonly durable: boolean;
+
+  constructor(options?: { durable?: boolean }) {
+    this.durable = options?.durable ?? false;
+  }
+
+  isAvailable(): boolean {
+    return true;
+  }
+
+  isDurable(): boolean {
+    return this.durable;
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+
+  getSecrets(): LiteratureSecretVaultResult {
+    const out: Partial<Record<LiteratureSecretFieldName, string>> = {};
+    for (const [k, v] of this.store.entries()) {
+      out[k] = v;
+    }
+    return { ok: true, secrets: out };
+  }
+
+  updateSecrets(req: LiteratureSecretVaultUpdateRequest): LiteratureSecretVaultResult {
+    if (req.set) {
+      for (const [k, v] of Object.entries(req.set)) {
+        if (typeof v === 'string' && v.trim()) {
+          this.store.set(k as LiteratureSecretFieldName, v.trim());
+        }
+      }
+    }
+    if (req.delete) {
+      for (const k of req.delete) {
+        this.store.delete(k);
+      }
+    }
+    return this.getSecrets();
+  }
+}
+
+const memoryVaultByUserDir = new Map<string, MemoryLiteratureSecretVault>();
+const hydratedUserDirs = new Set<string>();
+const hydrationInFlight = new Map<string, Promise<boolean>>();
+
+export function getDefaultMemorySecretVault(userDir: string): MemoryLiteratureSecretVault {
+  const key = resolve(userDir).toLowerCase();
+  let vault = memoryVaultByUserDir.get(key);
+  if (!vault) {
+    vault = new MemoryLiteratureSecretVault({ durable: false });
+    memoryVaultByUserDir.set(key, vault);
+  }
+  return vault;
+}
+
+/** Test helper to simulate a process restart wiping in-memory secret cache. */
+export function resetLiteratureMemorySecretCacheForTest(userDir: string): void {
+  const key = resolve(userDir).toLowerCase();
+  memoryVaultByUserDir.get(key)?.clear();
+  hydratedUserDirs.delete(key);
+  hydrationInFlight.delete(key);
+}
+
+export interface HydrateSecretsOptions {
+  managementApiFn?: typeof managementApi;
+  force?: boolean;
+}
+
+/**
+ * Single-Flight hydration & durable Rust OS Keychain migration barrier (P0-1 + P2-3).
+ *
+ * When running under the Rust host (or with an injected `managementApiFn`):
+ * 1. If legacy plaintext secrets still exist in `config.json`, triggers
+ *    `POST /api/internal/literature/secrets/migrate` so Rust writes to the real
+ *    OS Keychain, verifies read-back equality, and atomically purges plaintext.
+ *    If Rust returns failure, disk plaintext is preserved untouched.
+ * 2. Hydrates the in-process secret cache via `GET /api/internal/literature/secrets`.
+ */
+export async function ensureLiteratureSecretsHydrated(
+  userDir = getAgenTeamUserDir(),
+  options?: HydrateSecretsOptions,
+): Promise<boolean> {
+  const apiFn = options?.managementApiFn ?? managementApi;
+  const hostReady = Boolean(options?.managementApiFn) || isManagementHostAvailable();
+  if (!hostReady) return false;
+
+  const key = resolve(userDir).toLowerCase();
+  if (!options?.force && hydratedUserDirs.has(key)) {
+    return true;
+  }
+
+  const existingFlight = hydrationInFlight.get(key);
+  if (existingFlight && !options?.force) {
+    return existingFlight;
+  }
+
+  const run = (async (): Promise<boolean> => {
+    try {
+      const configPath = getLiteratureConfigPath(userDir);
+      if (existsSync(configPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+          const legacySecrets = extractSecretsMapFromConfig(normalizeLiteratureConfig(raw));
+          if (Object.keys(legacySecrets).length > 0) {
+            await apiFn('/api/internal/literature/secrets/migrate', 'POST');
+          }
+        } catch {
+          // Non-fatal: proceed to hydrate whatever Rust Keychain holds.
+        }
+      }
+
+      const resp = await apiFn('/api/internal/literature/secrets', 'GET');
+      if (resp.ok !== true || !resp.secrets || typeof resp.secrets !== 'object') {
+        return false;
+      }
+      const cache = getDefaultMemorySecretVault(userDir);
+      const incoming = resp.secrets as Record<string, unknown>;
+      const toSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
+      const toDelete: LiteratureSecretFieldName[] = [];
+      for (const field of ALL_LITERATURE_SECRET_FIELDS) {
+        const val = incoming[field];
+        if (typeof val === 'string' && val.trim()) {
+          toSet[field] = val.trim();
+        } else {
+          toDelete.push(field);
+        }
+      }
+      cache.updateSecrets({ set: toSet, delete: toDelete });
+      hydratedUserDirs.add(key);
+      return true;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    if (hydrationInFlight.get(key) === run) {
+      hydrationInFlight.delete(key);
+    }
+  });
+
+  hydrationInFlight.set(key, run);
+  return run;
+}
+
+/**
+ * Hydrate the in-process secret cache from Rust Keychain via Management API.
+ * Alias preserved for startup callers.
+ */
+export async function hydrateLiteratureSecretsFromRustKeychain(
+  userDir = getAgenTeamUserDir(),
+): Promise<boolean> {
+  return ensureLiteratureSecretsHydrated(userDir);
+}
+
 export function getLiteratureConfigPath(userDir = getAgenTeamUserDir()): string {
   return join(userDir, 'plugins', 'literature', 'config.json');
 }
 
-/**
- * Check whether an institutional browser profile directory contains actual
- * session artifacts (cookies/storage/profile entries) rather than merely
- * existing as an empty folder (Advisory A2).
- */
-export function isInstitutionBrowserSessionReady(userDir = getAgenTeamUserDir()): boolean {
-  const browserProfileCandidates = [
-    join(userDir, 'plugins', 'literature', 'browser-profile'),
-    join(userDir, 'browser-profile'),
-  ];
-  for (const dir of browserProfileCandidates) {
-    if (!existsSync(dir)) continue;
+function hasValidCookieOrMetaArtifact(dir: string): boolean {
+  if (!existsSync(dir)) return false;
+  const metaPath = join(dir, '.agenteam-session-meta.json');
+  if (existsSync(metaPath)) {
     try {
-      const entries = readdirSync(dir);
-      if (entries.length > 0) return true;
+      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+        authenticated?: boolean;
+        expiresAtMs?: number;
+      };
+      if (meta.authenticated === true) {
+        if (typeof meta.expiresAtMs === 'number' && meta.expiresAtMs <= Date.now()) {
+          return false;
+        }
+        return true;
+      }
     } catch {
-      // Ignore unreadable candidates.
+      // ignore corrupt meta
+    }
+  }
+  const cookieFiles = [
+    join(dir, 'Default', 'Network', 'Cookies'),
+    join(dir, 'Default', 'Cookies'),
+    join(dir, 'Network', 'Cookies'),
+    join(dir, 'Cookies'),
+    join(dir, 'cookies.db'),
+  ];
+  for (const file of cookieFiles) {
+    if (!existsSync(file)) continue;
+    try {
+      const stat = statSync(file);
+      if (stat.isFile() && stat.size > 0) return true;
+    } catch {
+      // ignore
     }
   }
   return false;
 }
 
 /**
- * Internal host-only reader returning full config including stored secrets.
- * MUST NOT be returned directly over HTTP GET endpoints or passed to hot-updated
- * skill processes.
+ * Check whether an institutional browser profile directory contains real
+ * authenticated session artifacts (non-empty cookie database or valid session
+ * metadata), rejecting empty directories and lock-file-only false positives.
  */
-export function readLiteratureConfigInternal(userDir = getAgenTeamUserDir()): {
+export function isInstitutionBrowserSessionReady(userDir = getAgenTeamUserDir()): boolean {
+  // 1. v3 per-school × per-engine profile tree
+  const profilesRoot = join(userDir, 'plugins', 'literature', 'profiles');
+  if (existsSync(profilesRoot)) {
+    try {
+      for (const school of readdirSync(profilesRoot)) {
+        const schoolDir = join(profilesRoot, school);
+        try {
+          if (!statSync(schoolDir).isDirectory()) continue;
+          for (const engine of readdirSync(schoolDir)) {
+            if (hasValidCookieOrMetaArtifact(join(schoolDir, engine))) {
+              return true;
+            }
+          }
+        } catch {
+          // ignore unreadable school dir
+        }
+      }
+    } catch {
+      // ignore unreadable profiles root
+    }
+  }
+
+  // 2. Legacy v2 / webview profile directories (strict cookie/meta check only)
+  const legacyCandidates = [
+    join(userDir, 'plugins', 'literature', 'institution-webview-profile'),
+    join(userDir, 'plugins', 'literature', 'browser-profile'),
+    join(userDir, 'browser-profile'),
+  ];
+  for (const dir of legacyCandidates) {
+    if (hasValidCookieOrMetaArtifact(dir)) return true;
+  }
+  return false;
+}
+
+function stripSecretsFromConfigForDisk(config: LiteratureConfig): LiteratureConfig {
+  const normalized = normalizeLiteratureConfig(config);
+  return {
+    ...(normalized.email ? { email: normalized.email } : {}),
+    defaultDiscipline: normalized.defaultDiscipline ?? 'all',
+    ...(normalized.preferredBrowserEngine
+      ? { preferredBrowserEngine: normalized.preferredBrowserEngine }
+      : {}),
+    ...(normalized.institution ? { institution: { ...normalized.institution } } : {}),
+  };
+}
+
+function extractSecretsMapFromConfig(
+  config: LiteratureConfig,
+): Partial<Record<LiteratureSecretFieldName, string>> {
+  const out: Partial<Record<LiteratureSecretFieldName, string>> = {};
+  if (config.ncbiApiKey) out.ncbiApiKey = config.ncbiApiKey;
+  if (config.openAlexApiKey) out.openAlexApiKey = config.openAlexApiKey;
+  if (config.tdm?.elsevierApiKey) out.elsevierApiKey = config.tdm.elsevierApiKey;
+  if (config.tdm?.wileyTdmToken) out.wileyTdmToken = config.tdm.wileyTdmToken;
+  if (config.tdm?.springerApiKey) out.springerApiKey = config.tdm.springerApiKey;
+  if (config.tdm?.ieeeApiKey) out.ieeeApiKey = config.tdm.ieeeApiKey;
+  if (config.coreApiKey) out.coreApiKey = config.coreApiKey;
+  if (config.semanticScholarApiKey) out.semanticScholarApiKey = config.semanticScholarApiKey;
+  return out;
+}
+
+function applySecretsMapToConfig(
+  baseConfig: LiteratureConfig,
+  secrets: Partial<Record<LiteratureSecretFieldName, string>>,
+): LiteratureConfig {
+  const tdm =
+    secrets.elsevierApiKey ||
+    secrets.wileyTdmToken ||
+    secrets.springerApiKey ||
+    secrets.ieeeApiKey
+      ? {
+          ...(secrets.elsevierApiKey ? { elsevierApiKey: secrets.elsevierApiKey } : {}),
+          ...(secrets.wileyTdmToken ? { wileyTdmToken: secrets.wileyTdmToken } : {}),
+          ...(secrets.springerApiKey ? { springerApiKey: secrets.springerApiKey } : {}),
+          ...(secrets.ieeeApiKey ? { ieeeApiKey: secrets.ieeeApiKey } : {}),
+        }
+      : undefined;
+
+  return {
+    ...stripSecretsFromConfigForDisk(baseConfig),
+    ...(secrets.ncbiApiKey ? { ncbiApiKey: secrets.ncbiApiKey } : {}),
+    ...(secrets.openAlexApiKey ? { openAlexApiKey: secrets.openAlexApiKey } : {}),
+    ...(secrets.coreApiKey ? { coreApiKey: secrets.coreApiKey } : {}),
+    ...(secrets.semanticScholarApiKey
+      ? { semanticScholarApiKey: secrets.semanticScholarApiKey }
+      : {}),
+    ...(tdm ? { tdm } : {}),
+  };
+}
+
+function atomicWriteConfigDiskOnly(configPath: string, safeConfig: LiteratureConfig): void {
+  mkdirSync(dirname(configPath), { recursive: true });
+  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(safeConfig, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // Best-effort on platforms with limited POSIX mode bits.
+  }
+  renameSync(tmpPath, configPath);
+  try {
+    chmodSync(configPath, 0o600);
+  } catch {
+    // Best-effort on platforms with limited POSIX mode bits.
+  }
+}
+
+/**
+ * Internal host-only reader returning full config including stored secrets.
+ * Automatically migrates any legacy plaintext secrets from `config.json` into
+ * the active secret vault and scrubs `config.json` once verified.
+ */
+export function readLiteratureConfigInternal(
+  userDir = getAgenTeamUserDir(),
+  options?: { secretVault?: LiteratureSecretVaultAdapter },
+): {
   config: LiteratureConfig;
   configPath: string;
   browserSessionReady: boolean;
 } {
   const configPath = getLiteratureConfigPath(userDir);
-  let config: LiteratureConfig = { ...DEFAULT_LITERATURE_CONFIG };
+  const vault = options?.secretVault ?? getDefaultMemorySecretVault(userDir);
+
+  let diskConfig: LiteratureConfig = { ...DEFAULT_LITERATURE_CONFIG };
   if (existsSync(configPath)) {
     try {
       const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
-      config = normalizeLiteratureConfig(raw);
+      diskConfig = normalizeLiteratureConfig(raw);
     } catch {
-      config = { ...DEFAULT_LITERATURE_CONFIG };
+      diskConfig = { ...DEFAULT_LITERATURE_CONFIG };
     }
   }
+
+  const legacySecrets = extractSecretsMapFromConfig(diskConfig);
+  const legacyKeys = Object.keys(legacySecrets) as LiteratureSecretFieldName[];
+
+  // P0-1 guard: NEVER wipe legacy plaintext from disk unless an explicitly
+  // injected DURABLE vault (`isDurable() === true`) confirmed write + read-back!
+  // Default ephemeral in-process memory cache is 100% read-only on disk.
+  const canDurableMigrateSync =
+    Boolean(options?.secretVault) &&
+    vault.isAvailable() &&
+    vault.isDurable?.() === true;
+  if (legacyKeys.length > 0 && canDurableMigrateSync) {
+    const migrated = vault.updateSecrets({ set: legacySecrets, migrateLegacy: true });
+    if (migrated.ok) {
+      const verified = vault.getSecrets();
+      const allVerified =
+        verified.ok && legacyKeys.every((k) => verified.secrets[k] === legacySecrets[k]);
+      if (allVerified) {
+        try {
+          atomicWriteConfigDiskOnly(configPath, stripSecretsFromConfigForDisk(diskConfig));
+        } catch {
+          // Keep non-fatal if disk is temporarily read-only
+        }
+      }
+    }
+  }
+
+  const vaultResult = vault.isAvailable() ? vault.getSecrets() : { ok: false, secrets: {} };
+  const mergedSecrets: Partial<Record<LiteratureSecretFieldName, string>> = {
+    ...legacySecrets,
+    ...(vaultResult.ok ? vaultResult.secrets : {}),
+  };
+
+  const config = applySecretsMapToConfig(diskConfig, mergedSecrets);
   return {
     config,
     configPath,
@@ -85,13 +458,16 @@ export function readLiteratureConfigInternal(userDir = getAgenTeamUserDir()): {
  * Transport-safe reader for HTTP GET responses (Advisory A3): strips all
  * plaintext API keys/tokens and returns `{ configured, last4 }` summaries.
  */
-export function readLiteratureConfig(userDir = getAgenTeamUserDir()): {
+export function readLiteratureConfig(
+  userDir = getAgenTeamUserDir(),
+  options?: { secretVault?: LiteratureSecretVaultAdapter },
+): {
   config: LiteratureConfig;
   secrets: LiteratureRedactedSecrets;
   configPath: string;
   browserSessionReady: boolean;
 } {
-  const internal = readLiteratureConfigInternal(userDir);
+  const internal = readLiteratureConfigInternal(userDir, options);
   const redacted = redactLiteratureConfigForTransport(internal.config);
   return {
     config: redacted.config,
@@ -101,6 +477,23 @@ export function readLiteratureConfig(userDir = getAgenTeamUserDir()): {
   };
 }
 
+export async function readLiteratureConfigAsync(
+  userDir = getAgenTeamUserDir(),
+  options?: { secretVault?: LiteratureSecretVaultAdapter; managementApiFn?: typeof managementApi },
+): Promise<{
+  config: LiteratureConfig;
+  secrets: LiteratureRedactedSecrets;
+  configPath: string;
+  browserSessionReady: boolean;
+}> {
+  if (!options?.secretVault) {
+    await ensureLiteratureSecretsHydrated(userDir, {
+      managementApiFn: options?.managementApiFn,
+    });
+  }
+  return readLiteratureConfig(userDir, options);
+}
+
 export interface WriteLiteratureConfigOptions {
   /**
    * When true (HTTP PUT default), omitting a secret key from the payload
@@ -108,15 +501,34 @@ export interface WriteLiteratureConfigOptions {
    * listing it in `clearSecrets` removes it.
    */
   preserveOmittedSecrets?: boolean;
+  secretVault?: LiteratureSecretVaultAdapter;
+  managementApiFn?: typeof managementApi;
 }
 
 function mergeSecretsOnWrite(
   rawInput: unknown,
   existing: LiteratureConfig,
   preserveOmittedSecrets: boolean,
-): LiteratureConfig {
+): {
+  merged: LiteratureConfig;
+  secretSet: Partial<Record<LiteratureSecretFieldName, string>>;
+  secretDelete: LiteratureSecretFieldName[];
+  touchedSecrets: boolean;
+} {
   const normalized = normalizeLiteratureConfig(rawInput);
-  if (!preserveOmittedSecrets) return normalized;
+  if (!preserveOmittedSecrets) {
+    const nextSecrets = extractSecretsMapFromConfig(normalized);
+    const prevSecrets = extractSecretsMapFromConfig(existing);
+    const secretDelete = ALL_LITERATURE_SECRET_FIELDS.filter(
+      (f) => prevSecrets[f] && !nextSecrets[f],
+    );
+    return {
+      merged: normalized,
+      secretSet: nextSecrets,
+      secretDelete,
+      touchedSecrets: Object.keys(nextSecrets).length > 0 || secretDelete.length > 0,
+    };
+  }
 
   const inputObj =
     rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
@@ -130,14 +542,30 @@ function mergeSecretsOnWrite(
       : [],
   );
 
+  const secretSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
+  const secretDelete: LiteratureSecretFieldName[] = [];
+  let touchedSecrets = false;
+
   const resolveField = (
     field: LiteratureSecretFieldName,
     hasOwn: boolean,
     incoming: string | undefined,
     prev: string | undefined,
   ): string | undefined => {
-    if (clearSet.has(field)) return undefined;
-    if (hasOwn) return incoming; // explicit '' or null normalized to undefined -> cleared; non-empty -> updated
+    if (clearSet.has(field)) {
+      touchedSecrets = true;
+      secretDelete.push(field);
+      return undefined;
+    }
+    if (hasOwn) {
+      touchedSecrets = true;
+      if (incoming) {
+        secretSet[field] = incoming;
+      } else {
+        secretDelete.push(field);
+      }
+      return incoming;
+    }
     return prev;
   };
 
@@ -152,6 +580,18 @@ function mergeSecretsOnWrite(
     Object.prototype.hasOwnProperty.call(inputObj, 'openAlexApiKey'),
     normalized.openAlexApiKey,
     existing.openAlexApiKey,
+  );
+  const coreApiKey = resolveField(
+    'coreApiKey',
+    Object.prototype.hasOwnProperty.call(inputObj, 'coreApiKey'),
+    normalized.coreApiKey,
+    existing.coreApiKey,
+  );
+  const semanticScholarApiKey = resolveField(
+    'semanticScholarApiKey',
+    Object.prototype.hasOwnProperty.call(inputObj, 'semanticScholarApiKey'),
+    normalized.semanticScholarApiKey,
+    existing.semanticScholarApiKey,
   );
   const elsevierApiKey = resolveField(
     'elsevierApiKey',
@@ -171,29 +611,44 @@ function mergeSecretsOnWrite(
     normalized.tdm?.springerApiKey,
     existing.tdm?.springerApiKey,
   );
+  const ieeeApiKey = resolveField(
+    'ieeeApiKey',
+    Boolean(rawTdm && Object.prototype.hasOwnProperty.call(rawTdm, 'ieeeApiKey')),
+    normalized.tdm?.ieeeApiKey,
+    existing.tdm?.ieeeApiKey,
+  );
 
   const tdm =
-    elsevierApiKey || wileyTdmToken || springerApiKey
+    elsevierApiKey || wileyTdmToken || springerApiKey || ieeeApiKey
       ? {
           ...(elsevierApiKey ? { elsevierApiKey } : {}),
           ...(wileyTdmToken ? { wileyTdmToken } : {}),
           ...(springerApiKey ? { springerApiKey } : {}),
+          ...(ieeeApiKey ? { ieeeApiKey } : {}),
         }
       : undefined;
 
-  return {
+  const merged: LiteratureConfig = {
     ...(normalized.email ? { email: normalized.email } : {}),
     defaultDiscipline: normalized.defaultDiscipline ?? 'all',
+    ...(normalized.preferredBrowserEngine
+      ? { preferredBrowserEngine: normalized.preferredBrowserEngine }
+      : {}),
     ...(ncbiApiKey ? { ncbiApiKey } : {}),
     ...(openAlexApiKey ? { openAlexApiKey } : {}),
+    ...(coreApiKey ? { coreApiKey } : {}),
+    ...(semanticScholarApiKey ? { semanticScholarApiKey } : {}),
     ...(normalized.institution ? { institution: normalized.institution } : {}),
     ...(tdm ? { tdm } : {}),
   };
+
+  return { merged, secretSet, secretDelete, touchedSecrets };
 }
 
 /**
- * Persist literature config atomically with owner-only permissions (`0o600`),
- * returning the redacted transport-safe view (Advisory A3).
+ * Persist non-sensitive literature config atomically to `config.json` (zero
+ * plaintext API keys on disk!) and persist secrets exclusively in the active
+ * secret vault. Fails closed (`KEYCHAIN_UNAVAILABLE`) if secret persistence fails.
  */
 export function writeLiteratureConfig(
   input: unknown,
@@ -205,37 +660,48 @@ export function writeLiteratureConfig(
   configPath: string;
   browserSessionReady: boolean;
 } {
-  const existing = readLiteratureConfigInternal(userDir).config;
+  const vault = options?.secretVault ?? getDefaultMemorySecretVault(userDir);
+  const existing = readLiteratureConfigInternal(userDir, { secretVault: vault }).config;
   const preserveOmittedSecrets = options?.preserveOmittedSecrets ?? true;
-  const merged = mergeSecretsOnWrite(input, existing, preserveOmittedSecrets);
+  const { merged, secretSet, secretDelete, touchedSecrets } = mergeSecretsOnWrite(
+    input,
+    existing,
+    preserveOmittedSecrets,
+  );
+
+  if (touchedSecrets) {
+    if (!vault.isAvailable()) {
+      throw new Error('KEYCHAIN_UNAVAILABLE: secret vault is unavailable; refusing to write plaintext API keys to disk');
+    }
+    const updateRes = vault.updateSecrets({
+      set: secretSet,
+      delete: secretDelete,
+    });
+    if (!updateRes.ok) {
+      throw new Error(
+        `KEYCHAIN_UNAVAILABLE: ${updateRes.error || 'failed to store literature secrets in keychain'}`,
+      );
+    }
+  }
+
   const configPath = getLiteratureConfigPath(userDir);
-  mkdirSync(dirname(configPath), { recursive: true });
-  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    // Best-effort on platforms with limited POSIX mode bits.
-  }
-  renameSync(tmpPath, configPath);
-  try {
-    chmodSync(configPath, 0o600);
-  } catch {
-    // Best-effort on platforms with limited POSIX mode bits.
-  }
+  // Hard invariant: strip ALL secret fields before touching config.json on disk!
+  atomicWriteConfigDiskOnly(configPath, stripSecretsFromConfigForDisk(merged));
 
   const redacted = redactLiteratureConfigForTransport(merged);
   const inputObj =
     input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
   if (inputObj.clearInstitutionSession === true) {
-    const profileDir = join(userDir, 'plugins', 'literature', 'browser-profile');
-    try {
-      rmSync(profileDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup of local institutional browser session folder.
+    for (const dir of [
+      join(userDir, 'plugins', 'literature', 'profiles'),
+      join(userDir, 'plugins', 'literature', 'browser-profile'),
+      join(userDir, 'plugins', 'literature', 'institution-webview-profile'),
+    ]) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of local institutional browser session folder.
+      }
     }
   }
   return {
@@ -247,15 +713,86 @@ export function writeLiteratureConfig(
 }
 
 /**
+ * Async writer used by HTTP PUT `/api/plugins/literature/config` so production
+ * Rust-hosted Sidecars atomically commit secrets to the OS Keychain via
+ * `POST /api/internal/literature/secrets/update` before updating `config.json`.
+ */
+export async function writeLiteratureConfigAsync(
+  input: unknown,
+  userDir = getAgenTeamUserDir(),
+  options?: WriteLiteratureConfigOptions,
+): Promise<{
+  config: LiteratureConfig;
+  secrets: LiteratureRedactedSecrets;
+  configPath: string;
+  browserSessionReady: boolean;
+}> {
+  const apiFn = options?.managementApiFn ?? managementApi;
+  const useRustHost = !options?.secretVault && (Boolean(options?.managementApiFn) || isManagementHostAvailable());
+
+  if (useRustHost) {
+    await ensureLiteratureSecretsHydrated(userDir, { managementApiFn: options?.managementApiFn });
+    const configPath = getLiteratureConfigPath(userDir);
+    let diskLegacySecrets: Partial<Record<LiteratureSecretFieldName, string>> = {};
+    if (existsSync(configPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+        diskLegacySecrets = extractSecretsMapFromConfig(normalizeLiteratureConfig(raw));
+      } catch {
+        diskLegacySecrets = {};
+      }
+    }
+
+    const existing = readLiteratureConfigInternal(userDir).config;
+    const preserveOmittedSecrets = options?.preserveOmittedSecrets ?? true;
+    const { secretSet, secretDelete, touchedSecrets } = mergeSecretsOnWrite(
+      input,
+      existing,
+      preserveOmittedSecrets,
+    );
+
+    const deleteSet = new Set(secretDelete);
+    const combinedSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
+    for (const [k, v] of Object.entries(diskLegacySecrets)) {
+      const field = k as LiteratureSecretFieldName;
+      if (!deleteSet.has(field) && v) {
+        combinedSet[field] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(secretSet)) {
+      const field = k as LiteratureSecretFieldName;
+      if (v) combinedSet[field] = v;
+    }
+
+    if (touchedSecrets || Object.keys(combinedSet).length > 0) {
+      const resp = await apiFn('/api/internal/literature/secrets/update', 'POST', {
+        set: combinedSet,
+        delete: secretDelete,
+        migrateLegacy: true,
+      });
+      if (resp.ok !== true) {
+        const errMsg =
+          typeof resp.error === 'string' ? resp.error : 'Rust keychain update failed';
+        throw new Error(`KEYCHAIN_UNAVAILABLE: ${errMsg}`);
+      }
+    }
+  }
+  return writeLiteratureConfig(input, userDir, options);
+}
+
+/**
  * Collect all configured plaintext secrets for log/error scrubbing.
  */
 export function collectLiteratureSecrets(config: LiteratureConfig): string[] {
   return [
     config.ncbiApiKey,
     config.openAlexApiKey,
+    config.coreApiKey,
+    config.semanticScholarApiKey,
     config.tdm?.elsevierApiKey,
     config.tdm?.wileyTdmToken,
     config.tdm?.springerApiKey,
+    config.tdm?.ieeeApiKey,
   ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
 }
 
@@ -322,12 +859,6 @@ function classifyHttpProbeStatus(
   };
 }
 
-/**
- * Strictly validate upstream HTTP status (Advisory A4):
- * Only 2xx (and 3xx for institutional proxy portals) counts as `ok: true`.
- * If `HEAD` returns 405 Method Not Allowed, falls back once to `GET`.
- * 401 / 403 / 404 are truthfully reported as `invalid_key` or `unreachable`.
- */
 async function probeUrl(
   url: string,
   fetchImpl: typeof fetch,
@@ -384,7 +915,11 @@ async function probeChannel(
   secretsToScrub: string[],
 ): Promise<LiteratureChannelStatus> {
   if (spec.id === 'institution-proxy') {
-    const targetUrl = config.institution?.ezproxyPrefix || config.institution?.openUrlResolver;
+    const targetUrl =
+      config.institution?.ezproxyPrefix ||
+      config.institution?.webvpnUrl ||
+      config.institution?.portalUrl ||
+      config.institution?.openUrlResolver;
     if (!isSafeHttpsUrl(targetUrl)) {
       return {
         id: spec.id,
@@ -478,8 +1013,6 @@ async function probeChannel(
     return { id: spec.id, name: spec.name, group: spec.group, configured: true, ...result };
   }
 
-  // A11: Never fabricate `user@agenteam.local` for Unpaywall. Only probe when
-  // the user explicitly provided a real contact email.
   if (spec.id === 'unpaywall') {
     if (!isValidLiteratureContactEmail(config.email)) {
       return {
@@ -494,7 +1027,7 @@ async function probeChannel(
     const endpoint = `${OPEN_CHANNEL_ENDPOINTS.unpaywall}?email=${encodeURIComponent(config.email!)}`;
     const result = await probeUrl(endpoint, fetchImpl, {
       method: 'GET',
-      headers: { 'User-Agent': `AgenTeam-Literature/2.0 (mailto:${config.email})` },
+      headers: { 'User-Agent': `AgenTeam-Literature/3.0 (mailto:${config.email})` },
       secretsToScrub,
     });
     return { id: spec.id, name: spec.name, group: spec.group, configured: true, ...result };
@@ -519,8 +1052,8 @@ async function probeChannel(
   }
   const hasRealEmail = isValidLiteratureContactEmail(config.email);
   const headers: Record<string, string> = hasRealEmail
-    ? { 'User-Agent': `AgenTeam-Literature/2.0 (mailto:${config.email})` }
-    : { 'User-Agent': 'AgenTeam-Literature/2.0' };
+    ? { 'User-Agent': `AgenTeam-Literature/3.0 (mailto:${config.email})` }
+    : { 'User-Agent': 'AgenTeam-Literature/3.0' };
   const result = await probeUrl(endpoint, fetchImpl, {
     headers,
     secretsToScrub,
@@ -542,11 +1075,12 @@ export async function testLiteratureConnectivity(
   checkedAt: string;
 }> {
   const userDir = options?.userDir ?? getAgenTeamUserDir();
+  await ensureLiteratureSecretsHydrated(userDir);
   const fetchImpl = options?.fetchImpl ?? fetch;
   let config: LiteratureConfig;
   if (configOverride !== undefined) {
     config = options?.mergeStoredSecrets
-      ? mergeSecretsOnWrite(configOverride, readLiteratureConfigInternal(userDir).config, true)
+      ? mergeSecretsOnWrite(configOverride, readLiteratureConfigInternal(userDir).config, true).merged
       : normalizeLiteratureConfig(configOverride);
   } else {
     config = readLiteratureConfigInternal(userDir).config;

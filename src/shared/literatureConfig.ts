@@ -13,24 +13,38 @@ export type LiteratureChannelGroupId =
   | 'cs'
   | 'institution_tdm';
 
+export type LiteratureBrowserEngineId =
+  | 'auto'
+  | 'system_chrome'
+  | 'system_edge'
+  | 'managed_chromium';
+
 export interface LiteratureInstitutionConfig {
+  schoolId?: string;
   schoolName?: string;
   libraryUrl?: string;
+  webvpnUrl?: string;
+  portalUrl?: string;
   ezproxyPrefix?: string;
   openUrlResolver?: string;
+  sessionPersistence?: 'shared' | 'ephemeral';
 }
 
 export interface LiteratureTdmConfig {
   elsevierApiKey?: string;
   wileyTdmToken?: string;
   springerApiKey?: string;
+  ieeeApiKey?: string;
 }
 
 export interface LiteratureConfig {
   email?: string;
   defaultDiscipline?: LiteratureDiscipline;
+  preferredBrowserEngine?: LiteratureBrowserEngineId;
   ncbiApiKey?: string;
   openAlexApiKey?: string;
+  coreApiKey?: string;
+  semanticScholarApiKey?: string;
   institution?: LiteratureInstitutionConfig;
   tdm?: LiteratureTdmConfig;
 }
@@ -47,6 +61,7 @@ export interface LiteratureConfigUpdatePayload extends LiteratureConfig {
 export interface LiteratureSecretSummary {
   configured: boolean;
   last4?: string;
+  storage?: 'keychain' | 'owner_only_file' | 'memory' | 'none';
 }
 
 export interface LiteratureRedactedSecrets {
@@ -55,6 +70,9 @@ export interface LiteratureRedactedSecrets {
   elsevierApiKey: LiteratureSecretSummary;
   wileyTdmToken: LiteratureSecretSummary;
   springerApiKey: LiteratureSecretSummary;
+  ieeeApiKey?: LiteratureSecretSummary;
+  coreApiKey?: LiteratureSecretSummary;
+  semanticScholarApiKey?: LiteratureSecretSummary;
 }
 
 export type LiteratureSecretFieldName = keyof LiteratureRedactedSecrets;
@@ -213,40 +231,73 @@ export function normalizeLiteratureConfig(raw: unknown): LiteratureConfig {
   const defaultDiscipline = isLiteratureDiscipline(input.defaultDiscipline)
     ? input.defaultDiscipline
     : 'all';
+  const rawEngine = cleanOptionalString(input.preferredBrowserEngine);
+  const preferredBrowserEngine: LiteratureBrowserEngineId | undefined =
+    rawEngine === 'auto' ||
+    rawEngine === 'system_chrome' ||
+    rawEngine === 'system_edge' ||
+    rawEngine === 'managed_chromium'
+      ? rawEngine
+      : undefined;
   const ncbiApiKey = cleanOptionalString(input.ncbiApiKey);
   const openAlexApiKey = cleanOptionalString(input.openAlexApiKey);
+  const coreApiKey = cleanOptionalString(input.coreApiKey);
+  const semanticScholarApiKey = cleanOptionalString(input.semanticScholarApiKey);
 
+  const schoolId = cleanOptionalString(rawInst.schoolId);
   const schoolName = cleanOptionalString(rawInst.schoolName);
   const libraryUrl = cleanOptionalString(rawInst.libraryUrl);
+  const webvpnUrl = cleanOptionalString(rawInst.webvpnUrl);
+  const portalUrl = cleanOptionalString(rawInst.portalUrl);
   const ezproxyPrefix = cleanOptionalString(rawInst.ezproxyPrefix);
   const openUrlResolver = cleanOptionalString(rawInst.openUrlResolver);
+  const sessionPersistence: 'shared' | 'ephemeral' | undefined =
+    rawInst.sessionPersistence === 'shared' || rawInst.sessionPersistence === 'ephemeral'
+      ? rawInst.sessionPersistence
+      : undefined;
   const institution: LiteratureInstitutionConfig | undefined =
-    schoolName || libraryUrl || ezproxyPrefix || openUrlResolver
+    schoolId ||
+    schoolName ||
+    libraryUrl ||
+    webvpnUrl ||
+    portalUrl ||
+    ezproxyPrefix ||
+    openUrlResolver ||
+    sessionPersistence
       ? {
+          ...(schoolId ? { schoolId } : {}),
           ...(schoolName ? { schoolName } : {}),
           ...(libraryUrl ? { libraryUrl } : {}),
+          ...(webvpnUrl ? { webvpnUrl } : {}),
+          ...(portalUrl ? { portalUrl } : {}),
           ...(ezproxyPrefix ? { ezproxyPrefix } : {}),
           ...(openUrlResolver ? { openUrlResolver } : {}),
+          ...(sessionPersistence ? { sessionPersistence } : {}),
         }
       : undefined;
 
   const elsevierApiKey = cleanOptionalString(rawTdm.elsevierApiKey);
   const wileyTdmToken = cleanOptionalString(rawTdm.wileyTdmToken);
   const springerApiKey = cleanOptionalString(rawTdm.springerApiKey);
+  const ieeeApiKey = cleanOptionalString(rawTdm.ieeeApiKey);
   const tdm: LiteratureTdmConfig | undefined =
-    elsevierApiKey || wileyTdmToken || springerApiKey
+    elsevierApiKey || wileyTdmToken || springerApiKey || ieeeApiKey
       ? {
           ...(elsevierApiKey ? { elsevierApiKey } : {}),
           ...(wileyTdmToken ? { wileyTdmToken } : {}),
           ...(springerApiKey ? { springerApiKey } : {}),
+          ...(ieeeApiKey ? { ieeeApiKey } : {}),
         }
       : undefined;
 
   return {
     ...(email ? { email } : {}),
     defaultDiscipline,
+    ...(preferredBrowserEngine ? { preferredBrowserEngine } : {}),
     ...(ncbiApiKey ? { ncbiApiKey } : {}),
     ...(openAlexApiKey ? { openAlexApiKey } : {}),
+    ...(coreApiKey ? { coreApiKey } : {}),
+    ...(semanticScholarApiKey ? { semanticScholarApiKey } : {}),
     ...(institution ? { institution } : {}),
     ...(tdm ? { tdm } : {}),
   };
@@ -266,12 +317,18 @@ export function summarizeLiteratureSecret(secret: string | undefined): Literatur
 export function extractLiteratureSecretSummaries(
   config: LiteratureConfig,
 ): LiteratureRedactedSecrets {
+  const ieeeSummary = summarizeLiteratureSecret(config.tdm?.ieeeApiKey);
+  const coreSummary = summarizeLiteratureSecret(config.coreApiKey);
+  const s2Summary = summarizeLiteratureSecret(config.semanticScholarApiKey);
   return {
     ncbiApiKey: summarizeLiteratureSecret(config.ncbiApiKey),
     openAlexApiKey: summarizeLiteratureSecret(config.openAlexApiKey),
     elsevierApiKey: summarizeLiteratureSecret(config.tdm?.elsevierApiKey),
     wileyTdmToken: summarizeLiteratureSecret(config.tdm?.wileyTdmToken),
     springerApiKey: summarizeLiteratureSecret(config.tdm?.springerApiKey),
+    ...(ieeeSummary.configured ? { ieeeApiKey: ieeeSummary } : {}),
+    ...(coreSummary.configured ? { coreApiKey: coreSummary } : {}),
+    ...(s2Summary.configured ? { semanticScholarApiKey: s2Summary } : {}),
   };
 }
 
@@ -289,6 +346,9 @@ export function redactLiteratureConfigForTransport(config: LiteratureConfig): {
   const safeConfig: LiteratureConfig = {
     ...(normalized.email ? { email: normalized.email } : {}),
     defaultDiscipline: normalized.defaultDiscipline ?? 'all',
+    ...(normalized.preferredBrowserEngine
+      ? { preferredBrowserEngine: normalized.preferredBrowserEngine }
+      : {}),
     ...(normalized.institution ? { institution: { ...normalized.institution } } : {}),
   };
   return { config: safeConfig, secrets };
