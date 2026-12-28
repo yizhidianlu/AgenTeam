@@ -409,3 +409,70 @@ details[open] > .mem-copy > span:first-child {
     min-height: 28px;
   }
 }
+
+@keyframes mem-skel-pulse {
+  0%,
+  100% {
+    opacity: 0.9;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.mem-skel {
+  border-radius: var(--radius-md);
+  background: var(--paper-inset);
+  animation: mem-skel-pulse 1.6s ease-in-out infinite;
+}
+.mem-skeleton-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mem-skel-item {
+  height: 30px;
+  width: 100%;
+}
+.mem-skel-short {
+  width: 72%;
+}
+.mem-skel-section {
+  height: 12px;
+  width: 44%;
+  margin: 14px 8px 2px;
+}
+.mem-skeleton-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.mem-skel-title {
+  height: 24px;
+  width: 180px;
+  margin-top: 8px;
+}
+.mem-skel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+.mem-skel-line-lg {
+  height: 18px;
+  width: 42%;
+}
+.mem-skel-line {
+  height: 14px;
+  width: 92%;
+}
+.mem-skel-line-sm {
+  height: 14px;
+  width: 64%;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mem-skel {
+    animation: none;
+  }
+}

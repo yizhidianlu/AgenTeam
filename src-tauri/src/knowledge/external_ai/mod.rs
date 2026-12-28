@@ -228,6 +228,12 @@ fn suspicious(s: &str) -> bool {
     .iter()
     .any(|p| s.contains(p))
 }
+pub(super) fn pending_candidates(f: &StoreFiles) -> StoreResult<Vec<Value>> {
+    let q: Candidates = f.read_json(FILE)?.unwrap_or_default();
+    Ok(q.into_values()
+        .filter(|v| v["status"] == "pending")
+        .collect())
+}
 pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreResult<Value> {
     if action == "external_prompt_template" {
         return Ok(json!(EXTRACTION_PROMPT_TEMPLATE));

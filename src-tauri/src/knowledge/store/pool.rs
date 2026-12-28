@@ -172,6 +172,20 @@ impl StoreFiles {
         Ok(ids)
     }
 
+    pub(super) fn list_feeds(&self) -> StoreResult<Vec<KnowledgeFeed>> {
+        let stored: Vec<KnowledgeFeed> = self.read_json(FEEDS)?.unwrap_or_default();
+        Ok(default_feeds()?
+            .into_iter()
+            .map(|feed| {
+                stored
+                    .iter()
+                    .find(|saved| saved.id == feed.id)
+                    .cloned()
+                    .unwrap_or(feed)
+            })
+            .collect())
+    }
+
     fn source_mtime_ms(&self, kb: &str, source_id: &str) -> i64 {
         fs::metadata(storage_join(&self.root, &source_path(kb, source_id)))
             .and_then(|meta| meta.modified())
@@ -218,19 +232,7 @@ impl KnowledgeStore {
     /// Registered feeds. Unknown stored feeds are dropped; missing ones take
     /// their default.
     pub fn list_feeds(&self) -> StoreResult<Vec<KnowledgeFeed>> {
-        self.locked(|files, _| {
-            let stored: Vec<KnowledgeFeed> = files.read_json(FEEDS)?.unwrap_or_default();
-            Ok(default_feeds()?
-                .into_iter()
-                .map(|feed| {
-                    stored
-                        .iter()
-                        .find(|saved| saved.id == feed.id)
-                        .cloned()
-                        .unwrap_or(feed)
-                })
-                .collect())
-        })
+        self.locked(|files, _| files.list_feeds())
     }
 
     #[cfg(test)]

@@ -70,6 +70,7 @@ export interface MemoryAiView extends MemoryStartup {
   }
 }
 export type MemoryRequest =
+  | { action: 'bootstrap' }
   | { action: 'forget_impact', id: string }
   | { action: 'resolve_conflict', identity: string, version: number, expected: string, resolution: 'keep_locked' | 'accept_external' | 'merge', text?: string }
   | { action: 'file_lock_receipts' }

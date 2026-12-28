@@ -9,16 +9,14 @@ pub(super) struct Team {
     pub root: String,
     pub cwd: PathBuf,
 }
-pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
-    let targets = profile::targets(f)?;
+pub(super) fn teams_from_loaded(
+    f: &StoreFiles,
+    targets: &BTreeMap<String, BTreeSet<String>>,
+    rows: &[Value],
+) -> StoreResult<Vec<Team>> {
     if targets.len() <= 1 {
         return Ok(vec![]);
     }
-    let (_, bytes) = read_app_data_file_no_follow(&f.app, "projects.json", MAX_JSON_BYTES)
-        .map_err(|_| KbStoreUnavailable)?;
-    let rows: Vec<Value> =
-        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
-            .map_err(|_| KbStoreCorrupt)?;
     let config: Value = if f
         .app
         .join("config.json")
@@ -34,6 +32,7 @@ pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
     };
     let mut out = vec![];
     let mut ids = BTreeSet::new();
+    let mut canonical_cache: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     for row in rows {
         let (Some(id), Some(agent), Some(path)) = (
             row["id"].as_str(),
@@ -57,8 +56,13 @@ pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
         let Some(base) = home.parent().and_then(Path::parent) else {
             continue;
         };
-        if !home.is_absolute()
-            || fs::canonicalize(base).ok().as_ref() != Some(&f.app)
+        if !home.is_absolute() {
+            continue;
+        }
+        let canonical = canonical_cache
+            .entry(base.to_path_buf())
+            .or_insert_with(|| fs::canonicalize(base).ok());
+        if canonical.as_ref() != Some(&f.app)
             || !fs::symlink_metadata(home).is_ok_and(|m| m.is_dir() && !metadata_is_link_like(&m))
             || !fs::symlink_metadata(home.parent().ok_or(KbInvalidInput)?)
                 .is_ok_and(|m| m.is_dir() && !metadata_is_link_like(&m))
@@ -102,6 +106,11 @@ pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
         });
     }
     Ok(out)
+}
+
+pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
+    let (targets, rows) = profile::targets_with_projects(f)?;
+    teams_from_loaded(f, &targets, &rows)
 }
 pub(super) fn owner(f: &StoreFiles, v: Option<&str>) -> StoreResult<String> {
     let value = v.ok_or(KbInvalidInput)?;
@@ -153,9 +162,14 @@ struct Block {
     end: usize,
     revision: String,
 }
-fn split(team: &Team, path: &str, raw: &str, category: &str) -> Vec<Block> {
+fn split_with_rev(
+    team: &Team,
+    path: &str,
+    raw: &str,
+    category: &str,
+    revision: &str,
+) -> Vec<Block> {
     let mut out = vec![];
-    let revision = sha(raw);
     let mut title = String::new();
     let mut seen = BTreeMap::new();
     let mut at = 0;
@@ -178,7 +192,7 @@ fn split(team: &Team, path: &str, raw: &str, category: &str) -> Vec<Block> {
                     text: text.into(),
                     start: offset,
                     end: offset + text.len(),
-                    revision: revision.clone(),
+                    revision: revision.to_owned(),
                 });
             }
             title = stripped.trim().into();
@@ -192,7 +206,10 @@ type Locks = BTreeMap<String, Block>;
 fn key(t: &Team) -> String {
     format!("memory/file-locks/{}.json", sha(&t.id))
 }
-fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
+fn blocks_with_revisions(
+    f: &StoreFiles,
+    t: &Team,
+) -> StoreResult<(BTreeMap<String, Block>, BTreeMap<String, String>)> {
     let mut paths = vec![(
         format!("{}/.claude/rules/04-MEMORY.md", t.root),
         "long_term",
@@ -212,23 +229,30 @@ fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
             .map(|s| (s, "journal")),
     );
     let mut map = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
     for (path, category) in paths {
         if let Some(raw) = profile::disk(f, &path)? {
-            for block in split(t, &path, &raw, category) {
+            let revision = sha(&raw);
+            for block in split_with_rev(t, &path, &raw, category, &revision) {
                 map.insert(block.id.clone(), block);
             }
+            revisions.insert(path, revision);
+        } else {
+            revisions.insert(path, sha(""));
         }
     }
-    Ok(map)
+    Ok((map, revisions))
+}
+fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
+    Ok(blocks_with_revisions(f, t)?.0)
 }
 pub(super) fn rows(f: &StoreFiles, t: &Team) -> StoreResult<Vec<Value>> {
-    let mut blocks = blocks(f, t)?;
+    let (mut blocks, mut revisions) = blocks_with_revisions(f, t)?;
     let locks: Locks = f.read_json(&key(t))?.unwrap_or_default();
     for (id, b) in &locks {
         blocks.entry(id.clone()).or_insert_with(|| b.clone());
     }
     let mut rows = vec![];
-    let mut revisions = BTreeMap::new();
     for (id, b) in blocks {
         let lock = locks.get(&id);
         if !b.path.starts_with(&format!("{}/", t.root)) {

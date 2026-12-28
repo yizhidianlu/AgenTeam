@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { knowledgeClient } from './knowledgeClient';
 import { memoryCurator, type MemoryUndoReceipt } from './memoryCurator';
+import { lockMemoryVault } from './memoryModel';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 type Tab = 'activity' | 'privacy';
@@ -201,7 +202,7 @@ export function Panel({
         className={row}
         onSubmit={(e) => {
           e.preventDefault();
-          void change(() => invoke('memory_vault_lock', { password }));
+          void change(() => lockMemoryVault(password));
           pass('');
         }}
       >
@@ -395,7 +396,7 @@ export function Panel({
           <div className={row}>
             {l('vault')} · {l(privacy.locked ? 'vaultLocked' : privacy.protected ? 'unlocked' : 'device')}
             {privacy.protected && !privacy.locked
-              ? action('lock', () => invoke('memory_vault_lock', { password: null }))
+              ? action('lock', () => lockMemoryVault(null))
               : vault()}
           </div>
         </>

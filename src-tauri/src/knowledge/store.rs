@@ -42,6 +42,55 @@ use KnowledgeErrorCode::{
     KbStoreCorrupt, KbStoreUnavailable,
 };
 
+#[cfg(test)]
+pub(crate) mod io_metrics {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct IoMetrics {
+        pub(crate) lock_acquisitions: usize,
+        pub(crate) federation_scans: usize,
+        pub(crate) md_disk_reads: usize,
+        pub(crate) md_reads_by_path: BTreeMap<String, usize>,
+    }
+
+    thread_local! {
+        static METRICS: RefCell<IoMetrics> = RefCell::new(IoMetrics::default());
+    }
+
+    pub(crate) fn record_lock() {
+        METRICS.with(|m| m.borrow_mut().lock_acquisitions += 1);
+    }
+
+    pub(crate) fn record_federation_scan() {
+        METRICS.with(|m| m.borrow_mut().federation_scans += 1);
+    }
+
+    pub(crate) fn record_md_disk_read(path: &str) {
+        METRICS.with(|m| {
+            let mut guard = m.borrow_mut();
+            guard.md_disk_reads += 1;
+            *guard.md_reads_by_path.entry(path.to_owned()).or_insert(0) += 1;
+        });
+    }
+
+    pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, IoMetrics) {
+        let prev = METRICS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        struct Guard(IoMetrics);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let prev = std::mem::take(&mut self.0);
+                METRICS.with(|m| *m.borrow_mut() = prev);
+            }
+        }
+        let _guard = Guard(prev);
+        let result = f();
+        let measured = METRICS.with(|m| m.borrow().clone());
+        (result, measured)
+    }
+}
+
 pub type StoreResult<T> = Result<T, KnowledgeErrorCode>;
 
 const REGISTRY: &str = "kbs.json";
@@ -645,6 +694,8 @@ impl KnowledgeStore {
             &files.root.join(".store.lock"),
             FileLockOptions::default(),
             || {
+                #[cfg(test)]
+                io_metrics::record_lock();
                 Ok(files.read_registry().and_then(|mut registry| {
                     files.recover_removed_kbs(&registry)?;
                     files.replay_memory()?;

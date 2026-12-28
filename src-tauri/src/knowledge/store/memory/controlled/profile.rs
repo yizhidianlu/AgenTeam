@@ -68,6 +68,10 @@ pub(super) fn disk(f: &StoreFiles, path: &str) -> StoreResult<Option<String>> {
     }
     let (_, bytes) =
         read_app_data_file_no_follow(&f.app, path, LIMIT).map_err(|_| KbStoreUnavailable)?;
+    #[cfg(test)]
+    if path.ends_with(".md") {
+        crate::knowledge::store::io_metrics::record_md_disk_read(path);
+    }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| KbStoreCorrupt)
@@ -77,9 +81,11 @@ fn fingerprint(content: Option<&str>) -> String {
     content.map(digest).unwrap_or_else(|| "absent".to_owned())
 }
 
+pub(super) type TargetMap = BTreeMap<String, BTreeSet<String>>;
+
 // Only immediate managed team homes, never project mounts, are writable.
 // Use relative paths with handle-relative no-follow IO for every component.
-pub(super) fn targets(f: &StoreFiles) -> StoreResult<BTreeMap<String, BTreeSet<String>>> {
+pub(super) fn targets_with_projects(f: &StoreFiles) -> StoreResult<(TargetMap, Vec<Value>)> {
     let mut map = BTreeMap::<String, BTreeSet<String>>::new();
     map.insert(GLOBAL.to_owned(), BTreeSet::new());
     if !f
@@ -88,14 +94,15 @@ pub(super) fn targets(f: &StoreFiles) -> StoreResult<BTreeMap<String, BTreeSet<S
         .try_exists()
         .map_err(|_| KbStoreUnavailable)?
     {
-        return Ok(map);
+        return Ok((map, Vec::new()));
     }
     let (_, raw) = read_app_data_file_no_follow(&f.app, "projects.json", MAX_JSON_BYTES)
         .map_err(|_| KbStoreUnavailable)?;
     let rows: Vec<Value> =
         serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
             .map_err(|_| KbStoreCorrupt)?;
-    for row in rows {
+    let mut canonical_cache: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+    for row in &rows {
         let Some(agent) = row["agentId"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
@@ -116,8 +123,13 @@ pub(super) fn targets(f: &StoreFiles) -> StoreResult<BTreeMap<String, BTreeSet<S
             || !path
                 .parent()
                 .is_some_and(|p| p.ends_with("projects") || p.ends_with("teams"))
-            || fs::canonicalize(parent).ok().as_ref() != Some(&f.app)
         {
+            continue;
+        }
+        let canonical = canonical_cache
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| fs::canonicalize(parent).ok());
+        if canonical.as_ref() != Some(&f.app) {
             continue;
         }
         let Ok(rel) = path.strip_prefix(parent) else {
@@ -138,7 +150,11 @@ pub(super) fn targets(f: &StoreFiles) -> StoreResult<BTreeMap<String, BTreeSet<S
             }
         }
     }
-    Ok(map)
+    Ok((map, rows))
+}
+
+pub(super) fn targets(f: &StoreFiles) -> StoreResult<TargetMap> {
+    Ok(targets_with_projects(f)?.0)
 }
 
 fn valid_sources(c: &Catalog, p: &Proposal) -> bool {
@@ -192,7 +208,7 @@ fn proposal(
 
 // Keep source-linked additions separate so a later withdrawal cannot
 // resurrect them from the legacy document. Never rewrite free-form chapters.
-fn render(f: &StoreFiles, doc: &mut Profile) -> StoreResult<String> {
+fn render(f: &StoreFiles, doc: &mut Profile, catalog: Option<&Catalog>) -> StoreResult<String> {
     if doc.rolled_back {
         let sha = doc.original.as_ref().ok_or(KbNotFound)?;
         let body: String = f
@@ -208,8 +224,15 @@ fn render(f: &StoreFiles, doc: &mut Profile) -> StoreResult<String> {
     }
     let mut out = project(&doc.body);
     if !doc.accepted.is_empty() {
-        let c = f.snapshot()?;
-        doc.accepted.retain(|_, p| valid_sources(&c, p));
+        let loaded;
+        let c = match catalog {
+            Some(c) => c,
+            None => {
+                loaded = f.snapshot()?;
+                &loaded
+            }
+        };
+        doc.accepted.retain(|_, p| valid_sources(c, p));
         for (key, p) in &doc.accepted {
             let title = chapter(key).ok_or(KbStoreCorrupt)?;
             out.push_str(&format!("\n## {title}\n{}\n", project(&p.text)));
@@ -219,16 +242,28 @@ fn render(f: &StoreFiles, doc: &mut Profile) -> StoreResult<String> {
 }
 
 pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreResult<Value> {
+    let (paths, project_rows) = targets_with_projects(f)?;
+    let teams = team_files::teams_from_loaded(f, &paths, &project_rows)?;
+    Ok(sync_with(f, policy, request, &paths, &teams, None)?.0)
+}
+
+fn sync_with(
+    f: &StoreFiles,
+    policy: &Policy,
+    request: &Review,
+    paths: &BTreeMap<String, BTreeSet<String>>,
+    teams: &[team_files::Team],
+    catalog: Option<&Catalog>,
+) -> StoreResult<(Value, BTreeMap<String, String>)> {
     let mut views = Vec::new();
     let mut global = String::new();
     let mut handled = false;
-    let paths = targets(f)?;
-    let teams=team_files::teams(f)?;
+    let mut disk_texts = BTreeMap::new();
     // GLOBAL sorts before projects/ and teams/.
     for (path, agents) in paths {
-        let id = digest(&path);
+        let id = digest(path);
         let key = format!("memory/profiles/{id}.json");
-        let current = disk(f, &path)?;
+        let current = disk(f, path)?;
         let actual = fingerprint(current.as_deref());
         let selected = request.identity == id;
         let mut doc = match f.read_json::<Profile>(&key)? {
@@ -347,7 +382,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
             handled = true;
         }
         doc.policy_epoch = policy.epoch;
-        let mut desired = render(f, &mut doc)?;
+        let mut desired = render(f, &mut doc, catalog)?;
         if selected && matches!(request.action.as_str(),"approve"|"edit") && desired.len() > 20480 {
             return Err(KbLimitExceeded);
         }
@@ -376,6 +411,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
             }
             Ok::<(), KnowledgeErrorCode>(())
         };
+        let mut wrote_desired = false;
         if doc.conflict.is_none()
             && !(current.is_none() && desired.is_empty())
             && actual != digest(&desired)
@@ -383,21 +419,27 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
             doc.pending = Some(digest(&desired));
             f.write_json(&key, &doc)?;
             publish(&doc)?;
-            if fingerprint(disk(f, &path)?.as_deref()) != actual {
+            if fingerprint(disk(f, path)?.as_deref()) != actual {
                 return Err(KbJobConflict);
             }
             if current.is_none() {
                 crate::workspace_files::path_safety::create_app_data_file_no_follow(
                     &f.app,
-                    &path,
+                    path,
                     desired.as_bytes(),
                 )
                 .map_err(|_| KbJobConflict)?;
             } else {
-                write_app_data_file_no_follow(&f.app, &path, desired.as_bytes())
+                write_app_data_file_no_follow(&f.app, path, desired.as_bytes())
                     .map_err(|_| KbStoreUnavailable)?;
             }
             doc.sha256 = doc.pending.take().ok_or(KbStoreCorrupt)?;
+            wrote_desired = true;
+        }
+        if wrote_desired {
+            disk_texts.insert(path.clone(), desired);
+        } else if let Some(raw) = current.as_ref() {
+            disk_texts.insert(path.clone(), raw.clone());
         }
         if before != serde_json::to_vec(&doc).map_err(|_| KbStoreCorrupt)?
             || !storage_join(&f.root, &key).exists()
@@ -413,7 +455,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
                 sections.insert(key,project(value));
             }
         }
-        let related:Vec<_>=teams.iter().filter(|t|path==format!("{}/{RULE}",t.root)).collect();
+        let related:Vec<_>=teams.iter().filter(|t|path.as_str()==format!("{}/{RULE}",t.root)).collect();
         views.push(json!({
             "teamName":related.first().map(|t|&t.name),"workspaceIds":related.iter().map(|t|&t.id).collect::<Vec<_>>(),"lockedSections":doc.locks,
             "sections":sections,
@@ -427,7 +469,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
     if !request.identity.is_empty() && !handled {
         return Err(KbNotFound);
     }
-    Ok(json!({"profiles":views}))
+    Ok((json!({"profiles":views}), disk_texts))
 }
 
 impl KnowledgeStore {
@@ -449,24 +491,29 @@ fn chapter_range(body:&str, title:&str) -> Option<std::ops::Range<usize>> {
     start.map(|begin|begin..body.len())
 }
 
-fn review(f: &StoreFiles, request: &Review) -> StoreResult<Value> {
+pub(super) fn review_with(
+    f: &StoreFiles,
+    request: &Review,
+    paths: &BTreeMap<String, BTreeSet<String>>,
+    teams: &[team_files::Team],
+    catalog: &Catalog,
+) -> StoreResult<(Value, BTreeMap<String, String>)> {
     let policy: Policy = f.read_json(POLICY)?.unwrap_or_default();
-    let mut result = sync(f, &policy, request)?;
+    let (mut result, disk_texts) = sync_with(f, &policy, request, paths, teams, Some(catalog))?;
     let mut proposals = Vec::new();
-    let catalog = f.snapshot()?;
     let state: Option<Profile> =
         f.read_json(&format!("memory/profiles/{}.json", digest(GLOBAL)))?;
     for &(key, _) in SECTIONS {
         let queue: Queue = f
             .read_json(&format!("memory/proposals/{key}.json"))?
             .unwrap_or_default();
-        for value in queue.operations.values().filter(|v|v["rejected"]!=true) {
+        for value in queue.operations.values().filter(|v| v["rejected"] != true) {
             let p: Proposal =
                 serde_json::from_value(value["proposal"].clone()).map_err(|_| KbStoreCorrupt)?;
             let agent = value["agent"].as_str().ok_or(KbStoreCorrupt)?;
             let accepted = state.as_ref().and_then(|d| d.accepted.get(key));
             if p.base_rev.checked_add(1) == Some(queue.rev)
-                && valid_sources(&catalog, &p)
+                && valid_sources(catalog, &p)
                 && !policy.blocked.contains(agent)
                 && accepted.is_none_or(|old| old.base_rev < p.base_rev)
             {
@@ -477,7 +524,14 @@ fn review(f: &StoreFiles, request: &Review) -> StoreResult<Value> {
         }
     }
     result["proposals"] = Value::Array(proposals);
-    Ok(result)
+    Ok((result, disk_texts))
+}
+
+fn review(f: &StoreFiles, request: &Review) -> StoreResult<Value> {
+    let (paths, project_rows) = targets_with_projects(f)?;
+    let teams = team_files::teams_from_loaded(f, &paths, &project_rows)?;
+    let catalog = f.snapshot()?;
+    Ok(review_with(f, request, &paths, &teams, &catalog)?.0)
 }
 
 #[tauri::command]

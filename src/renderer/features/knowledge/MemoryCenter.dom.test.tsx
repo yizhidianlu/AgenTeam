@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import MemoryCenter, { MemoryAccess } from './MemoryCenter';
+import { clearMemoryCache } from './memoryModel';
+import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: async () => 'memory.zip',
@@ -13,6 +15,7 @@ vi.mock('./useKnowledgeEvents', () => ({
   useKnowledgeChangeSubscription: vi.fn(),
 }));
 beforeEach(async () => {
+  clearMemoryCache();
   await i18n.changeLanguage('zh-CN');
   let locked = true;
   let fileLocked = false;
@@ -523,4 +526,211 @@ it('offers Plaud pause only in the feed header', async () => {
   expect(buttons).toHaveLength(1);
   expect(buttons[0].closest('.mem-reader')).toBeTruthy();
   expect(buttons[0].closest('.drawer')).toBeNull();
+});
+
+it('renders a non-blank single-rail skeleton during cold load and replaces it when resolved', async () => {
+  const backend = invoke.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  invoke.mockImplementation(async (cmd, args) => {
+    await gate;
+    return backend(cmd, args);
+  });
+
+  render(<MemoryCenter />);
+  const skeleton = document.querySelector('[data-testid="memory-skeleton"]');
+  expect(skeleton).toBeTruthy();
+  expect(document.querySelectorAll('.mem-cols aside').length).toBeLessThanOrEqual(1);
+  expect(skeleton?.querySelectorAll('button, input, [role="tab"], [role="switch"]').length).toBe(0);
+
+  release();
+  await screen.findAllByText('Alpha');
+  expect(document.querySelector('[data-testid="memory-skeleton"]')).toBeNull();
+});
+
+it('uses single bootstrap IPC when backend supports it without legacy 7-way calls', async () => {
+  const bootstrapPayload = {
+    rows: [
+      {
+        id: 'tf:A:a',
+        locked: false,
+        revision: 'rev',
+        owner: 'team:A',
+        text: '单次引导正文',
+        title: '单次引导条目',
+        origin: 'team_file',
+        category: 'long_term',
+        state: 'active',
+        workspaceId: 'A',
+        teamName: 'Alpha',
+      },
+    ],
+    profiles: [
+      {
+        global: true,
+        identity: 'g',
+        body: '我的偏好',
+        version: 1,
+        expected: 'e',
+        sections: { preferences: '茶' },
+      },
+      {
+        global: false,
+        identity: 'a',
+        workspaceIds: ['A'],
+        teamName: 'Alpha',
+        body: '',
+        version: 1,
+        expected: 'e2',
+        sections: {},
+      },
+    ],
+    proposals: [],
+    candidates: [{ id: 'y', text: '普通文本', flags: [] }],
+    privacy: { locked: true, protected: true, hits: 0, fields: {}, retention: {} },
+    feeds: [{ id: 'plaud', enabled: false }],
+    access: { grants: {}, knowledgeBases: [] },
+    catalog: [],
+  };
+
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') {
+      return bootstrapPayload;
+    }
+    throw new Error(`unexpected legacy IPC: ${cmd} ${JSON.stringify(args)}`);
+  });
+
+  render(<MemoryCenter />);
+  await click('Alpha');
+  expect(await screen.findByText('单次引导条目')).toBeTruthy();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(invoke).toHaveBeenCalledWith('memory_center', { request: { action: 'bootstrap' } });
+});
+
+it('renders cached SWR data synchronously on remount without flashing skeleton and updates silently', async () => {
+  const first = render(<MemoryCenter />);
+  await screen.findAllByText('Alpha');
+  first.unmount();
+
+  const backend = invoke.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  invoke.mockImplementation(async (cmd, args) => {
+    await gate;
+    if (cmd === 'memory_profiles') {
+      return {
+        profiles: [
+          { global: true, identity: 'g', body: '我的偏好', sections: { preferences: '茶' } },
+          { identity: 'b', workspaceIds: ['B'], teamName: 'BetaUpdated', sections: {} },
+        ],
+        proposals: [],
+      };
+    }
+    return backend(cmd, args);
+  });
+
+  render(<MemoryCenter />);
+  // Synchronous first paint must show cached Alpha without awaiting or flashing skeleton
+  expect(screen.getAllByText('Alpha').length).toBeGreaterThan(0);
+  expect(document.querySelector('[data-testid="memory-skeleton"]')).toBeNull();
+
+  release();
+  expect(await screen.findByText('BetaUpdated')).toBeTruthy();
+});
+
+it('clears SWR cache and hides unlocked content immediately upon vault lock', async () => {
+  const backend = invoke.getMockImplementation()!;
+  let vaultLocked = false;
+  let blockRefresh = false;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_vault_lock') {
+      vaultLocked = !args?.password;
+      blockRefresh = true;
+      return true;
+    }
+    if (blockRefresh) {
+      return new Promise(() => {});
+    }
+    const res = await backend(cmd, args);
+    if (cmd === 'memory_center' && args?.request?.action === 'privacy') {
+      return { ...res, locked: vaultLocked, protected: true };
+    }
+    return res;
+  });
+
+  const first = render(<MemoryCenter />);
+  await click('导入记录');
+  expect(await screen.findByText('普通文本')).toBeTruthy();
+
+  await click('⋯');
+  await click('保险箱');
+  await click('锁定');
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: null }));
+
+  // Even before post-lock refresh resolves, unlocked archive text must be hidden immediately
+  expect(screen.queryByText('普通文本')).toBeNull();
+
+  first.unmount();
+
+  // Remount while refresh is pending: SWR cache was cleared so skeleton renders and no text leaks
+  render(<MemoryCenter />);
+  expect(screen.queryByText('普通文本')).toBeNull();
+  expect(document.querySelector('[data-testid="memory-skeleton"]')).toBeTruthy();
+});
+
+it('coalesces knowledge change event storms while a refresh is in flight', async () => {
+  let changeHandler: ((event: { kind: string; kbId: string }) => void) | undefined;
+  vi.mocked(useKnowledgeChangeSubscription).mockImplementation((cb) => {
+    changeHandler = cb as (event: { kind: string; kbId: string }) => void;
+  });
+
+  const bootstrapPayload = {
+    rows: [],
+    profiles: [
+      { global: true, identity: 'g', body: '', version: 1, expected: 'e', sections: {} },
+    ],
+    proposals: [],
+    candidates: [],
+    privacy: { locked: true, protected: true, hits: 0, fields: {}, retention: {} },
+    feeds: [],
+    access: { grants: {}, knowledgeBases: [] },
+    catalog: [],
+  };
+
+  let bootstrapCalls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') {
+      bootstrapCalls += 1;
+      if (bootstrapCalls === 1) {
+        await firstGate;
+      }
+      return bootstrapPayload;
+    }
+    return {};
+  });
+
+  render(<MemoryCenter />);
+  await waitFor(() => expect(bootstrapCalls).toBe(1));
+  expect(changeHandler).toBeTypeOf('function');
+
+  // Fire 5 rapid background change events while first bootstrap is still in flight
+  for (let i = 0; i < 5; i += 1) {
+    changeHandler?.({ kind: 'metadata-changed', kbId: 'kb_test' });
+  }
+  expect(bootstrapCalls).toBe(1);
+
+  releaseFirst();
+  await waitFor(() => expect(bootstrapCalls).toBe(2));
+  // Ensure no extra calls pile up after the single trailing refresh
+  await new Promise((r) => setTimeout(r, 30));
+  expect(bootstrapCalls).toBe(2);
 });
