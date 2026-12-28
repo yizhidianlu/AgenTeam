@@ -6,7 +6,16 @@ import { useTranslation } from 'react-i18next';
 import { KNOWLEDGE_ERROR_CODES } from '../../../shared/knowledge';
 import { copyPlainText } from '@/utils/clipboard';
 import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
-import { CopyIcon, EditIcon, LockIcon, LockOpenIcon, SearchIcon, TrashIcon } from '@/components/icons';
+import {
+  CloseIcon,
+  CopyIcon,
+  EditIcon,
+  LockIcon,
+  LockOpenIcon,
+  MoreIcon,
+  SearchIcon,
+  TrashIcon,
+} from '@/components/icons';
 import { Panel } from './MemoryPanel';
 import KnowledgeHome from './KnowledgeHome';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
@@ -325,10 +334,17 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }
 
   const team = data?.teams.find((x) => x.value === owner);
+  const allActiveRows = Array.from(
+    new Map(
+      (data?.rows ?? [])
+        .filter((r) => r.origin !== 'profile' && r.state !== 'pending' && !isFeed(r))
+        .map((r) => [r.id, r]),
+    ).values(),
+  );
   const rows =
-    data?.rows.filter(
-      (r) => r.origin !== 'profile' && r.state !== 'pending' && !isFeed(r) && r.owner === owner,
-    ) ?? [];
+    owner === 'all'
+      ? allActiveRows
+      : allActiveRows.filter((r) => r.owner === owner);
   const journals = rows.filter((r) => r.category === 'journal');
   const meta = data?.catalog.find((c) => c.id === detail?.id);
 
@@ -424,7 +440,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     const isSelected = drawer === 'detail' && detail?.id === r.id;
     const rowMeta = data?.catalog.find((c) => c.id === r.id);
     const isReadonlyRow =
-      r.category === 'journal' || r.origin === 'profile' || r.state === 'pending';
+      r.category === 'journal' ||
+      r.origin === 'profile' ||
+      r.state === 'pending' ||
+      r.state === 'conflict';
     const canEdit = !isReadonlyRow && !isFeed(r) && (r.origin === 'team_file' || !!rowMeta?.editable);
     const canRemove = !isReadonlyRow && (r.origin === 'team_file' || !!rowMeta?.removable);
     const ownerLabel =
@@ -582,7 +601,12 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       }}
     >
       <header className="mem-head" inert={!!modal || busy}>
-        <button className="ib sm sm:hidden" onClick={() => expand(!sheet)}>
+        <button
+          type="button"
+          className="ib sm mem-menu-btn"
+          aria-label={t('memory.ui.options')}
+          onClick={() => expand(!sheet)}
+        >
           ☰
         </button>
         <h1 className="text-base font-semibold">{t('memory.title')}</h1>
@@ -642,6 +666,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
           <button
             className="ib"
             aria-expanded={menu}
+            aria-label={t('memory.ui.options')}
             onClick={() => {
               remember('menu');
               toggle(!menu);
@@ -685,9 +710,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
               <aside className={`sub-nav${sheet ? ' is-open' : ''}`}>
                 {tab === 0 ? (
                   <>
+                    {rail('all', t('memory.ui.all'), allActiveRows.length)}
                     {rail('pending', t('memory.ui.pending'), pending)}
                     {rail('user', t('memory.ui.me'))}
-                    <h3 className="sub-grp">{t('memory.ui.teams')}</h3>
+                    <div className="sub-sep" />
                     {data.teams.map((x) =>
                       rail(
                         x.value,
@@ -695,7 +721,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         data.rows.filter((r) => r.owner === x.value && r.origin !== 'profile').length,
                       ),
                     )}
-                    <h3 className="sub-grp">{t('memory.ui.others')}</h3>
+                    <div className="sub-sep" />
                     {rail('archive', t('memory.ui.imports'), data.candidates.length)}
                     <button className="sub-item act-link" onClick={() => dialog('import')}>
                       {t('memory.ui.import')}
@@ -785,6 +811,24 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                               ))}
                           </div>
                         </div>
+                      ) : owner === 'all' ? (
+                        <div className="mcard toolbar-card">
+                          <h2>{t('memory.ui.all')}</h2>
+                          <span className="chip-tag ro num">{allActiveRows.length}</span>
+                          <div className="sp" />
+                          <div className="pills mem-pills">
+                            {['all', 'long', 'topics', 'conclusions'].map((c) => (
+                              <button
+                                className="pill"
+                                key={c}
+                                aria-pressed={category === c}
+                                onClick={() => setCategory(c)}
+                              >
+                                {t('memory.ui.' + c)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       ) : (
                         <div className="mcard toolbar-card">
                           <h2 className="mem-team-heading">
@@ -870,7 +914,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           restore('drawer');
                         }}
                       >
-                        ×
+                        <CloseIcon className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
                     <h3>
@@ -1005,10 +1049,13 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           )}
                           {(detail.origin === 'team_file' || meta?.removable) && (
                             <details className="relative">
-                              <summary className="ib sm">⋯</summary>
+                              <summary className="ib sm" aria-label={t('memory.ui.options')}>
+                                <MoreIcon className="h-4 w-4" aria-hidden="true" />
+                                <span className="sr-only">⋯</span>
+                              </summary>
                               <div className="mem-menu bottom-full right-0 top-auto mb-1">
                                 <button
-                                  className="dan text-[var(--error)]"
+                                  className="dan"
                                   data-id={detail.id}
                                   onClick={async (e) => {
                                     const eTarget = e.currentTarget;

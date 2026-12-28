@@ -139,7 +139,7 @@ export function Me({
                   <Avatar id={x.workspaceIds?.[0]} />
                   <span className="truncate font-semibold">{x.teamName}</span>
                   <code className="chip-tag ro">03-USER.md</code>
-                  <small className="mut">{t('memory.ui.copy')}</small>
+                  <span className="mut text-xs">{t('memory.ui.copy')}</span>
                 </summary>
                 <p className="d-prose mt-2">{x.body || '—'}</p>
               </details>
@@ -679,6 +679,9 @@ export function MailView({
               <span className="chip-tag">{t('memory.ui.loading')}</span>
             ) : (
               <>
+                {enabledCount === 0 && reauthCount === 0 && (
+                  <span className="chip-tag">{t('memory.ui.mailNotConnected')}</span>
+                )}
                 {enabledCount > 0 && (
                   <span className="chip-tag ok num">
                     <i className="sdot ok" />

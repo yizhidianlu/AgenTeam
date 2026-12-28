@@ -236,6 +236,7 @@
       "grants": "Team permissions ↗",
       "mailAvailableCount": "{{count}} active",
       "mailReauthCount": "{{count}} need reauth",
+      "mailNotConnected": "No accounts connected",
       "mailAccounts": "Connected mailboxes",
       "mailPrivateIm": "Private IM read",
       "mailTasksAuthorized": "Scheduled tasks {{count}}",

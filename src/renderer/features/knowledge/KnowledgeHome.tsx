@@ -243,7 +243,8 @@ export default function KnowledgeHome({
               closeSheet?.();
             }}
           >
-            ＋ {t('knowledge.create')}
+            <PlusIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">{t('knowledge.create')}</span>
           </button>
         </aside>
         <main className="mem-main flex min-w-0 flex-1 flex-col">
@@ -295,7 +296,7 @@ export default function KnowledgeHome({
                     </button>
                   );
                 })}
-                <small className="mut">{t('memory.ui.next')}</small>
+                <span className="mut text-xs">{t('memory.ui.next')}</span>
               </div>,
             )
           ) : bases && bases.length > 0 ? (

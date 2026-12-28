@@ -289,7 +289,7 @@ export default function KnowledgeDetail({
 
   return (
     <div
-      className="mx-auto flex h-full w-full max-w-[1248px] min-h-0 flex-col px-4 py-4 sm:px-6 sm:py-5"
+      className="kb-detail-container mx-auto flex h-full w-full max-w-[1248px] min-h-0 flex-col px-4 py-4 sm:px-6 sm:py-5"
       data-testid="knowledge-detail"
     >
       {/* Top overview hero card */}

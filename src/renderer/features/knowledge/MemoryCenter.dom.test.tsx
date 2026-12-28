@@ -600,6 +600,66 @@ it('exposes edit, lock, copy, and forget hover actions on memory cards without o
   fireEvent.click(forgetBtnAfter);
   expect(await screen.findByText(/3 条依据/)).toBeTruthy();
   expect(document.querySelector('.drawer')).toBeNull();
+  fireEvent.click(screen.getByLabelText('关闭'));
+
+  // Readonly catalog row must not expose edit/lock/forget hover buttons
+  const readonlyCard = (await screen.findByText('不可编辑')).closest('.mem-card') as HTMLElement;
+  expect(readonlyCard.querySelector('button[aria-label="编辑 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="锁定 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="忘掉 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="复制 不可编辑"]')).toBeTruthy();
+});
+
+it('provides an All memories rail view aggregating active team memories and hides hover edit/forget on conflict rows', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    const res = await backend(cmd, args);
+    if (cmd === 'memory_center' && args?.request?.action === 'views') {
+      return {
+        items: [
+          ...res.items,
+          {
+            id: 'cf:A:1',
+            owner: 'team:A',
+            title: '冲突条目',
+            text: '冲突正文',
+            lockedText: '旧正文',
+            origin: 'team_file',
+            category: 'long_term',
+            state: 'conflict',
+          },
+        ],
+      };
+    }
+    return res;
+  });
+  render(<MemoryCenter />);
+  await screen.findAllByText('Alpha');
+  const aside = document.querySelector('.mem-cols aside') as HTMLElement;
+  const allBtn = Array.from(aside.querySelectorAll('button')).find((b) =>
+    b.textContent?.startsWith('全部'),
+  );
+  expect(allBtn).toBeTruthy();
+  fireEvent.click(allBtn!);
+  expect(await screen.findByText('长期记录')).toBeTruthy();
+  const conflictCard = (await screen.findByText('冲突条目')).closest('.mem-card') as HTMLElement;
+  expect(conflictCard.querySelector('button[aria-label="编辑 冲突条目"]')).toBeNull();
+  expect(conflictCard.querySelector('button[aria-label="忘掉 冲突条目"]')).toBeNull();
+});
+
+it('shows neutral disconnected chip on empty mail overview card and uses explicit desktop-hidden menu button', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_mail_settings') {
+      return { accounts: [], gmailOAuthClientId: null, accessPolicy: { allowPrivateIm: false, allowSameTeamDelegation: true } };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  expect(document.querySelector('.mem-head .mem-menu-btn')).toBeTruthy();
+  await click('外部插件');
+  await click('邮箱');
+  expect(await screen.findByText('未连接账号')).toBeTruthy();
 });
 it('has matching bilingual memory dictionaries', () => {
   const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();

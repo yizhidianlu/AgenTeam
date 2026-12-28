@@ -10,7 +10,6 @@
   --cd-gap: 12px;
   --cd-sub: var(--paper-inset);
 
-  container: mem-app / inline-size;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -20,6 +19,19 @@
   min-width: 0;
   font-size: 14px;
   line-height: 21px;
+}
+
+.mem-root small {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.mem-root .kb-detail-container {
+  container: mem / inline-size;
+}
+
+.mem-root .kb-hit-prefix {
+  color: color-mix(in srgb, var(--accent) 72%, var(--ink));
 }
 
 :is(.dark, html[data-color-scheme='dark']) .mem-root {
@@ -200,6 +212,12 @@
 .mem-root .sub-grp:first-child {
   padding-top: 4px;
 }
+.mem-root .sub-sep {
+  height: 1px;
+  background: var(--line-subtle);
+  margin: 6px 8px;
+  flex: none;
+}
 .mem-root .sub-item {
   width: 100%;
   min-height: 32px;
@@ -345,6 +363,9 @@
 .mem-root .mcard.warn-accent.is-selected:hover {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+.mem-root .mcard:is(.warn-accent, .warm-accent) :is(.mut, .acct-addr, .acct-foot) {
+  color: color-mix(in srgb, var(--ink-muted) 65%, var(--ink));
 }
 .mem-root .mcard.err-accent {
   border-color: color-mix(in srgb, var(--error) 34%, var(--cd-line));
@@ -505,7 +526,7 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@container mem (min-width: 960px) {
+@container mem (min-width: 860px) {
   .mem-root .mem-card-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -599,15 +620,24 @@
   cursor: pointer;
 }
 .mem-root .mem-card-title-btn::after,
-.mem-root .item-card-title.stretch::after {
+.mem-root .item-card-title.stretch::after,
+.mem-root .kb-card-title::after,
+.mem-root .doc-card-title::after {
   content: '';
   position: absolute;
   inset: -1px;
   border-radius: var(--cd-radius);
 }
+.mem-root .mem-card-title-btn:active,
+.mem-root .item-card-title.stretch:active,
+.mem-root .kb-card-title:active,
+.mem-root .doc-card-title:active {
+  transform: none !important;
+}
 .mem-root .mem-card :is(.btn, .ib, input),
 .mem-root .item-card :is(.btn, .ib, input),
-.mem-root .doc-card :is(.btn, .ib, input) {
+.mem-root .kb-card :is(.btn, .ib, input),
+.mem-root .doc-card :is(button:not(.doc-card-title), input) {
   position: relative;
   z-index: 1;
 }
@@ -922,6 +952,14 @@
 .mem-root .ib.dan:hover {
   background: var(--error-subtle, var(--error-bg));
   color: var(--error);
+}
+.mem-root .mem-menu-btn {
+  display: none;
+}
+@media (max-width: 760px) {
+  .mem-root .mem-menu-btn {
+    display: grid;
+  }
 }
 
 .mem-root .pills {
@@ -1273,6 +1311,9 @@
 .mem-menu button:hover {
   background: var(--hover-bg);
 }
+.mem-menu button.dan {
+  color: color-mix(in srgb, var(--error) 76%, var(--ink));
+}
 .mem-overlay {
   position: absolute;
   inset: 0;
@@ -1419,25 +1460,25 @@ details[open] > .mem-copy > span:first-child {
 }
 
 /* 整卡与控件键盘焦点环（2px --accent，偏移 2px） */
-.mem-root :is(.btn, .ib, .seg3 button, .pill, .sub-item, .src-card, .fold-btn, .acct-card, .plug-ov-card, .kb-card-title):focus-visible {
+.mem-root :is(.btn, .ib, .seg3 button, .pill, .sub-item, .src-card, .fold-btn, .acct-card, .plug-ov-card):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.mem-root :is(.mem-card-title-btn, .item-card-title.stretch):focus-visible {
+.mem-root :is(.mem-card-title-btn, .item-card-title.stretch, .kb-card-title, .doc-card-title):focus-visible {
   outline: 0;
 }
-.mem-root :is(.mem-card-title-btn, .item-card-title.stretch):focus-visible::after {
+.mem-root :is(.mem-card-title-btn, .item-card-title.stretch, .kb-card-title, .doc-card-title):focus-visible::after {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
-/* ===== 响应式容器断点（<1280px 抽屉覆盖 + 18% 黑遮罩） ===== */
+/* ===== 响应式整窗断点（100% 对齐 design-lock §4.2 & §4.4：≥1280 192px侧栏+并排抽屉；<1280 184px+覆盖抽屉+18%遮罩；≤980 168px） ===== */
 @container mem (max-width: 560px) {
   .mem-root .cand-inline-diff {
     grid-template-columns: 1fr;
   }
 }
-@container mem-app (max-width: 1279px) {
+@media (max-width: 1279px) {
   .mem-cols > aside.sub-nav {
     width: 184px;
   }
@@ -1458,7 +1499,7 @@ details[open] > .mem-copy > span:first-child {
     background: rgb(0 0 0 / 0.18);
   }
 }
-@container mem-app (max-width: 980px) {
+@media (max-width: 980px) {
   .mem-cols > aside.sub-nav {
     width: 168px;
     padding: 10px 8px;

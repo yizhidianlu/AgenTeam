@@ -91,7 +91,7 @@ export default function KnowledgeSearchTab({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-medium text-[var(--ink)]">{hit.title}</div>
-          {hit.prefix && <p className="mt-0.5 truncate text-xs text-[var(--accent)]">{hit.prefix}</p>}
+          {hit.prefix && <p className="kb-hit-prefix mt-0.5 truncate text-xs">{hit.prefix}</p>}
         </div>
         <div className="flex shrink-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
           {typeof hit.page === 'number' && (

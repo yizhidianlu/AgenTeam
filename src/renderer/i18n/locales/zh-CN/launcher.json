@@ -236,6 +236,7 @@
       "grants": "团队授权 ↗",
       "mailAvailableCount": "{{count}} 个可用",
       "mailReauthCount": "{{count}} 个需重授权",
+      "mailNotConnected": "未连接账号",
       "mailAccounts": "已连接邮箱账号",
       "mailPrivateIm": "私聊读信",
       "mailTasksAuthorized": "定时任务授权 {{count}}",
