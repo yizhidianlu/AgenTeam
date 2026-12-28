@@ -127,6 +127,9 @@ pub(super) struct State {
     pub legacy_history_ids: BTreeSet<String>,
     // Exclude history from all mutation, merge and scheduler scans.
     pub history: BTreeMap<String, MatterRecord>,
+    pub mode: trace::MatterEngineMode,
+    pub ledger: Option<trace::Ledger>,
+    pub shadow_error: bool,
     dir: PathBuf,
     pub snapshot: Snapshot,
     journal: Option<DurableRecordJournal<Event>>,
@@ -158,7 +161,29 @@ impl State {
             .filter_map(|id| snapshot.records.remove(id).map(|row| (id.clone(), row)))
             .collect();
         let journal = DurableRecordJournal::open(wal, ID, 1, LIMIT)?;
+        let mode = trace::MatterEngineMode::read(root);
+        let mut shadow_error = false;
+        let ledger = if mode == trace::MatterEngineMode::Wave1Only {
+            None
+        } else {
+            match trace::Ledger::open(root).and_then(|mut l| {
+                for r in snapshot.records.values() {
+                    l.observe(r)?;
+                }
+                Ok(l)
+            }) {
+                Ok(l) => Some(l),
+                Err(e) if mode == trace::MatterEngineMode::V2Active => return Err(e),
+                Err(_) => {
+                    shadow_error = true;
+                    None
+                }
+            }
+        };
         Ok(Self {
+            mode,
+            ledger,
+            shadow_error,
             dir,
             legacy_history_ids,
             history,
@@ -221,6 +246,36 @@ impl State {
         let mut writer = self.journal.take().ok_or("Matter journal needs recovery")?;
         let entry = writer.append(now(), 0, event)?;
         self.journal = Some(writer);
+        if self.ledger.is_some() {
+            for change in &entry.event.changes {
+                let archived;
+                let row = match change {
+                    Change::Save(r) => r.as_ref(),
+                    Change::Archive(id) | Change::Suppress(id, ..) => {
+                        let Some(r) = self.snapshot.records.get(id) else {
+                            continue;
+                        };
+                        archived = {
+                            let mut r = r.clone();
+                            r.revision += 1;
+                            r.status = Status::Archived;
+                            r
+                        };
+                        &archived
+                    }
+                    _ => continue,
+                };
+                if self
+                    .ledger
+                    .as_mut()
+                    .is_some_and(|l| l.observe(row).is_err())
+                {
+                    self.shadow_error = true;
+                    self.ledger = None;
+                    break;
+                }
+            }
+        }
         self.snapshot.apply(entry.event);
         // The journal is the commit point. A failed checkpoint never turns a
         // successful claim into a client retry or truncates uncheckpointed data.

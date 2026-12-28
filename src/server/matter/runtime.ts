@@ -71,9 +71,13 @@ export function observeMatterBlock(getEngine: () => SessionEngine, type: string,
     const { handleMatter } = await import('../admin-api');
     const result = await handleMatter('list', {});
     if (!result.success || !Array.isArray(result.data)) return;
-    const linked = (result.data as MatterRecord[]).filter(row => row.status === 'in_progress'
+    const candidates = (result.data as MatterRecord[]).filter(row => row.status === 'in_progress'
       && row.confidenceTier === 'confirmed' && row.sourceAnchor.sessionId === sessionId
       && row.sourceAnchor.channelKind === origin);
+    const exact = candidates.filter(row => row.sourceAnchor.turnId === turnId
+      || row.sourceTurnIds?.includes(turnId));
+    const linked = exact.length ? exact : candidates.filter(row =>
+      candidates.length === 1 && !row.sourceAnchor.turnId && !row.sourceTurnIds?.length);
     const data = current();
     if (linked.length !== 1 || !data) return;
     const question = type === 'ask-user-question:request' ? singleQuestion(data) : null;

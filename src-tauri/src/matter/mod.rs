@@ -1,5 +1,6 @@
 //! One local writer for host IPC and internal, live-turn management calls.
 mod artifact;
+mod collector;
 pub(crate) mod decision;
 mod evidence;
 mod interaction;
@@ -8,6 +9,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod ownership;
 mod projection;
 mod storage;
+pub(crate) mod trace;
 pub(crate) mod wechat_owners;
 use projection::LiveActivityEvidence;
 #[cfg(test)]
@@ -237,6 +239,7 @@ impl MatterRecord {
             if !trace.suggested_merge_matter_ids.is_empty() {
                 out["suggestedMergeMatterIds"] = json!(trace.suggested_merge_matter_ids);
             }
+            out["sourceTurnIds"] = json!(trace.source_turn_ids);
             out["hostRequests"] = json!(trace
                 .pending
                 .iter()
@@ -463,8 +466,29 @@ impl MatterStore {
                 return Err("Source is outside this turn".into());
             }
         }
-        let existing =
-            lifecycle::find(state, &input)?.or_else(|| host.as_mut()?.2.resolve(state, &input));
+        let work = host
+            .as_ref()
+            .filter(|_| state.ledger.is_some())
+            .and_then(|h| h.2.keys.iter().find(|k| k.starts_with("work:")));
+        let existing = if let Some(work) = work {
+            state
+                .snapshot
+                .records
+                .values()
+                .find(|r| {
+                    r.team_id == input.team_id
+                        && r.workspace_id == input.workspace_id
+                        && r.source_anchor.session_id == a.session_id
+                        && r.source_anchor.turn_id == a.turn_id
+                        && r.source_anchor.channel_kind == a.channel_kind
+                        && r.host_trace
+                            .as_ref()
+                            .is_some_and(|t| t.merge_keys.contains(work))
+                })
+                .cloned()
+        } else {
+            lifecycle::find(state, &input)?.or_else(|| host.as_mut()?.2.resolve(state, &input))
+        };
         if let Some(mut existing) = existing {
             if !existing.visible(caller) || existing.status == Status::Archived {
                 return Err("Matter not found".into());
@@ -567,7 +591,28 @@ impl MatterStore {
         if action == "create" && caller.is_some_and(|c| c.bound_only) {
             return Err("Matter not found".into());
         }
+        if state.mode == trace::MatterEngineMode::V2Active && state.ledger.is_none() {
+            return Err("Trace ledger unavailable".into());
+        }
         if action == "list" {
+            if state.mode == trace::MatterEngineMode::V2Active {
+                let history = input["includeHistory"] == true || input["includeArchived"] == true;
+                let rows = state
+                    .ledger
+                    .as_ref()
+                    .ok_or("Trace unavailable")?
+                    .list(live)
+                    .into_iter()
+                    .filter(|v| {
+                        (history || v["status"] != "archived")
+                            && v["id"]
+                                .as_str()
+                                .and_then(|id| state.snapshot.records.get(id))
+                                .is_some_and(|r| r.visible(caller))
+                    })
+                    .collect();
+                return Ok(Value::Array(rows));
+            }
             let mut rows = Vec::new();
             let history = input["includeHistory"] == true || input["includeArchived"] == true;
             for row in state
@@ -637,6 +682,16 @@ impl MatterStore {
                     && !d.current()
                 {
                     out["deliverables"][i]["stale"] = json!(true);
+                }
+            }
+            if state.mode == trace::MatterEngineMode::V2Active {
+                let v = state
+                    .ledger
+                    .as_ref()
+                    .and_then(|l| l.detail(&row.id, live))
+                    .ok_or("Missing trace")?;
+                if let (Some(map), Value::Object(fields)) = (out.as_object_mut(), v) {
+                    map.extend(fields);
                 }
             }
             return Ok(out);

@@ -2940,7 +2940,11 @@ mod session_birth_runtime_ipc_tests {
                 cmd: "birth_fields".into(),
                 callback: CallbackFn(0),
                 error: CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }.parse().unwrap(),
                 body,
                 headers: Default::default(),
                 invoke_key: INVOKE_KEY.to_string(),

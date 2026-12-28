@@ -13,7 +13,7 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
-    fn links(&self, r: &MatterRecord) -> bool {
+    pub(super) fn links(&self, r: &MatterRecord) -> bool {
         r.team_id == self.team
             && r.source_anchor.session_id == self.session
             && r.host_trace.as_ref().is_some_and(|t| {

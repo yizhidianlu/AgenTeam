@@ -198,11 +198,10 @@ pub(super) async fn reconcile_pending(store: &MatterStore) -> Result<(), String>
     let live = LiveActivityEvidence::collect(store).await?;
     for (session, entries) in pending {
         for (key, target) in entries {
-            if live
-                .running_turns
-                .iter()
-                .any(|(s, _)| s == &session || s == &target)
-                || requests.contains(&(session.clone(), key.clone(), target.clone()))
+            if key.strip_prefix("file:").is_some_and(|turn| {
+                live.running_turns
+                    .contains(&(session.clone(), turn.to_owned()))
+            }) || requests.contains(&(session.clone(), key.clone(), target.clone()))
             {
                 continue;
             }
@@ -218,7 +217,12 @@ pub(super) async fn reconcile_pending(store: &MatterStore) -> Result<(), String>
             } else if !key.starts_with("reply:") && !key.starts_with("file:") {
                 continue;
             }
-            store.finish_with_keys(&key, &target, false, now(), &[])?;
+            if store.finish_with_keys(&key, &target, false, now(), &[])? {
+                let mut state = store.lock()?;
+                if let Some(ledger) = state.ledger.as_mut() {
+                    ledger.interrupt(&key, &target)?;
+                }
+            }
         }
     }
     Ok(())
