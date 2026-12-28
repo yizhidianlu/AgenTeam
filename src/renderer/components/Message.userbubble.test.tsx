@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { Message as MessageType } from '@/types/chat';
 
@@ -258,4 +258,87 @@ it('updates attachment-only changes while skipping an unchanged message row', ()
   );
   rerender(<Message message={{ ...changed, attachments: [] }} />);
   expect(container.querySelector('img:not([data-file-icon-id])')).toBeNull();
+});
+
+describe('user bubble overflow measurement', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const expand = () => screen.queryByRole('button', { name: '展开' });
+  const frame = () => act(async () => {
+    await new Promise(requestAnimationFrame);
+  });
+
+  async function mount(viewport: number, height: number, initialUserCollapsed = false) {
+    vi.stubGlobal('innerHeight', viewport);
+    const text = String.raw`把完整的日志文件和问题记录导出一份放到 "C:\Users\guest\Dropbox\Workspace\AgenTeam\Bug"`;
+    const { container } = render(
+      <Message message={userMsg(text)} initialUserCollapsed={initialUserCollapsed} />,
+    );
+    const body = container.querySelector('.user-message-content')!.parentElement!;
+    Object.defineProperties(body, {
+      scrollHeight: { value: height },
+      clientHeight: { value: height },
+    });
+    await frame();
+    expect(body).toHaveTextContent(text);
+    return body;
+  }
+
+  async function resize(height: number) {
+    vi.stubGlobal('innerHeight', height);
+    window.dispatchEvent(new Event('resize'));
+    await frame();
+  }
+
+  it('keeps one line visible when mounted minimized', async () => {
+    const body = await mount(0, 28);
+    expect(body.style.maxHeight).toBe('');
+    expect(expand()).toBeNull();
+    expect(body).toBeVisible();
+  });
+
+  it('clears an overestimated initial collapse', async () => {
+    const body = await mount(800, 120, true);
+    expect(expand()).toBeNull();
+    expect(body.style.maxHeight).toBe('');
+  });
+
+  it.each([true, false])('preserves initial collapse %s until layout', async initial => {
+    const body = await mount(800, 0, initial);
+    await resize(700);
+    expect(Boolean(expand())).toBe(initial);
+    expect(body.style.maxHeight).toBe(initial ? '400px' : '');
+  });
+
+  it('uses the safe fallback until the window is restored', async () => {
+    const body = await mount(0, 450);
+    expect(body.style.maxHeight).toBe('400px');
+    expect(expand()).toBeInTheDocument();
+    await resize(1000);
+    expect(expand()).toBeNull();
+    expect(body.style.maxHeight).toBe('');
+  });
+
+  it('respects manual expansion across resizes', async () => {
+    const body = await mount(800, 600);
+    expect(body.style.maxHeight).toBe('400px');
+    fireEvent.click(expand()!);
+    expect(expand()).toBeNull();
+    await resize(700);
+    expect(body.style.maxHeight).toBe('');
+    expect(expand()).toBeNull();
+  });
+
+  it('tracks both directions and updates the cap while collapsed', async () => {
+    const body = await mount(1000, 450);
+    expect(expand()).toBeNull();
+    await resize(700);
+    expect(body.style.maxHeight).toBe('350px');
+    expect(expand()).toBeInTheDocument();
+    await resize(800);
+    expect(body.style.maxHeight).toBe('400px');
+    await resize(1000);
+    expect(body.style.maxHeight).toBe('');
+    expect(expand()).toBeNull();
+  });
 });

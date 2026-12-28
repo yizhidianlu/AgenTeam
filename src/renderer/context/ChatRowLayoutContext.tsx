@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useMemo, type ReactNode } from 
 
 export type RowLayoutChangeReason =
   | 'user-message-collapse-measured'
+  | 'user-message-collapse-cleared'
   | 'user-message-expand'
   | 'block-group-expand'
   | 'process-row-expand'
