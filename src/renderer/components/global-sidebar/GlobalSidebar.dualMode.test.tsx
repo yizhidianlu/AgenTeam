@@ -340,6 +340,8 @@ describe('GlobalSidebar dual-mode switch (智能体会话 ↔ 智能体会议)',
     expect(sliderRule).toContain('width: calc(50% - 3px)');
     expect(sliderRule).toContain('background: #fff');
     expect(rule('.global-sidebar-nav-dot-accent')).toContain('background: var(--accent)');
+    expect(rule('.global-sidebar-nav-dot-success')).toContain('background: var(--success)');
+    expect(rule('.global-sidebar-nav-dot-warm')).toContain('background: var(--accent-warm)');
     expect(rule('.global-sidebar-rail-dot')).toContain('background: var(--accent)');
     expect(sliderRule).toContain('box-shadow: var(--theme-shadow-xs)');
     expect(sliderRule).toContain('transition: transform 210ms cubic-bezier(0.22, 1, 0.36, 1)');
