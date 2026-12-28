@@ -131,7 +131,7 @@ export function TeamBoard({
   const decisions = matters.flatMap(matter => {
     if (!teamAgentIds.includes(matter.teamId) || matter.confidenceTier !== 'confirmed'
       || matter.status !== 'needs_me' || (matter.snoozedUntilMs ?? 0) > now.getTime()) return [];
-    const decision = matter.decisions.find(item =>
+    const decision = (matter.decisions ?? []).find(item =>
       item.status === 'pending' && (item.expiresAtMs ?? Infinity) > now.getTime());
     if (!decision) return [];
     const source = decision.sourceSessionId || matter.sourceAnchor?.sessionId;

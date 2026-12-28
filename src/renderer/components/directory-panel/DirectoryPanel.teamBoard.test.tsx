@@ -452,4 +452,26 @@ describe('TeamBoard', () => {
     expect(board).toHaveTextContent('暂无团队成员');
     expect(within(board).queryAllByRole('button')).toHaveLength(0);
   });
+
+  it('does not crash when matterList returns V2 lightweight needs_me matters without decisions', async () => {
+    mocks.list.mockResolvedValue([
+      {
+        id: 'v2-light-board',
+        revision: 1,
+        createdAtMs: 1,
+        updatedAtMs: 2,
+        status: 'needs_me',
+        section: 'needs_me',
+        title: 'V2 轻量事项',
+        teamId: 'team-1',
+        workspaceId: 'ws-1',
+        ownerEmployeeId: 'worker',
+        sourceAnchor: { sessionId: 'session-worker', messageId: 'msg-1', turnId: 't-1', quote: '', channelKind: 'desktop' },
+        confidenceTier: 'confirmed',
+      },
+    ]);
+    const board = await openBoard({ onOpenSession: vi.fn() });
+    expect(within(board).queryAllByTestId('board-decision')).toHaveLength(0);
+    expect(board).toHaveTextContent('成员 6');
+  });
 });

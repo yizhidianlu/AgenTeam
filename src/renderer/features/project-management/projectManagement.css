@@ -271,6 +271,26 @@
 }
 .pm-root .tag:hover { color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .pm-root .tag.pl { background: none; color: var(--ink-muted); }
+.pm-root .tag.calm {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--paper-inset);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex: none;
+}
+.pm-root .tag.calm:hover { color: var(--ink-muted); box-shadow: none; }
+.pm-root .run-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .pm-root .more {
   display: block;
   height: 32px;
@@ -453,7 +473,19 @@
   margin-bottom: 6px;
 }
 .pm-root .a-row .nm { flex: 1; }
-.pm-root .proc li { font-size: 12px; line-height: 28px; color: var(--ink-muted); padding-left: 12px; }
+.pm-root .proc li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-muted);
+  padding: 2px 4px 2px 12px;
+  border-radius: 6px;
+}
+.pm-root .proc li:hover { background: var(--hover-bg); }
+.pm-root .proc li .ell { flex: 1; }
 .pm-root .d-b .disc { font-size: 12px; height: 28px; font-weight: 500; color: var(--ink-muted); }
 
 /* 浮层 */

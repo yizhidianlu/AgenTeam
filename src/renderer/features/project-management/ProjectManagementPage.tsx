@@ -56,7 +56,13 @@ import { useEmployees } from '@/hooks/useEmployees';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { copyPlainText } from '@/utils/clipboard';
 import { listenWithCleanup } from '@/utils/tauriListen';
-import type { MatterDeliverable, MatterDeliverableInput, MatterRecord } from '../../../shared/types/matter';
+import {
+  decisionsOf,
+  deliverablesOf,
+  type MatterDeliverable,
+  type MatterDeliverableInput,
+  type MatterRecord,
+} from '../../../shared/types/matter';
 import { useLivePlans } from './livePlans';
 import { subscribeMatterFocus } from './matterFocus';
 import {
@@ -71,6 +77,7 @@ import {
   buildMatterViews,
   defaultPmLabels,
   getOpenDecision,
+  mapMatter,
   type PmArtifact,
   type PmArtifactType,
   type PmDayGroup,
@@ -220,9 +227,16 @@ function evidenceOf(evidence: PmEvidence): { key: string; className: string; ico
   }
 }
 
+function isConfirmingDecisionError(error: unknown): boolean {
+  if (error instanceof Error) {
+    return /confirming[-_\s]?decision|confirming/i.test(error.message);
+  }
+  return typeof error === 'string' && /confirming[-_\s]?decision|confirming/i.test(error);
+}
+
 function mergedDeliverablesFor(source: MatterRecord, target: MatterRecord): MatterDeliverableInput[] {
-  const existingIds = new Set(target.deliverables.map((deliverable) => deliverable.id));
-  return source.deliverables
+  const existingIds = new Set(deliverablesOf(target).map((deliverable) => deliverable.id));
+  return deliverablesOf(source)
     .filter((deliverable) => deliverable.kind !== 'summary_anchor')
     .map((deliverable) => ({
       id: `merge-${source.id}-${deliverable.id}`,
@@ -245,7 +259,7 @@ function archivedOptimistic(record: MatterRecord): MatterRecord {
     snoozedUntilMs: null,
     externalWaits: [],
     expiresAtMs: null,
-    decisions: record.decisions.map((decision) => (
+    decisions: decisionsOf(record).map((decision) => (
       decision.status === 'pending' ? { ...decision, status: 'dismissed' as const } : decision
     )),
   };
@@ -396,6 +410,9 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const timersRef = useRef<Set<number>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const drawerIdRef = useRef<string | null>(null);
   const deferredRef = useRef<DeferredTransaction[]>([]);
   const inFlightRef = useRef(new Map<DeferredTransaction, Promise<boolean>>());
   const pendingOverlay = useSyncExternalStore(
@@ -406,6 +423,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const [loadState, setLoadState] = useState<LoadState>('loading');
   const [matters, setMatters] = useState<MatterRecord[]>([]);
+  const [detailRecord, setDetailRecord] = useState<{ id: string; record: MatterRecord } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [view, setView] = useState<ViewMode>('matters');
   const [teamFilter, setTeamFilter] = useState('all');
@@ -483,6 +501,15 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       minutes: (n) => tx('matter.pm.labelMinutes', { n }),
       hours: (n) => tx('matter.pm.labelHours', { n }),
       days: (n) => tx('matter.pm.labelDays', { n }),
+      stepsProgress: (completed, total) => tx('matter.pm.stepsProgress', { completed, total }),
+      confirmingResultTag: tx('matter.pm.confirmingResultTag'),
+      conclusionOnlyTag: tx('matter.pm.conclusionOnlyTag'),
+      traceTurnStarted: tx('matter.pm.traceTurnStarted'),
+      traceDispatch: tx('matter.pm.traceDispatch'),
+      traceCrossTeamDispatch: tx('matter.pm.traceCrossTeamDispatch'),
+      traceGoal: tx('matter.pm.traceGoal'),
+      traceFinalReply: tx('matter.pm.traceFinalReply'),
+      traceFailed: tx('matter.pm.traceFailed'),
     };
   }, [t]);
 
@@ -520,7 +547,22 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     return activeTeam.ids.has(teamId);
   }, [activeTeam]);
 
+  const fetchDrawerDetail = useCallback(async (id: string) => {
+    if (!matterStoreAvailable()) return;
+    const seq = ++detailSeqRef.current;
+    try {
+      const record = await matterGet(id);
+      if (!aliveRef.current || detailSeqRef.current !== seq || drawerIdRef.current !== id) return;
+      if (record && typeof record === 'object') {
+        setDetailRecord({ id, record });
+      }
+    } catch {
+      // Fall back quietly to the list projection if detail fetch fails.
+    }
+  }, []);
+
   const load = useCallback(async (mode: 'initial' | 'silent' | 'retry') => {
+    const seq = ++loadSeqRef.current;
     if (!matterStoreAvailable()) {
       setMatters([]);
       setLoadState('ready');
@@ -529,15 +571,29 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (mode !== 'silent') setLoadState('loading');
     try {
       const list = await matterList(true);
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || loadSeqRef.current !== seq) return;
       setMatters(Array.isArray(list) ? list : []);
       setNowMs(Date.now());
       setLoadState('ready');
+      if (mode === 'silent' && drawerIdRef.current) {
+        void fetchDrawerDetail(drawerIdRef.current);
+      }
     } catch {
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || loadSeqRef.current !== seq) return;
       setLoadState('error');
     }
-  }, []);
+  }, [fetchDrawerDetail]);
+
+  useEffect(() => {
+    drawerIdRef.current = drawerId;
+    if (!drawerId) {
+      detailSeqRef.current += 1;
+      setDetailRecord(null);
+      return;
+    }
+    setDetailRecord((prev) => (prev?.id === drawerId ? prev : null));
+    void fetchDrawerDetail(drawerId);
+  }, [drawerId, fetchDrawerDetail]);
 
   useEffect(() => {
     void load('initial');
@@ -589,24 +645,34 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     [effectiveMatters, movedOut],
   );
 
-  const views = useMemo(() => buildMatterViews(visibleRecords, {
+  const viewCtx = useMemo(() => ({
     nowMs,
     employeeNameById,
     fallbackOwnerName: labels.fallbackOwnerName,
     hiddenArtifactKeys: hiddenKeys,
     livePlans,
     labels,
-  }), [visibleRecords, nowMs, employeeNameById, labels, hiddenKeys, livePlans]);
+  }), [nowMs, employeeNameById, labels, hiddenKeys, livePlans]);
+
+  const views = useMemo(
+    () => buildMatterViews(visibleRecords, viewCtx),
+    [visibleRecords, viewCtx],
+  );
 
   const artifacts = useMemo(
     () => buildArtifactList(views, { nowMs, hiddenArtifactKeys: hiddenKeys }),
     [views, nowMs, hiddenKeys],
   );
 
-  const drawerView = useMemo(
-    () => (drawerId ? views.find((v) => v.id === drawerId) ?? null : null),
-    [drawerId, views],
-  );
+  const drawerView = useMemo(() => {
+    if (!drawerId) return null;
+    if (detailRecord && detailRecord.id === drawerId && !movedOut.has(drawerId)) {
+      const overlaid = applyPendingMatterOverlay([detailRecord.record], pendingOverlay)[0];
+      const mapped = overlaid ? mapMatter(overlaid, viewCtx) : null;
+      if (mapped) return mapped;
+    }
+    return views.find((v) => v.id === drawerId) ?? null;
+  }, [drawerId, detailRecord, movedOut, pendingOverlay, viewCtx, views]);
 
   useEffect(() => {
     if (drawerId) closeBtnRef.current?.focus();
@@ -644,6 +710,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       if (!exists) return [record, ...prev];
       return prev.map((r) => (r.id === record.id ? record : r));
     });
+    setDetailRecord((prev) => (prev && prev.id === record.id ? { id: record.id, record } : prev));
   }, []);
 
   const commitDeferred = useCallback((tx: DeferredTransaction, clearToastId?: number): Promise<boolean> => {
@@ -665,13 +732,22 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         clearPendingMatterOverlay(tx.ids);
         if (!aliveRef.current) return false;
         setMatters((prev) => mergeRecordsInto(prev, committed));
+        setDetailRecord((prev) => {
+          if (!prev) return prev;
+          const updated = committed.find((item) => item.id === prev.id);
+          return updated ? { id: updated.id, record: updated } : prev;
+        });
         setNowMs(Date.now());
         return true;
-      } catch {
+      } catch (error) {
         clearPendingMatterOverlay(tx.ids);
         if (!aliveRef.current) return false;
         void load('silent');
-        showToast(t('matter.pm.toastActionFailed'));
+        showToast(
+          isConfirmingDecisionError(error)
+            ? t('matter.pm.toastConfirmingPending')
+            : t('matter.pm.toastActionFailed'),
+        );
         return false;
       } finally {
         inFlightRef.current.delete(tx);
@@ -988,7 +1064,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       submittingRef.current = Math.max(0, submittingRef.current - 1);
       return;
     }
-    const latestDecision = latest.decisions.find((item) => item.decisionId === decision.decision.decisionId) ?? decision.decision;
+    const latestDecision = decisionsOf(latest).find((item) => item.decisionId === decision.decision.decisionId) ?? decision.decision;
     let result: Awaited<ReturnType<typeof submitMatterDecision>>;
     try {
       result = await submitMatterDecision({
@@ -1102,11 +1178,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const archiveLatest = useCallback(async (id: string): Promise<MatterRecord> => {
     let current = await matterGet(id);
     if (current.status === 'archived') return current;
-    if (current.decisions.some((d) => d.status === 'confirming')) {
+    if (decisionsOf(current).some((d) => d.status === 'confirming')) {
       throw new Error('confirming-decision');
     }
     for (;;) {
-      const pending = current.decisions.find((d) => d.status === 'pending');
+      const pending = decisionsOf(current).find((d) => d.status === 'pending');
       if (!pending) break;
       current = await matterDismissDecision({
         id: current.id,
@@ -1471,7 +1547,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     const targetOptimistic: MatterRecord = {
       ...targetFresh,
       deliverables: [
-        ...targetFresh.deliverables,
+        ...deliverablesOf(targetFresh),
         ...mergedDeliverables.map((deliverable) => ({
           ...deliverable,
           verificationStatus: 'attached' as const,
@@ -1491,7 +1567,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       async () => {
         const latestSource = await matterGet(sourceFresh.id);
         let latestTarget = await matterGet(targetFresh.id);
-        if (latestSource.decisions.some((decision) => decision.status === 'confirming')) {
+        if (decisionsOf(latestSource).some((decision) => decision.status === 'confirming')) {
           throw new Error('confirming-decision');
         }
         const pendingDeliverables = mergedDeliverablesFor(latestSource, latestTarget);
@@ -1615,6 +1691,14 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     </button>
   );
 
+  const openConclusionTarget = useCallback((viewItem: PmMatterView, triggerEl?: HTMLElement | null) => {
+    if (viewItem.finalReplyMessageId && viewItem.chat?.sessionId) {
+      props.onOpenSession?.(viewItem.chat.sessionId, viewItem.finalReplyMessageId);
+      return;
+    }
+    openDialog({ kind: 'conclusion', matterId: viewItem.id }, triggerEl);
+  }, [openDialog, props]);
+
   const renderArtifactTag = (viewItem: PmMatterView) => {
     const artifact = viewItem.primaryArtifact;
     if (artifact) {
@@ -1629,15 +1713,23 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         </button>
       );
     }
+    if (viewItem.conclusionOnly) {
+      return (
+        <button
+          type="button"
+          className="tag pl"
+          onClick={(event) => openConclusionTarget(viewItem, triggerRefCapture(event))}
+        >
+          {t('matter.pm.conclusionOnlyTag')}
+        </button>
+      );
+    }
     if (viewItem.conclusion) {
       return (
         <button
           type="button"
           className="tag pl"
-          onClick={(event) => {
-            const trigger = triggerRefCapture(event);
-            openDialog({ kind: 'conclusion', matterId: viewItem.id }, trigger);
-          }}
+          onClick={(event) => openConclusionTarget(viewItem, triggerRefCapture(event))}
         >
           {t('matter.pm.onlyConclusion')}
         </button>
@@ -1661,7 +1753,47 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const renderDecisionCard = (viewItem: PmMatterView, inDrawer: boolean) => {
     const decision = viewItem.decision;
-    if (!decision) return null;
+    if (!decision) {
+      if (inDrawer) return null;
+      return (
+        <article key={viewItem.id} className="card" data-card={viewItem.id}>
+          <div className="info">
+            <div className="top">
+              <button
+                type="button"
+                className="tt ell"
+                onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+              >
+                {viewItem.title}
+              </button>
+              <span className="wt num">{t('matter.pm.elapsedWaiting', { elapsed: viewItem.elapsedLabel })}</span>
+            </div>
+            <p className="q">{viewItem.activity || viewItem.goal}</p>
+          </div>
+          <div className="acts">
+            <button
+              type="button"
+              className="btn pri"
+              onClick={() => openDecisionChat(viewItem)}
+            >
+              {t('matter.pm.goChat')}
+            </button>
+          </div>
+          <div className="cx">
+            <button
+              type="button"
+              className="ib"
+              aria-label={t('matter.pm.more')}
+              aria-haspopup="menu"
+              aria-expanded={false}
+              onClick={(event) => openCardMenu(viewItem, triggerRefCapture(event) ?? event.currentTarget)}
+            >
+              <MoreIcon size={16} />
+            </button>
+          </div>
+        </article>
+      );
+    }
     const ui = decisionUi[viewItem.id] ?? { phase: 'idle' as const };
     const busy = ui.phase === 'busy';
     const confirming = ui.phase === 'confirming';
@@ -2016,10 +2148,15 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                   >
                     {viewItem.title}
                   </button>
-                  <span className="m ell">
-                    {viewItem.hold
-                      ? (viewItem.activity || t('matter.pm.awaitingMerge'))
-                      : `${viewItem.execName}${viewItem.activity ? ` · ${viewItem.activity}` : ''}`}
+                  <span className="run-meta m">
+                    {viewItem.confirmingResult ? (
+                      <span className="tag calm">{t('matter.pm.confirmingResultTag')}</span>
+                    ) : null}
+                    <span className="ell">
+                      {viewItem.hold
+                        ? (viewItem.activity || t('matter.pm.awaitingMerge'))
+                        : `${viewItem.execName}${viewItem.activity ? ` · ${viewItem.activity}` : ''}`}
+                    </span>
                   </span>
                   <span className="m r num">{viewItem.steps}</span>
                   <span className="m r num">{viewItem.elapsedLabel}</span>
@@ -2241,13 +2378,13 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
             {t('matter.pm.openArtifact')}
           </button>,
         );
-      } else if (drawerView.conclusion) {
+      } else if (drawerView.conclusion || drawerView.conclusionOnly) {
         footerButtons.push(
           <button
             key="concl"
             type="button"
             className="btn pri"
-            onClick={(event) => openDialog({ kind: 'conclusion', matterId: drawerView.id }, triggerRefCapture(event))}
+            onClick={(event) => openConclusionTarget(drawerView, triggerRefCapture(event))}
           >
             {t('matter.pm.viewConclusion')}
           </button>,
@@ -2309,6 +2446,9 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               <span className="st">
                 <span className={`dot ${status.dot}${drawerView.state === 'running' && drawerView.hold ? ' hold' : ''}`} />
                 {t(`matter.pm.${status.labelKey}`)}
+                {drawerView.confirmingResult ? (
+                  <span className="tag calm">{t('matter.pm.confirmingResultTag')}</span>
+                ) : null}
               </span>
               <span className="sp" />
               <button
@@ -2422,8 +2562,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                     </div>
                   );
                 })}
-                {drawerView.artifacts.length === 0 && drawerView.conclusion ? (
-                  <p className="goal">{drawerView.conclusion}</p>
+                {drawerView.artifacts.length === 0 && (drawerView.conclusion || drawerView.conclusionOnly) ? (
+                  <p className="goal">{drawerView.conclusion ?? t('matter.pm.conclusionOnlyTag')}</p>
                 ) : null}
                 {drawerView.processFiles.length > 0 ? (
                   <>
@@ -2438,9 +2578,26 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                     </button>
                     {procOpen ? (
                       <ul className="proc">
-                        {drawerView.processFiles.map((file, index) => (
-                          <li key={`${file}-${index}`} className="ell">{file}</li>
-                        ))}
+                        {drawerView.processFiles.map((file, index) => {
+                          const gone = file.evidence === 'missing';
+                          const actionLabel = gone
+                            ? t('matter.pm.relocate')
+                            : (file.type === 'PR' || file.type === '发布' ? t('matter.pm.openLink') : t('matter.pm.locateFile'));
+                          return (
+                            <li key={`${file.id}-${index}`}>
+                              <span className="ell" title={file.pathOrUrl}>{file.name}</span>
+                              {file.pathOrUrl ? (
+                                <button
+                                  type="button"
+                                  className="btn gho sm"
+                                  onClick={() => { void relocateArtifact(file.deliverable); }}
+                                >
+                                  {actionLabel}
+                                </button>
+                              ) : null}
+                            </li>
+                          );
+                        })}
                       </ul>
                     ) : null}
                   </>

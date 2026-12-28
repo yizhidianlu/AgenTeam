@@ -1511,7 +1511,17 @@
       "labelMinutes": "{{n}} min",
       "labelHours": "{{n}} h",
       "labelDays": "{{n}} d",
-      "statusQueued": "Queued"
+      "statusQueued": "Queued",
+      "stepsProgress": "{{completed}}/{{total}} steps done",
+      "confirmingResultTag": "Confirming result",
+      "conclusionOnlyTag": "Conclusion only",
+      "traceTurnStarted": "Turn started",
+      "traceDispatch": "Dispatch",
+      "traceCrossTeamDispatch": "Cross-team dispatch",
+      "traceGoal": "Goal",
+      "traceFinalReply": "Final reply",
+      "traceFailed": "Failed",
+      "toastConfirmingPending": "A reply is still being confirmed. Please try again shortly."
     }
   }
 }

@@ -3,6 +3,7 @@ import { routeSessionSend } from '../server/inbox/admin-handler';
 import { describe, expect, it, vi } from 'vitest';
 import {
   countPendingNeedsMeMatters,
+  getActiveMatterDecision,
   isExecutableDeliverablePath,
   isSafeHttpUrl,
   submitMatterDecision,
@@ -38,7 +39,10 @@ function makeDecision(overrides: Partial<MatterDecision> = {}): MatterDecision {
   };
 }
 
-function makeMatter(overrides: Partial<MatterRecord> = {}): MatterRecord {
+function makeMatter(overrides: Partial<MatterRecord> = {}): MatterRecord & {
+  decisions: MatterDecision[];
+  deliverables: NonNullable<MatterRecord['deliverables']>;
+} {
   return {
     id: 'm-1',
     revision: 2,
@@ -62,13 +66,13 @@ function makeMatter(overrides: Partial<MatterRecord> = {}): MatterRecord {
       channelKind: 'desktop',
     },
     lockedFields: [],
-    decisions: [makeDecision()],
-    deliverables: [],
     linkedWatcherTaskIds: [],
     confidenceTier: 'confirmed',
     expiresAtMs: null,
     undoHistory: [],
     ...overrides,
+    decisions: overrides.decisions ?? [makeDecision()],
+    deliverables: overrides.deliverables ?? [],
   };
 }
 
@@ -225,5 +229,34 @@ describe('matterClient helpers & 3A decision submission', () => {
     expect(isSafeHttpUrl('http://localhost:3000')).toBe(true);
     expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeHttpUrl('file:///C:/Windows/System32/cmd.exe')).toBe(false);
+  });
+
+  it('handles V2 lightweight records without decisions in countPendingNeedsMeMatters and getActiveMatterDecision', () => {
+    const v2Needs = {
+      id: 'm-v2-needs',
+      revision: 1,
+      createdAtMs: 1000,
+      updatedAtMs: 2000,
+      status: 'needs_me',
+      section: 'needs_me',
+      title: 'V2 等待项',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: {
+        sessionId: 'sess-origin-1',
+        messageId: 'msg-1',
+        turnId: 'turn-1',
+        quote: '请确认',
+        channelKind: 'desktop',
+      },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+    } as unknown as MatterRecord;
+    const v2Muted = { ...v2Needs, id: 'm-v2-muted', reminderMuted: true, section: 'earlier' } as unknown as MatterRecord;
+
+    expect(getActiveMatterDecision(v2Needs)).toBeNull();
+    expect(countPendingNeedsMeMatters([v2Needs, v2Muted])).toBe(1);
   });
 });

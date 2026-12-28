@@ -183,7 +183,7 @@ describe('matterViewModel', () => {
     const view = views[0];
     expect(view.conclusion).toBe('复盘结论：三条改进项');
     expect(view.artifacts).toHaveLength(1);
-    expect(view.processFiles).toEqual(['草稿.md']);
+    expect(view.processFiles.map((f) => f.name)).toEqual(['草稿.md']);
   });
 
   it('maps artifact type, evidence and dedupes by path keeping the highest version', () => {
@@ -277,5 +277,237 @@ describe('matterViewModel', () => {
     expect(view.fullTimeline.length).toBeGreaterThanOrEqual(view.timeline.length);
     expect(view.fullTimeline.some((n) => (n.depth ?? 0) >= 1)).toBe(true);
     expect(view.fullTimeline.at(-1)?.state).toBe('wait');
+  });
+
+  it('handles V2 lightweight summary records without decisions/deliverables and surfaces V2 signals', () => {
+    const v2Summary = {
+      id: 'v2-light-1',
+      revision: 3,
+      createdAtMs: NOW - 20 * 60_000,
+      updatedAtMs: NOW - 5 * 60_000,
+      status: 'completed',
+      section: 'completed_today',
+      derivedStatus: 'completed',
+      title: '重构任务投影',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: {
+        sourceKind: 'chat',
+        sessionId: 'sess-v2',
+        messageId: 'msg-v2-origin',
+        turnId: 'turn-v2',
+        quote: '重构任务投影',
+        channelKind: 'desktop',
+      },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      dormantGraceElapsed: false,
+      confirmingResult: true,
+      hasActiveEvidence: false,
+      awaitingMerge: true,
+      mainArtifact: {
+        pathOrUrl: 'https://github.com/yizhidianlu/AgenTeam/pull/25',
+        kind: 'pr',
+        role: 'primary',
+        evidence: 'attached',
+        prState: 'open',
+        sha256: null,
+        sizeBytes: null,
+        locateOnly: false,
+        version: 1,
+        producedAtMs: NOW - 5 * 60_000,
+      },
+      artifactCount: 1,
+      conclusionOnly: true,
+      hasConclusion: true,
+      traceContext: { traceId: 'v2-light-1', parentSpanId: 'turn-v2', workKey: null },
+      steps: { total: 3, completed: 2 },
+    } as unknown as MatterRecord;
+
+    const [view] = buildMatterViews([v2Summary], ctx);
+    expect(view.state).toBe('completed');
+    expect(view.section).toBe('completed_today');
+    expect(view.hold).toBe(true);
+    expect(view.steps).toContain('2/3');
+    expect((view as { confirmingResult?: boolean }).confirmingResult).toBe(true);
+    expect((view as { conclusionOnly?: boolean }).conclusionOnly).toBe(true);
+    expect(view.artifacts).toHaveLength(1);
+    expect(view.artifacts[0].evidence).toBe('attached');
+  });
+
+  it('counts V2 lightweight needs_me matters without decisions and honors awaitingMerge boolean over text', () => {
+    const v2NeedsMe = {
+      id: 'v2-wait',
+      revision: 1,
+      createdAtMs: NOW - 5 * 60_000,
+      updatedAtMs: NOW - 60_000,
+      status: 'needs_me',
+      section: 'needs_me',
+      title: '等待拍板',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: {
+        sourceKind: 'chat', sessionId: 'sess-w', messageId: 'msg-w', turnId: 'turn-w',
+        quote: '请拍板', channelKind: 'desktop',
+      },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      hasConclusion: false,
+    } as unknown as MatterRecord;
+
+    const v2Muted = { ...v2NeedsMe, id: 'v2-muted', reminderMuted: true, section: 'earlier' } as unknown as MatterRecord;
+    const v2NotAwaiting = matter({
+      id: 'v2-no-hold',
+      status: 'in_progress',
+      decisions: [],
+      progressSummary: '正在等待合并',
+      ...({ awaitingMerge: false } as Record<string, unknown>),
+    });
+    const v1Awaiting = matter({
+      id: 'v1-hold',
+      status: 'in_progress',
+      decisions: [],
+      progressSummary: '等待合并',
+    });
+
+    expect(countNeedsMeMatters([v2NeedsMe, v2Muted])).toBe(1);
+    const views = buildMatterViews([v2NeedsMe, v2NotAwaiting, v1Awaiting], ctx);
+    expect(views.find((v) => v.id === 'v2-wait')?.state).toBe('waiting');
+    expect(views.find((v) => v.id === 'v2-no-hold')?.hold).toBe(false);
+    expect(views.find((v) => v.id === 'v1-hold')?.hold).toBe(true);
+  });
+
+  it('maps V2 artifact evidence strictly without guessing merged from label text, dedupes with deliverables, and excludes processFiles from overview', () => {
+    const detail = matter({
+      id: 'v2-art',
+      status: 'completed' as MatterRecord['status'],
+      section: 'completed_today',
+      decisions: [],
+      deliverables: [
+        deliverable({ id: 'd-dup', kind: 'pr', label: 'PR #25 已合并', pathOrUrl: 'https://github.com/yizhidianlu/AgenTeam/pull/25', verificationStatus: 'verified' }),
+        deliverable({ id: 'd-guess', kind: 'pr', label: 'PR #26 已合并', pathOrUrl: 'https://github.com/yizhidianlu/AgenTeam/pull/26', verificationStatus: 'verified' }),
+        deliverable({ id: 'd-stale', label: '过期.md', pathOrUrl: 'C:/work/stale.md', verificationStatus: 'verified', stale: true }),
+      ],
+      ...({
+        artifacts: [
+          {
+            pathOrUrl: 'https://github.com/yizhidianlu/AgenTeam/pull/25',
+            kind: 'pr',
+            role: 'primary',
+            evidence: 'merged',
+            prState: 'merged',
+            sha256: null,
+            sizeBytes: null,
+            locateOnly: false,
+            version: 1,
+            producedAtMs: NOW - 60_000,
+          },
+          {
+            pathOrUrl: 'C:/work/missing.md',
+            kind: 'doc',
+            role: 'primary',
+            evidence: 'unavailable',
+            prState: 'unknown',
+            sha256: 'abc',
+            sizeBytes: 100,
+            locateOnly: false,
+            version: 1,
+            producedAtMs: NOW - 120_000,
+          },
+        ],
+        processFiles: [
+          {
+            pathOrUrl: 'C:/work/scratch-log.md',
+            kind: 'doc',
+            role: 'process',
+            evidence: 'attached',
+            prState: 'unknown',
+            sha256: null,
+            sizeBytes: 50,
+            locateOnly: false,
+            version: 1,
+            producedAtMs: NOW - 180_000,
+          },
+        ],
+      } as Record<string, unknown>),
+    });
+
+    const [view] = buildMatterViews([detail], ctx);
+    // PR #25 deduped (V2 merged wins over V1 verified)
+    const pr25s = view.artifacts.filter((a) => a.pathOrUrl.endsWith('/pull/25'));
+    expect(pr25s).toHaveLength(1);
+    expect(pr25s[0].evidence).toBe('merged');
+    // PR #26 has label "已合并" but verificationStatus='verified' -> MUST stay 'verified', never guessed 'merged'
+    expect(view.artifacts.find((a) => a.pathOrUrl.endsWith('/pull/26'))?.evidence).toBe('verified');
+    // unavailable & stale -> 'missing'
+    expect(view.artifacts.find((a) => a.pathOrUrl.endsWith('missing.md'))?.evidence).toBe('missing');
+    expect(view.artifacts.find((a) => a.pathOrUrl.endsWith('stale.md'))?.evidence).toBe('missing');
+    // processFiles kept on matter view, excluded from primary artifact overview
+    expect(view.processFiles.length).toBe(1);
+    const overview = buildArtifactList([view], ctx);
+    expect(overview.some((a) => a.pathOrUrl.endsWith('scratch-log.md'))).toBe(false);
+  });
+
+  it('builds structured V2 execution chain from traceTimeline (object & array) + finalReply with depths and jump anchors', () => {
+    const detail = matter({
+      id: 'v2-trace',
+      status: 'completed' as MatterRecord['status'],
+      section: 'completed_today',
+      decisions: [],
+      ...({
+        traceTimeline: {
+          'req-2': {
+            parentSpanId: 'req-1',
+            targetTeamId: 'team-2',
+            requestId: 'req-2',
+            targetSessionId: 'sess-sub-2',
+            kind: 'cross_team_dispatch',
+            startedAtMs: NOW - 8 * 60_000,
+            endedAtMs: NOW - 5 * 60_000,
+            failed: true,
+          },
+          'req-1': {
+            parentSpanId: 'turn-1',
+            targetTeamId: null,
+            requestId: 'req-1',
+            targetSessionId: 'sess-sub-1',
+            kind: 'dispatch',
+            startedAtMs: NOW - 9 * 60_000,
+            endedAtMs: NOW - 7 * 60_000,
+            failed: false,
+          },
+        },
+        finalReply: {
+          messageId: 'msg-final-42',
+          atMs: NOW - 2 * 60_000,
+          asksUserQuestion: false,
+        },
+      } as Record<string, unknown>),
+    });
+
+    const [view] = buildMatterViews([detail], ctx);
+    expect(view.timeline.length).toBe(4);
+    expect(view.timeline[0].state).toBe('ok');
+    expect(view.timeline[1]).toMatchObject({
+      state: 'ok',
+      depth: 0,
+      anchorSessionId: 'sess-sub-1',
+      anchorMessageId: undefined,
+    });
+    expect(view.timeline[2]).toMatchObject({
+      state: 'err',
+      depth: 1,
+      anchorSessionId: 'sess-sub-2',
+      anchorMessageId: undefined,
+    });
+    expect(view.timeline[3]).toMatchObject({
+      state: 'ok',
+      anchorSessionId: 'sess-1',
+      anchorMessageId: 'msg-final-42',
+    });
   });
 });
