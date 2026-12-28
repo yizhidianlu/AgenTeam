@@ -6,12 +6,12 @@ import { themeRegistry } from '@/theme';
 import { ThemePresetSelect } from './ThemePresetSelect';
 
 describe('ThemePresetSelect', () => {
-  it.each(['agenteam-default', 'default', 'default-black', 'sage'])('shows Warm and exactly three options for %s', value => {
+  it.each(['agenteam-default', 'default', 'default-black', 'sage'])('shows Warm and all four options for %s', value => {
     render(<ThemePresetSelect value={value} onPersistTheme={vi.fn()} onPersistError={vi.fn()} />);
     const trigger = screen.getByRole('button', { name: 'AgenTeam Warm' });
     fireEvent.click(trigger);
     expect(screen.getAllByRole('button').filter(button => button !== trigger).map(button => button.textContent))
-      .toEqual(['AgenTeam Light', 'AgenTeam Warm', 'AgenTeam Ocean']);
+      .toEqual(['AgenTeam Light', 'AgenTeam Warm', 'AgenTeam Ocean', 'AgenTeam River']);
   });
 
   it('renders every accepted Theme in one flat list and persists only the selected Theme ID', async () => {
@@ -34,6 +34,7 @@ describe('ThemePresetSelect', () => {
     expect(swatches?.children[0]).toHaveStyle({ backgroundColor: '#191919' });
     expect(swatches?.children[1]).toHaveStyle({ backgroundColor: '#ba5b3c' });
     expect(screen.getByRole('button', { name: 'AgenTeam Ocean' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'AgenTeam River' })).toBeInTheDocument();
     for (const removedName of ['AgenTeam Classic', 'AgenTeam Classic2', 'Sage', 'Claude', 'Absolutely', 'Linear', 'Proof', 'Codex', 'Raycast']) {
       expect(screen.queryByRole('button', { name: removedName })).not.toBeInTheDocument();
     }

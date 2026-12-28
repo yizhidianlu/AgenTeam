@@ -53,6 +53,7 @@ describe('ThemeRegistry', () => {
     'agenteam-light',
     'agenteam-warm',
     'court',
+    'river',
   ];
 
   const retiredThemeIds = [
@@ -64,13 +65,14 @@ describe('ThemeRegistry', () => {
     'raycast',
   ] as const;
 
-  it('ships three complete production Themes in product order without removed third-party presets', () => {
+  it('ships four complete production Themes in product order without removed third-party presets', () => {
     expect(themeRegistry.getProductionIds()).toEqual(productionThemeIds);
     const displayNames = themeRegistry.getAcceptedDefinitions().map(definition => definition.displayName);
     expect(displayNames).toEqual([
       'AgenTeam Light',
       'AgenTeam Warm',
       'AgenTeam Ocean',
+      'AgenTeam River',
     ]);
     for (const removedId of retiredThemeIds) {
       expect(themeRegistry.getProductionIds()).not.toContain(removedId);

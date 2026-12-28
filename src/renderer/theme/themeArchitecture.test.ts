@@ -52,7 +52,7 @@ describe('Theme architecture guardrails', () => {
 
   it('keeps every optional package scoped, side-effect free, and independent from Space', () => {
     const optionalThemeIds = [
-      'agenteam-light', 'court',
+      'agenteam-light', 'court', 'river',
     ];
     for (const themeId of optionalThemeIds) {
       const manifest = source(`src/renderer/theme/themes/${themeId}.ts`);
@@ -90,7 +90,7 @@ describe('Theme architecture guardrails', () => {
 
   it('ships only the registered production stylesheets', () => {
     expect(readdirSync(resolve(root, 'src/renderer/theme/themes')).filter(file => file.endsWith('.css')).sort())
-      .toEqual(['agenteam-light.css', 'agenteam-warm.css', 'court.css']);
+      .toEqual(['agenteam-light.css', 'agenteam-warm.css', 'court.css', 'river.css']);
   });
 
   it('provides the complete default palette and motion scale in both schemes', () => {
@@ -332,7 +332,7 @@ describe('Theme architecture guardrails', () => {
   }
 
   it('prevents Warm global scheme fallbacks from leaking quote bar tokens into optional themes', () => {
-    for (const themeId of ['agenteam-light', 'court']) {
+    for (const themeId of ['agenteam-light', 'court', 'river']) {
       const css = source(`src/renderer/theme/themes/${themeId}.css`);
       for (const scheme of ['light', 'dark']) {
         checkQuoteOverrides(themeId, scheme, css);

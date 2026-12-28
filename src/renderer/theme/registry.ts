@@ -26,6 +26,7 @@ import {
 } from './stylesheet-contract';
 import type { ResolvedTheme, ThemeDefinition, ThemePreviewSwatches } from './types';
 import { courtThemeManifest } from './themes/court';
+import { riverThemeManifest } from './themes/river';
 import { agenTeamWarmTheme } from './themes/agenteam-warm';
 import { agenTeamLightThemeManifest } from './themes/agenteam-light';
 import { createPresetTheme, type PresetThemeManifest } from './themes/preset-theme';
@@ -724,6 +725,6 @@ function presetFactory(manifest: PresetThemeManifest): OptionalThemeFactory {
 /** Production catalog order is also the product order shown by Settings. */
 export const themeRegistry = new ThemeRegistry(
   [agenTeamWarmTheme],
-  [agenTeamLightThemeManifest, courtThemeManifest].map(presetFactory),
-  [agenTeamLightThemeManifest.id, agenTeamWarmTheme.id, courtThemeManifest.id],
+  [agenTeamLightThemeManifest, courtThemeManifest, riverThemeManifest].map(presetFactory),
+  [agenTeamLightThemeManifest.id, agenTeamWarmTheme.id, courtThemeManifest.id, riverThemeManifest.id],
 );

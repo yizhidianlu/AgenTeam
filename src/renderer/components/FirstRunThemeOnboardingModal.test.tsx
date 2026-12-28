@@ -31,8 +31,9 @@ describe('FirstRunThemeOnboardingModal (Scheme A)', () => {
     expect(dayBtn).toHaveAttribute('aria-checked', 'true');
     expect(nightBtn).toHaveAttribute('aria-checked', 'false');
 
-    // Court is folded inside "其他主题 (1)" by default
+    // Court & River are folded inside "其他主题 (2)" by default
     expect(screen.queryByRole('radio', { name: /AgenTeam Ocean/i })).toBeNull();
+    expect(screen.queryByRole('radio', { name: /AgenTeam River/i })).toBeNull();
     const otherToggle = screen.getByRole('button', { name: /其他主题|Other themes/i });
     expect(otherToggle).toHaveAttribute('aria-expanded', 'false');
 
@@ -49,9 +50,11 @@ describe('FirstRunThemeOnboardingModal (Scheme A)', () => {
       appearanceMode: 'dark',
     });
 
-    // Expand Other Themes -> Court becomes selectable
+    // Expand Other Themes -> Ocean & River become selectable
     fireEvent.click(otherToggle);
     expect(otherToggle).toHaveAttribute('aria-expanded', 'true');
+    const riverRow = screen.getByRole('radio', { name: /AgenTeam River/i });
+    expect(riverRow).toBeInTheDocument();
     const courtRow = screen.getByRole('radio', { name: /AgenTeam Ocean/i });
     fireEvent.click(courtRow);
     expect(courtRow).toHaveAttribute('aria-checked', 'true');

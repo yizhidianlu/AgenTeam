@@ -2592,17 +2592,20 @@ html[data-theme-id='agenteam-light'] .peer-review-trigger[aria-pressed='true'] {
   color: var(--ink);
 }
 
-html[data-theme-id='court'] .peer-review-trigger[aria-pressed='true'] {
+html[data-theme-id='court'] .peer-review-trigger[aria-pressed='true'],
+html[data-theme-id='river'] .peer-review-trigger[aria-pressed='true'] {
   background: var(--accent-warm-subtle);
   box-shadow: none;
   color: color-mix(in srgb, var(--accent) 72%, var(--ink));
 }
 
-html[data-theme-id='court'] .peer-review-trigger[aria-pressed='true'] .app-icon-scale {
+html[data-theme-id='court'] .peer-review-trigger[aria-pressed='true'] .app-icon-scale,
+html[data-theme-id='river'] .peer-review-trigger[aria-pressed='true'] .app-icon-scale {
   color: var(--accent);
 }
 
-html[data-theme-id='court'] .peer-review-trigger .peer-review-seats::before {
+html[data-theme-id='court'] .peer-review-trigger .peer-review-seats::before,
+html[data-theme-id='river'] .peer-review-trigger .peer-review-seats::before {
   background: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
@@ -3045,7 +3048,9 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] [data-global-side
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] .launcher-composer-band,
-html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-footer-actions],
+html[data-theme-id='river'][data-color-scheme='light'] .launcher-composer-band,
+html[data-theme-id='river'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
   --dock-idle-ink: #000000;
   --dock-hover-ink: #000000;
   --dock-hover-bg: #ffffff;
@@ -3055,7 +3060,8 @@ html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-foot
   --dock-active-shadow: 0 1px 2px rgb(15 23 42 / 0.06);
 }
 
-html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-footer-actions],
+html[data-theme-id='river'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
   --dock-idle-ink: #3b4152;
   --dock-idle-border: rgb(15 23 42 / 0.11);
   --dock-hover-border: rgb(15 23 42 / 0.12);
@@ -3063,17 +3069,20 @@ html[data-theme-id='court'][data-color-scheme='light'] [data-global-sidebar-foot
 }
 
 html[data-theme-id='court'][data-color-scheme='dark'] .launcher-composer-band,
-html[data-theme-id='court'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='court'][data-color-scheme='dark'] [data-global-sidebar-footer-actions],
+html[data-theme-id='river'][data-color-scheme='dark'] .launcher-composer-band,
+html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
   --dock-idle-ink: #f2f2f2;
   --dock-hover-ink: #f2f2f2;
-  --dock-hover-bg: #1a1d24;
+  --dock-hover-bg: #2e2e2e;
   --dock-hover-shadow: none;
-  --dock-active-bg: #22252d;
+  --dock-active-bg: #383838;
   --dock-active-border: rgb(255 255 255 / 0.15);
   --dock-active-shadow: none;
 }
 
-html[data-theme-id='court'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='court'][data-color-scheme='dark'] [data-global-sidebar-footer-actions],
+html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
   --dock-idle-ink: #a8a8a8;
   --dock-idle-border: rgb(255 255 255 / 0.13);
   --dock-hover-border: rgb(255 255 255 / 0.16);
@@ -4556,38 +4565,42 @@ html[data-color-scheme='dark'] {
 }
 
 /* ==========================================================================
-   AgenTeam Ocean Theme — Exact User-Calibrated Chrome & High-Contrast Bubbles
-   Scoped strictly to html[data-theme-id='court']; zero impact on other themes.
+   AgenTeam Ocean (court) & River (river) — Brand Blue Chrome & Active Surfaces
+   Scoped strictly to court & river; zero impact on Light / Warm.
+   Surface aliases (--chat-surface, --meeting-surface, --page-header-surface,
+   --workspace-panel-bg) inherit :where(html) var(--paper-elevated) so light
+   (#ffffff) and dark (#303030) match AgenTeam Light seamlessly.
    ========================================================================== */
-html[data-theme-id='court'] {
-  --chat-surface: var(--paper);
-  --chat-surface-a0: var(--paper-a0);
-  --meeting-surface: var(--paper);
-  --meeting-surface-a0: var(--paper-a0);
-  --page-header-surface: var(--paper);
-  --workspace-panel-bg: var(--paper);
+html[data-theme-id='court'],
+html[data-theme-id='river'] {
   --brand-mark-lead: #4a7ae0;
   --agent-avatar-lead: var(--accent);
 }
 
 html[data-theme-id='court'] .agenteam-wordmark-accent,
-html[data-theme-id='court'] .global-sidebar-brand [data-global-sidebar-brand-name] .agenteam-wordmark-accent {
+html[data-theme-id='court'] .global-sidebar-brand [data-global-sidebar-brand-name] .agenteam-wordmark-accent,
+html[data-theme-id='river'] .agenteam-wordmark-accent,
+html[data-theme-id='river'] .global-sidebar-brand [data-global-sidebar-brand-name] .agenteam-wordmark-accent {
   color: var(--brand-mark-lead);
 }
 
-html[data-theme-id='court'] .launcher-slogan-mark {
+html[data-theme-id='court'] .launcher-slogan-mark,
+html[data-theme-id='river'] .launcher-slogan-mark {
   background: linear-gradient(transparent 62%, rgb(74 122 224 / 0.24) 62% 92%, transparent 92%);
 }
 
-html[data-theme-id='court'] .composer-surface:not(.launcher-composer) {
+html[data-theme-id='court'] .composer-surface:not(.launcher-composer),
+html[data-theme-id='river'] .composer-surface:not(.launcher-composer) {
   border-color: var(--line);
 }
 
-html[data-theme-id='court'] .composer-surface:not(.launcher-composer):focus-within {
+html[data-theme-id='court'] .composer-surface:not(.launcher-composer):focus-within,
+html[data-theme-id='river'] .composer-surface:not(.launcher-composer):focus-within {
   border-color: color-mix(in srgb, var(--brand-mark-lead) 22%, var(--line));
 }
 
-html[data-theme-id='court'][data-color-scheme='light'] {
+html[data-theme-id='court'][data-color-scheme='light'],
+html[data-theme-id='river'][data-color-scheme='light'] {
   --file-icon-folder: #355084;
   --file-icon-git: #122b68;
   --file-icon-html: #1d3c7c;
@@ -4599,7 +4612,8 @@ html[data-theme-id='court'][data-color-scheme='light'] {
   --file-icon-secure: #122b68;
 }
 
-html[data-theme-id='court'][data-color-scheme='dark'] {
+html[data-theme-id='court'][data-color-scheme='dark'],
+html[data-theme-id='river'][data-color-scheme='dark'] {
   --file-icon-folder: #85a4e0;
   --file-icon-git: #6a8dd8;
   --file-icon-html: #7c9ce0;
@@ -4611,34 +4625,44 @@ html[data-theme-id='court'][data-color-scheme='dark'] {
   --file-icon-secure: #6a8dd8;
 }
 
-html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-mode-segmented {
-  background: #ebebeb;
-  border-color: #e8e8e8;
+html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-mode-segmented,
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-mode-segmented {
+  background: var(--paper-inset);
+  border-color: var(--line);
 }
 
-html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-mode-seg-slider {
+html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-mode-seg-slider,
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-mode-seg-slider {
   background: #ffffff;
 }
 
-html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-mode-segmented {
+html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-mode-segmented,
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-mode-segmented {
   background: #262626;
-  border-color: #282828;
+  border-color: var(--line);
 }
 
-html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-mode-seg-slider {
-  background: #121212;
+html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-mode-seg-slider,
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-mode-seg-slider {
+  background: #303030;
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-row[aria-current='page']:not([data-island-active]),
 html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-nav-row[aria-current='page'],
 html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-leader-row[aria-current='page'],
 html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-resource-row[aria-current='page'],
-html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'] {
+html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-row[aria-current='page']:not([data-island-active]),
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-nav-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-leader-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-resource-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'] {
   --global-sidebar-row-bg: #ffffff;
   background: #ffffff;
 }
 
-html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot {
+html[data-theme-id='court'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot,
+html[data-theme-id='river'][data-color-scheme='light'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot {
   border-color: #ffffff;
 }
 
@@ -4646,15 +4670,17 @@ html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-row[aria-c
 html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-nav-row[aria-current='page'],
 html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-leader-row[aria-current='page'],
 html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-resource-row[aria-current='page'],
-html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'] {
-  --global-sidebar-row-bg: #1f1f1f;
-  background: #1f1f1f;
+html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-row[aria-current='page']:not([data-island-active]),
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-nav-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-leader-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-resource-row[aria-current='page'],
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'] {
+  --global-sidebar-row-bg: #303030;
+  background: #303030;
 }
 
-html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot {
-  border-color: #1f1f1f;
-}
-
-html[data-theme-id='court'][data-color-scheme='dark'] .custom-titlebar.global-titlebar {
-  background-color: #0a0a0a;
+html[data-theme-id='court'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot,
+html[data-theme-id='river'][data-color-scheme='dark'] .global-sidebar-team-card[aria-current='page'] .global-sidebar-team-status-dot {
+  border-color: #303030;
 }

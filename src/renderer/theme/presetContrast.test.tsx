@@ -111,7 +111,11 @@ describe('production Theme contrast', () => {
       },
       court: {
         light: ['#3063c6', '#bb5f05', '#b4223e', '#2759bc', '#9e4e00', '#af1b3a', '#d8dce6', '#d3d8e1'],
-        dark: ['#4e83ea', '#da8714', '#d44457', '#5990f8', '#e18d21', '#eb5969', '#21242b', '#24282f'],
+        dark: ['#5ba3fe', '#fea454', '#fb5c59', '#7ab4fe', '#feb06f', '#fe8880', '#3c3d3f', '#3f4041'],
+      },
+      river: {
+        light: ['#3063c6', '#bb5f05', '#b4223e', '#2759bc', '#9e4e00', '#af1b3a', '#d8dce6', '#d3d8e1'],
+        dark: ['#5ba3fe', '#fea454', '#fb5c59', '#7ab4fe', '#feb06f', '#fe8880', '#3c3d3f', '#3f4041'],
       },
     };
     expect(keys.map(key => base.get('--usage-' + key)?.toLowerCase())).toEqual(expectedByTheme['agenteam-warm'][scheme]);
@@ -219,6 +223,20 @@ describe('production Theme contrast', () => {
       '#1c1f26', '#e6ebf5', 'rgb(255 255 255 / 0.16)', '#22b8cf',
     ] },
     { id: 'court', scheme: 'dark', values: [
+      '#f2f2f2', 'none', 'none',
+      '#0a0a0a', '#262626', '#525252', 'rgb(10 10 10 / 0.16)', '#002f9b',
+      'rgb(0 47 155 / 0.12)', '#002f9b', '#ffffff',
+      '#1a1d24', '#4a5160', '#122b68',
+      '#ffffff', '#262933', 'rgb(10 10 10 / 0.12)', '#0891a8',
+    ] },
+    { id: 'river', scheme: 'light', values: [
+      '#000000', 'none', 'none',
+      '#ffffff', '#e5e7eb', '#b8bfce', 'rgb(255 255 255 / 0.18)', '#8fb0f0',
+      'rgb(106 141 216 / 0.28)', '#dbe6fb', '#1c1f26',
+      '#e8edf7', '#c4cddf', '#5b8def',
+      '#1c1f26', '#e6ebf5', 'rgb(255 255 255 / 0.16)', '#22b8cf',
+    ] },
+    { id: 'river', scheme: 'dark', values: [
       '#f2f2f2', 'none', 'none',
       '#0a0a0a', '#262626', '#525252', 'rgb(10 10 10 / 0.16)', '#002f9b',
       'rgb(0 47 155 / 0.12)', '#002f9b', '#ffffff',
@@ -531,7 +549,7 @@ describe('production Theme contrast', () => {
         const sidebar = luminance(tokens.get('--global-sidebar-bg')!);
         const inset = luminance(tokens.get('--paper-inset')!);
 
-        if (definition.id === 'agenteam-light' && scheme === 'dark') {
+        if (['agenteam-light', 'court', 'river'].includes(definition.id) && scheme === 'dark') {
           expect(inset).toBeLessThan(paper);
           expect(sidebar).toBeGreaterThan(paper);
           expect(sidebar).toBeLessThan(luminance(tokens.get('--paper-elevated')!));
@@ -756,83 +774,123 @@ describe('production Theme contrast', () => {
     }
   });
 
-  it('preserves exact calibrated court theme tokens in both schemes', () => {
+  it('preserves exact calibrated Ocean (court, Plan 2) and River (river, Plan 1) tokens in both schemes', () => {
     const court = themeRegistry.getAcceptedDefinitions().find(
       candidate => candidate.id === 'court',
     )!;
-    const light = tokensFor(court.stylesheetText, 'court', 'light');
-    const dark = tokensFor(court.stylesheetText, 'court', 'dark');
+    const courtLight = tokensFor(court.stylesheetText, 'court', 'light');
+    const courtDark = tokensFor(court.stylesheetText, 'court', 'dark');
 
-    expect(light.get('--paper')).toBe('#ffffff');
-    expect(light.get('--global-sidebar-bg')).toBe('#f3f5fb');
-    expect(light.get('--paper-elevated')).toBe('#eef1f7');
-    expect(light.get('--paper-inset')).toBe('#ebebeb');
-    expect(light.get('--launcher-tray')).toBe('#e5ebf6');
-    expect(light.get('--launcher-card')).toBe('#eef1f7');
-    expect(light.get('--accent')).toBe('#122b68');
-    expect(light.get('--accent-text')).toBe('#122b68');
-    expect(light.get('--button-primary-bg')).toBe('#122268');
-    expect(light.get('--line')).toBe('#e8e8e8');
+    expect(courtLight.get('--paper')).toBe('#ffffff');
+    expect(courtLight.get('--paper-elevated')).toBe('#ffffff');
+    expect(courtLight.get('--paper-elevated-a0')).toBe('rgb(255 255 255 / 0)');
+    expect(courtLight.get('--launcher-card')).toBe('#ffffff');
+    expect(courtLight.get('--launcher-tray')).toBe('#eef2f8');
+    expect(courtLight.get('--global-sidebar-bg')).toBe('#f3f5fb');
+    expect(courtLight.get('--paper-inset')).toBe('#f4f4f4');
+    expect(courtLight.get('--line')).toBe('#e2e7f0');
+    expect(courtLight.get('--accent')).toBe('#122b68');
+    expect(courtLight.get('--accent-text')).toBe('#122b68');
+    expect(courtLight.get('--button-primary-bg')).toBe('#122268');
 
-    expect(dark.get('--paper')).toBe('#1f1f1f');
-    expect(dark.get('--global-sidebar-bg')).toBe('#050505');
-    expect(dark.get('--paper-elevated')).toBe('#121212');
-    expect(dark.get('--launcher-tray')).toBe('#181a20');
-    expect(dark.get('--launcher-card')).toBe('#121212');
-    expect(dark.get('--button-primary-bg')).toBe('#002f9b');
-    expect(dark.get('--accent')).toBe('#6a8dd8');
-    expect(dark.get('--accent-text')).toBe('#6a8dd8');
-    expect(dark.get('--line')).toBe('#282828');
+    expect(courtDark.get('--paper')).toBe('#191919');
+    expect(courtDark.get('--paper-elevated')).toBe('#303030');
+    expect(courtDark.get('--paper-elevated-a0')).toBe('rgb(48 48 48 / 0)');
+    expect(courtDark.get('--launcher-card')).toBe('#2c2c2c');
+    expect(courtDark.get('--launcher-tray')).toBe('#202020');
+    expect(courtDark.get('--global-sidebar-bg')).toBe('#1f1f1f');
+    expect(courtDark.get('--paper-inset')).toBe('#0b0b0b');
+    expect(courtDark.get('--line')).toBe('#2e2e2e');
+    expect(courtDark.get('--button-primary-bg')).toBe('#002f9b');
+    expect(courtDark.get('--accent')).toBe('#6a8dd8');
+    expect(courtDark.get('--accent-text')).toBe('#6a8dd8');
+
+    const river = themeRegistry.getAcceptedDefinitions().find(
+      candidate => candidate.id === 'river',
+    )!;
+    const riverLight = tokensFor(river.stylesheetText, 'river', 'light');
+    const riverDark = tokensFor(river.stylesheetText, 'river', 'dark');
+
+    expect(riverLight.get('--paper')).toBe('#ffffff');
+    expect(riverLight.get('--paper-elevated')).toBe('#ffffff');
+    expect(riverLight.get('--paper-elevated-a0')).toBe('rgb(255 255 255 / 0)');
+    expect(riverLight.get('--launcher-card')).toBe('#ffffff');
+    expect(riverLight.get('--launcher-tray')).toBe('#f2f2f0');
+    expect(riverLight.get('--global-sidebar-bg')).toBe('#fafafa');
+    expect(riverLight.get('--paper-inset')).toBe('#f4f4f4');
+    expect(riverLight.get('--line')).toBe('#e8e8e8');
+    expect(riverLight.get('--accent')).toBe('#122b68');
+    expect(riverLight.get('--button-primary-bg')).toBe('#122268');
+
+    expect(riverDark.get('--paper')).toBe('#191919');
+    expect(riverDark.get('--paper-elevated')).toBe('#303030');
+    expect(riverDark.get('--paper-elevated-a0')).toBe('rgb(48 48 48 / 0)');
+    expect(riverDark.get('--launcher-card')).toBe('#2c2c2c');
+    expect(riverDark.get('--launcher-tray')).toBe('#202020');
+    expect(riverDark.get('--global-sidebar-bg')).toBe('#1f1f1f');
+    expect(riverDark.get('--paper-inset')).toBe('#0b0b0b');
+    expect(riverDark.get('--line')).toBe('#2e2e2e');
+    expect(riverDark.get('--accent')).toBe('#6a8dd8');
+    expect(riverDark.get('--button-primary-bg')).toBe('#002f9b');
   });
 
-  it('maps court chat-surface, meeting-surface and workspace-panel-bg to --paper without affecting other themes', () => {
+  it('aligns court and river surface aliases with Light and shares brand chrome rules without affecting other themes', () => {
     const css = parse(readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8'));
     const warm = themeRegistry.getAcceptedDefinitions().find(item => item.id === 'agenteam-warm')!;
     const warmLight = tokensFor(warm.stylesheetText, warm.id, 'light');
     const warmDark = tokensFor(warm.stylesheetText, warm.id, 'dark');
     const baseDecls = new Map<string, string>();
-    const decls = new Map<string, string>();
-    const lightDecls = new Map<string, string>();
-    const darkDecls = new Map<string, string>();
-    let composerBorder: string | undefined;
+    const themeDecls = { court: new Map<string, string>(), river: new Map<string, string>() };
+    const lightDecls = { court: new Map<string, string>(), river: new Map<string, string>() };
+    const darkDecls = { court: new Map<string, string>(), river: new Map<string, string>() };
+    const composerBorder: Record<'court' | 'river', string | undefined> = { court: undefined, river: undefined };
+    const darkActiveRowBg: Record<'court' | 'river', string | undefined> = { court: undefined, river: undefined };
     css.walkRules(rule => {
       if (rule.selector === ':where(html)') {
         rule.walkDecls(decl => { baseDecls.set(decl.prop, decl.value.trim()); });
       }
-      if (rule.selector === "html[data-theme-id='court']") {
-        rule.walkDecls(decl => { decls.set(decl.prop, decl.value.trim()); });
-      }
-      if (rule.selector === "html[data-theme-id='court'][data-color-scheme='light']") {
-        rule.walkDecls(decl => { lightDecls.set(decl.prop, decl.value.trim()); });
-      }
-      if (rule.selector === "html[data-theme-id='court'][data-color-scheme='dark']") {
-        rule.walkDecls(decl => { darkDecls.set(decl.prop, decl.value.trim()); });
-      }
-      if (rule.selector === "html[data-theme-id='court'] .composer-surface:not(.launcher-composer)") {
-        rule.walkDecls('border-color', decl => { composerBorder = decl.value.trim(); });
+      for (const id of ['court', 'river'] as const) {
+        if (rule.selectors.includes(`html[data-theme-id='${id}']`)) {
+          rule.walkDecls(decl => { themeDecls[id].set(decl.prop, decl.value.trim()); });
+        }
+        if (rule.selectors.includes(`html[data-theme-id='${id}'][data-color-scheme='light']`)) {
+          rule.walkDecls(decl => { lightDecls[id].set(decl.prop, decl.value.trim()); });
+        }
+        if (rule.selectors.includes(`html[data-theme-id='${id}'][data-color-scheme='dark']`)) {
+          rule.walkDecls(decl => { darkDecls[id].set(decl.prop, decl.value.trim()); });
+        }
+        if (rule.selectors.includes(`html[data-theme-id='${id}'] .composer-surface:not(.launcher-composer)`)) {
+          rule.walkDecls('border-color', decl => { composerBorder[id] = decl.value.trim(); });
+        }
+        if (rule.selectors.includes(`html[data-theme-id='${id}'][data-color-scheme='dark'] .global-sidebar-nav-row[aria-current='page']`)) {
+          rule.walkDecls('background', decl => { darkActiveRowBg[id] = decl.value.trim(); });
+        }
       }
     });
-    // Non-court themes stay on --paper-elevated for meeting & page-header surfaces (not overridden by warm fallback).
+    // Shared Light/Ocean/River surface aliases stay on --paper-elevated (#ffffff light, #303030 dark).
+    expect(baseDecls.get('--chat-surface')).toBe('var(--paper-elevated)');
     expect(baseDecls.get('--meeting-surface')).toBe('var(--paper-elevated)');
     expect(baseDecls.get('--meeting-surface-a0')).toBe('var(--paper-elevated-a0)');
     expect(baseDecls.get('--page-header-surface')).toBe('var(--paper-elevated)');
+    expect(baseDecls.get('--workspace-panel-bg')).toBe('var(--paper-elevated)');
     expect(warmLight.has('--meeting-surface')).toBe(false);
     expect(warmDark.has('--meeting-surface')).toBe(false);
     expect(warmLight.has('--page-header-surface')).toBe(false);
     expect(warmDark.has('--page-header-surface')).toBe(false);
 
-    expect(decls.get('--chat-surface')).toBe('var(--paper)');
-    expect(decls.get('--chat-surface-a0')).toBe('var(--paper-a0)');
-    expect(decls.get('--meeting-surface')).toBe('var(--paper)');
-    expect(decls.get('--meeting-surface-a0')).toBe('var(--paper-a0)');
-    expect(decls.get('--page-header-surface')).toBe('var(--paper)');
-    expect(decls.get('--workspace-panel-bg')).toBe('var(--paper)');
-    expect(decls.get('--brand-mark-lead')).toBe('#4a7ae0');
-    expect(decls.get('--agent-avatar-lead')).toBe('var(--accent)');
-    expect(composerBorder).toBe('var(--line)');
-    expect(lightDecls.get('--file-icon-git')).toBe('#122b68');
-    expect(lightDecls.get('--file-icon-folder')).toBe('#355084');
-    expect(darkDecls.get('--file-icon-git')).toBe('#6a8dd8');
+    for (const id of ['court', 'river'] as const) {
+      expect(themeDecls[id].has('--chat-surface')).toBe(false);
+      expect(themeDecls[id].has('--meeting-surface')).toBe(false);
+      expect(themeDecls[id].has('--page-header-surface')).toBe(false);
+      expect(themeDecls[id].has('--workspace-panel-bg')).toBe(false);
+      expect(themeDecls[id].get('--brand-mark-lead')).toBe('#4a7ae0');
+      expect(themeDecls[id].get('--agent-avatar-lead')).toBe('var(--accent)');
+      expect(composerBorder[id]).toBe('var(--line)');
+      expect(lightDecls[id].get('--file-icon-git')).toBe('#122b68');
+      expect(lightDecls[id].get('--file-icon-folder')).toBe('#355084');
+      expect(darkDecls[id].get('--file-icon-git')).toBe('#6a8dd8');
+      expect(darkActiveRowBg[id]).toBe('#303030');
+    }
   });
 });
 
@@ -918,8 +976,12 @@ it.each([
   ['agenteam-light', 'dark', '[data-global-sidebar-footer-actions]', '#b8b8b8', '#ffffff', 'rgb(255 255 255 / 0.075)', 'none', 'rgb(255 255 255 / 0.14)', 'rgb(255 255 255 / 0.22)', 'none', 'rgb(255 255 255 / 0.12)', 'rgb(255 255 255 / 0.16)', '#1f1f1f'],
   ['court', 'light', '.launcher-composer-band', '#000000', '#000000', '#ffffff', '0 1px 2px rgb(15 23 42 / 0.06)', '#ffffff', 'rgb(15 23 42 / 0.12)', '0 1px 2px rgb(15 23 42 / 0.06)'],
   ['court', 'light', '[data-global-sidebar-footer-actions]', '#3b4152', '#000000', '#ffffff', '0 1px 2px rgb(15 23 42 / 0.06)', '#ffffff', 'rgb(15 23 42 / 0.20)', '0 1px 2px rgb(15 23 42 / 0.06)', 'rgb(15 23 42 / 0.11)', 'rgb(15 23 42 / 0.12)', '#f3f5fb'],
-  ['court', 'dark', '.launcher-composer-band', '#f2f2f2', '#f2f2f2', '#1a1d24', 'none', '#22252d', 'rgb(255 255 255 / 0.15)', 'none'],
-  ['court', 'dark', '[data-global-sidebar-footer-actions]', '#a8a8a8', '#f2f2f2', '#1a1d24', 'none', '#22252d', 'rgb(255 255 255 / 0.24)', 'none', 'rgb(255 255 255 / 0.13)', 'rgb(255 255 255 / 0.16)', '#050505'],
+  ['court', 'dark', '.launcher-composer-band', '#f2f2f2', '#f2f2f2', '#2e2e2e', 'none', '#383838', 'rgb(255 255 255 / 0.15)', 'none'],
+  ['court', 'dark', '[data-global-sidebar-footer-actions]', '#a8a8a8', '#f2f2f2', '#2e2e2e', 'none', '#383838', 'rgb(255 255 255 / 0.24)', 'none', 'rgb(255 255 255 / 0.13)', 'rgb(255 255 255 / 0.16)', '#1f1f1f'],
+  ['river', 'light', '.launcher-composer-band', '#000000', '#000000', '#ffffff', '0 1px 2px rgb(15 23 42 / 0.06)', '#ffffff', 'rgb(15 23 42 / 0.12)', '0 1px 2px rgb(15 23 42 / 0.06)'],
+  ['river', 'light', '[data-global-sidebar-footer-actions]', '#3b4152', '#000000', '#ffffff', '0 1px 2px rgb(15 23 42 / 0.06)', '#ffffff', 'rgb(15 23 42 / 0.20)', '0 1px 2px rgb(15 23 42 / 0.06)', 'rgb(15 23 42 / 0.11)', 'rgb(15 23 42 / 0.12)', '#fafafa'],
+  ['river', 'dark', '.launcher-composer-band', '#f2f2f2', '#f2f2f2', '#2e2e2e', 'none', '#383838', 'rgb(255 255 255 / 0.15)', 'none'],
+  ['river', 'dark', '[data-global-sidebar-footer-actions]', '#a8a8a8', '#f2f2f2', '#2e2e2e', 'none', '#383838', 'rgb(255 255 255 / 0.24)', 'none', 'rgb(255 255 255 / 0.13)', 'rgb(255 255 255 / 0.16)', '#1f1f1f'],
 ])('locks %s %s %s idle, hover and active colors', (theme, scheme, region, ...values) => {
   const css = parse(readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8'));
   const palette = new Map<string, string>();

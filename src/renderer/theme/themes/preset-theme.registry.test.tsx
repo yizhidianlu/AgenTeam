@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ThemeRegistry } from '../registry';
 import { courtThemeManifest } from './court';
+import { riverThemeManifest } from './river';
 import { agenTeamLightThemeManifest } from './agenteam-light';
 import { agenTeamWarmThemeManifest } from './agenteam-warm';
 import { createPresetTheme } from './preset-theme';
@@ -10,6 +11,7 @@ import { createPresetTheme } from './preset-theme';
 const manifests = [
   agenTeamLightThemeManifest,
   courtThemeManifest,
+  riverThemeManifest,
 ] as const;
 
 describe('production-minified preset Theme Registry', () => {
@@ -42,9 +44,9 @@ describe('production-minified preset Theme Registry', () => {
       const registry = new ThemeRegistry(
         [warm],
         factories,
-        [agenTeamLightThemeManifest.id, warm.id, courtThemeManifest.id],
+        [agenTeamLightThemeManifest.id, warm.id, courtThemeManifest.id, riverThemeManifest.id],
       );
-      expect(registry.getProductionIds()).toEqual(['agenteam-light', 'agenteam-warm', 'court']);
+      expect(registry.getProductionIds()).toEqual(['agenteam-light', 'agenteam-warm', 'court', 'river']);
       for (const manifest of [warm, ...manifests]) {
         expect(registry.resolve(manifest.id, 'light', false).themeId).toBe(manifest.id);
         expect(registry.resolve(manifest.id, 'dark', false).themeId).toBe(manifest.id);

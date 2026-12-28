@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { agenTeamLightThemeManifest } from './agenteam-light';
 import { courtThemeManifest } from './court';
+import { riverThemeManifest } from './river';
 import { createPresetTheme } from './preset-theme';
 import { agenTeamWarmThemeManifest } from './agenteam-warm';
 
@@ -10,6 +11,7 @@ const manifests = [
   agenTeamLightThemeManifest,
   agenTeamWarmThemeManifest,
   courtThemeManifest,
+  riverThemeManifest,
 ] as const;
 
 function channel(value: number): number {

@@ -59,8 +59,8 @@ function getMiniPreviewPalette(themeId: ThemeId, scheme: 'light' | 'dark'): Mini
   if (themeId === 'court') {
     return scheme === 'dark'
       ? {
-          canvas: '#1f1f1f',
-          sidebar: '#090b10',
+          canvas: '#191919',
+          sidebar: '#1f1f1f',
           border: 'rgb(106 141 216 / 0.24)',
           bar: 'rgb(242 242 242 / 0.18)',
           bubble: '#f2f2f2',
@@ -74,6 +74,27 @@ function getMiniPreviewPalette(themeId: ThemeId, scheme: 'light' | 'dark'): Mini
           bar: 'rgb(18 43 104 / 0.18)',
           bubble: '#000000',
           line: 'rgb(18 43 104 / 0.30)',
+          accent: '#122b68',
+        };
+  }
+  if (themeId === 'river') {
+    return scheme === 'dark'
+      ? {
+          canvas: '#191919',
+          sidebar: '#1f1f1f',
+          border: 'rgb(106 141 216 / 0.24)',
+          bar: 'rgb(242 242 242 / 0.18)',
+          bubble: '#f2f2f2',
+          line: 'rgb(106 141 216 / 0.45)',
+          accent: '#6a8dd8',
+        }
+      : {
+          canvas: '#ffffff',
+          sidebar: '#fafafa',
+          border: 'rgb(18 43 104 / 0.14)',
+          bar: 'rgb(18 43 104 / 0.16)',
+          bubble: '#000000',
+          line: 'rgb(18 43 104 / 0.28)',
           accent: '#122b68',
         };
   }
@@ -266,11 +287,13 @@ export default function FirstRunThemeOnboardingModal({
     if (themeId === 'agenteam-light') return t('themeOnboarding.lightDesc');
     if (themeId === 'agenteam-warm') return t('themeOnboarding.warmDesc');
     if (themeId === 'court') return t('themeOnboarding.courtDesc');
+    if (themeId === 'river') return t('themeOnboarding.riverDesc');
     return fallback;
   };
 
   const getThemeLabel = (themeId: ThemeId, fallback: string) => {
     if (themeId === 'court') return t('themeOnboarding.courtName');
+    if (themeId === 'river') return t('themeOnboarding.riverName');
     return fallback;
   };
 
