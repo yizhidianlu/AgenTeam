@@ -1148,24 +1148,24 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 }
 
 .sidebar-tail {
-  --tail-w: 3.4em;
+  --tail-w: 3.2em;
   flex: none;
   display: flex;
-  gap: 4px;
+  gap: 2px;
   align-items: center;
   font-variant-numeric: tabular-nums;
   color: var(--ink-muted);
 }
 
 .sidebar-tail:lang(en) { --tail-w: 5em; }
-.sidebar-badges { display: flex; justify-content: flex-end; gap: 4px; }
+.sidebar-badges { display: flex; justify-content: flex-end; gap: 3px; }
 :is(.sidebar-badges, .sidebar-dot):empty { display: none; }
-/* Occupy the same 20px track as a circular badge so column 1 and column 2+ both stay aligned. */
-.sidebar-dot { display: grid; place-items: center; width: 20px; }
+/* Occupy the same 18px track as a circular badge/spinner so column 1 and column 2+ both stay aligned. */
+.sidebar-dot { display: grid; place-items: center; width: 18px; }
 .sidebar-value {
   flex: none;
   width: var(--tail-w);
-  margin-left: 2px;
+  margin-left: 0;
   text-align: right;
   white-space: nowrap;
 }
@@ -1176,15 +1176,17 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 .sidebar-pin {
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--paper-elevated);
   box-shadow: 0 1px 1.5px rgb(0 0 0 / 5%);
 }
 
-.sidebar-badges > span > svg { width: 13px; height: 13px; }
+.sidebar-badges > span { width: 18px; height: 18px; }
+.sidebar-badges > span > svg,
+.sidebar-badges > span > img { width: 12px; height: 12px; }
 .sidebar-session-open::before { content: ''; position: absolute; inset: 0; }
 [data-global-sidebar-session-action-overlay] { display: none; position: absolute; right: 3px; top: 4px; }
 
