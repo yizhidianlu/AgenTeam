@@ -1,3 +1,4 @@
+import { formatFallbackModelDisplayName, resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon } from '@/components/icons';
@@ -124,7 +125,7 @@ export function CreateTeamMemberModal({
       config.defaultModelSelection?.model
       ?? globalProvider?.models[0]?.model;
     const globalModelRecord = globalProvider?.models.find((m) => m.model === globalModelId);
-    const globalLabel = globalModelRecord?.modelName || globalModelId;
+    const globalLabel = globalModelRecord ? resolveModelEntryDisplayName(globalModelRecord) : formatFallbackModelDisplayName(globalModelId);
 
     const options: ModelOptionItem[] = [
       {
@@ -140,7 +141,7 @@ export function CreateTeamMemberModal({
     for (const provider of visibleProviders) {
       const runtime = resolveRuntimeForProviderId(provider.id);
       for (const m of provider.models) {
-        const displayName = m.modelName || m.model;
+        const displayName = resolveModelEntryDisplayName(m);
         options.push({
           id: `${provider.id}::${m.model}`,
           label: `${provider.name} · ${displayName}`,

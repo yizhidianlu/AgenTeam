@@ -23,6 +23,7 @@ import { isProjectArchived, isProjectVisibleToUser, type ModelAliases } from '..
 import { executionTargetFromLegacyMetadata } from '../../../shared/executionTarget';
 import {
   formatFallbackModelDisplayName,
+  resolveModelEntryDisplayName,
   resolveProviderModelDisplayName,
 } from '@/utils/modelDisplayName';
 import type { MeetingTeamDirectoryEntry } from '../../../shared/meetingMentions';
@@ -250,7 +251,7 @@ export default function MeetingPage({ meetingSessionId, title, onOpenSession }: 
       for (const m of provider.models) {
         list.push({
           id: `${provider.id}::${m.model}`,
-          label: m.modelName || m.model,
+          label: resolveModelEntryDisplayName(m),
           sub: provider.name,
           isGlobal: false,
           providerId: provider.id,

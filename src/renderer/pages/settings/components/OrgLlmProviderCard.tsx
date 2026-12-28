@@ -1,3 +1,4 @@
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { orgPoints, safeLabel } from '../../../../shared/orgPoints';
 import { CompactPoints, PointRefresh } from '@/components/OrgPoints';
 import { useTranslation } from 'react-i18next';
@@ -31,7 +32,7 @@ export function OrgLlmProviderCard({ provider }: { provider: Provider }) {
   const clampedPercent = hasUsedPct ? Math.max(0, Math.min(100, rawUsedPct)) : null;
   const roundedPercent = clampedPercent !== null ? Math.round(clampedPercent) : null;
   const modelSummary = provider.models
-    .map((model) => safeLabel(model.modelName || model.model))
+    .map((model) => safeLabel(resolveModelEntryDisplayName(model)))
     .join(', ');
 
   const statusLabel = exhausted

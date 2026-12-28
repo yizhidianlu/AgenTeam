@@ -4,6 +4,7 @@
  * Upper section: Active models — hover "设为首选", delete any model, add custom ID
  * Lower section: Discover more — single-click "添加" per row, no multi-select
  */
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import {
   CloseIcon,
@@ -767,7 +768,7 @@ const ActiveModelRow = React.memo(function ActiveModelRow({
         type="button"
         onClick={handleToggleEdit}
         title={t('providers.models.settingsTitle')}
-        aria-label={`${t('providers.models.settingsTitle')}: ${model.modelName ?? model.model}`}
+        aria-label={`${t('providers.models.settingsTitle')}: ${resolveModelEntryDisplayName(model)}`}
         data-model-gear
         className={`flex-shrink-0 rounded p-1 transition-all hover:text-[var(--accent)] ${
           isEditing
@@ -797,7 +798,7 @@ const ActiveModelRow = React.memo(function ActiveModelRow({
       <button
         type="button"
         onClick={handleDelete}
-        aria-label={t('providers.models.removeModel', { model: model.modelName ?? model.model })}
+        aria-label={t('providers.models.removeModel', { model: resolveModelEntryDisplayName(model) })}
         className="flex-shrink-0 rounded p-1 text-[var(--ink-subtle)] opacity-0 transition-all hover:text-[var(--error)] group-hover:opacity-100 group-focus-within:opacity-100"
       >
         <TrashIcon className="h-3 w-3" />

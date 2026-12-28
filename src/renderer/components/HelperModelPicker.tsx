@@ -34,6 +34,7 @@ import {
 } from '@/utils/antigravityCatalog';
 import {
     resolveAntigravityModelDisplayName,
+    resolveModelEntryDisplayName,
     resolveProviderModelDisplayName,
 } from '@/utils/modelDisplayName';
 
@@ -200,7 +201,7 @@ export function HelperModelPicker({
                 iconVendorName: provider.name,
                 models: provider.models.map((m) => ({
                     id: m.model,
-                    name: m.modelName || m.model,
+                    name: resolveModelEntryDisplayName(m),
                     groupId: provider.id,
                     groupName: provider.name,
                     modalities: m.inputModalities,

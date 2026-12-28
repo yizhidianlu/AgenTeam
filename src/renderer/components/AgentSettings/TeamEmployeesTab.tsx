@@ -56,6 +56,7 @@ import {
   findRuntimeModel,
   resolveAntigravityModelDisplayName,
   resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
   resolveRuntimeModelDisplayName,
 } from '@/utils/modelDisplayName';
 import { openExternal } from '@/utils/openExternal';
@@ -873,7 +874,7 @@ export default function TeamEmployeesTab({ agentDir }: TeamEmployeesTabProps) {
           const effort = resolveProviderModelEffortConfig(provider, m);
           return {
             id: m.model,
-            name: m.modelName || m.model,
+            name: resolveModelEntryDisplayName(m),
             groupId: provider.id,
             groupName: provider.name,
             modalities: m.inputModalities,
@@ -1246,10 +1247,7 @@ export default function TeamEmployeesTab({ agentDir }: TeamEmployeesTabProps) {
     if (formSelectedGroupId === SYSTEM_CODEX_PROVIDER_ID) {
       return resolveRuntimeModelDisplayName(codexCatalog.models, form.model, form.model, 'codex');
     }
-    if (selectedProvider) {
-      return resolveProviderModelDisplayName(selectedProvider, form.model, form.model);
-    }
-    return form.model;
+    return resolveProviderModelDisplayName(selectedProvider, form.model);
   }, [codexCatalog.models, form.model, formSelectedGroupId, normalizedAgyModels, selectedProvider, t]);
 
   const handleRuntimeChange = useCallback((value: string) => {
