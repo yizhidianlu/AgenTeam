@@ -951,7 +951,7 @@
 }
 .mem-root .ib.dan:hover {
   background: var(--error-subtle, var(--error-bg));
-  color: var(--error);
+  color: color-mix(in srgb, var(--error) 76%, var(--ink));
 }
 .mem-root .mem-menu-btn {
   display: none;
@@ -1296,6 +1296,11 @@
   padding: 6px;
   min-width: 156px;
 }
+.mem-root .d-ft .mem-menu,
+.mem-menu.mem-menu-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
 .mem-menu button {
   display: flex;
   align-items: center;
@@ -1519,7 +1524,7 @@ details[open] > .mem-copy > span:first-child {
     grid-template-columns: 1fr;
   }
 }
-@media (max-width: 639px) {
+@media (max-width: 760px) {
   .mem-cols > aside.sub-nav {
     display: none;
   }
@@ -1530,6 +1535,8 @@ details[open] > .mem-copy > span:first-child {
     z-index: 22;
     box-shadow: var(--shadow-xl, var(--theme-shadow-xl));
   }
+}
+@media (max-width: 639px) {
   .mem-head h1 {
     display: none;
   }

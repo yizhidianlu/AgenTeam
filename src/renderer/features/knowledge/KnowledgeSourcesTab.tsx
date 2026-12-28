@@ -493,7 +493,7 @@ export default function KnowledgeSourcesTab({
                       <button
                         type="button"
                         onClick={() => onSelectSource(source)}
-                        className="doc-card-title block max-w-full truncate text-left text-sm font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                        className="doc-card-title block max-w-full truncate text-left text-sm font-medium text-[var(--ink)]"
                       >
                         {title}
                       </button>

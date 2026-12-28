@@ -661,6 +661,17 @@ it('shows neutral disconnected chip on empty mail overview card and uses explici
   await click('邮箱');
   expect(await screen.findByText('未连接账号')).toBeTruthy();
 });
+
+it('uses upward drawer footer menu class without conflicting utility classes', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('长期记录');
+  const footerMenu = document.querySelector('.drawer .d-ft .mem-menu');
+  expect(footerMenu).toBeTruthy();
+  expect(footerMenu).toHaveClass('mem-menu-up');
+  expect(footerMenu).not.toHaveClass('top-auto');
+  expect(footerMenu).not.toHaveClass('bottom-full');
+});
 it('has matching bilingual memory dictionaries', () => {
   const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();
   expect(keys('en-US')).toEqual(keys('zh-CN'));

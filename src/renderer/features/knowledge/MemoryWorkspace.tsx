@@ -1053,7 +1053,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                 <MoreIcon className="h-4 w-4" aria-hidden="true" />
                                 <span className="sr-only">⋯</span>
                               </summary>
-                              <div className="mem-menu bottom-full right-0 top-auto mb-1">
+                              <div className="mem-menu mem-menu-up">
                                 <button
                                   className="dan"
                                   data-id={detail.id}
