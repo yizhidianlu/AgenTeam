@@ -6,7 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { i18n } from '@/i18n';
-import type { MatterDecision, MatterDeliverable, MatterRecord } from '../../../shared/types/matter';
+import type { MatterDecision, MatterDeliverable, MatterDeliverableInput, MatterRecord } from '../../../shared/types/matter';
 
 const mock = vi.hoisted(() => ({
   matterList: vi.fn<() => Promise<MatterRecord[]>>(),
@@ -224,16 +224,25 @@ beforeEach(async () => {
     }
     if (target.status === 'archived') throw new Error('Read-only matter');
   };
-  mock.matterDismissDecision.mockImplementation(async ({ id, expectedRevision }: { id: string; expectedRevision: number }) => {
+  mock.matterDismissDecision.mockImplementation(async ({ id, expectedRevision, decisionId }: { id: string; expectedRevision: number; decisionId: string }) => {
     const target = records.find((r) => r.id === id)!;
     assertRevision(target, expectedRevision);
-    const updated = { ...target, revision: target.revision + 1, decisions: target.decisions.map((d) => ({ ...d, status: 'dismissed' as const })) };
+    const decision = target.decisions.find((item) => item.decisionId === decisionId);
+    if (!decision || decision.status !== 'pending') throw new Error('Decision is not pending');
+    const updated = {
+      ...target,
+      revision: target.revision + 1,
+      decisions: target.decisions.map((d) => (d.decisionId === decisionId ? { ...d, status: 'dismissed' as const } : d)),
+    };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
   });
   mock.matterArchive.mockImplementation(async ({ id, expectedRevision }: { id: string; expectedRevision: number }) => {
     const target = records.find((r) => r.id === id)!;
     assertRevision(target, expectedRevision);
+    if (target.decisions.some((d) => d.status === 'pending' || d.status === 'confirming')) {
+      throw new Error('Matter is blocked by open decisions');
+    }
     const updated = { ...target, status: 'archived' as const, section: 'earlier' as const, revision: target.revision + 1 };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
@@ -257,10 +266,29 @@ beforeEach(async () => {
     return created;
   });
   mock.matterUndo.mockResolvedValue({ removed: 'm-created' });
-  mock.matterAddDeliverable.mockImplementation(async ({ id, expectedRevision, deliverable }: { id: string; expectedRevision: number; deliverable: MatterDeliverable }) => {
+  const deliverableInputKeys = ['id', 'kind', 'label', 'pathOrUrl', 'required', 'version'];
+  mock.matterAddDeliverable.mockImplementation(async ({ id, expectedRevision, deliverable }: { id: string; expectedRevision: number; deliverable: MatterDeliverableInput }) => {
     const target = records.find((r) => r.id === id)!;
     assertRevision(target, expectedRevision);
-    const updated = { ...target, revision: target.revision + 1, deliverables: [...target.deliverables, deliverable] };
+    const unknown = Object.keys(deliverable).filter((key) => !deliverableInputKeys.includes(key));
+    if (unknown.length > 0) throw new Error(`unknown field \`${unknown[0]}\``);
+    const existing = target.deliverables.find((item) => item.id === deliverable.id);
+    if (existing && existing.version >= deliverable.version) {
+      throw new Error('Expected a newer version preserving required evidence');
+    }
+    const attached: MatterDeliverable = {
+      ...deliverable,
+      verificationStatus: 'attached',
+      verifiedAtMs: null,
+      verifiedSizeBytes: null,
+    };
+    const updated = {
+      ...target,
+      revision: target.revision + 1,
+      deliverables: existing
+        ? target.deliverables.map((item) => (item.id === deliverable.id ? attached : item))
+        : [...target.deliverables, attached],
+    };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
   });
@@ -471,6 +499,22 @@ describe('ProjectManagementPage Wave 1B', () => {
     await waitFor(() => expect(container.querySelector('.pm-root .card.later')).toBeNull());
   });
 
+  it('restores snooze with the latest revision after an external change', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    const card = screen.getByText('分阶段发版清单').closest('.card') as HTMLElement;
+    await user.click(within(card).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '稍后' }));
+    await waitFor(() => expect(container.querySelector('.pm-root .card.later')).toBeTruthy());
+    records = records.map((r) => (r.id === 'm-choice' ? { ...r, revision: r.revision + 1, progressSummary: '外部更新' } : r));
+    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(mock.matterSnooze).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: 'm-choice', snoozedUntilMs: null, expectedRevision: 4,
+    })));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+  });
+
   it('confirms ending with truthful boundary, hides only locally with undo, and removes with undo', async () => {
     const user = userEvent.setup();
     const { container } = renderPage();
@@ -674,6 +718,119 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(await screen.findByRole('button', { name: '分阶段发版清单' })).toBeTruthy();
     expect(mock.matterAddDeliverable).not.toHaveBeenCalled();
     expect(mock.matterArchive).not.toHaveBeenCalled();
+  });
+
+  it('merges only DeliverableInput fields for a verified deliverable', async () => {
+    records = records.map((r) => (r.id === 'm-choice'
+      ? {
+        ...r,
+        deliverables: [del({
+          id: 'src-doc',
+          label: '合并文档.md',
+          pathOrUrl: 'C:/work/merge.md',
+          verificationStatus: 'verified',
+          verifiedAtMs: NOW,
+          verifiedSizeBytes: 128,
+          sha256: 'abc123',
+          stale: false,
+          versions: [{ version: 1, sha256: 'abc123', bytes: 128, hasText: true }],
+          comments: [],
+          reviews: [],
+          pendingReview: null,
+        })],
+      }
+      : r));
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    vi.useFakeTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: '分阶段发版清单' }));
+    const drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(mock.matterAddDeliverable).toHaveBeenCalledTimes(1);
+    const payload = mock.matterAddDeliverable.mock.calls[0][0] as { deliverable: Record<string, unknown> };
+    expect(Object.keys(payload.deliverable).sort()).toEqual(['id', 'kind', 'label', 'pathOrUrl', 'required', 'version']);
+    expect(payload.deliverable).toEqual({
+      id: 'merge-m-choice-src-doc',
+      kind: 'local_file',
+      label: '合并文档.md',
+      pathOrUrl: 'C:/work/merge.md',
+      required: true,
+      version: 1,
+    });
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-choice', expectedRevision: 3 }));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+    expect(records.find((r) => r.id === 'm-run-1')?.deliverables.map((item) => item.id)).toContain('merge-m-choice-src-doc');
+  });
+
+  it('dismisses every pending decision before archiving', async () => {
+    records = records.map((r) => (r.id === 'm-fail'
+      ? {
+        ...r,
+        decisions: [
+          dec({ decisionId: 'd-fail' }),
+          dec({ decisionId: 'd-fail-2', prompt: '确认继续？', requestId: 'req-2' }),
+        ],
+      }
+      : r));
+    const { container } = renderPage();
+    await screen.findByText('夜间回归构建');
+    vi.useFakeTimers();
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    fireEvent.click(within(failCard).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '移除' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(mock.matterDismissDecision).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      id: 'm-fail', expectedRevision: 3, decisionId: 'd-fail',
+    }));
+    expect(mock.matterDismissDecision).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      id: 'm-fail', expectedRevision: 4, decisionId: 'd-fail-2',
+    }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', expectedRevision: 5 }));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+  });
+
+  it('refuses to archive a matter with a confirming decision without partial writes', async () => {
+    records = records.map((r) => (r.id === 'm-fail'
+      ? {
+        ...r,
+        decisions: [
+          dec({ decisionId: 'd-fail' }),
+          dec({ decisionId: 'd-confirming', status: 'confirming', prompt: '确认中', requestId: 'req-2' }),
+        ],
+      }
+      : r));
+    renderPage();
+    await screen.findByText('夜间回归构建');
+    vi.useFakeTimers();
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    fireEvent.click(within(failCard).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '移除' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(mock.matterDismissDecision).not.toHaveBeenCalled();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+    expect(screen.getByText('操作失败，请重试')).toBeTruthy();
   });
 
   it('flushes a pending merge with a fresh revision before answering the target decision', async () => {

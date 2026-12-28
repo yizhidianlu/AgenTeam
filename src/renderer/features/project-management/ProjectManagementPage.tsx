@@ -56,7 +56,7 @@ import { useEmployees } from '@/hooks/useEmployees';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { copyPlainText } from '@/utils/clipboard';
 import { listenWithCleanup } from '@/utils/tauriListen';
-import type { MatterDeliverable, MatterRecord } from '../../../shared/types/matter';
+import type { MatterDeliverable, MatterDeliverableInput, MatterRecord } from '../../../shared/types/matter';
 import { useLivePlans } from './livePlans';
 import { subscribeMatterFocus } from './matterFocus';
 import {
@@ -220,13 +220,16 @@ function evidenceOf(evidence: PmEvidence): { key: string; className: string; ico
   }
 }
 
-function mergedDeliverablesFor(source: MatterRecord, target: MatterRecord): MatterDeliverable[] {
+function mergedDeliverablesFor(source: MatterRecord, target: MatterRecord): MatterDeliverableInput[] {
   const existingIds = new Set(target.deliverables.map((deliverable) => deliverable.id));
   return source.deliverables
     .filter((deliverable) => deliverable.kind !== 'summary_anchor')
     .map((deliverable) => ({
-      ...deliverable,
       id: `merge-${source.id}-${deliverable.id}`,
+      kind: deliverable.kind,
+      label: deliverable.label,
+      pathOrUrl: deliverable.pathOrUrl,
+      required: deliverable.required,
       version: 1,
     }))
     .filter((deliverable) => !existingIds.has(deliverable.id));
@@ -1078,9 +1081,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       if (announce) {
         showToast(t('matter.pm.toastSnoozed'), async () => {
           try {
+            const latest = await matterGet(updated.id);
+            if (latest.status === 'archived') return;
             const restored = await matterSnooze({
-              id: updated.id,
-              expectedRevision: updated.revision,
+              id: latest.id,
+              expectedRevision: latest.revision,
               snoozedUntilMs: null,
             });
             applyMatter(restored);
@@ -1097,18 +1102,19 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const archiveLatest = useCallback(async (id: string): Promise<MatterRecord> => {
     let current = await matterGet(id);
     if (current.status === 'archived') return current;
-    const pending = current.decisions.find((d) => d.status === 'pending');
-    if (pending) {
+    if (current.decisions.some((d) => d.status === 'confirming')) {
+      throw new Error('confirming-decision');
+    }
+    for (;;) {
+      const pending = current.decisions.find((d) => d.status === 'pending');
+      if (!pending) break;
       current = await matterDismissDecision({
         id: current.id,
         expectedRevision: current.revision,
         decisionId: pending.decisionId,
       });
+      if (current.status === 'archived') return current;
     }
-    if (current.decisions.some((d) => d.status === 'confirming')) {
-      throw new Error('confirming-decision');
-    }
-    if (current.status === 'archived') return current;
     return matterArchive({ id: current.id, expectedRevision: current.revision });
   }, []);
 
@@ -1464,7 +1470,15 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     const mergedDeliverables = mergedDeliverablesFor(sourceFresh, targetFresh);
     const targetOptimistic: MatterRecord = {
       ...targetFresh,
-      deliverables: [...targetFresh.deliverables, ...mergedDeliverables],
+      deliverables: [
+        ...targetFresh.deliverables,
+        ...mergedDeliverables.map((deliverable) => ({
+          ...deliverable,
+          verificationStatus: 'attached' as const,
+          verifiedAtMs: null,
+          verifiedSizeBytes: null,
+        })),
+      ],
     };
     if (drawerId === sourceFresh.id) {
       setDrawerId(targetFresh.id);
