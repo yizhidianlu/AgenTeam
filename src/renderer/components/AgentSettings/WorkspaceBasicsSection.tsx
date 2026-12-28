@@ -63,6 +63,7 @@ import {
 import {
   findRuntimeModel,
   resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
   resolveRuntimeModelDisplayName,
 } from '@/utils/modelDisplayName';
 import { resolveTeamDisplayName } from '../../../shared/projectDisplayName';
@@ -358,7 +359,7 @@ export default function WorkspaceBasicsSection({ project, agent, agentDir }: Wor
         const effort = resolveProviderModelEffortConfig(p, m);
         return {
           id: m.model,
-          name: m.modelName || m.model,
+          name: resolveModelEntryDisplayName(m),
           groupId: p.id,
           groupName: p.name,
           modalities: m.inputModalities,

@@ -1,3 +1,4 @@
+import { formatFallbackModelDisplayName, resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { isUserRule, safeRuleText } from './automationDisplay';
 import { join } from '@tauri-apps/api/path';
 import { mkdir } from '@tauri-apps/plugin-fs';
@@ -348,7 +349,7 @@ export function resolveAutomationModelOptions(params: {
     ?? globalProvider?.models[0];
 
   const globalModelLabel = globalModelEntry
-    ? (globalModelEntry.modelName || globalModelEntry.model)
+    ? resolveModelEntryDisplayName(globalModelEntry)
     : '未配置默认模型';
 
   const globalDefault = {
@@ -371,7 +372,7 @@ export function resolveAutomationModelOptions(params: {
 
   for (const provider of visibleProviders) {
     for (const modelEntry of provider.models) {
-      const displayName = modelEntry.modelName || modelEntry.model;
+      const displayName = resolveModelEntryDisplayName(modelEntry);
       options.push({
         value: buildModelSelectionValue(provider.id, modelEntry.model),
         label: `${displayName} · ${provider.name}`,
@@ -427,10 +428,10 @@ export function resolveTaskModelDisplay(params: {
   if (matched) {
     const provider = params.providers.find((candidate) => candidate.id === matched.providerId);
     const modelEntry = provider?.models.find((entry) => entry.model === matched.model);
-    return modelEntry?.modelName || matched.model || matched.label;
+    return modelEntry ? resolveModelEntryDisplayName(modelEntry) : formatFallbackModelDisplayName(matched.model) || matched.label;
   }
   const parsed = parseModelSelectionValue(value);
-  return parsed.isGlobalDefault ? globalDefault.label : parsed.model;
+  return parsed.isGlobalDefault ? globalDefault.label : formatFallbackModelDisplayName(parsed.model);
 }
 
 function splitCommandLine(raw: string): { executable: string; args: string[] } {

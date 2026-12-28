@@ -24,7 +24,7 @@ import {
 } from '@/utils/modelPickerEffort';
 import {
   resolveAntigravityModelDisplayName,
-  resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
 } from '@/utils/modelDisplayName';
 import { openExternal } from '@/utils/openExternal';
 import {
@@ -182,7 +182,7 @@ export function DefaultModelSetting({
           const effortConfig = resolveProviderModelEffortConfig(provider, model);
           return {
             id: model.model,
-            name: model.modelName || model.model,
+            name: resolveModelEntryDisplayName(model),
             groupId: provider.id,
             groupName: provider.name,
             modalities: model.inputModalities,
@@ -388,11 +388,7 @@ export function DefaultModelSetting({
         && (m.model === selection.model || m.model.toLowerCase() === selection.model.toLowerCase()),
     );
     if (matchedProvider && matchedModel) {
-      const displayName = resolveProviderModelDisplayName(
-        matchedProvider,
-        matchedModel.model,
-        matchedModel.modelName || matchedModel.model,
-      );
+      const displayName = resolveModelEntryDisplayName(matchedModel);
       return {
         isAuto: false,
         available: true,

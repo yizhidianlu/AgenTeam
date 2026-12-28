@@ -1,3 +1,4 @@
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { useEffect, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { RefreshIcon } from '@/components/icons';
@@ -92,7 +93,7 @@ export function PointsPanel({ points, onSwitch }: { points: Points; onSwitch?: (
           {points.pool ? <span className="text-[var(--usage-warning-text)]">{t('orgPoints.pool')}</span>
             : alternative && empty && <>
               <span>{t('orgPoints.switch', { name: name(empty), period: period(empty),
-                model: safeLabel(alternative.modelName || alternative.model) })}</span>
+                model: safeLabel(resolveModelEntryDisplayName(alternative)) })}</span>
               <button type="button" className="org-switch shrink-0 rounded-full border border-[var(--line-strong)] px-2.5 py-1 text-xs"
                 onClick={onSwitch}>{t('subscriptionQuota.switchModelShort')}</button>
             </>}

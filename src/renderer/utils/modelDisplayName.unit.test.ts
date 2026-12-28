@@ -9,6 +9,8 @@ import {
   formatFallbackModelDisplayName,
   resolveAntigravityModelDisplayName,
   resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
+  resolveModelDisplayNameForProviders,
   resolveRuntimeModelDisplayName,
 } from './modelDisplayName';
 import {
@@ -121,5 +123,55 @@ describe('modelDisplayName & Antigravity casing consistency', () => {
       { ...builtinProvider, models: [{ model: 'explicit-api-model', modelName: '' }] } as Provider,
       'explicit-api-model',
     )).toBe('explicit-api-model');
+  });
+});
+
+describe('routed model labels', () => {
+  it.each([
+    ['deepseek-direct/deepseek-flash', 'DeepSeek Flash'],
+    ['zhipu-direct/glm-5.4', 'GLM 5.4'],
+    ['openai/gpt-6.2-sol', 'GPT-6.2-Sol'],
+    ['anthropic/claude-opus-5.6', 'Claude Opus 5.6'],
+    ['minimax-direct/MiniMax-M4', 'MiniMax-M4'],
+    ['moonshot-direct/kimi-k3.1-pro', 'Kimi K3.1 Pro'],
+    ['google/gemini-4-neon', 'Gemini 4 Neon'],
+    ['qwen-direct/qwen4-max', 'qwen4-max'],
+    ['org:taizhou-cyy/deepseek-direct/deepseek-flash', 'DeepSeek Flash'],
+    [' route// Custom MixedCase Model / /', 'Custom MixedCase Model'],
+    ['route/explicit-api-model', 'explicit-api-model'],
+  ])('formats only the last nonempty segment of %s', (id, expected) => {
+    expect(formatFallbackModelDisplayName(id)).toBe(expected);
+  });
+
+  const model = 'deepseek-direct/deepseek-flash';
+  it.each(['', '   ', 'Catalog'])('handles catalog label "%s"', modelName => {
+    const provider = { models: [{ model, modelName }] } as Provider;
+    expect(resolveProviderModelDisplayName(provider, model)).toBe(modelName.trim() || 'DeepSeek Flash');
+  });
+
+  it('hides the route on a catalog miss', () => {
+    expect(resolveProviderModelDisplayName(undefined, model)).toBe('DeepSeek Flash');
+  });
+});
+
+describe('provider label precedence', () => {
+  const model = 'route/MiniMax-M4';
+  const catalog = (id: string, modelName: string) =>
+    ({ id, models: [{ model, modelName }] }) as Provider;
+  const providers = [catalog('first', 'First'), catalog('org', 'Org')];
+  const provider = catalog('old', ' ');
+  it('uses the entry ID only for missing labels', () => {
+    expect(resolveModelEntryDisplayName({ model })).toBe('MiniMax-M4');
+    expect(resolveModelEntryDisplayName({ model, modelName: 'Official' })).toBe('Official');
+  });
+  it('checks explicit, preferred and remaining catalogs in order', () => {
+    const options = { preferredProviderId: 'org', provider };
+    expect(resolveModelDisplayNameForProviders(providers, model, {
+      ...options, provider: catalog('current', 'Current'),
+    })).toBe('Current');
+    expect(resolveModelDisplayNameForProviders(providers, model.toLowerCase(), options)).toBe('Org');
+    expect(resolveModelDisplayNameForProviders(providers, model, { provider })).toBe('First');
+    expect(resolveModelDisplayNameForProviders([], model.toLowerCase(), options)).toBe('MiniMax-M4');
+    expect(resolveModelDisplayNameForProviders([], ' ', { fallbackLabel: 'Pick' })).toBe('Pick');
   });
 });

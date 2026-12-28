@@ -72,6 +72,7 @@ import {
   resolveAutomationTaskStatusBucket,
   resolveTaskNavigationSessionId,
   updateAutomationTaskModel,
+  resolveTaskModelDisplay,
 } from './automationTaskAgentService';
 
 const baseProviders: Provider[] = [
@@ -781,4 +782,12 @@ describe('human automation rules', () => {
   it.each(['internal_watcher', 'system', 'unclassified', undefined] as const)('excludes %s even while executing', (effectiveAudience) => {
     expect(isVisibleInAutomationTaskCenter(makeTask({ effectiveAudience, executionState: 'running' }), [])).toBe(false);
   });
+});
+
+it('hides upstream routes for tasks whose provider is no longer available', () => {
+  expect(resolveTaskModelDisplay({
+    task: makeTask({ providerId: 'org:missing', model: 'deepseek-direct/deepseek-flash' }),
+    providers: [],
+    config: baseConfig,
+  })).toBe('DeepSeek Flash');
 });

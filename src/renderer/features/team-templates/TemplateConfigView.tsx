@@ -52,6 +52,7 @@ import {
   findRuntimeModel,
   resolveAntigravityModelDisplayName,
   resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
   resolveRuntimeModelDisplayName,
 } from '@/utils/modelDisplayName';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -228,10 +229,7 @@ export function MemberModelPicker({
     if (isSystemCodexMember) {
       return resolveRuntimeModelDisplayName(codexCliModels, member.model, member.model, 'codex');
     }
-    if (selectedProvider) {
-      return resolveProviderModelDisplayName(selectedProvider, member.model, member.model);
-    }
-    return member.model;
+    return resolveProviderModelDisplayName(selectedProvider, member.model);
   }, [
     codexCliModels,
     isAntigravityMember,
@@ -256,7 +254,7 @@ export function MemberModelPicker({
           const effort = resolveProviderModelEffortConfig(provider, m);
           return {
             id: m.model,
-            name: m.modelName || m.model,
+            name: resolveModelEntryDisplayName(m),
             groupId: provider.id,
             groupName: provider.name,
             modalities: m.inputModalities,

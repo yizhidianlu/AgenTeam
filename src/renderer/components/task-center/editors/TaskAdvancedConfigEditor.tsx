@@ -50,6 +50,7 @@ import type { McpServerDefinition } from '@/config/types';
 import {
   findRuntimeModel,
   resolveProviderModelDisplayName,
+  resolveModelEntryDisplayName,
   resolveRuntimeModelDisplayName,
 } from '@/utils/modelDisplayName';
 import { normalizeAntigravityRuntimeModels } from '@/utils/antigravityCatalog';
@@ -797,7 +798,7 @@ function ModelPicker(props: {
         iconVendorName: p.name,
         models: p.models.map((m) => ({
           id: m.model,
-          name: m.modelName || m.model,
+          name: resolveModelEntryDisplayName(m),
           groupId: p.id,
           groupName: p.name,
           modalities: m.inputModalities,

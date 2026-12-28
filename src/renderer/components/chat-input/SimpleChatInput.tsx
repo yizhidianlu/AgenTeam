@@ -77,7 +77,8 @@ import {
 import {
   findRuntimeModel,
   resolveAntigravityModelDisplayName,
-  resolveProviderModelDisplayName,
+  resolveModelDisplayNameForProviders,
+  resolveModelEntryDisplayName,
   resolveRuntimeModelDisplayName,
 } from '@/utils/modelDisplayName';
 import { resolveProviderModelEffortConfig } from '@/utils/modelPickerEffort';
@@ -796,7 +797,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           runtime,
         )
       : currentModelId
-        ? resolveProviderModelDisplayName(provider, currentModelId, t('input.selectModel'))
+        ? resolveModelDisplayNameForProviders(providers, currentModelId, {
+            provider, preferredProviderId: activeProviderGroupId, fallbackLabel: t('input.selectModel'),
+          })
         : t('input.selectModel');
 
   const [showFileSearch, setShowFileSearch] = useState(false);
@@ -2579,7 +2582,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           : null;
                         return {
                           id: model.model,
-                          name: model.modelName || model.model,
+                          name: resolveModelEntryDisplayName(model),
                           groupId: p.id,
                           groupName: p.name,
                           modalities: model.inputModalities,

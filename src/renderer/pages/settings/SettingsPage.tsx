@@ -1,3 +1,4 @@
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { ExpiredOrganizations } from '../../features/account/ExpiredOrganization';
 import { SubscriptionReportContext } from '@/config/useLiveSubscriptionStatus';
 import { isProjectActiveForUser } from '@/config/types';
@@ -929,7 +930,7 @@ export default function Settings({
     }).map(candidate => {
       const hint = candidate.capabilityConfidence === 'inferred' ? tSettings('toolbox.dialogs.vision.inferredBadge')
         : candidate.capabilityConfidence === 'unknown' ? tSettings('toolbox.dialogs.vision.confirmBadge') : '';
-      const name = candidate.modelName || candidate.model;
+      const name = resolveModelEntryDisplayName(candidate);
       return {
         candidate, name, hint, value: visionModelOptionValue(candidate),
         label: `${candidate.providerName} / ${name}${hint ? ` · ${hint}` : ''}`,
@@ -3546,7 +3547,7 @@ export default function Settings({
         : tSettings('providers.managedCodex.download');
     const runtimeRowLabel = tSettings('providers.managedCodex.downloadRuntime');
     const modelLine = provider.models
-      .map((model) => model.modelName || model.model)
+      .map((model) => resolveModelEntryDisplayName(model))
       .join(', ');
     const loginInProgress =
       managedCodexBusy === 'login' || authStatus === 'logging-in';
@@ -4608,7 +4609,7 @@ export default function Settings({
                   : normalizeProviderDisplayName(provider.name);
             const iconHint = resolveProviderIconHint(provider);
             const modelSummary = provider.models
-              .map((model) => model.modelName || model.model)
+              .map((model) => resolveModelEntryDisplayName(model))
               .join(', ');
             const titleBadge =
               provider.id === SUBSCRIPTION_PROVIDER_ID
@@ -8880,7 +8881,7 @@ export default function Settings({
                 <p className="truncate text-sm text-[var(--ink-muted)]">
                   {editingProvider.provider.models.length > 0
                     ? editingProvider.provider.models
-                        .map((m) => m.modelName || m.model)
+                        .map((m) => resolveModelEntryDisplayName(m))
                         .join(', ')
                     : tSettings('providers.noModels')}
                 </p>

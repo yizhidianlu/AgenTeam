@@ -1,3 +1,4 @@
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { useOrganizationGroups } from '../features/account/ExpiredOrganization';
 import { OrgEmblem } from '../features/account/OrgEmblem';
 import { useAccount } from '../features/account/useAccount';
@@ -58,7 +59,7 @@ export function providerModelGroups(
     name: provider.name,
     models: provider.models.map(model => ({
       id: model.model,
-      name: model.modelName || model.model,
+      name: resolveModelEntryDisplayName(model),
       suffix: showModalities && <ModalityBadges modalities={model.inputModalities} />,
       select: () => select(provider.id, model.model),
     })),

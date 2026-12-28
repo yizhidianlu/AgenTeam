@@ -72,13 +72,18 @@ export function formatFallbackModelDisplayName(
   modelId: string | null | undefined,
   runtime?: RuntimeType,
 ): string {
-  const trimmed = modelId?.trim();
-  if (!trimmed) return '';
+  const raw = modelId?.trim();
+  if (!raw) return '';
+  // Only the last nonempty path segment identifies the model for display.
+  const trimmed = raw.includes('/')
+    ? raw.split('/').map(part => part.trim()).filter(Boolean).pop() || raw
+    : raw;
 
   if (
     runtime === 'antigravity'
     || ANTIGRAVITY_SLUG_HINT_RE.test(trimmed)
-    || splitAntigravityModelSlug(trimmed).effort !== undefined
+    // Qwen uses Max as a model tier, not an Antigravity effort suffix.
+    || (!/^qwen[\d.]*-max$/i.test(trimmed) && splitAntigravityModelSlug(trimmed).effort !== undefined)
   ) {
     return formatAntigravityModelDisplayName(trimmed);
   }
@@ -157,7 +162,7 @@ export function resolveAntigravityModelDisplayName(
   const hit = findAntigravityRuntimeModel(models, selectedModel);
   if (hit?.displayName) return hit.displayName;
   const trimmed = selectedModel?.trim();
-  if (trimmed) return formatAntigravityModelDisplayName(trimmed);
+  if (trimmed) return formatFallbackModelDisplayName(trimmed, 'antigravity');
   return fallbackLabel;
 }
 
@@ -176,7 +181,7 @@ export function resolveRuntimeModelDisplayName(
   }
   const hit = findRuntimeModel(models, selectedModel, runtime);
   if (hit) {
-    return hit.displayName || hit.value;
+    return hit.displayName || formatFallbackModelDisplayName(hit.value, runtime);
   }
   const trimmed = selectedModel?.trim();
   if (trimmed) {
@@ -188,7 +193,7 @@ export function resolveRuntimeModelDisplayName(
 /**
  * Resolve the authoritative display label for a Product / Builtin / Managed
  * provider model, matching `provider.models` exact then case-insensitively and
- * aligning 100% with the `GroupedModelList` menu item text (`modelName || model`).
+ * aligning 100% with the `GroupedModelList` menu item text.
  */
 export function resolveProviderModelDisplayName(
   provider: Provider | null | undefined,
@@ -198,8 +203,32 @@ export function resolveProviderModelDisplayName(
   const trimmed = modelId?.trim();
   if (!trimmed) return fallbackLabel;
   const hit = findProviderModel(provider, trimmed);
-  if (hit) {
-    return hit.modelName || hit.model;
+  return hit ? resolveModelEntryDisplayName(hit) : formatFallbackModelDisplayName(trimmed);
+}
+
+export function resolveModelEntryDisplayName(entry: { model: string; modelName?: string }): string {
+  return entry.modelName?.trim() || formatFallbackModelDisplayName(entry.model);
+}
+
+/** The active picker group can change before the execution provider catches up. */
+export function resolveModelDisplayNameForProviders(
+  providers: readonly Provider[] | undefined,
+  modelId: string | null | undefined,
+  { provider, preferredProviderId, fallbackLabel = '' }: {
+    provider?: Provider | null;
+    preferredProviderId?: string;
+    fallbackLabel?: string;
+  } = {},
+): string {
+  const id = modelId?.trim();
+  if (!id) return fallbackLabel;
+  const preferred = providers?.find(p => p.id === preferredProviderId);
+  let fallbackId: string | undefined;
+  for (const candidate of new Set([provider, preferred, ...(providers ?? [])])) {
+    const hit = findProviderModel(candidate, id);
+    if (!hit) continue;
+    if (hit.modelName?.trim()) return resolveModelEntryDisplayName(hit);
+    fallbackId ??= hit.model;
   }
-  return formatFallbackModelDisplayName(trimmed);
+  return formatFallbackModelDisplayName(fallbackId ?? id);
 }

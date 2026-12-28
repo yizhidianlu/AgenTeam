@@ -1,3 +1,4 @@
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import React, { useCallback, useMemo } from 'react';
 import {
   ArrowDownIcon,
@@ -111,7 +112,7 @@ function ProviderOrderRow({ provider, index, isLast, enabled, onMove, onToggle }
                 </div>
                 <p className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
                     {provider.models.length > 0
-                        ? provider.models.map(model => model.modelName || model.model).join(', ')
+                        ? provider.models.map(model => resolveModelEntryDisplayName(model)).join(', ')
                         : t('providers.noModels')}
                 </p>
             </div>

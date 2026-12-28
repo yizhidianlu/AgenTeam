@@ -4,6 +4,7 @@
  * override) and its default reasoning effort. New tasks fall back to these
  * when their project (Agent) has no explicit choice of its own.
  */
+import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { useTranslation } from 'react-i18next';
 
 import type { Provider } from '@/config/types';
@@ -98,7 +99,7 @@ export function ProviderDefaultsSection({
                 onClick={() => onDefaultModelChange(model.model)}
                 className={chip(model.model === defaultModel)}
               >
-                {model.modelName || model.model}
+                {resolveModelEntryDisplayName(model)}
               </button>
             ))}
           </div>

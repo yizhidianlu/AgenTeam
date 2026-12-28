@@ -663,3 +663,24 @@ describe('composer popovers', () => {
     expect(input).toHaveValue('/zzzzzz more /zzzzzz');
   });
 });
+
+describe('organization model trigger', () => {
+  const model = 'deepseek-direct/deepseek-flash';
+  const modelName = 'DeepSeek V4.1 Flash 1214';
+  const entry = { model, modelName, modelSeries: 'deepseek' };
+  const org = { ...builtinProvider, id: 'org:taizhou-cyy', primaryModel: model, models: [entry] };
+  const other = { ...org, id: 'other', models: [{ ...entry, modelName: 'Other' }] };
+  it.each([
+    { provider: builtinProvider, providers: [builtinProvider, org], expected: modelName },
+    { provider: undefined, providers: [other, org], expected: modelName },
+    { provider: builtinProvider, providers: [builtinProvider], expected: 'DeepSeek Flash' },
+  ])('renders $expected with $providers.length catalogs', ({ provider, providers, expected }) => {
+    renderChatInput({
+      runtime: 'builtin', usesExternalRuntimeControls: false, provider, providers,
+      activeProviderGroupId: org.id, selectedModel: model, onModelChange: vi.fn(),
+    });
+    const trigger = screen.getByRole('button', { name: expected });
+    expect(trigger).toHaveTextContent(expected);
+    expect(trigger.textContent).not.toMatch(/deepseek[- ]direct|\//i);
+  });
+});
