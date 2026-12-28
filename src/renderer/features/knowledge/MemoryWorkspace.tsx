@@ -4,7 +4,7 @@ import { isProjectActiveForUser } from '../../../shared/config-types';
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { KNOWLEDGE_ERROR_CODES } from '../../../shared/knowledge';
-import { Panel } from './MemoryCenter';
+import { Panel } from './MemoryPanel';
 import KnowledgeHome from './KnowledgeHome';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 import { takeTarget } from './memoryNavigation';

@@ -62,7 +62,8 @@ vi.mock('@/config/services/employeeService', async importOriginal => ({
     defaultTarget: { runtime: 'builtin', model: 'deepseek-chat', providerId: 'deepseek' },
   }],
 }));
-vi.mock('@/config/useConfigData', () => ({
+vi.mock('@/config/useConfigData', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/useConfigData')>()),
   useConfigData: () => ({ config: mocks.config, projects: mocks.projects, providers: mocks.providers, apiKeys: { deepseek: 'key' }, isLoading: false }),
 }));
 vi.mock('@/hooks/useConfig', () => ({
