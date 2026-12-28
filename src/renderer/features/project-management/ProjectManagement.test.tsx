@@ -10,6 +10,7 @@ import type { MatterDecision, MatterDeliverable, MatterRecord } from '../../../s
 
 const mock = vi.hoisted(() => ({
   matterList: vi.fn<() => Promise<MatterRecord[]>>(),
+  matterGet: vi.fn(),
   matterCreate: vi.fn(),
   matterSnooze: vi.fn(),
   matterUndo: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('@/api/matterClient', async (importOriginal) => {
     ...actual,
     matterStoreAvailable: () => true,
     matterList: mock.matterList,
+    matterGet: mock.matterGet,
     matterCreate: mock.matterCreate,
     matterSnooze: mock.matterSnooze,
     matterUndo: mock.matterUndo,
@@ -209,22 +211,36 @@ beforeEach(async () => {
   records = makeFixture();
   vi.clearAllMocks();
   mock.matterList.mockImplementation(async () => records.map((r) => ({ ...r })));
+  mock.matterGet.mockImplementation(async (id: string) => {
+    const target = records.find((r) => r.id === id);
+    if (!target) throw new Error('Unknown matter');
+    return { ...target };
+  });
   mock.copyPlainText.mockResolvedValue(undefined);
   mock.openMatterDeliverable.mockResolvedValue({ ok: true, action: 'revealed' });
-  mock.matterDismissDecision.mockImplementation(async ({ id }: { id: string }) => {
+  const assertRevision = (target: MatterRecord, expectedRevision: number) => {
+    if (target.revision !== expectedRevision) {
+      throw new Error(`Revision conflict: current ${target.revision}, expected ${expectedRevision}`);
+    }
+    if (target.status === 'archived') throw new Error('Read-only matter');
+  };
+  mock.matterDismissDecision.mockImplementation(async ({ id, expectedRevision }: { id: string; expectedRevision: number }) => {
     const target = records.find((r) => r.id === id)!;
+    assertRevision(target, expectedRevision);
     const updated = { ...target, revision: target.revision + 1, decisions: target.decisions.map((d) => ({ ...d, status: 'dismissed' as const })) };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
   });
-  mock.matterArchive.mockImplementation(async ({ id }: { id: string }) => {
+  mock.matterArchive.mockImplementation(async ({ id, expectedRevision }: { id: string; expectedRevision: number }) => {
     const target = records.find((r) => r.id === id)!;
+    assertRevision(target, expectedRevision);
     const updated = { ...target, status: 'archived' as const, section: 'earlier' as const, revision: target.revision + 1 };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
   });
-  mock.matterSnooze.mockImplementation(async ({ id, snoozedUntilMs }: { id: string; snoozedUntilMs: number | null }) => {
+  mock.matterSnooze.mockImplementation(async ({ id, expectedRevision, snoozedUntilMs }: { id: string; expectedRevision: number; snoozedUntilMs: number | null }) => {
     const target = records.find((r) => r.id === id)!;
+    assertRevision(target, expectedRevision);
     const updated = { ...target, snoozedUntilMs, revision: target.revision + 1 };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
@@ -241,11 +257,38 @@ beforeEach(async () => {
     return created;
   });
   mock.matterUndo.mockResolvedValue({ removed: 'm-created' });
-  mock.matterAddDeliverable.mockImplementation(async ({ id, deliverable }: { id: string; deliverable: MatterDeliverable }) => {
+  mock.matterAddDeliverable.mockImplementation(async ({ id, expectedRevision, deliverable }: { id: string; expectedRevision: number; deliverable: MatterDeliverable }) => {
     const target = records.find((r) => r.id === id)!;
+    assertRevision(target, expectedRevision);
     const updated = { ...target, revision: target.revision + 1, deliverables: [...target.deliverables, deliverable] };
     records = records.map((r) => (r.id === id ? updated : r));
     return updated;
+  });
+  mock.submitMatterDecision.mockImplementation(async ({ matter, decision, answer }: {
+    matter: MatterRecord;
+    decision: MatterDecision;
+    answer: string;
+  }) => {
+    const target = records.find((r) => r.id === matter.id);
+    if (!target) throw new Error('Unknown matter');
+    assertRevision(target, matter.revision);
+    const open = target.decisions.find((item) => item.decisionId === decision.decisionId);
+    if (!open || open.status !== 'pending' || target.status !== 'needs_me') {
+      throw new Error('Decision unavailable or already claimed');
+    }
+    const updated: MatterRecord = {
+      ...target,
+      revision: target.revision + 2,
+      status: 'in_progress',
+      section: 'in_progress',
+      decisions: target.decisions.map((item) => (
+        item.decisionId === decision.decisionId
+          ? { ...item, status: 'resolved', answer, resolvedAtMs: NOW }
+          : item
+      )),
+    };
+    records = records.map((r) => (r.id === target.id ? updated : r));
+    return { status: 'resolved', actionId: 'a-test', matter: updated };
   });
 });
 
@@ -544,6 +587,7 @@ describe('ProjectManagementPage Wave 1B', () => {
       expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
       expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
     });
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
   it('commits the deferred archive after the undo window expires', async () => {
@@ -630,6 +674,147 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(await screen.findByRole('button', { name: '分阶段发版清单' })).toBeTruthy();
     expect(mock.matterAddDeliverable).not.toHaveBeenCalled();
     expect(mock.matterArchive).not.toHaveBeenCalled();
+  });
+
+  it('flushes a pending merge with a fresh revision before answering the target decision', async () => {
+    records = records.map((r) => (r.id === 'm-run-1'
+      ? { ...r, deliverables: [del({ id: 'src-doc', label: '合并文档.md', pathOrUrl: 'C:/work/merge.md' })] }
+      : r));
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    vi.useFakeTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: '推进事项 01' }));
+    let drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '分阶段发版清单' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(screen.getByRole('status').textContent).toContain('已合并');
+    expect(mock.matterAddDeliverable).not.toHaveBeenCalled();
+    drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer).getByRole('button', { name: '周五晚' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+
+    expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm-choice',
+      expectedRevision: 2,
+      deliverable: expect.objectContaining({ id: 'merge-m-run-1-src-doc', version: 1 }),
+    }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1', expectedRevision: 1 }));
+    expect(mock.submitMatterDecision).toHaveBeenCalledWith(expect.objectContaining({
+      answer: '周五晚',
+      matter: expect.objectContaining({ id: 'm-choice', revision: 3 }),
+    }));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(records.find((r) => r.id === 'm-choice')?.status).toBe('in_progress');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mock.submitMatterDecision).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+  });
+
+  it('commits a pending merge before ending the target from its drawer within the undo window', async () => {
+    records = records.map((r) => (r.id === 'm-choice'
+      ? { ...r, deliverables: [del({ id: 'src-doc', label: '合并文档.md', pathOrUrl: 'C:/work/merge.md' })] }
+      : r));
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    vi.useFakeTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: '分阶段发版清单' }));
+    let drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer).getByRole('button', { name: '结束事项' }));
+    const endDialog = screen.getByRole('dialog');
+    fireEvent.click(within(endDialog).getByRole('button', { name: '停止执行并结束' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1', expectedRevision: 1 }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-choice', expectedRevision: 3 }));
+    expect(mock.matterArchive.mock.calls.some(([arg]) => arg.id === 'm-run-1')).toBe(false);
+    expect(screen.getByRole('status').textContent).toContain('已结束');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1', expectedRevision: 2 }));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(records.find((r) => r.id === 'm-run-1')?.status).toBe('archived');
+  });
+
+  it('chains two merges into the same target within the undo window using fresh target revisions', async () => {
+    records = records.map((r) => {
+      if (r.id === 'm-choice') return { ...r, deliverables: [del({ id: 'a-doc', label: 'A文档.md', pathOrUrl: 'C:/work/a.md' })] };
+      if (r.id === 'm-fail') return { ...r, deliverables: [del({ id: 'c-doc', label: 'C文档.md', pathOrUrl: 'C:/work/c.md' })] };
+      return r;
+    });
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    vi.useFakeTimers();
+
+    fireEvent.click(screen.getByRole('button', { name: '分阶段发版清单' }));
+    let drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    let dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer).getByRole('button', { name: '关闭' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(screen.getByRole('button', { name: '夜间回归构建' }));
+    drawer = screen.getByRole('complementary');
+    fireEvent.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '合并' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1', expectedRevision: 1 }));
+    expect(mock.matterAddDeliverable).not.toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: 2 }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-choice', expectedRevision: 3 }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1', expectedRevision: 2 }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', expectedRevision: 4 }));
+    expect(screen.queryByText('操作失败，请重试')).toBeNull();
+    expect(screen.queryByRole('status')).toBeNull();
+    const target = records.find((r) => r.id === 'm-run-1');
+    expect(target?.deliverables.map((item) => item.id)).toEqual(expect.arrayContaining(['merge-m-choice-a-doc', 'merge-m-fail-c-doc']));
   });
 
   it('keeps artifact type chips usable when a type filter has zero matches', async () => {

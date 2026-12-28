@@ -145,6 +145,28 @@ describe('useProjectManagementReminders', () => {
     expect(result.current.matters.find((item) => item.id === 'real-1')?.status).toBe('needs_me');
   });
 
+  it('lets a newer server revision override a stale deferred overlay', async () => {
+    mock.matterList.mockResolvedValueOnce([matter('real-1', { revision: 1, status: 'in_progress', section: 'in_progress', decisions: [] })]);
+    const { result } = renderHook(() => useProjectManagementReminders(options));
+    await waitFor(() => expect(result.current.loadState).toBe('ready'));
+    act(() => {
+      setPendingMatterOverlay([
+        { ...matter('real-1', { revision: 1 }), status: 'archived', section: 'earlier', decisions: [] },
+      ]);
+    });
+    expect(result.current.matters.find((item) => item.id === 'real-1')?.status).toBe('archived');
+    try {
+      mock.matterList.mockResolvedValueOnce([matter('real-1', { revision: 2 })]);
+      await result.current.refresh();
+      await waitFor(() => expect(result.current.matters.find((item) => item.id === 'real-1')?.status).toBe('needs_me'));
+      expect(result.current.alertCount).toBe(1);
+    } finally {
+      act(() => {
+        clearPendingMatterOverlay(['real-1']);
+      });
+    }
+  });
+
   it('hides the badge on error and recovers on a later refresh', async () => {
     mock.matterList.mockRejectedValueOnce(new Error('not ready'));
     const { result } = renderHook(() => useProjectManagementReminders(options));

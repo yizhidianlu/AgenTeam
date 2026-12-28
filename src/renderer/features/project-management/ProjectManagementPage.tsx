@@ -19,6 +19,7 @@ import {
   matterArchive,
   matterCreate,
   matterDismissDecision,
+  matterGet,
   matterList,
   matterSnooze,
   matterStoreAvailable,
@@ -132,6 +133,7 @@ interface ToastState {
 interface DeferredTransaction {
   ids: string[];
   timer: number | null;
+  toastId?: number;
   commit: () => Promise<MatterRecord[]>;
 }
 
@@ -218,15 +220,16 @@ function evidenceOf(evidence: PmEvidence): { key: string; className: string; ico
   }
 }
 
-function randomId(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return crypto.randomUUID();
-    }
-  } catch {
-    /* fall through */
-  }
-  return `id-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+function mergedDeliverablesFor(source: MatterRecord, target: MatterRecord): MatterDeliverable[] {
+  const existingIds = new Set(target.deliverables.map((deliverable) => deliverable.id));
+  return source.deliverables
+    .filter((deliverable) => deliverable.kind !== 'summary_anchor')
+    .map((deliverable) => ({
+      ...deliverable,
+      id: `merge-${source.id}-${deliverable.id}`,
+      version: 1,
+    }))
+    .filter((deliverable) => !existingIds.has(deliverable.id));
 }
 
 function archivedOptimistic(record: MatterRecord): MatterRecord {
@@ -391,6 +394,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
   const deferredRef = useRef<DeferredTransaction[]>([]);
+  const inFlightRef = useRef(new Map<DeferredTransaction, Promise<boolean>>());
   const pendingOverlay = useSyncExternalStore(
     subscribePendingMatterOverlay,
     getPendingMatterOverlaySnapshot,
@@ -639,34 +643,60 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     });
   }, []);
 
-  const commitDeferred = useCallback(async (tx: DeferredTransaction, clearToastId?: number) => {
+  const commitDeferred = useCallback((tx: DeferredTransaction, clearToastId?: number): Promise<boolean> => {
+    const existing = inFlightRef.current.get(tx);
+    if (existing) return existing;
+    if (!deferredRef.current.includes(tx)) return Promise.resolve(true);
     deferredRef.current = deferredRef.current.filter((item) => item !== tx);
     if (tx.timer !== null) {
       window.clearTimeout(tx.timer);
       tx.timer = null;
     }
-    if (clearToastId !== undefined) {
-      setToast((current) => (current?.id === clearToastId ? null : current));
+    const toastId = clearToastId ?? tx.toastId;
+    if (toastId !== undefined && aliveRef.current) {
+      setToast((current) => (current?.id === toastId ? null : current));
     }
-    try {
-      const committed = await tx.commit();
-      clearPendingMatterOverlay(tx.ids);
-      if (!aliveRef.current) return;
-      setMatters((prev) => mergeRecordsInto(prev, committed));
-      setNowMs(Date.now());
-    } catch {
-      clearPendingMatterOverlay(tx.ids);
-      if (!aliveRef.current) return;
-      void load('silent');
-      showToast(t('matter.pm.toastActionFailed'));
-    }
+    const run = (async () => {
+      try {
+        const committed = await tx.commit();
+        clearPendingMatterOverlay(tx.ids);
+        if (!aliveRef.current) return false;
+        setMatters((prev) => mergeRecordsInto(prev, committed));
+        setNowMs(Date.now());
+        return true;
+      } catch {
+        clearPendingMatterOverlay(tx.ids);
+        if (!aliveRef.current) return false;
+        void load('silent');
+        showToast(t('matter.pm.toastActionFailed'));
+        return false;
+      } finally {
+        inFlightRef.current.delete(tx);
+      }
+    })();
+    inFlightRef.current.set(tx, run);
+    return run;
   }, [load, showToast, t]);
 
-  const flushDeferred = useCallback(async () => {
-    const pending = deferredRef.current.slice();
-    for (const tx of pending) {
-      await commitDeferred(tx);
+  const flushDeferred = useCallback(async (ids?: readonly string[]): Promise<boolean> => {
+    let allOk = true;
+    for (;;) {
+      const inFlight = Array.from(inFlightRef.current.entries())
+        .filter(([tx]) => !ids || tx.ids.some((id) => ids.includes(id)))
+        .map(([, promise]) => promise);
+      if (inFlight.length > 0) {
+        const results = await Promise.all(inFlight);
+        if (results.some((ok) => !ok)) allOk = false;
+        continue;
+      }
+      const next = ids
+        ? deferredRef.current.find((tx) => tx.ids.some((id) => ids.includes(id)))
+        : deferredRef.current[0];
+      if (!next) break;
+      const ok = await commitDeferred(next);
+      if (!ok) allOk = false;
     }
+    return allOk;
   }, [commitDeferred]);
 
   const scheduleDeferred = useCallback((
@@ -688,6 +718,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       clearPendingMatterOverlay(ids);
     };
     const toastId = showToast(message, undo);
+    tx.toastId = toastId;
     tx.timer = window.setTimeout(() => {
       if (!deferredRef.current.includes(tx)) return;
       void commitDeferred(tx, toastId);
@@ -923,11 +954,43 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (current && (current.phase === 'busy' || current.phase === 'confirming' || current.phase === 'ok' || current.phase === 'else')) return;
     submittingRef.current += 1;
     setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'busy', busyValue: answer } }));
+    const flushed = await flushDeferred([viewItem.id]);
+    if (!flushed) {
+      if (!aliveRef.current) return;
+      setDecisionUi((prev) => {
+        const next = { ...prev };
+        delete next[viewItem.id];
+        return next;
+      });
+      submittingRef.current = Math.max(0, submittingRef.current - 1);
+      return;
+    }
+    let latest: MatterRecord;
+    try {
+      latest = await matterGet(viewItem.id);
+    } catch {
+      if (!aliveRef.current) return;
+      setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'fail' } }));
+      submittingRef.current = Math.max(0, submittingRef.current - 1);
+      return;
+    }
+    if (!aliveRef.current) return;
+    if (latest.status === 'archived') {
+      setMatters((prev) => mergeRecordsInto(prev, [latest]));
+      setDecisionUi((prev) => {
+        const next = { ...prev };
+        delete next[viewItem.id];
+        return next;
+      });
+      submittingRef.current = Math.max(0, submittingRef.current - 1);
+      return;
+    }
+    const latestDecision = latest.decisions.find((item) => item.decisionId === decision.decision.decisionId) ?? decision.decision;
     let result: Awaited<ReturnType<typeof submitMatterDecision>>;
     try {
       result = await submitMatterDecision({
-        matter: viewItem.record,
-        decision: decision.decision,
+        matter: latest,
+        decision: latestDecision,
         answer,
       });
     } catch {
@@ -989,13 +1052,26 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         /* keep local state */
       }
     }
-  }, [decisionUi, finishDecision]);
+  }, [decisionUi, finishDecision, flushDeferred]);
 
   const snoozeMatter = useCallback(async (viewItem: PmMatterView, untilMs: number | null, announce: boolean) => {
+    const flushed = await flushDeferred([viewItem.id]);
+    if (!flushed) return;
+    let latest: MatterRecord;
+    try {
+      latest = await matterGet(viewItem.id);
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+      return;
+    }
+    if (latest.status === 'archived') {
+      applyMatter(latest);
+      return;
+    }
     try {
       const updated = await matterSnooze({
-        id: viewItem.id,
-        expectedRevision: viewItem.record.revision,
+        id: latest.id,
+        expectedRevision: latest.revision,
         snoozedUntilMs: untilMs,
       });
       applyMatter(updated);
@@ -1016,10 +1092,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     } catch {
       showToast(t('matter.pm.toastActionFailed'));
     }
-  }, [applyMatter, showToast, t]);
+  }, [applyMatter, flushDeferred, showToast, t]);
 
-  const archiveLatest = useCallback(async (record: MatterRecord): Promise<MatterRecord> => {
-    let current = record;
+  const archiveLatest = useCallback(async (id: string): Promise<MatterRecord> => {
+    let current = await matterGet(id);
+    if (current.status === 'archived') return current;
     const pending = current.decisions.find((d) => d.status === 'pending');
     if (pending) {
       current = await matterDismissDecision({
@@ -1031,19 +1108,30 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (current.decisions.some((d) => d.status === 'confirming')) {
       throw new Error('confirming-decision');
     }
+    if (current.status === 'archived') return current;
     return matterArchive({ id: current.id, expectedRevision: current.revision });
   }, []);
 
   const endMatterFlow = useCallback(async (viewItem: PmMatterView, toastKey: string) => {
-    await flushDeferred();
-    const before = viewItem.record;
+    if (!(await flushDeferred())) return;
+    let fresh: MatterRecord;
+    try {
+      fresh = await matterGet(viewItem.id);
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+      return;
+    }
     if (drawerId === viewItem.id) setDrawerId(null);
+    if (fresh.status === 'archived') {
+      applyMatter(fresh);
+      return;
+    }
     scheduleDeferred(
       t(`matter.pm.${toastKey}`),
-      [archivedOptimistic(before)],
-      async () => [await archiveLatest(before)],
+      [archivedOptimistic(fresh)],
+      async () => [await archiveLatest(fresh.id)],
     );
-  }, [archiveLatest, drawerId, flushDeferred, scheduleDeferred, t]);
+  }, [applyMatter, archiveLatest, drawerId, flushDeferred, scheduleDeferred, showToast, t]);
 
   const createManualMatter = useCallback(async (input: {
     title: string;
@@ -1086,14 +1174,24 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   }, [applyMatter, showToast, t]);
 
   const archiveAction = useCallback(async (viewItem: PmMatterView) => {
-    await flushDeferred();
-    const before = viewItem.record;
+    if (!(await flushDeferred())) return;
+    let fresh: MatterRecord;
+    try {
+      fresh = await matterGet(viewItem.id);
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+      return;
+    }
+    if (fresh.status === 'archived') {
+      applyMatter(fresh);
+      return;
+    }
     scheduleDeferred(
       t('matter.pm.toastArchived'),
-      [archivedOptimistic(before)],
-      async () => [await archiveLatest(before)],
+      [archivedOptimistic(fresh)],
+      async () => [await archiveLatest(fresh.id)],
     );
-  }, [archiveLatest, flushDeferred, scheduleDeferred, t]);
+  }, [applyMatter, archiveLatest, flushDeferred, scheduleDeferred, showToast, t]);
 
   const resumeDormant = useCallback(async (viewItem: PmMatterView) => {
     await createManualMatter({
@@ -1347,46 +1445,54 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const confirmMerge = useCallback(async () => {
     if (!dialog || dialog.kind !== 'merge') return;
-    const sourceView = views.find((v) => v.id === dialog.matterId);
-    const targetView = views.find((v) => v.id === dialogPick);
-    if (!sourceView || !targetView) return;
-    const sourceBefore = sourceView.record;
-    const targetBefore = targetView.record;
+    const sourceId = dialog.matterId;
+    const targetId = dialogPick;
+    if (!sourceId || !targetId || sourceId === targetId) return;
     closeDialog(false);
-    await flushDeferred();
-    const mergedDeliverables: MatterDeliverable[] = sourceBefore.deliverables
-      .filter((deliverable) => deliverable.kind !== 'summary_anchor')
-      .map((deliverable) => ({
-        ...deliverable,
-        id: `merge-${randomId()}`,
-        version: 1,
-      }));
+    if (!(await flushDeferred())) return;
+    let sourceFresh: MatterRecord;
+    let targetFresh: MatterRecord;
+    try {
+      [sourceFresh, targetFresh] = await Promise.all([
+        matterGet(sourceId),
+        matterGet(targetId),
+      ]);
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+      return;
+    }
+    const mergedDeliverables = mergedDeliverablesFor(sourceFresh, targetFresh);
     const targetOptimistic: MatterRecord = {
-      ...targetBefore,
-      deliverables: [...targetBefore.deliverables, ...mergedDeliverables],
+      ...targetFresh,
+      deliverables: [...targetFresh.deliverables, ...mergedDeliverables],
     };
-    if (drawerId === sourceBefore.id) {
-      setDrawerId(targetBefore.id);
+    if (drawerId === sourceFresh.id) {
+      setDrawerId(targetFresh.id);
       setTreeOpen(false);
       setProcOpen(false);
     }
     scheduleDeferred(
       t('matter.pm.toastMerged'),
-      [targetOptimistic, archivedOptimistic(sourceBefore)],
+      [targetOptimistic, archivedOptimistic(sourceFresh)],
       async () => {
-        let targetRecord = targetBefore;
-        for (const deliverable of mergedDeliverables) {
-          targetRecord = await matterAddDeliverable({
-            id: targetRecord.id,
-            expectedRevision: targetRecord.revision,
+        const latestSource = await matterGet(sourceFresh.id);
+        let latestTarget = await matterGet(targetFresh.id);
+        if (latestSource.decisions.some((decision) => decision.status === 'confirming')) {
+          throw new Error('confirming-decision');
+        }
+        const pendingDeliverables = mergedDeliverablesFor(latestSource, latestTarget);
+        for (const deliverable of pendingDeliverables) {
+          latestTarget = await matterAddDeliverable({
+            id: latestTarget.id,
+            expectedRevision: latestTarget.revision,
             deliverable,
           });
         }
-        const archived = await archiveLatest(sourceBefore);
-        return [targetRecord, archived];
+        const archived = await archiveLatest(latestSource.id);
+        return [latestTarget, archived];
       },
     );
-  }, [archiveLatest, closeDialog, dialog, dialogPick, drawerId, flushDeferred, scheduleDeferred, t, views]);
+  }, [archiveLatest, closeDialog, dialog, dialogPick, drawerId, flushDeferred, scheduleDeferred, showToast, t]);
 
   const selectView = useCallback((next: ViewMode) => {
     if (view === next) return;

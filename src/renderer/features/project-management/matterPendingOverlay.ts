@@ -52,6 +52,9 @@ export function applyPendingMatterOverlay(
     const override = byId.get(record.id);
     if (!override) return record;
     seen.add(record.id);
+    // A newer server revision wins; stale optimistic projections must not mask
+    // successful writes (for example an answer submitted during the undo window).
+    if (record.revision > override.revision) return record;
     return override;
   });
   for (const override of overrides) {
