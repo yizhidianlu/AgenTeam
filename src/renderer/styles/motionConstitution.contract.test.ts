@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 
 const indexCssPath = resolve(__dirname, '../index.css');
 const themeDir = resolve(__dirname, '../theme/themes');
-const THEME_FILES = ['agenteam-light.css', 'agenteam-warm.css', 'court.css'] as const;
+const THEME_FILES = ['agenteam-light.css', 'agenteam-warm.css', 'court.css', 'river.css'] as const;
 
 /** Extract each top-level `@media (prefers-reduced-motion: reduce) { ... }` block with brace balancing. */
 function extractReducedMotionBlocks(css: string): string[] {

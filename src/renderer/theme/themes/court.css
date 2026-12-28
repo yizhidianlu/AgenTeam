@@ -175,6 +175,12 @@ html[data-theme-id='court'][data-color-scheme='light'] {
   --peer-review-active-ink: #122b68;
   --peer-review-active-border: #6a8dd8;
   --peer-review-active-shadow: 0 2px 6px rgb(18 43 104 / 12%);
+  --chat-surface: var(--paper);
+  --chat-surface-a0: var(--paper-a0);
+  --meeting-surface: var(--paper);
+  --meeting-surface-a0: var(--paper-a0);
+  --page-header-surface: var(--paper);
+  --workspace-panel-bg: var(--paper);
   --theme-body-background: var(--paper);
   --theme-body-texture: none;
   --theme-body-texture-opacity: 0;
@@ -341,6 +347,12 @@ html[data-theme-id='court'][data-color-scheme='dark'] {
   --peer-review-active-ink: #dce6fa;
   --peer-review-active-border: #6a8dd8;
   --peer-review-active-shadow: 0 2px 6px rgb(0 0 0 / 32%);
+  --chat-surface: var(--paper);
+  --chat-surface-a0: var(--paper-a0);
+  --meeting-surface: var(--paper);
+  --meeting-surface-a0: var(--paper-a0);
+  --page-header-surface: var(--paper);
+  --workspace-panel-bg: var(--paper);
   --theme-body-background: var(--paper);
   --theme-body-texture: none;
   --theme-body-texture-opacity: 0;

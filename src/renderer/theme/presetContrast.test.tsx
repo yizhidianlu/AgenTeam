@@ -440,31 +440,33 @@ describe('production Theme contrast', () => {
       expect(blue, `agenteam-light.${scheme} ${ruleKey} (${hex}) must stay cool/neutral (B >= R)`).toBeGreaterThanOrEqual(red);
     }
 
-    const courtTheme = definitions.find(item => item.id === 'court')!;
-    const courtCascaded = new Map([...warmFallback, ...tokensFor(courtTheme.stylesheetText, courtTheme.id, scheme)]);
-    const courtComposerBg = courtCascaded.get('--paper-elevated')!;
-    const courtBubbleBg = courtCascaded.get('--user-bubble-bg')!;
+    for (const id of ['court', 'river'] as const) {
+      const theme = definitions.find(item => item.id === id)!;
+      const cascaded = new Map([...warmFallback, ...tokensFor(theme.stylesheetText, theme.id, scheme)]);
+      const composerBg = cascaded.get('--paper-elevated')!;
+      const bubbleBg = cascaded.get('--user-bubble-bg')!;
 
-    expect(contrast(courtCascaded.get('--composer-quote-author')!, courtComposerBg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(courtCascaded.get('--composer-quote-excerpt')!, courtComposerBg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(courtCascaded.get('--composer-quote-rule')!, courtComposerBg)).toBeGreaterThanOrEqual(3);
-    expect(contrast(courtCascaded.get('--composer-quote-rule-hover')!, courtComposerBg)).toBeGreaterThanOrEqual(3);
-    expect(contrast(courtCascaded.get('--user-quote-author')!, courtBubbleBg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(courtCascaded.get('--user-quote-excerpt')!, courtBubbleBg)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(courtCascaded.get('--user-quote-rule')!, courtBubbleBg)).toBeGreaterThanOrEqual(3);
-    expect(contrast(courtCascaded.get('--user-quote-rule-hover')!, courtBubbleBg)).toBeGreaterThanOrEqual(3);
+      expect(contrast(cascaded.get('--composer-quote-author')!, composerBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(cascaded.get('--composer-quote-excerpt')!, composerBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(cascaded.get('--composer-quote-rule')!, composerBg)).toBeGreaterThanOrEqual(3);
+      expect(contrast(cascaded.get('--composer-quote-rule-hover')!, composerBg)).toBeGreaterThanOrEqual(3);
+      expect(contrast(cascaded.get('--user-quote-author')!, bubbleBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(cascaded.get('--user-quote-excerpt')!, bubbleBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(cascaded.get('--user-quote-rule')!, bubbleBg)).toBeGreaterThanOrEqual(3);
+      expect(contrast(cascaded.get('--user-quote-rule-hover')!, bubbleBg)).toBeGreaterThanOrEqual(3);
 
-    for (const ruleKey of [
-      '--composer-quote-rule',
-      '--composer-quote-rule-hover',
-      '--user-quote-rule',
-      '--user-quote-rule-hover',
-    ]) {
-      const hex = courtCascaded.get(ruleKey)!;
-      const value = Number.parseInt(hex.slice(1), 16);
-      const red = (value >> 16) & 255;
-      const blue = value & 255;
-      expect(blue, `court.${scheme} ${ruleKey} (${hex}) must stay cool blue (B > R)`).toBeGreaterThan(red);
+      for (const ruleKey of [
+        '--composer-quote-rule',
+        '--composer-quote-rule-hover',
+        '--user-quote-rule',
+        '--user-quote-rule-hover',
+      ]) {
+        const hex = cascaded.get(ruleKey)!;
+        const value = Number.parseInt(hex.slice(1), 16);
+        const red = (value >> 16) & 255;
+        const blue = value & 255;
+        expect(blue, `${id}.${scheme} ${ruleKey} (${hex}) must stay cool blue (B > R)`).toBeGreaterThan(red);
+      }
     }
   });
 
@@ -879,10 +881,19 @@ describe('production Theme contrast', () => {
     expect(warmDark.has('--page-header-surface')).toBe(false);
 
     for (const id of ['court', 'river'] as const) {
-      expect(themeDecls[id].has('--chat-surface')).toBe(false);
-      expect(themeDecls[id].has('--meeting-surface')).toBe(false);
-      expect(themeDecls[id].has('--page-header-surface')).toBe(false);
-      expect(themeDecls[id].has('--workspace-panel-bg')).toBe(false);
+      const theme = themeRegistry.getAcceptedDefinitions().find(item => item.id === id)!;
+      for (const scheme of ['light', 'dark'] as const) {
+        const warmFallback = scheme === 'light' ? warmLight : warmDark;
+        const cascaded = new Map([...warmFallback, ...tokensFor(theme.stylesheetText, id, scheme)]);
+        const expectedPaper = scheme === 'light' ? '#ffffff' : '#191919';
+        expect(cascaded.get('--chat-surface'), `${id}.${scheme} --chat-surface`).toBe('var(--paper)');
+        expect(cascaded.get('--chat-surface-a0'), `${id}.${scheme} --chat-surface-a0`).toBe('var(--paper-a0)');
+        expect(cascaded.get('--meeting-surface'), `${id}.${scheme} --meeting-surface`).toBe('var(--paper)');
+        expect(cascaded.get('--meeting-surface-a0'), `${id}.${scheme} --meeting-surface-a0`).toBe('var(--paper-a0)');
+        expect(cascaded.get('--page-header-surface'), `${id}.${scheme} --page-header-surface`).toBe('var(--paper)');
+        expect(cascaded.get('--workspace-panel-bg'), `${id}.${scheme} --workspace-panel-bg`).toBe('var(--paper)');
+        expect(resolvedColorToken(cascaded, '--workspace-panel-bg'), `${id}.${scheme} resolved workspace-panel-bg`).toBe(expectedPaper);
+      }
       expect(themeDecls[id].get('--brand-mark-lead')).toBe('#4a7ae0');
       expect(themeDecls[id].get('--agent-avatar-lead')).toBe('var(--accent)');
       expect(composerBorder[id]).toBe('var(--line)');

@@ -4568,8 +4568,8 @@ html[data-color-scheme='dark'] {
    AgenTeam Ocean (court) & River (river) — Brand Blue Chrome & Active Surfaces
    Scoped strictly to court & river; zero impact on Light / Warm.
    Surface aliases (--chat-surface, --meeting-surface, --page-header-surface,
-   --workspace-panel-bg) inherit :where(html) var(--paper-elevated) so light
-   (#ffffff) and dark (#303030) match AgenTeam Light seamlessly.
+   --workspace-panel-bg) are declared in court.css / river.css at (0,2,1)
+   specificity to override Warm's (0,1,1) scheme fallback.
    ========================================================================== */
 html[data-theme-id='court'],
 html[data-theme-id='river'] {
