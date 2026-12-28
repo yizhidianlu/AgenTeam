@@ -144,7 +144,17 @@ export async function matterArchive(input: MatterMutation): Promise<MatterRecord
 export function countPendingNeedsMeMatters(matters: readonly MatterRecord[]): number {
   let count = 0;
   for (const matter of matters) {
-    if (matter.confidenceTier !== 'confirmed' || matter.status !== 'needs_me') {
+    if (
+      matter.confidenceTier !== 'confirmed'
+      || matter.status !== 'needs_me'
+      || matter.section === 'earlier'
+      || matter.reminderMuted === true
+      || matter.legacyHistory === true
+    ) {
+      continue;
+    }
+    if (!Array.isArray(matter.decisions)) {
+      count += 1;
       continue;
     }
     const hasOpenDecision = matter.decisions.some(
@@ -158,6 +168,7 @@ export function countPendingNeedsMeMatters(matters: readonly MatterRecord[]): nu
 }
 
 export function getActiveMatterDecision(matter: MatterRecord): MatterDecision | null {
+  if (!Array.isArray(matter.decisions)) return null;
   return (
     matter.decisions.find((d) => d.status === 'pending' || d.status === 'confirming')
     ?? null

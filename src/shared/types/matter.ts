@@ -3,7 +3,61 @@ export const MATTER_COMMANDS = [
 ] as const;
 
 export type MatterCommand = typeof MATTER_COMMANDS[number];
-export type MatterStatus = 'needs_me' | 'in_progress' | 'delivered' | 'ended' | 'dormant' | 'archived';
+export type MatterStatus = 'needs_me' | 'in_progress' | 'delivered' | 'completed' | 'ended' | 'dormant' | 'archived';
+export type MatterSection = 'needs_me' | 'in_progress' | 'completed_today' | 'earlier' | 'archived';
+export type MatterArtifactEvidence = 'merged' | 'verified' | 'attached' | 'unavailable';
+export type MatterArtifactPrState = 'open' | 'merged' | 'closed' | 'unknown';
+
+export interface MatterArtifactRef {
+  pathOrUrl: string;
+  kind: string;
+  role: 'primary' | 'process';
+  evidence: MatterArtifactEvidence;
+  prState: MatterArtifactPrState;
+  sha256: string | null;
+  sizeBytes: number | null;
+  locateOnly: boolean;
+  version: number;
+  producedAtMs: number;
+}
+
+export interface MatterSpan {
+  parentSpanId: string | null;
+  targetTeamId: string | null;
+  requestId: string;
+  targetSessionId: string | null;
+  kind: 'dispatch' | 'cross_team_dispatch' | 'goal' | 'user_turn' | string;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  failed: boolean;
+}
+
+export interface MatterFinalReply {
+  messageId: string;
+  atMs: number;
+  asksUserQuestion: boolean;
+}
+
+export interface MatterSteps {
+  total: number;
+  completed: number;
+}
+
+export interface MatterTraceContext {
+  traceId: string;
+  parentSpanId: string;
+  workKey: string | null;
+}
+
+export interface MatterActiveEvidence {
+  kind: string;
+  [key: string]: unknown;
+}
+
+export interface MatterUserAction {
+  kind: string;
+  [key: string]: unknown;
+}
 export interface MatterSourceAnchor {
   sourceKind?: 'chat' | 'manual' | 'goal' | 'legacy_migration';
   goalId?: string | null;
@@ -103,7 +157,8 @@ export interface MatterAttribution {
   firstPassAccepted: boolean | null;
 }
 
-export interface MatterRecord extends MatterFields {
+export interface MatterRecord extends Pick<MatterFields, 'title' | 'ownerEmployeeId'>,
+  Partial<Omit<MatterFields, 'title' | 'ownerEmployeeId'>> {
   sourceTurnIds?: string[];
   hostAutoTitle?: boolean;
   hostGoalActive?: boolean;
@@ -122,22 +177,48 @@ export interface MatterRecord extends MatterFields {
   updatedAtMs: number;
   status: MatterStatus;
   readonly derivedStatus?: MatterStatus;
-  readonly section?: 'needs_me' | 'in_progress' | 'completed_today' | 'earlier';
+  readonly section?: MatterSection;
   readonly hasActiveEvidence?: boolean;
   readonly reminderMuted?: boolean;
   readonly legacyHistory?: boolean;
   readonly dormantGraceElapsed?: boolean;
+  /** V2 lightweight summary fields (`trace.rs` `project(live, false)`). */
+  readonly confirmingResult?: boolean;
+  readonly executor?: string;
+  readonly activity?: MatterActiveEvidence | null;
+  readonly activeEvidence?: MatterActiveEvidence[];
+  readonly awaitingMerge?: boolean;
+  readonly mainArtifact?: MatterArtifactRef | null;
+  readonly artifactCount?: number;
+  readonly conclusionOnly?: boolean;
+  readonly hasConclusion?: boolean;
+  readonly traceContext?: MatterTraceContext;
+  readonly steps?: MatterSteps;
+  /** V2 detail projection fields (`trace.rs` `project(live, true)`). */
+  readonly traceTimeline?: Record<string, MatterSpan> | MatterSpan[] | null;
+  readonly finalReply?: MatterFinalReply | null;
+  readonly userActions?: MatterUserAction[];
+  readonly artifacts?: MatterArtifactRef[];
+  readonly processFiles?: MatterArtifactRef[];
   teamId: string;
   workspaceId: string;
   sourceAnchor: MatterSourceAnchor;
-  lockedFields: string[];
-  decisions: MatterDecision[];
-  deliverables: MatterDeliverable[];
-  acceptedAtMs: number | null;
-  linkedWatcherTaskIds: string[];
+  lockedFields?: string[];
+  decisions?: MatterDecision[];
+  deliverables?: MatterDeliverable[];
+  acceptedAtMs?: number | null;
+  linkedWatcherTaskIds?: string[];
   confidenceTier: 'confirmed' | 'candidate';
-  expiresAtMs: number | null;
-  undoHistory: Array<{ revision: number; fields: string[] }>;
+  expiresAtMs?: number | null;
+  undoHistory?: Array<{ revision: number; fields: string[] }>;
+}
+
+export function decisionsOf(matter: Pick<MatterRecord, 'decisions'> | null | undefined): MatterDecision[] {
+  return Array.isArray(matter?.decisions) ? matter.decisions : [];
+}
+
+export function deliverablesOf(matter: Pick<MatterRecord, 'deliverables'> | null | undefined): MatterDeliverable[] {
+  return Array.isArray(matter?.deliverables) ? matter.deliverables : [];
 }
 
 export type MatterCreate = Pick<MatterFields, 'title' | 'ownerEmployeeId'> & Partial<MatterFields> & {

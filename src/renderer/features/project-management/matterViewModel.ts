@@ -1,7 +1,12 @@
-import type {
-  MatterDecision,
-  MatterDeliverable,
-  MatterRecord,
+import {
+  decisionsOf,
+  deliverablesOf,
+  type MatterArtifactEvidence,
+  type MatterArtifactRef,
+  type MatterDecision,
+  type MatterDeliverable,
+  type MatterRecord,
+  type MatterSpan,
 } from '../../../shared/types/matter';
 import { cleanTitle } from './conversationRows';
 
@@ -35,6 +40,15 @@ export interface PmLabels {
   minutes: (n: number) => string;
   hours: (n: number) => string;
   days: (n: number) => string;
+  stepsProgress: (completed: number, total: number) => string;
+  confirmingResultTag: string;
+  conclusionOnlyTag: string;
+  traceTurnStarted: string;
+  traceDispatch: string;
+  traceCrossTeamDispatch: string;
+  traceGoal: string;
+  traceFinalReply: string;
+  traceFailed: string;
 }
 
 export const defaultPmLabels: PmLabels = {
@@ -63,6 +77,15 @@ export const defaultPmLabels: PmLabels = {
   minutes: (n) => `${n} 分钟`,
   hours: (n) => `${n} 小时`,
   days: (n) => `${n} 天`,
+  stepsProgress: (completed, total) => `已完成 ${completed}/${total} 步`,
+  confirmingResultTag: '确认结果中',
+  conclusionOnlyTag: '纯结论',
+  traceTurnStarted: '发起轮次',
+  traceDispatch: '派单',
+  traceCrossTeamDispatch: '跨团队派单',
+  traceGoal: '目标',
+  traceFinalReply: '最终回复',
+  traceFailed: '失败',
 };
 
 export interface PmTimelineNode {
@@ -106,6 +129,15 @@ export interface PmChatAnchor {
   messageId?: string;
 }
 
+export interface PmProcessFile {
+  id: string;
+  name: string;
+  pathOrUrl: string;
+  evidence: PmEvidence;
+  type: PmArtifactType;
+  deliverable: MatterDeliverable;
+}
+
 export interface PmMatterView {
   record: MatterRecord;
   id: string;
@@ -117,6 +149,7 @@ export interface PmMatterView {
   execName: string;
   activity: string;
   steps: string;
+  stepsDetail: string;
   elapsedLabel: string;
   elapsedMs: number;
   updatedAtMs: number;
@@ -126,10 +159,13 @@ export interface PmMatterView {
   artifacts: PmArtifact[];
   primaryArtifact: PmArtifact | null;
   conclusion: string | null;
-  processFiles: string[];
+  processFiles: PmProcessFile[];
   timeline: PmTimelineNode[];
   fullTimeline: PmTimelineNode[];
   hold: boolean;
+  confirmingResult: boolean;
+  conclusionOnly: boolean;
+  finalReplyMessageId: string | null;
   legacy: boolean;
   chat: PmChatAnchor | null;
   clockLabel: string;
@@ -147,6 +183,7 @@ export interface PmLivePlanRow {
 export interface PmMatterContext {
   nowMs: number;
   employeeNameById?: ReadonlyMap<string, string>;
+  teamNameById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
   fallbackOwnerName?: string;
   hiddenArtifactKeys?: ReadonlySet<string>;
   livePlans?: readonly PmLivePlanRow[];
@@ -198,10 +235,22 @@ function oldTimeLabel(ms: number, nowMs: number, labels: PmLabels): string {
   return formatMonthDay(ms);
 }
 
-export function getOpenDecision(matter: MatterRecord): MatterDecision | null {
+export function isV2Projection(record: MatterRecord): boolean {
   return (
-    matter.decisions.find((d) => d.status === 'pending')
-    ?? matter.decisions.find((d) => d.status === 'confirming')
+    typeof record.hasConclusion === 'boolean'
+    || typeof record.confirmingResult === 'boolean'
+    || typeof record.awaitingMerge === 'boolean'
+    || typeof record.artifactCount === 'number'
+    || record.traceContext != null
+    || typeof record.conclusionOnly === 'boolean'
+  );
+}
+
+export function getOpenDecision(matter: MatterRecord): MatterDecision | null {
+  const decisions = decisionsOf(matter);
+  return (
+    decisions.find((d) => d.status === 'pending')
+    ?? decisions.find((d) => d.status === 'confirming')
     ?? null
   );
 }
@@ -218,7 +267,7 @@ export function isStrictNeedsMeMatter(matter: MatterRecord): boolean {
     && matter.section !== 'earlier'
     && matter.reminderMuted !== true
     && matter.legacyHistory !== true
-    && getOpenDecision(matter) !== null
+    && (Array.isArray(matter.decisions) ? getOpenDecision(matter) !== null : true)
   );
 }
 
@@ -233,18 +282,24 @@ export function countNeedsMeMatters(matters: readonly MatterRecord[]): number {
 
 function mapState(matter: MatterRecord): PmState {
   if (matter.status === 'archived') return 'archived';
-  if (matter.status === 'delivered') return 'completed';
+  if (matter.status === 'delivered' || matter.status === 'completed') return 'completed';
   if (matter.status === 'ended') return 'ended';
-  if (matter.status === 'dormant') return 'dormant';
+  if (matter.status === 'dormant') {
+    if (matter.confirmingResult === true && matter.dormantGraceElapsed !== true) return 'running';
+    return 'dormant';
+  }
   if (matter.status === 'in_progress') return 'running';
   // needs_me
-  const open = getOpenDecision(matter);
-  if (open && matter.section !== 'earlier' && !matter.reminderMuted && !matter.legacyHistory) {
-    return 'waiting';
-  }
   if (matter.section === 'earlier' || matter.reminderMuted || matter.legacyHistory) {
     // Wave 1 read-only fallback: cannot prove the reply, never paint as completed.
     return 'ended';
+  }
+  if (isV2Projection(matter) || !Array.isArray(matter.decisions)) {
+    return 'waiting';
+  }
+  const open = getOpenDecision(matter);
+  if (open) {
+    return 'waiting';
   }
   return 'running';
 }
@@ -309,12 +364,63 @@ function artifactKeyOf(deliverable: MatterDeliverable): string {
   return `${deliverable.kind}:${deliverable.pathOrUrl.trim().toLowerCase()}`;
 }
 
+function artifactEvidenceFromV2(evidence: MatterArtifactEvidence): PmEvidence {
+  if (evidence === 'merged') return 'merged';
+  if (evidence === 'verified') return 'verified';
+  if (evidence === 'unavailable') return 'missing';
+  return 'attached';
+}
+
 function artifactEvidenceOf(deliverable: MatterDeliverable): PmEvidence {
   if (deliverable.stale === true || deliverable.verificationStatus === 'unavailable') return 'missing';
-  const maybeMerged = (deliverable as MatterDeliverable & { merged?: boolean; mergeState?: string });
-  if (maybeMerged.merged === true || maybeMerged.mergeState === 'merged') return 'merged';
   if (deliverable.verificationStatus === 'verified') return 'verified';
   return 'attached';
+}
+
+function artifactTypeFromRef(ref: MatterArtifactRef): PmArtifactType {
+  const kind = (ref.kind ?? '').toLowerCase();
+  const base = basenameOf(ref.pathOrUrl);
+  if (kind === 'pr') return 'PR';
+  if (kind === 'html' || /\.(?:html?|xhtml)$/i.test(base)) return 'HTML';
+  if (kind === 'sheet' || /\.(?:xlsx?|csv|ods|tsv)$/i.test(base)) return 'XLS';
+  if (kind === 'release') return '发布';
+  return 'MD';
+}
+
+function artifactNameFromRef(ref: MatterArtifactRef, type: PmArtifactType): string {
+  if (type === 'PR') {
+    const prMatch = ref.pathOrUrl.match(/\/pull\/(\d+)/i);
+    if (prMatch) return `PR #${prMatch[1]}`;
+    return basenameOf(ref.pathOrUrl) || 'PR';
+  }
+  const base = basenameOf(ref.pathOrUrl);
+  if (base) return cleanTitle(base) || base;
+  return type === '发布' ? '发布' : type;
+}
+
+function syntheticDeliverableFromRef(ref: MatterArtifactRef, name: string, evidence: PmEvidence, required: boolean): MatterDeliverable {
+  const isHttp = /^https?:\/\//i.test(ref.pathOrUrl.trim());
+  const kind: MatterDeliverable['kind'] =
+    ref.kind === 'pr'
+      ? 'pr'
+      : ref.kind === 'image'
+        ? 'image'
+        : isHttp || ref.kind === 'release'
+          ? 'url'
+          : 'local_file';
+  const versionNumber = Number.isFinite(ref.version) && ref.version > 0 ? Math.floor(ref.version) : 1;
+  return {
+    id: ref.pathOrUrl,
+    kind,
+    label: name,
+    pathOrUrl: ref.pathOrUrl,
+    required,
+    version: versionNumber,
+    sha256: ref.sha256,
+    verificationStatus: evidence === 'missing' ? 'unavailable' : evidence === 'verified' ? 'verified' : 'attached',
+    verifiedAtMs: ref.producedAtMs ?? null,
+    verifiedSizeBytes: ref.sizeBytes ?? null,
+  };
 }
 
 function buildMatterArtifacts(
@@ -324,12 +430,59 @@ function buildMatterArtifacts(
   ctx: PmMatterContext,
 ): PmArtifact[] {
   const hidden = ctx.hiddenArtifactKeys;
+  const byPath = new Map<string, PmArtifact>();
   const byKey = new Map<string, PmArtifact>();
-  for (const deliverable of matter.deliverables) {
+
+  const v2Refs: MatterArtifactRef[] = Array.isArray(matter.artifacts)
+    ? matter.artifacts.filter((a) => a.role !== 'process')
+    : (matter.mainArtifact && matter.mainArtifact.role !== 'process' ? [matter.mainArtifact] : []);
+
+  for (const ref of v2Refs) {
+    const normPath = ref.pathOrUrl.trim().toLowerCase();
+    if (!normPath) continue;
+    const type = artifactTypeFromRef(ref);
+    const name = artifactNameFromRef(ref, type);
+    const evidence = artifactEvidenceFromV2(ref.evidence);
+    const synthetic = syntheticDeliverableFromRef(ref, name, evidence, true);
+    const hiddenKey = artifactKeyOf(synthetic);
+    if (hidden?.has(hiddenKey)) continue;
+    const versionNumber = synthetic.version;
+    const atMs = ref.producedAtMs || matter.updatedAtMs;
+    const group = dayGroupOf(atMs, ctx.nowMs);
+    const item: PmArtifact = {
+      id: ref.pathOrUrl,
+      hiddenKey,
+      matterId: matter.id,
+      matterTitle: title,
+      matterGoal: goal,
+      teamId: matter.teamId,
+      type,
+      name,
+      tagName: artifactTagName(name, type),
+      version: versionNumber > 1 ? `v${versionNumber}` : '',
+      versionNumber,
+      evidence,
+      pathOrUrl: ref.pathOrUrl,
+      atMs,
+      timeLabel: group === 'earlier' ? formatMonthDay(atMs) : formatClock(atMs),
+      group,
+      deliverable: synthetic,
+    };
+    const existing = byPath.get(normPath);
+    if (!existing || versionNumber > existing.versionNumber || (versionNumber === existing.versionNumber && atMs > existing.atMs)) {
+      byPath.set(normPath, item);
+      byKey.set(hiddenKey, item);
+    }
+  }
+
+  for (const deliverable of deliverablesOf(matter)) {
     if (deliverable.kind === 'summary_anchor') continue;
     if (deliverable.required === false) continue;
     const hiddenKey = artifactKeyOf(deliverable);
     if (hidden?.has(hiddenKey)) continue;
+    const normPath = deliverable.pathOrUrl.trim().toLowerCase();
+    // V2 authoritative artifact takes precedence for the same pathOrUrl.
+    if (normPath && byPath.has(normPath)) continue;
     const type = artifactTypeOf(deliverable);
     const versionNumber = Number.isFinite(deliverable.version) && deliverable.version > 0 ? Math.floor(deliverable.version) : 1;
     const atMs = deliverable.verifiedAtMs ?? matter.updatedAtMs;
@@ -358,15 +511,180 @@ function buildMatterArtifacts(
     const existing = byKey.get(hiddenKey);
     if (!existing || versionNumber > existing.versionNumber || (versionNumber === existing.versionNumber && atMs > existing.atMs)) {
       byKey.set(hiddenKey, item);
+      if (normPath) byPath.set(normPath, item);
     }
   }
   return [...byKey.values()].sort((a, b) => b.atMs - a.atMs || b.versionNumber - a.versionNumber);
+}
+
+function buildProcessFiles(matter: MatterRecord): PmProcessFile[] {
+  const byPath = new Map<string, PmProcessFile>();
+  const list: PmProcessFile[] = [];
+
+  if (Array.isArray(matter.processFiles)) {
+    for (const ref of matter.processFiles) {
+      const normPath = ref.pathOrUrl.trim().toLowerCase();
+      const type = artifactTypeFromRef(ref);
+      const name = artifactNameFromRef(ref, type);
+      const evidence = artifactEvidenceFromV2(ref.evidence);
+      const deliverable = syntheticDeliverableFromRef(ref, name, evidence, false);
+      const entry: PmProcessFile = {
+        id: ref.pathOrUrl,
+        name,
+        pathOrUrl: ref.pathOrUrl,
+        evidence,
+        type,
+        deliverable,
+      };
+      if (normPath) byPath.set(normPath, entry);
+      list.push(entry);
+    }
+  }
+
+  for (const d of deliverablesOf(matter)) {
+    if (d.kind === 'summary_anchor' || d.required !== false) continue;
+    const normPath = d.pathOrUrl.trim().toLowerCase();
+    if (normPath && byPath.has(normPath)) continue;
+    const type = artifactTypeOf(d);
+    const name = cleanTitle(d.label) || basenameOf(d.pathOrUrl) || d.label || '';
+    if (!name) continue;
+    const entry: PmProcessFile = {
+      id: d.id,
+      name,
+      pathOrUrl: d.pathOrUrl,
+      evidence: artifactEvidenceOf(d),
+      type,
+      deliverable: d,
+    };
+    if (normPath) byPath.set(normPath, entry);
+    list.push(entry);
+  }
+
+  return list;
 }
 
 function summaryTextOf(raw: string): string {
   const text = (raw ?? '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
   return cleanTitle(text) || Array.from(text).slice(0, 80).join('');
+}
+
+function normalizeTraceSpans(raw: MatterRecord['traceTimeline']): MatterSpan[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : Object.values(raw);
+  return items
+    .filter((s): s is MatterSpan => Boolean(s && typeof s === 'object' && typeof s.requestId === 'string' && typeof s.startedAtMs === 'number'))
+    .sort((a, b) => a.startedAtMs - b.startedAtMs || a.requestId.localeCompare(b.requestId));
+}
+
+function lookupTeamName(
+  teamNameById: PmMatterContext['teamNameById'],
+  teamId: string | null | undefined,
+): string {
+  if (!teamNameById || !teamId) return '';
+  const raw = teamNameById instanceof Map
+    ? teamNameById.get(teamId)
+    : (teamNameById as Readonly<Record<string, string>>)[teamId];
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function buildV2Trace(
+  matter: MatterRecord,
+  nowMs: number,
+  labels: PmLabels,
+  teamNameById?: PmMatterContext['teamNameById'],
+): { timeline: PmTimelineNode[]; fullTimeline: PmTimelineNode[] } | null {
+  const spans = normalizeTraceSpans(matter.traceTimeline);
+  if (spans.length === 0) return null;
+
+  const byReqId = new Map(spans.map((s) => [s.requestId, s]));
+  const hasUserTurnSpan = spans.some((s) => s.kind === 'user_turn');
+  const anchorTurnId = matter.sourceAnchor?.turnId?.trim() || null;
+
+  const depthOf = (span: MatterSpan): 0 | 1 | 2 => {
+    let depth = 0;
+    let cur = span.parentSpanId;
+    const visited = new Set<string>([span.requestId]);
+    while (cur && byReqId.has(cur) && !visited.has(cur) && depth < 2) {
+      visited.add(cur);
+      depth += 1;
+      cur = byReqId.get(cur)?.parentSpanId ?? null;
+    }
+    if (!hasUserTurnSpan && anchorTurnId && cur === anchorTurnId && depth < 2) {
+      depth += 1;
+    }
+    return depth as 0 | 1 | 2;
+  };
+
+  const nodes: PmTimelineNode[] = [];
+  if (!hasUserTurnSpan) {
+    nodes.push({
+      time: formatClock(matter.createdAtMs),
+      state: 'ok',
+      text: labels.traceTurnStarted,
+      depth: 0,
+      anchorSessionId: matter.sourceAnchor?.sessionId || undefined,
+      anchorMessageId: matter.sourceAnchor?.messageId || undefined,
+    });
+  }
+
+  let seenUserTurn = false;
+  for (const span of spans) {
+    if (span.kind === 'user_turn') {
+      if (seenUserTurn) continue;
+      seenUserTurn = true;
+    }
+    const state: PmTraceState = span.failed ? 'err' : span.endedAtMs !== null ? 'ok' : 'run';
+    const durMs = Math.max(0, (span.endedAtMs ?? nowMs) - span.startedAtMs);
+    const durText = formatDurationLabel(durMs, labels);
+    let baseLabel: string;
+    if (span.kind === 'cross_team_dispatch') {
+      const teamName = lookupTeamName(teamNameById, span.targetTeamId);
+      baseLabel = teamName
+        ? `${labels.traceCrossTeamDispatch} · ${teamName}`
+        : labels.traceCrossTeamDispatch;
+    } else if (span.kind === 'dispatch') {
+      baseLabel = labels.traceDispatch;
+    } else if (span.kind === 'goal') {
+      baseLabel = labels.traceGoal;
+    } else if (span.kind === 'user_turn') {
+      baseLabel = labels.traceTurnStarted;
+    } else {
+      baseLabel = labels.traceDispatch;
+    }
+    const parts = [baseLabel];
+    if (span.failed) parts.push(labels.traceFailed);
+    if (durText) parts.push(durText);
+
+    const anchorSessionId = span.kind === 'user_turn'
+      ? (span.targetSessionId || matter.sourceAnchor?.sessionId || undefined)
+      : (span.targetSessionId || undefined);
+    const anchorMessageId = span.kind === 'user_turn'
+      ? (matter.sourceAnchor?.messageId || undefined)
+      : undefined;
+
+    nodes.push({
+      time: formatClock(span.startedAtMs),
+      state,
+      text: parts.join(' · '),
+      depth: depthOf(span),
+      anchorSessionId,
+      anchorMessageId,
+    });
+  }
+
+  if (matter.finalReply) {
+    nodes.push({
+      time: formatClock(matter.finalReply.atMs || matter.updatedAtMs),
+      state: 'ok',
+      text: labels.traceFinalReply,
+      depth: 0,
+      anchorSessionId: matter.sourceAnchor?.sessionId || undefined,
+      anchorMessageId: matter.finalReply.messageId || undefined,
+    });
+  }
+
+  return { timeline: nodes, fullTimeline: nodes };
 }
 
 function buildTrace(
@@ -380,7 +698,11 @@ function buildTrace(
   artifacts: PmArtifact[],
   conclusion: string | null,
   labels: PmLabels,
+  nowMs: number,
+  teamNameById?: PmMatterContext['teamNameById'],
 ): { timeline: PmTimelineNode[]; fullTimeline: PmTimelineNode[] } {
+  const v2Trace = buildV2Trace(matter, nowMs, labels, teamNameById);
+  if (v2Trace) return v2Trace;
   const createdTime = formatClock(matter.createdAtMs);
   const updatedTime = formatClock(matter.updatedAtMs);
   const base: PmTimelineNode[] = [
@@ -451,7 +773,7 @@ function buildTrace(
       depth: 1,
     });
   }
-  for (const d of matter.decisions) {
+  for (const d of decisionsOf(matter)) {
     if (d.status === 'resolved' && d.answer) {
       full.push({
         time: formatClock(d.resolvedAtMs ?? matter.updatedAtMs),
@@ -522,40 +844,49 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
   if (!title || title === execName || title === fallbackOwner || title === record.ownerEmployeeId) {
     title = quoteTitle || labels.fallbackTitle;
   }
-  const goal = quoteTitle || cleanTitle(record.progressSummary) || title;
+  const goal = quoteTitle || cleanTitle(record.progressSummary ?? '') || title;
 
-  const summary = summaryTextOf(record.progressSummary);
+  const summary = summaryTextOf(record.progressSummary ?? '');
   const plan = matchingPlan(record, ctx.livePlans);
   const planSteps = plan && /^\d+\/\d+$/.test(plan.progress.trim()) ? plan.progress.trim() : '';
+  const v2StepsCompact = record.steps && record.steps.total > 0
+    ? `${record.steps.completed}/${record.steps.total}`
+    : '';
+  const v2StepsDetail = record.steps && record.steps.total > 0
+    ? labels.stepsProgress(record.steps.completed, record.steps.total)
+    : '';
   const activity = state === 'running'
     ? (plan?.excerpt || (summary && summary !== title ? summary : ''))
     : (summary && summary !== title ? summary : '');
-  const steps = state === 'running' ? planSteps : '';
+  const steps = v2StepsCompact || (state === 'running' ? planSteps : '');
+  const stepsDetail = v2StepsDetail || (state === 'running' ? planSteps : '');
 
   const decision = mapDecision(record, labels);
   const artifacts = buildMatterArtifacts(record, title, goal, ctx);
 
-  const summaryAnchors = record.deliverables.filter((d) => d.kind === 'summary_anchor');
+  const summaryAnchors = deliverablesOf(record).filter((d) => d.kind === 'summary_anchor');
   const anchorConclusion = cleanTitle(summaryAnchors[0]?.label ?? '');
-  const rawConclusion = summaryTextOf(record.progressSummary);
+  const rawConclusion = summaryTextOf(record.progressSummary ?? '');
+  const conclusionOnly = record.conclusionOnly === true;
   const conclusion = anchorConclusion
     || (summaryAnchors.length > 0 || state === 'completed' || state === 'archived' || state === 'ended'
-      ? (rawConclusion || null)
+      ? (rawConclusion || (conclusionOnly || record.hasConclusion ? labels.conclusionOnlyTag : null))
       : null);
 
-  const processFiles = record.deliverables
-    .filter((d) => d.kind !== 'summary_anchor' && d.required === false)
-    .map((d) => cleanTitle(d.label) || basenameOf(d.pathOrUrl) || d.label || '')
-    .filter(Boolean);
+  const processFiles = buildProcessFiles(record);
 
   const elapsedMs = state === 'waiting'
     ? Math.max(0, ctx.nowMs - record.updatedAtMs)
     : Math.max(0, ctx.nowMs - record.createdAtMs);
   const elapsedLabel = formatDurationLabel(elapsedMs, labels);
 
-  const hold = /等(待)?合并/.test(record.progressSummary ?? '');
+  const hold = typeof record.awaitingMerge === 'boolean'
+    ? record.awaitingMerge
+    : (record.mainArtifact?.prState === 'open'
+      || (Array.isArray(record.artifacts) && record.artifacts.some((a) => a.prState === 'open'))
+      || (!isV2Projection(record) && /等(待)?合并/.test(record.progressSummary ?? '')));
   const { timeline, fullTimeline } = buildTrace(
-    record, title, goal, execName, state, decision, summary, artifacts, conclusion, labels,
+    record, title, goal, execName, state, decision, summary, artifacts, conclusion, labels, ctx.nowMs, ctx.teamNameById,
   );
 
   const chat: PmChatAnchor | null = record.sourceAnchor?.sessionId
@@ -576,6 +907,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     execName,
     activity,
     steps,
+    stepsDetail,
     elapsedLabel,
     elapsedMs,
     updatedAtMs: record.updatedAtMs,
@@ -589,6 +921,9 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     timeline,
     fullTimeline,
     hold,
+    confirmingResult: record.confirmingResult === true && record.dormantGraceElapsed !== true,
+    conclusionOnly,
+    finalReplyMessageId: record.finalReply?.messageId || null,
     legacy: record.legacyHistory === true,
     chat,
     clockLabel: formatClock(record.updatedAtMs),

@@ -178,4 +178,39 @@ describe('useProjectManagementReminders', () => {
     await waitFor(() => expect(result.current.loadState).toBe('ready'));
     expect(result.current.alertCount).toBe(1);
   });
+
+  it('counts V2 lightweight needs_me records without decisions and does not crash reminder dispatch', async () => {
+    const v2Light = {
+      id: 'v2-light-wait',
+      revision: 1,
+      createdAtMs: 1,
+      updatedAtMs: 2,
+      status: 'needs_me',
+      section: 'needs_me',
+      title: 'V2 等我确认',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-1', messageId: 'msg-1', turnId: 'turn-1', quote: '', channelKind: 'desktop' },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+    } as unknown as MatterRecord;
+
+    mock.matterList.mockResolvedValueOnce([v2Light]);
+    const { result } = renderHook(() => useProjectManagementReminders(options));
+    await waitFor(() => expect(result.current.loadState).toBe('ready'));
+    expect(result.current.alertCount).toBe(1);
+
+    const fired = await dispatchMatterReminders({
+      matters: [v2Light],
+      osNotificationsEnabled: true,
+      workspacePathById: new Map([['ws-1', 'C:/work/team1']]),
+      isTauri: true,
+      invokeFn: mock.invoke,
+      nowMs: 1_000_000,
+      inMemoryLastFired: new Map(),
+    });
+    expect(fired).toEqual([]);
+  });
 });

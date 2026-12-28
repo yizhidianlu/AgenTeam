@@ -1511,7 +1511,17 @@
       "labelMinutes": "{{n}} 分钟",
       "labelHours": "{{n}} 小时",
       "labelDays": "{{n}} 天",
-      "statusQueued": "排队中"
+      "statusQueued": "排队中",
+      "stepsProgress": "已完成 {{completed}}/{{total}} 步",
+      "confirmingResultTag": "确认结果中",
+      "conclusionOnlyTag": "纯结论",
+      "traceTurnStarted": "发起轮次",
+      "traceDispatch": "派单",
+      "traceCrossTeamDispatch": "跨团队派单",
+      "traceGoal": "目标",
+      "traceFinalReply": "最终回复",
+      "traceFailed": "失败",
+      "toastConfirmingPending": "有待确认的答复正在处理，请稍后再试"
     }
   }
 }

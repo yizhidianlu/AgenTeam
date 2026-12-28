@@ -98,8 +98,10 @@ function del(overrides: Partial<MatterDeliverable>): MatterDeliverable {
   };
 }
 
+type FullMatterRecord = MatterRecord & { decisions: MatterDecision[]; deliverables: MatterDeliverable[] };
+
 let seq = 0;
-function rec(overrides: Partial<MatterRecord>): MatterRecord {
+function rec(overrides: Partial<MatterRecord>): FullMatterRecord {
   seq += 1;
   return {
     id: `m-${seq}`,
@@ -120,18 +122,18 @@ function rec(overrides: Partial<MatterRecord>): MatterRecord {
       quote: '帮我处理这件事', channelKind: 'desktop',
     },
     lockedFields: [],
-    decisions: [],
-    deliverables: [],
     acceptedAtMs: null,
     linkedWatcherTaskIds: [],
     confidenceTier: 'confirmed',
     expiresAtMs: null,
     undoHistory: [],
     ...overrides,
+    decisions: overrides.decisions ?? [],
+    deliverables: overrides.deliverables ?? [],
   };
 }
 
-function makeFixture(): MatterRecord[] {
+function makeFixture(): FullMatterRecord[] {
   seq = 0;
   const waitChoice = rec({
     id: 'm-choice', revision: 2, status: 'needs_me', section: 'needs_me',
@@ -204,7 +206,7 @@ function renderPage(overrides: Partial<{
   return { ...utils, onOpenSession, onNewChat };
 }
 
-let records: MatterRecord[];
+let records: FullMatterRecord[];
 
 beforeEach(async () => {
   await i18n.changeLanguage('zh-CN');
@@ -304,7 +306,7 @@ beforeEach(async () => {
     if (!open || open.status !== 'pending' || target.status !== 'needs_me') {
       throw new Error('Decision unavailable or already claimed');
     }
-    const updated: MatterRecord = {
+    const updated: FullMatterRecord = {
       ...target,
       revision: target.revision + 2,
       status: 'in_progress',
@@ -830,7 +832,7 @@ describe('ProjectManagementPage Wave 1B', () => {
 
     expect(mock.matterDismissDecision).not.toHaveBeenCalled();
     expect(mock.matterArchive).not.toHaveBeenCalled();
-    expect(screen.getByText('操作失败，请重试')).toBeTruthy();
+    expect(screen.getByText('有待确认的答复正在处理，请稍后再试')).toBeTruthy();
   });
 
   it('flushes a pending merge with a fresh revision before answering the target decision', async () => {
@@ -1254,5 +1256,344 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(onNewChat).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('tab', { name: '成果' }));
     expect(await screen.findByText('暂无成果')).toBeTruthy();
+  });
+
+  it('renders V2 lightweight list summaries (steps, confirmingResult, conclusionOnly, no decisions) without crashing and supports waiting fallback', async () => {
+    const user = userEvent.setup();
+    const onOpenSession = vi.fn();
+    const v2List = [
+      {
+        id: 'v2-wait-light',
+        revision: 1,
+        createdAtMs: NOW - 10 * MIN,
+        updatedAtMs: NOW - 2 * MIN,
+        status: 'needs_me',
+        section: 'needs_me',
+        title: 'V2 轻量待确认',
+        teamId: 'team-1',
+        workspaceId: 'ws-1',
+        ownerEmployeeId: 'emp-1',
+        sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-w2', messageId: 'msg-w2', turnId: 't-w2', quote: '请确认发布节奏', channelKind: 'desktop' },
+        confidenceTier: 'confirmed',
+        legacyHistory: false,
+        reminderMuted: false,
+        hasConclusion: false,
+      },
+      {
+        id: 'v2-run-light',
+        revision: 2,
+        createdAtMs: NOW - 15 * MIN,
+        updatedAtMs: NOW - MIN,
+        status: 'in_progress',
+        section: 'in_progress',
+        title: 'V2 推进事项',
+        teamId: 'team-1',
+        workspaceId: 'ws-1',
+        ownerEmployeeId: 'emp-1',
+        sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-r2', messageId: 'msg-r2', turnId: 't-r2', quote: '跑回归', channelKind: 'desktop' },
+        confidenceTier: 'confirmed',
+        legacyHistory: false,
+        reminderMuted: false,
+        confirmingResult: true,
+        awaitingMerge: false,
+        steps: { total: 3, completed: 2 },
+        hasConclusion: false,
+      },
+      {
+        id: 'v2-done-light',
+        revision: 3,
+        createdAtMs: NOW - 20 * MIN,
+        updatedAtMs: NOW - MIN,
+        status: 'completed',
+        section: 'completed_today',
+        title: 'V2 纯结论完成',
+        teamId: 'team-1',
+        workspaceId: 'ws-1',
+        ownerEmployeeId: 'emp-1',
+        sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-d2', messageId: 'msg-d2', turnId: 't-d2', quote: '查清原因', channelKind: 'desktop' },
+        confidenceTier: 'confirmed',
+        legacyHistory: false,
+        reminderMuted: false,
+        conclusionOnly: true,
+        hasConclusion: true,
+        artifactCount: 0,
+      },
+    ] as unknown as MatterRecord[];
+
+    mock.matterList.mockResolvedValueOnce(v2List);
+    renderPage({ onOpenSession });
+
+    await screen.findByText('V2 轻量待确认');
+    const waitCard = screen.getByText('V2 轻量待确认').closest('.card') as HTMLElement;
+    await user.click(within(waitCard).getByRole('button', { name: '去对话' }));
+    expect(onOpenSession).toHaveBeenCalledWith('sess-w2', 'msg-w2');
+
+    const runRow = screen.getByText('V2 推进事项').closest('.row') as HTMLElement;
+    // B1: list row shows compact "2/3" without overflowing label text
+    const stepCells = Array.from(runRow.querySelectorAll('.m.r.num'));
+    expect(stepCells[0]?.textContent).toBe('2/3');
+    expect(runRow).toHaveTextContent('确认结果中');
+
+    const doneRow = screen.getByText('V2 纯结论完成').closest('.row') as HTMLElement;
+    expect(doneRow).toHaveTextContent('纯结论');
+  });
+
+  it('renders dormant grace period in running section, shows compact steps in list vs full steps in drawer, hides no-op full trace toggle, and jumps on conclusionOnly tag click via matterGet', async () => {
+    const user = userEvent.setup();
+    const onOpenSession = vi.fn();
+
+    const graceItem = {
+      id: 'v2-grace-dom',
+      revision: 1,
+      createdAtMs: NOW - 15 * MIN,
+      updatedAtMs: NOW - 3 * MIN,
+      status: 'dormant',
+      section: 'earlier',
+      title: '真实宽限期事项',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-gr', messageId: 'msg-gr', turnId: 'turn-gr', quote: '核对宽限期', channelKind: 'desktop' },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      confirmingResult: true,
+      dormantGraceElapsed: false,
+      steps: { total: 3, completed: 2 },
+      hasConclusion: false,
+    } as unknown as MatterRecord;
+
+    const conclItem = {
+      id: 'v2-concl-jump',
+      revision: 1,
+      createdAtMs: NOW - 20 * MIN,
+      updatedAtMs: NOW - 2 * MIN,
+      status: 'completed',
+      section: 'completed_today',
+      title: '纯结论一键跳转事项',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-cj', messageId: 'msg-cj-origin', turnId: 'turn-cj', quote: '直接给结论', channelKind: 'desktop' },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      conclusionOnly: true,
+      hasConclusion: true,
+      artifactCount: 0,
+    } as unknown as MatterRecord;
+
+    const graceDetail = {
+      ...graceItem,
+      traceTimeline: {
+        'req-g1': {
+          parentSpanId: 'turn-gr',
+          targetTeamId: 'team-unknown-uuid',
+          requestId: 'req-g1',
+          targetSessionId: 'sess-sub-gr',
+          kind: 'cross_team_dispatch',
+          startedAtMs: NOW - 10 * MIN,
+          endedAtMs: NOW - 6 * MIN,
+          failed: false,
+        },
+      },
+    } as unknown as MatterRecord;
+
+    const conclDetail = {
+      ...conclItem,
+      finalReply: { messageId: 'msg-cj-final', atMs: NOW - 2 * MIN, asksUserQuestion: false },
+    } as unknown as MatterRecord;
+
+    mock.matterList.mockResolvedValueOnce([graceItem, conclItem]);
+    mock.matterGet.mockImplementation(async (id: string) => {
+      if (id === 'v2-grace-dom') return graceDetail;
+      if (id === 'v2-concl-jump') return conclDetail;
+      return graceDetail;
+    });
+
+    renderPage({ onOpenSession });
+    await screen.findByText('真实宽限期事项');
+
+    // B2: grace item renders inside running section with calm tag and compact steps "2/3"
+    const runningSection = document.querySelector('section[data-sec="running"]') as HTMLElement;
+    expect(runningSection).toBeTruthy();
+    const graceRow = within(runningSection).getByText('真实宽限期事项').closest('.row') as HTMLElement;
+    expect(graceRow).toHaveTextContent('确认结果中');
+    expect(Array.from(graceRow.querySelectorAll('.m.r.num'))[0]?.textContent).toBe('2/3');
+
+    // Open drawer for grace item: status is running (not dormant), drawer h3 shows "已完成 2/3 步",
+    // trace depth class is d1 (default indented), raw team ID is never exposed, no-op toggle hidden
+    await user.click(within(graceRow).getByRole('button', { name: '真实宽限期事项' }));
+    const drawer = screen.getByRole('complementary');
+    expect(within(drawer).getByText('推进中')).toBeTruthy();
+    expect(within(drawer).queryByText('已休眠')).toBeNull();
+    expect(within(drawer).getByText('已完成 2/3 步')).toBeTruthy();
+    expect(within(drawer).getByRole('button', { name: '结束事项' })).toBeTruthy();
+    await waitFor(() => {
+      expect(within(drawer).getByText(/跨团队派单/)).toBeTruthy();
+    });
+    expect(drawer.textContent).not.toContain('team-unknown-uuid');
+    expect(drawer.querySelector('.tl li.d1')).toBeTruthy();
+    expect(within(drawer).queryByRole('button', { name: '完整过程' })).toBeNull();
+
+    // N1: click "纯结论" tag directly on list row -> fetches matterGet -> jumps to finalReply.messageId
+    const conclRow = screen.getByText('纯结论一键跳转事项').closest('.row') as HTMLElement;
+    await user.click(within(conclRow).getByRole('button', { name: '纯结论' }));
+    await waitFor(() => {
+      expect(onOpenSession).toHaveBeenCalledWith('sess-cj', 'msg-cj-final');
+    });
+  });
+
+  it('loads drawer details via matterGet with sequence guard against stale A->B responses, renders traceTimeline/processFiles/evidence, and jumps to finalReply & dispatch sessions', async () => {
+    const user = userEvent.setup();
+    const onOpenSession = vi.fn();
+
+    const listA = rec({ id: 'm-seq-a', title: '事项 A', status: 'in_progress', decisions: [], deliverables: [] });
+    const listB = rec({ id: 'm-seq-b', title: '事项 B', status: 'completed' as MatterRecord['status'], section: 'completed_today', decisions: [], deliverables: [] });
+
+    let resolveA!: (v: MatterRecord) => void;
+    let resolveB!: (v: MatterRecord) => void;
+    mock.matterList.mockResolvedValueOnce([listA, listB]);
+    mock.matterGet.mockImplementation((id: string) => {
+      if (id === 'm-seq-a') return new Promise<MatterRecord>((r) => { resolveA = r; });
+      if (id === 'm-seq-b') return new Promise<MatterRecord>((r) => { resolveB = r; });
+      return Promise.resolve(listB);
+    });
+
+    renderPage({ onOpenSession });
+    await screen.findByText('事项 A');
+
+    // Open A, then quickly switch to B before A resolves
+    await user.click(screen.getByRole('button', { name: '事项 A' }));
+    await user.click(screen.getByRole('button', { name: '事项 B' }));
+
+    const detailB = {
+      ...listB,
+      conclusionOnly: false,
+      hasConclusion: true,
+      traceTimeline: {
+        'req-b1': {
+          parentSpanId: 'turn-1',
+          targetTeamId: null,
+          requestId: 'req-b1',
+          targetSessionId: 'sess-dispatch-b',
+          kind: 'dispatch',
+          startedAtMs: NOW - 8 * MIN,
+          endedAtMs: NOW - 4 * MIN,
+          failed: false,
+        },
+      },
+      finalReply: { messageId: 'msg-final-b', atMs: NOW - MIN, asksUserQuestion: false },
+      artifacts: [
+        {
+          pathOrUrl: 'https://github.com/yizhidianlu/AgenTeam/pull/99',
+          kind: 'pr',
+          role: 'primary',
+          evidence: 'merged',
+          prState: 'merged',
+          sha256: null,
+          sizeBytes: null,
+          locateOnly: false,
+          version: 1,
+          producedAtMs: NOW - 2 * MIN,
+        },
+      ],
+      processFiles: [
+        {
+          pathOrUrl: 'C:/work/team1/build.log',
+          kind: 'doc',
+          role: 'process',
+          evidence: 'attached',
+          prState: 'unknown',
+          sha256: null,
+          sizeBytes: 120,
+          locateOnly: false,
+          version: 1,
+          producedAtMs: NOW - 3 * MIN,
+        },
+      ],
+    } as unknown as MatterRecord;
+
+    const detailA = {
+      ...listA,
+      title: '事项 A 迟到详情',
+    } as MatterRecord;
+
+    await act(async () => { resolveB(detailB); });
+    await act(async () => { resolveA(detailA); });
+
+    const drawer = screen.getByRole('complementary');
+    expect(within(drawer).getByText('事项 B')).toBeTruthy();
+    expect(within(drawer).queryByText('事项 A 迟到详情')).toBeNull();
+    expect(within(drawer).getByText('已合并')).toBeTruthy();
+
+    // Jump to turn-started anchor, dispatch session & finalReply message
+    const viewButtons = within(drawer).getAllByRole('button', { name: '查看 ›' });
+    expect(viewButtons).toHaveLength(3);
+    await user.click(viewButtons[0]);
+    expect(onOpenSession).toHaveBeenCalledWith('sess-1', 'msg-1');
+    await user.click(viewButtons[1]);
+    expect(onOpenSession).toHaveBeenCalledWith('sess-dispatch-b', undefined);
+    await user.click(viewButtons[2]);
+    expect(onOpenSession).toHaveBeenCalledWith('sess-1', 'msg-final-b');
+
+    // Process files collapsed by default, expandable with action button
+    expect(within(drawer).queryByText('build.log')).toBeNull();
+    await user.click(within(drawer).getByRole('button', { name: /过程文件 1/ }));
+    expect(within(drawer).getByText('build.log')).toBeTruthy();
+  });
+
+  it('surfaces a clear toast message when archiving fails due to a confirming decision and translates new V2 labels in en-US', async () => {
+    const confirmingRec = rec({
+      id: 'm-conf',
+      title: '确认中事项',
+      status: 'needs_me',
+      decisions: [dec({ decisionId: 'd-conf', status: 'confirming' })],
+    });
+    mock.matterList.mockResolvedValue([confirmingRec]);
+    mock.matterGet.mockResolvedValue(confirmingRec);
+
+    renderPage();
+    await screen.findByText('确认中事项');
+    vi.useFakeTimers();
+    const cardEl = screen.getByText('确认中事项').closest('.card') as HTMLElement;
+    fireEvent.click(within(cardEl).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '移除' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+    expect(screen.getByRole('status')).toHaveTextContent('有待确认的答复正在处理，请稍后再试');
+    vi.useRealTimers();
+
+    // Check en-US translations for new V2 tags
+    cleanup();
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    try {
+      mock.matterList.mockResolvedValueOnce([
+        {
+          id: 'v2-en',
+          revision: 1,
+          createdAtMs: NOW - 10 * MIN,
+          updatedAtMs: NOW - MIN,
+          status: 'in_progress',
+          section: 'in_progress',
+          title: 'English V2 item',
+          teamId: 'team-1',
+          workspaceId: 'ws-1',
+          ownerEmployeeId: 'emp-en-fallback',
+          sourceAnchor: { sourceKind: 'chat', sessionId: 's', messageId: 'm', turnId: 't', quote: 'q', channelKind: 'desktop' },
+          confidenceTier: 'confirmed',
+          confirmingResult: true,
+          steps: { total: 4, completed: 1 },
+        } as unknown as MatterRecord,
+      ]);
+      renderPage();
+      const row = (await screen.findByText('English V2 item')).closest('.row') as HTMLElement;
+      expect(row).toHaveTextContent('Confirming result');
+      expect(row).toHaveTextContent('1/4');
+      expect(row.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      await act(async () => { await i18n.changeLanguage('zh-CN'); });
+    }
   });
 });
