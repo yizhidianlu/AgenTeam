@@ -471,6 +471,7 @@
     "openExternalBlocked": "安全校验未通过，已阻止打开外部链接",
     "openLoginFailed": "无法打开学校登录窗口，请稍后重试",
     "schoolNotConfigured": "请先在文献插件设置中配置学校入口后再登录",
+    "invalidSchoolUrl": "学校登录链接格式无效，请在插件设置中检查",
     "rateLimitedCooldown": "当前出版商仍在限流冷却中{{until}}，暂不可重试",
     "rateLimitedResumeFailed": "限流重试失败，请稍后再试",
     "needsReviewFile": "已隔离文件：{{fileName}}",

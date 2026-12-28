@@ -606,3 +606,33 @@ it('P2-10 & P2-11: surfaces school-not-configured notice when institution is uns
     expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('Job not found');
   });
 });
+
+it('P2-20: does not open scholar.google.com when institution only has schoolName without URL fields', async () => {
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
+  vi.mocked(configApi.fetchLiteratureConfig).mockResolvedValueOnce({
+    success: true,
+    config: {
+      defaultDiscipline: 'all',
+      institution: { schoolName: '北京大学' },
+    },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  });
+
+  jobs({
+    status: 'completed',
+    items: [{ itemId: 'auth1', rawQuery: 'q1', title: 'Auth Paper', status: 'login_needed' }],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  fireEvent.click(await screen.findByRole('button', { name: '打开登录窗口' }));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('配置学校');
+  });
+  expect(v3Api.openInstitutionLogin).not.toHaveBeenCalled();
+});

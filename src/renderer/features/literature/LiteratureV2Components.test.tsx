@@ -289,8 +289,10 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     expect(screen.getByText('下到的不是这一篇')).toBeInTheDocument();
     expect(screen.getByText('学校没有订阅这篇')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '查看文件' }));
-    expect(onIssueAction).toHaveBeenCalledWith(completedJob.items[2], 'view_file');
+    // r3-B2: failed content_mismatch without archived file must NOT render a dead view_file button
+    expect(screen.queryByRole('button', { name: '查看文件' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '打开原文' }));
+    expect(onIssueAction).toHaveBeenCalledWith(completedJob.items[3], 'open_original');
     expectZeroForbiddenTerms(container);
   });
 

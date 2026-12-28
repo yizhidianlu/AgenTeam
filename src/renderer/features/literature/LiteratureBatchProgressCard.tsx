@@ -282,6 +282,20 @@ export function LiteratureBatchProgressCard({
     [attentionItems],
   );
 
+  const waitingNonHandoffFailedItems = useMemo(
+    () =>
+      attentionItems.filter(
+        (it) =>
+          !waitingHandoffItems.includes(it) &&
+          it.status !== 'login_needed' &&
+          it.status !== 'rate_limited' &&
+          it.status !== 'disambiguation_needed' &&
+          it.status !== 'queued' &&
+          it.status !== 'downloading',
+      ),
+    [attentionItems, waitingHandoffItems],
+  );
+
   const { supplementsTotal, arxivSourceCount, retractedTitles, correctedTitles } = useMemo(() => {
     let supp = 0;
     let arxivSrc = 0;
@@ -321,7 +335,7 @@ export function LiteratureBatchProgressCard({
   }, [job.items, ledgerEntries]);
 
   const directActiveCount = counts.downloading + counts.queued;
-  const directTotal = counts.completed + directActiveCount;
+  const directTotal = verifiedCount + directActiveCount;
   const progressPct = counts.total > 0 ? Math.round((counts.completed / counts.total) * 100) : 0;
 
   const isCompleted = job.status === 'completed';
@@ -413,7 +427,12 @@ export function LiteratureBatchProgressCard({
             data-testid="literature-retraction-banner"
             className="rounded-lg border border-[var(--error)] bg-[var(--error-bg)] px-3 py-2 text-xs text-[var(--ink)]"
           >
-            <span className="font-semibold text-[var(--error)]">{t('retractionAlert')}</span>
+            <span
+              aria-hidden="true"
+              data-testid="literature-retraction-dot"
+              className="mr-1.5 inline-block h-2 w-2 rounded-full bg-[var(--error)] align-middle"
+            />
+            <span className="font-semibold text-[var(--ink)]">{t('retractionAlert')}</span>
             <span className="ml-1.5 text-[var(--ink)]">
               {retractedTitles.join(' · ')}
             </span>
@@ -451,6 +470,12 @@ export function LiteratureBatchProgressCard({
 
     const legacyActions = !effectiveState ? resolveFailureActions(item) : [];
     const canOpenSchoolLogin = Boolean(onOpenSchoolLoginFor || onOpenSchoolLogin);
+    const hasViewableFile =
+      item.status === 'completed' &&
+      Boolean(matchLedgerEntry(ledgerEntries, item) || item.localPdfPath || item.localMdPath);
+    const legacyLineAppendedRetryAfter = Boolean(
+      !item.accessState && !item.failureMessage?.trim() && item.failureCode && item.retryAfterIso,
+    );
 
     return (
       <div
@@ -492,7 +517,7 @@ export function LiteratureBatchProgressCard({
                 {t('policyHint')}
               </span>
             )}
-            {isRateLimited && item.retryAfterIso && (
+            {isRateLimited && item.retryAfterIso && !legacyLineAppendedRetryAfter && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {item.retryAfterIso}
               </span>
@@ -578,7 +603,7 @@ export function LiteratureBatchProgressCard({
 
             {isNeedsReview && (
               <>
-                {onIssueAction && (
+                {hasViewableFile && onIssueAction && (
                   <button
                     type="button"
                     onClick={() => onIssueAction(item, 'view_file')}
@@ -899,7 +924,7 @@ export function LiteratureBatchProgressCard({
           <span className="tabular-nums">
             {isWaitingUser && counts.loginNeeded > 0
               ? t('loginTitle', {
-                  n: counts.completed,
+                  n: verifiedCount,
                   login: counts.loginNeeded,
                 })
               : isWaitingUser
@@ -910,7 +935,7 @@ export function LiteratureBatchProgressCard({
         <span className="text-xs tabular-nums text-[var(--ink-muted)]">
           {directActiveCount > 0
             ? t('summary', {
-                n: counts.completed,
+                n: verifiedCount,
                 directTotal,
                 total: counts.total,
               })
@@ -973,10 +998,10 @@ export function LiteratureBatchProgressCard({
                 {directActiveCount > 0
                   ? t('direct', {
                       directTotal,
-                      n: counts.completed,
+                      n: verifiedCount,
                       directActiveCount,
                     })
-                  : t('verified', { n: counts.completed })}
+                  : t('verified', { n: verifiedCount })}
               </span>
             </div>
             {directActiveCount > 0 && (
@@ -1279,20 +1304,23 @@ export function LiteratureBatchProgressCard({
           </div>
         )}
 
-        {/* B4: Per-item manual handoffs (CHALLENGE_REQUIRED / POLICY_RESTRICTED / NEEDS_REVIEW / AUTH_EXPIRED) while waiting_user */}
-        {waitingHandoffItems.length > 0 && (
+        {/* B4 & P2-17: Per-item manual handoffs + non-handoff failures while waiting_user */}
+        {(waitingHandoffItems.length > 0 || waitingNonHandoffFailedItems.length > 0) && (
           <div className="space-y-2 px-4 py-3">
             <div className="text-xs leading-[1.55] font-semibold text-[var(--ink-secondary)] tabular-nums">
-              {t('issues', { n: waitingHandoffItems.length })}
+              {t('issues', { n: waitingHandoffItems.length + waitingNonHandoffFailedItems.length })}
             </div>
             <div className="divide-y divide-[var(--line-subtle)]">
               {waitingHandoffItems.map((item) => renderAttentionItemRow(item))}
+              {waitingNonHandoffFailedItems.map((item) => renderAttentionItemRow(item))}
             </div>
           </div>
         )}
 
         {/* Unavailable / failed summary while batch is still in progress */}
-        {failedItems.length > 0 && waitingHandoffItems.length === 0 && (
+        {failedItems.length > 0 &&
+          waitingHandoffItems.length === 0 &&
+          waitingNonHandoffFailedItems.length === 0 && (
           <div className="flex items-center gap-2 px-4 py-3 [&>span:last-child]:flex [&>span:last-child]:min-h-7 [&>span:last-child]:items-center text-sm text-[var(--ink-muted)]">
             <span
               aria-hidden="true"

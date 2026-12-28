@@ -471,6 +471,7 @@
     "openExternalBlocked": "Blocked opening external link due to URL safety check",
     "openLoginFailed": "Could not open school login window. Please try again.",
     "schoolNotConfigured": "Configure your school access entry in plugin settings before signing in.",
+    "invalidSchoolUrl": "Invalid school login URL. Check your plugin settings.",
     "rateLimitedCooldown": "Publisher is still in rate-limit cooldown{{until}}; retry not yet available",
     "rateLimitedResumeFailed": "Could not resume rate-limited item. Please try again later.",
     "needsReviewFile": "Isolated file: {{fileName}}",

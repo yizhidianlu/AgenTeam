@@ -55,6 +55,7 @@ const FORBIDDEN_TERMS = [
   'TDM',
   'Keychain',
   '{host_dashed}',
+  '{path_and_query}',
   '_quarantine',
   '五重校验',
   '无损',
@@ -729,5 +730,114 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
         '未检测到可用浏览器内核',
       );
     });
+  });
+
+  it('P2-16, P2-19, P2-20: rejects invalid host pattern without wiping saved value, normalizes pasted raw template, tests resolve-access probe normalization & EZProxy-only plan, and never falls back to scholar.google.com', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: {
+        defaultDiscipline: 'all',
+        institution: {
+          schoolName: '北京大学',
+          ezproxyMode: 'host_rewrite',
+          ezproxyHostPattern: 'https://{host_dashed}.ezproxy.lib.pku.edu.cn{path_and_query}',
+        },
+      },
+      secrets: {
+        ncbiApiKey: { configured: false },
+        openAlexApiKey: { configured: false },
+        elsevierApiKey: { configured: false },
+        wileyTdmToken: { configured: false },
+        springerApiKey: { configured: false },
+      },
+      configPath: '/home/user/.agenteam/plugins/literature/config.json',
+      browserSessionReady: false,
+    });
+    mocks.resolveInstitutionAccess.mockResolvedValue({
+      success: true,
+      adapter: {
+        engine: 'playwright_visible_institution',
+        platformId: 'nature',
+        platformName: 'Nature',
+        publisherId: 'springer_nature',
+        rateLimitBucket: 'springer_nature',
+        logicalHost: 'www.nature.com',
+        networkHost: 'www.nature.com',
+        isProxied: false,
+        capabilities: {
+          platformId: 'nature',
+          discover: true,
+          read: true,
+          download: true,
+          automatedDownload: true,
+          bulkDownload: true,
+        },
+        planSteps: ['playwright_visible_institution'],
+      },
+      candidates: [
+        {
+          channel: 'ezproxy_host_rewrite',
+          url: 'https://www-nature-com.ezproxy.lib.pku.edu.cn/articles/s41586-020-2649-2',
+          requiresVisibleBrowser: true,
+          requiresHumanClick: false,
+          description: '通过本校域名重写式 EZProxy 通道访问',
+        },
+      ],
+    });
+
+    render(<LiteraturePluginConfigSection />);
+    await waitFor(() => {
+      expect(screen.getByText('北京大学')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+
+    const patternInput = screen.getByTestId(
+      'literature-ezproxy-host-pattern-input',
+    ) as HTMLInputElement;
+
+    // P2-16a: invalid non-empty input ("https://{host_dashed}" without dot) must NOT wipe saved value
+    mocks.saveLiteratureConfig.mockClear();
+    fireEvent.change(patternInput, { target: { value: 'https://{host_dashed}' } });
+    fireEvent.blur(patternInput);
+    expect(mocks.saveLiteratureConfig).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
+    expect(patternInput.value).toBe('*.ezproxy.lib.pku.edu.cn');
+
+    // P2-16b: pasting raw backend template identical to saved value still normalizes display
+    fireEvent.change(patternInput, {
+      target: { value: 'https://{host_dashed}.ezproxy.lib.pku.edu.cn{path_and_query}' },
+    });
+    fireEvent.blur(patternInput);
+    expect(patternInput.value).toBe('*.ezproxy.lib.pku.edu.cn');
+
+    // P2-19: probe normalization (URL -> landingUrl, doi: / https://doi.org/ -> doi)
+    const probeInput = screen.getByTestId('literature-resolve-probe-input');
+    const resolveBtn = screen.getByTestId('literature-resolve-access-btn');
+
+    mocks.resolveInstitutionAccess.mockClear();
+    fireEvent.change(probeInput, { target: { value: 'https://www.nature.com/articles/s1' } });
+    fireEvent.click(resolveBtn);
+    await waitFor(() => {
+      expect(mocks.resolveInstitutionAccess).toHaveBeenCalledWith({
+        landingUrl: 'https://www.nature.com/articles/s1',
+      });
+    });
+
+    mocks.resolveInstitutionAccess.mockClear();
+    fireEvent.change(probeInput, { target: { value: 'https://doi.org/10.1038/s1' } });
+    fireEvent.click(resolveBtn);
+    await waitFor(() => {
+      expect(mocks.resolveInstitutionAccess).toHaveBeenCalledWith({
+        doi: '10.1038/s1',
+      });
+    });
+
+    // P2-20: institution with only schoolName returns null (never scholar.google.com); hostPattern derives https://<host>
+    expect(resolveInstitutionLoginUrl({ schoolName: '北京大学' })).toBeNull();
+    expect(
+      resolveInstitutionLoginUrl({
+        ezproxyHostPattern: 'https://{host_dashed}.ezproxy.lib.pku.edu.cn{path_and_query}',
+      }),
+    ).toBe('https://ezproxy.lib.pku.edu.cn');
   });
 });

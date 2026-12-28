@@ -113,11 +113,21 @@ export function resolveInstitutionLoginUrl(
     institution?.libraryUrl?.trim() ||
     institution?.openUrlResolver?.trim() ||
     '';
-  const normalized = normalizeHttpUrl(rawTarget || 'https://scholar.google.com');
-  if (!normalized) return null;
-  return normalized.endsWith('url=')
-    ? `${normalized}${encodeURIComponent('https://scholar.google.com')}`
-    : normalized;
+  if (rawTarget) {
+    const normalized = normalizeHttpUrl(rawTarget);
+    if (!normalized) return null;
+    return normalized.endsWith('url=')
+      ? `${normalized}${encodeURIComponent('https://scholar.google.com')}`
+      : normalized;
+  }
+  const rawHostPattern = institution?.ezproxyHostPattern?.trim();
+  if (rawHostPattern) {
+    const hostMatch = rawHostPattern.match(/^https?:\/\/\{host_dashed\}\.([^/{}\s]+)/i);
+    if (hostMatch?.[1]) {
+      return `https://${hostMatch[1].replace(/\/+$/, '')}`;
+    }
+  }
+  return null;
 }
 
 const DEFAULT_PROBE_DOI = '10.1038/s41586-020-2649-2';
@@ -148,7 +158,12 @@ function formatEzproxyPatternForDisplay(pattern: string | undefined): string {
 function serializeEzproxyPatternForBackend(displayValue: string): string | undefined {
   const trimmed = displayValue.trim();
   if (!trimmed) return undefined;
-  if (/\{host_dashed\}/i.test(trimmed)) return trimmed;
+  if (/^https?:\/\/\{host_dashed\}\.[^/{}\s]+/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/\{host_dashed\}/i.test(trimmed)) {
+    return undefined;
+  }
   const cleanedHost = trimmed
     .replace(/^https?:\/\//i, '')
     .replace(/^\*\.+/, '')
@@ -455,6 +470,9 @@ export function LiteraturePluginConfigSection() {
       let payload: { doi?: string; landingUrl?: string };
       if (!rawProbe) {
         payload = { doi: DEFAULT_PROBE_DOI };
+      } else if (/^https?:\/\/(?:dx\.)?doi\.org\//i.test(rawProbe)) {
+        const cleanedDoi = rawProbe.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').trim();
+        payload = cleanedDoi ? { doi: cleanedDoi } : { doi: DEFAULT_PROBE_DOI };
       } else if (/^https?:\/\//i.test(rawProbe)) {
         const validUrl = normalizeHttpUrl(rawProbe);
         if (!validUrl) {
@@ -464,10 +482,7 @@ export function LiteraturePluginConfigSection() {
         }
         payload = { landingUrl: validUrl };
       } else {
-        const cleanedDoi = rawProbe
-          .replace(/^doi:\s*/i, '')
-          .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-          .trim();
+        const cleanedDoi = rawProbe.replace(/^doi:\s*/i, '').trim();
         payload = cleanedDoi ? { doi: cleanedDoi } : { doi: DEFAULT_PROBE_DOI };
       }
       const resp = await resolveInstitutionAccess(payload);
@@ -1089,13 +1104,25 @@ export function LiteraturePluginConfigSection() {
                       value={ezproxyHostPatternDraft}
                       onChange={(e) => setEzproxyHostPatternDraft(e.target.value)}
                       onBlur={() => {
-                        const serialized = serializeEzproxyPatternForBackend(
-                          ezproxyHostPatternDraft,
-                        );
-                        if (serialized !== (config.institution?.ezproxyHostPattern ?? undefined)) {
-                          if (serialized) {
-                            setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(serialized));
+                        const trimmed = ezproxyHostPatternDraft.trim();
+                        const existing = config.institution?.ezproxyHostPattern ?? undefined;
+                        if (!trimmed) {
+                          if (existing) {
+                            void updateInstitution({ ezproxyHostPattern: undefined });
                           }
+                          return;
+                        }
+                        const serialized = serializeEzproxyPatternForBackend(trimmed);
+                        if (!serialized) {
+                          toast.error(t('invalidHostPattern'));
+                          setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(existing));
+                          return;
+                        }
+                        const normalizedDisplay = formatEzproxyPatternForDisplay(serialized);
+                        if (normalizedDisplay !== ezproxyHostPatternDraft) {
+                          setEzproxyHostPatternDraft(normalizedDisplay);
+                        }
+                        if (serialized !== existing) {
                           void updateInstitution({
                             ezproxyHostPattern: serialized,
                           });

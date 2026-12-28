@@ -2967,6 +2967,7 @@
     "loginWindowOpened": "Opened isolated login window",
     "kernelUnavailable": "No usable browser engine found. Install Chrome or Edge, or switch to the managed engine below.",
     "invalidSchoolUrl": "Invalid school URL. Use a full https:// address.",
+    "invalidHostPattern": "Enter a valid proxy domain (e.g. *.ezproxy.school.edu).",
     "openLoginFailed": "Could not open school login window. Please try again.",
     "engineSectionTitle": "Browser Engine Preference",
     "engineHint": "Uses an isolated persistent directory, never exposed to general tools or touching personal browser data.",

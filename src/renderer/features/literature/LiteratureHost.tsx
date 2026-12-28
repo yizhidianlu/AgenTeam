@@ -447,9 +447,21 @@ function JobCard({ job }: { job: Job }) {
   const openSchool = (targetItem?: LiteratureJobItem) => {
     setLoginNotice('');
     const inst = h.config?.institution;
-    const loginUrl = inst ? (resolveInstitutionLoginUrl(inst) ?? undefined) : undefined;
-    if (!inst || !loginUrl) {
+    const hasConfiguredUrl = Boolean(
+      inst?.webvpnUrl?.trim() ||
+        inst?.portalUrl?.trim() ||
+        inst?.ezproxyPrefix?.trim() ||
+        inst?.libraryUrl?.trim() ||
+        inst?.openUrlResolver?.trim() ||
+        inst?.ezproxyHostPattern?.trim(),
+    );
+    if (!inst || !hasConfiguredUrl) {
       setLoginNotice(t('schoolNotConfigured'));
+      return;
+    }
+    const loginUrl = resolveInstitutionLoginUrl(inst);
+    if (!loginUrl) {
+      setLoginNotice(t('invalidSchoolUrl'));
       return;
     }
     const schoolId = inst.schoolId?.trim() || inst.schoolName?.trim() || undefined;

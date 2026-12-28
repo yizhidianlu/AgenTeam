@@ -665,4 +665,141 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
     expect(screen.getByRole('button', { name: '用系统浏览器打开' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '认领本地文件' })).toBeInTheDocument();
   });
+
+  it('r3-B1, r3-B2, r3-N1, r3-N2, P2-17, P2-18: uses ink text + red dot on retraction, gates view_file on archived file, deduplicates retryAfterIso, uses verifiedCount in waiting_user, renders non-handoff failures alongside handoffs, and isolates unconfirmed without reviewRequired', () => {
+    // 1) Completed card: retraction banner (r3-B1), failed content_mismatch vs completed unconfirmed (r3-B2 & P2-18), legacy rate_limited dedup (r3-N1)
+    const completedJob = makeBaseJob(
+      [
+        {
+          itemId: 'ok1',
+          rawQuery: '10.1/ok1',
+          doi: '10.1/ok1',
+          bibKey: 'ok1',
+          title: 'Verified Retracted Paper',
+          status: 'completed',
+          accessState: 'VERIFIED',
+          updatedAt: '',
+        },
+        {
+          itemId: 'unconf-only',
+          rawQuery: '10.1/unconf',
+          title: 'Unconfirmed Without Flag',
+          status: 'completed',
+          verificationStatus: 'unconfirmed',
+          localPdfPath: 'C:/ws/papers/unconf.pdf',
+          updatedAt: '',
+        },
+        {
+          itemId: 'mismatch-failed',
+          rawQuery: '10.1/mis',
+          title: 'Mismatch Failed Paper',
+          status: 'failed',
+          failureCode: 'content_mismatch',
+          quarantinePath: 'C:/ws/papers/_quarantine/bad.pdf',
+          updatedAt: '',
+        },
+        {
+          itemId: 'legacy-rl',
+          rawQuery: '10.1/rl',
+          title: 'Legacy Rate Paper',
+          status: 'rate_limited',
+          failureCode: 'publisher_rate_limited',
+          retryAfterIso: '2026-12-28T16:45:00Z',
+          updatedAt: '',
+        },
+      ],
+      'completed',
+    );
+    const ledgerEntries: LiteratureLedgerEntry[] = [
+      {
+        bibKey: 'ok1',
+        title: 'Verified Retracted Paper',
+        year: 2024,
+        journal: 'Nature',
+        authors: ['A'],
+        doi: '10.1/ok1',
+        pmid: '',
+        pmcid: '',
+        arxivId: '',
+        sha256: 'a',
+        localPdfPath: 'C:/ws/papers/ok1.pdf',
+        localMdPath: '',
+        localSourcePath: 'C:/ws/papers/ok1.pdf',
+        sourceTier: 'oa',
+        sourceName: 'OA',
+        landingUrl: '',
+        bibtex: '',
+        updatedAt: '',
+        retractionAlert: {
+          isRetracted: true,
+          hasCorrection: false,
+          updateTypes: ['retraction'],
+          notices: [{ type: 'retraction' }],
+        },
+      },
+    ];
+
+    const { unmount } = render(
+      <LiteratureBatchProgressCard
+        job={completedJob}
+        ledgerEntries={ledgerEntries}
+        onIssueAction={vi.fn()}
+        onClaimLocalFile={vi.fn()}
+        onResumeRateLimited={vi.fn()}
+      />,
+    );
+
+    // r3-B1: retraction banner uses bg-[var(--error-bg)] + red dot + text-[var(--ink)] label (NOT text-[var(--error)])
+    const banner = screen.getByTestId('literature-retraction-banner');
+    expect(banner.className).toContain('bg-[var(--error-bg)]');
+    expect(screen.getByTestId('literature-retraction-dot')).toBeInTheDocument();
+    const alertLabel = screen.getByText('撤稿警示');
+    expect(alertLabel.className).toContain('text-[var(--ink)]');
+    expect(alertLabel.className).not.toContain('text-[var(--error)]');
+
+    // P2-18: unconfirmed without reviewRequired is NOT counted in stored (1 saved, not 2)
+    expect(screen.getByText('1 篇已入库')).toBeInTheDocument();
+
+    // r3-B2: completed+unconfirmed with localPdfPath has 查看文件; failed+content_mismatch does NOT
+    const unconfRow = screen.getByTestId('literature-issue-row-unconf-only');
+    expect(unconfRow.textContent).toContain('查看文件');
+    const mismatchRow = screen.getByTestId('literature-issue-row-mismatch-failed');
+    expect(mismatchRow.textContent).not.toContain('查看文件');
+
+    // r3-N1: legacy rate_limited retryAfterIso appears exactly ONCE
+    const rlRow = screen.getByTestId('literature-issue-row-legacy-rl');
+    const matches = (rlRow.textContent ?? '').match(/2026-12-28T16:45:00Z/g) ?? [];
+    expect(matches).toHaveLength(1);
+    unmount();
+
+    // 2) r3-N2 & P2-17: waiting_user with 1 verified + 1 unconfirmed + login_needed + CHALLENGE_REQUIRED + NOT_ENTITLED
+    const waitingJob = makeBaseJob(
+      [
+        { itemId: 'v1', rawQuery: 'q0', title: 'Done Verified', status: 'completed', accessState: 'VERIFIED', updatedAt: '' },
+        { itemId: 'u1', rawQuery: 'q1', title: 'Done Unconfirmed', status: 'completed', verificationStatus: 'unconfirmed', updatedAt: '' },
+        { itemId: 'l1', rawQuery: 'q2', title: 'Login Item', status: 'login_needed', updatedAt: '' },
+        { itemId: 'c1', rawQuery: 'q3', title: 'Challenge Item', status: 'failed', accessState: 'CHALLENGE_REQUIRED', updatedAt: '' },
+        { itemId: 'n1', rawQuery: 'q4', title: 'Unsubscribed Item', status: 'failed', failureCode: 'institution_not_subscribed', updatedAt: '' },
+      ],
+      'waiting_user',
+    );
+    render(
+      <LiteratureBatchProgressCard
+        job={waitingJob}
+        onOpenSchoolLogin={vi.fn()}
+        onOpenExternalItem={vi.fn()}
+        onClaimLocalFile={vi.fn()}
+      />,
+    );
+
+    // r3-N2: waiting_user header & direct summary show 1 verified (NOT 2)
+    expect(screen.getByText(/已完成 1 篇/)).toBeInTheDocument();
+    expect(screen.getByText(/1 篇直达论文已核对入库/)).toBeInTheDocument();
+
+    // P2-17: both CHALLENGE_REQUIRED and NOT_ENTITLED are visible (non-handoff failure not suppressed)
+    expect(screen.getByTestId('literature-access-state-CHALLENGE_REQUIRED')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-access-state-NOT_ENTITLED')).toBeInTheDocument();
+    // login_needed is NOT duplicated as a per-item issue row
+    expect(screen.queryByTestId('literature-issue-row-l1')).not.toBeInTheDocument();
+  });
 });
