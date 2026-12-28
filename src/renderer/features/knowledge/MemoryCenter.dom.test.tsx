@@ -481,3 +481,46 @@ it('has matching bilingual memory dictionaries', () => {
   const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();
   expect(keys('en-US')).toEqual(keys('zh-CN'));
 });
+
+async function openActivePlaudSettings() {
+  const backend = invoke.getMockImplementation()!;
+  let teamIds: string[] = [];
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_kb_list_feeds') return [{ id: 'plaud', enabled: true }];
+    if (cmd === 'memory_center' && args.request.action === 'set_source_grant') {
+      const next = teamIds.length ? [] : ['A'];
+      expect(args).toEqual({ request: { action: 'set_source_grant', sourceId: 'plaud', teamIds: next } });
+      teamIds = next;
+    }
+    if (cmd === 'memory_center' && ['source_grants', 'set_source_grant'].includes(args.request.action)) {
+      return { grants: { plaud: { teamIds, revision: teamIds.length } }, knowledgeBases: [] };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('来源设置');
+  await waitFor(() => expect(document.querySelectorAll('.mem-privacy-pill')).toHaveLength(3));
+}
+
+it('keeps the Plaud drawer and switch focus while granting and revoking access', async () => {
+  await openActivePlaudSettings();
+  const control = screen.getByRole('switch', { name: 'Alpha' });
+  const drawer = control.closest('.drawer');
+  control.focus();
+  for (const checked of ['true', 'false']) {
+    fireEvent.click(control);
+    await waitFor(() => expect(control).toHaveAttribute('aria-checked', checked));
+    expect(drawer).toBeInTheDocument();
+    expect(control).toHaveFocus();
+  }
+});
+
+it('offers Plaud pause only in the feed header', async () => {
+  await openActivePlaudSettings();
+  const buttons = screen.getAllByRole('button', { name: '暂停' });
+  expect(buttons).toHaveLength(1);
+  expect(buttons[0].closest('.mem-reader')).toBeTruthy();
+  expect(buttons[0].closest('.drawer')).toBeNull();
+});

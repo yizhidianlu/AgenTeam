@@ -29,8 +29,10 @@
   padding: 6px 10px;
   border-radius: var(--radius-md);
 }
-.mem-root :where(button:hover, summary:hover) {
-  background: var(--hover-bg);
+@layer base {
+  .mem-root :where(button:hover, summary:hover) {
+    background: var(--hover-bg);
+  }
 }
 .mem-root button:disabled {
   cursor: not-allowed;

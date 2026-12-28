@@ -340,9 +340,6 @@ export function Panel({
             .map((f) => (
               <article key={f.id} className={row}>
                 <strong>{l(f.id)}</strong>
-                {action(f.enabled ? 'pause' : 'resume', () =>
-                  knowledgeClient.setFeedEnabled(f.id, !f.enabled),
-                )}
                 <label>
                   {l('retention')}{' '}
                   <CustomSelect

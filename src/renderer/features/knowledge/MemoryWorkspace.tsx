@@ -188,6 +188,22 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   useKnowledgeChangeSubscription(() => {
     if (isActive) void refresh();
   });
+  // Grant switches must stay focusable while saving. The general runner makes
+  // the workspace inert and closes the drawer after a successful mutation.
+  const savingGrant = useRef(false);
+  const runGrant: Run = async (task) => {
+    if (busy || savingGrant.current) return;
+    savingGrant.current = true;
+    try {
+      await task();
+      await refresh();
+    } catch {
+      await refresh();
+      fail(true);
+    } finally {
+      savingGrant.current = false;
+    }
+  };
   const run: Run = async (task) => {
     if (busy) return;
     wait(true);
@@ -547,7 +563,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       <AiView id={owner.slice(5)} />
                     ) : drawer === 'settings' ? (
                       <>
-                        <Grants data={data} source={source} run={run} />
+                        <Grants data={data} source={source} run={runGrant} />
                         <Panel tab="privacy" source={source} onUpdated={refresh} />
                       </>
                     ) : drawer === 'excerpt' ? (
