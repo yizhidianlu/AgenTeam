@@ -51,14 +51,20 @@ export interface OpenInstitutionExternalResponse {
   status?: number;
 }
 
+/**
+ * Aligned 1:1 with backend `ResolveInstitutionAccessInput`
+ * (`src/server/plugins/literature-institution.ts:267-277`).
+ */
 export interface ResolveInstitutionAccessRequest {
-  targetUrl?: string;
   doi?: string;
   pmid?: string;
+  pmcid?: string;
   title?: string;
   journal?: string;
-  year?: number | string;
+  year?: number | string | null;
   authors?: string[];
+  publisher?: string;
+  landingUrl?: string;
 }
 
 export interface ResolveInstitutionAccessResponse {

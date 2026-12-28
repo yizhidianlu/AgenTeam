@@ -120,6 +120,45 @@ export function resolveInstitutionLoginUrl(
     : normalized;
 }
 
+const DEFAULT_PROBE_DOI = '10.1038/s41586-020-2649-2';
+
+/**
+ * Translate internal backend EZProxy host-rewrite template
+ * (`https://{host_dashed}.ezproxy.school.edu{path_and_query}`) into a
+ * human-readable subdomain pattern (`*.ezproxy.school.edu`) so raw template
+ * tokens never appear in visible inputs or placeholders.
+ */
+function formatEzproxyPatternForDisplay(pattern: string | undefined): string {
+  const trimmed = pattern?.trim() ?? '';
+  if (!trimmed) return '';
+  const matched = trimmed.match(/^https?:\/\/\{host_dashed\}\.([^/{}\s]+)/i);
+  if (matched?.[1]) {
+    return `*.${matched[1].replace(/\/+$/, '')}`;
+  }
+  return trimmed
+    .replace(/\{host_dashed\}/gi, '*')
+    .replace(/\{path_and_query\}/gi, '')
+    .trim();
+}
+
+/**
+ * Serialize a human-readable subdomain input (`*.ezproxy.school.edu` or
+ * `ezproxy.school.edu`) back into the backend `ezproxyHostPattern` template.
+ */
+function serializeEzproxyPatternForBackend(displayValue: string): string | undefined {
+  const trimmed = displayValue.trim();
+  if (!trimmed) return undefined;
+  if (/\{host_dashed\}/i.test(trimmed)) return trimmed;
+  const cleanedHost = trimmed
+    .replace(/^https?:\/\//i, '')
+    .replace(/^\*\.+/, '')
+    .replace(/^\.+/, '')
+    .split('/')[0]
+    ?.trim();
+  if (!cleanedHost || !cleanedHost.includes('.')) return undefined;
+  return `https://{host_dashed}.${cleanedHost}{path_and_query}`;
+}
+
 function buildTransportSafeConfig(config: LiteratureConfig): LiteratureConfig {
   return {
     ...(config.email?.trim() ? { email: config.email.trim() } : {}),
@@ -165,6 +204,7 @@ export function LiteraturePluginConfigSection() {
   const [zoteroChecking, setZoteroChecking] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [resolvingAccess, setResolvingAccess] = useState(false);
+  const [resolveProbeDraft, setResolveProbeDraft] = useState('');
   const [accessPlanChannels, setAccessPlanChannels] = useState<string[] | null>(null);
   const [accessPlanError, setAccessPlanError] = useState('');
 
@@ -249,7 +289,9 @@ export function LiteraturePluginConfigSection() {
           setWebvpnUrlDraft(normalized.institution?.webvpnUrl ?? '');
           setPortalUrlDraft(normalized.institution?.portalUrl ?? '');
           setEzproxyPrefixDraft(normalized.institution?.ezproxyPrefix ?? '');
-          setEzproxyHostPatternDraft(normalized.institution?.ezproxyHostPattern ?? '');
+          setEzproxyHostPatternDraft(
+            formatEzproxyPatternForDisplay(normalized.institution?.ezproxyHostPattern),
+          );
           setOpenUrlDraft(normalized.institution?.openUrlResolver ?? '');
           setCampusProxyDraft(normalized.institution?.campusProxyUrl ?? '');
         }
@@ -409,12 +451,26 @@ export function LiteraturePluginConfigSection() {
     setResolvingAccess(true);
     setAccessPlanError('');
     try {
-      const probeUrl =
-        normalizeHttpUrl(libraryUrlDraft) ??
-        normalizeHttpUrl(portalUrlDraft) ??
-        normalizeHttpUrl(webvpnUrlDraft) ??
-        'https://www.nature.com/articles/s41586-020-2649-2';
-      const resp = await resolveInstitutionAccess({ targetUrl: probeUrl });
+      const rawProbe = resolveProbeDraft.trim();
+      let payload: { doi?: string; landingUrl?: string };
+      if (!rawProbe) {
+        payload = { doi: DEFAULT_PROBE_DOI };
+      } else if (/^https?:\/\//i.test(rawProbe)) {
+        const validUrl = normalizeHttpUrl(rawProbe);
+        if (!validUrl) {
+          setAccessPlanChannels(null);
+          setAccessPlanError(t('resolveAccessFailed'));
+          return;
+        }
+        payload = { landingUrl: validUrl };
+      } else {
+        const cleanedDoi = rawProbe
+          .replace(/^doi:\s*/i, '')
+          .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+          .trim();
+        payload = cleanedDoi ? { doi: cleanedDoi } : { doi: DEFAULT_PROBE_DOI };
+      }
+      const resp = await resolveInstitutionAccess(payload);
       if (!resp.success) {
         setAccessPlanChannels(null);
         setAccessPlanError(resp.error || t('resolveAccessFailed'));
@@ -437,7 +493,7 @@ export function LiteraturePluginConfigSection() {
     } finally {
       setResolvingAccess(false);
     }
-  }, [libraryUrlDraft, portalUrlDraft, t, webvpnUrlDraft]);
+  }, [resolveProbeDraft, t]);
 
   const handleCommitEmail = useCallback(async () => {
     const trimmed = emailDraft.trim();
@@ -474,7 +530,7 @@ export function LiteraturePluginConfigSection() {
       patch.ezproxyMode = 'host_rewrite';
       if (parsed.ezproxyHostPattern) {
         patch.ezproxyHostPattern = parsed.ezproxyHostPattern;
-        setEzproxyHostPatternDraft(parsed.ezproxyHostPattern);
+        setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(parsed.ezproxyHostPattern));
       }
       if (parsed.ezproxyPrefix) {
         patch.ezproxyPrefix = parsed.ezproxyPrefix;
@@ -1033,12 +1089,15 @@ export function LiteraturePluginConfigSection() {
                       value={ezproxyHostPatternDraft}
                       onChange={(e) => setEzproxyHostPatternDraft(e.target.value)}
                       onBlur={() => {
-                        if (
-                          ezproxyHostPatternDraft.trim() !==
-                          (config.institution?.ezproxyHostPattern ?? '')
-                        ) {
+                        const serialized = serializeEzproxyPatternForBackend(
+                          ezproxyHostPatternDraft,
+                        );
+                        if (serialized !== (config.institution?.ezproxyHostPattern ?? undefined)) {
+                          if (serialized) {
+                            setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(serialized));
+                          }
                           void updateInstitution({
-                            ezproxyHostPattern: ezproxyHostPatternDraft || undefined,
+                            ezproxyHostPattern: serialized,
                           });
                         }
                       }}
@@ -1097,34 +1156,45 @@ export function LiteraturePluginConfigSection() {
                 </div>
               </div>
 
-              {/* P2-9: Resolve institution access plan preview */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-2.5">
-                <button
-                  type="button"
-                  data-testid="literature-resolve-access-btn"
-                  disabled={resolvingAccess}
-                  onClick={() => void handleResolveAccessPlan()}
-                  className="inline-flex h-7 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
-                >
-                  {resolvingAccess ? t('resolveAccessChecking') : t('resolveAccessButton')}
-                </button>
+              {/* P1-8 & P2-9: Resolve institution access plan preview */}
+              <div className="space-y-2 border-t border-[var(--line-subtle)] pt-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="literature-resolve-probe-input"
+                    value={resolveProbeDraft}
+                    onChange={(e) => setResolveProbeDraft(e.target.value)}
+                    placeholder={t('resolveProbePlaceholder')}
+                    aria-label={t('resolveProbePlaceholder')}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="literature-resolve-access-btn"
+                    disabled={resolvingAccess}
+                    onClick={() => void handleResolveAccessPlan()}
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
+                  >
+                    {resolvingAccess ? t('resolveAccessChecking') : t('resolveAccessButton')}
+                  </button>
+                </div>
                 {accessPlanError && (
-                  <span
+                  <div
                     data-testid="literature-access-plan-result"
                     className="text-xs text-[var(--ink-secondary)]"
                   >
                     {accessPlanError}
-                  </span>
+                  </div>
                 )}
                 {!accessPlanError && accessPlanChannels !== null && (
-                  <span
+                  <div
                     data-testid="literature-access-plan-result"
                     className="text-xs text-[var(--ink-secondary)]"
                   >
                     {accessPlanChannels.length > 0
                       ? accessPlanChannels.join(' → ')
                       : t('resolveAccessEmpty')}
-                  </span>
+                  </div>
                 )}
               </div>
             </div>
@@ -1192,6 +1262,15 @@ export function LiteraturePluginConfigSection() {
                   </span>
                 )}
               </div>
+
+              {loginError && (
+                <div
+                  data-testid="literature-config-login-error-2b"
+                  className="rounded-lg border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {loginError}
+                </div>
+              )}
 
               {sessionStatus?.legacyProfileDetected && (
                 <div

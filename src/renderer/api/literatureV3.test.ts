@@ -115,13 +115,15 @@ describe('literatureV3 Sidecar API client contract', () => {
     });
 
     await resolveInstitutionAccess({
-      targetUrl: 'https://www.nature.com/articles/s1',
+      landingUrl: 'https://www.nature.com/articles/s1',
       doi: '10.1038/s1',
     });
     expect(mocks.apiPostJson).toHaveBeenCalledWith(
       '/api/plugins/literature/institution/resolve-access',
-      { targetUrl: 'https://www.nature.com/articles/s1', doi: '10.1038/s1' },
+      { landingUrl: 'https://www.nature.com/articles/s1', doi: '10.1038/s1' },
     );
+    const lastPayload = mocks.apiPostJson.mock.calls.at(-1)?.[1] as Record<string, unknown>;
+    expect(lastPayload).not.toHaveProperty('targetUrl');
   });
 
   it('probes Zotero status, saves to Zotero, and prepares KB', async () => {

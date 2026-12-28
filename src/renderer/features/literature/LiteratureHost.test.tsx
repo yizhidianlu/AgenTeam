@@ -544,9 +544,9 @@ it('P1-3, P1-4, P2-4, P2-5: wires RATE_LIMITED resume (includeRateLimited:true),
     expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('已推送 2 篇至 Zotero');
   });
 
-  // P1-4: KB prepare uses execute:false and renders honest staged-only counts
+  // P1-4 & P2-12: KB prepare uses execute:false and renders honest staged-only counts
   fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
-  fireEvent.click(screen.getByRole('menuitem', { name: '加入知识库' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '整理到知识库' }));
   await waitFor(() => {
     expect(v3Api.prepareLiteratureKb).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -566,5 +566,43 @@ it('P1-3, P1-4, P2-4, P2-5: wires RATE_LIMITED resume (includeRateLimited:true),
         items: [expect.objectContaining({ doi: '10.1/net' })],
       }),
     );
+  });
+});
+
+it('P2-10 & P2-11: surfaces school-not-configured notice when institution is unset and shows real error message when RATE_LIMITED resume throws', async () => {
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
+  vi.mocked(v3Api.resumeLiteratureJob).mockRejectedValueOnce(new Error('Job not found'));
+  vi.mocked(configApi.fetchLiteratureConfig).mockResolvedValueOnce({
+    success: true,
+    config: { defaultDiscipline: 'all' },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  });
+
+  jobs({
+    status: 'completed',
+    items: [
+      { itemId: 'auth1', rawQuery: 'q1', title: 'Auth Paper', status: 'login_needed' },
+      { itemId: 'rl1', rawQuery: 'q2', title: 'Rate Paper', status: 'rate_limited', retryAfterIso: '15:30' },
+    ],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  // P2-10: clicking open login without institution config shows notice instead of opening empty window
+  fireEvent.click(await screen.findByRole('button', { name: '打开登录窗口' }));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('配置学校');
+  });
+  expect(v3Api.openInstitutionLogin).not.toHaveBeenCalled();
+
+  // P2-11: RATE_LIMITED resume catch surfaces real error message ("Job not found"), not cooldown text
+  fireEvent.click(screen.getByTestId('literature-resume-rate-limited-rl1'));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('Job not found');
   });
 });

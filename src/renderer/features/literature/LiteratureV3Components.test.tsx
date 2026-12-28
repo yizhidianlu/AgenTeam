@@ -517,4 +517,152 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
       expect(screen.getByTestId('literature-claim-feedback-cf-err')).not.toHaveTextContent('已认领并校验入库');
     });
   });
+
+  it('B1, B2, B4, B5, N2: wraps narrow badges, uses --error/--error-bg for retraction, exposes collapsible VERIFIED list, renders waiting_user handoffs, isolates unconfirmed items, and singularizes en-US counts', async () => {
+    // 1) Completed card with VERIFIED + unconfirmed (B5) + retraction (B2) + n=1 singularization (N2)
+    const completedJob = makeBaseJob(
+      [
+        {
+          itemId: 'v1',
+          rawQuery: '10.1000/v1',
+          doi: '10.1000/v1',
+          bibKey: 'v1',
+          arxivId: '2401.00002',
+          title: 'Verified Paper',
+          status: 'completed',
+          accessState: 'VERIFIED',
+          supplementsCount: 1,
+          updatedAt: '',
+        },
+        {
+          itemId: 'u1',
+          rawQuery: '10.1000/u1',
+          title: 'Scanned Unconfirmed Paper',
+          status: 'completed',
+          verificationStatus: 'unconfirmed',
+          reviewRequired: true,
+          updatedAt: '',
+        },
+        {
+          itemId: 'p1',
+          rawQuery: '10.1000/p1',
+          title: 'Long Policy Paper',
+          status: 'failed',
+          accessState: 'POLICY_RESTRICTED',
+          updatedAt: '',
+        },
+      ],
+      'completed',
+    );
+    const ledgerEntries: LiteratureLedgerEntry[] = [
+      {
+        bibKey: 'v1',
+        title: 'Verified Paper',
+        year: 2024,
+        journal: 'Nature',
+        authors: ['Alice'],
+        doi: '10.1000/v1',
+        pmid: '',
+        pmcid: '',
+        arxivId: '2401.00002',
+        sha256: 'a',
+        localPdfPath: 'C:/ws/papers/v1.pdf',
+        localMdPath: '',
+        localSourcePath: 'C:/ws/papers/v1.pdf',
+        sourceTier: 'oa',
+        sourceName: 'arXiv',
+        landingUrl: '',
+        bibtex: '',
+        updatedAt: '',
+        supplements: [
+          {
+            fileName: '2401.00002_source.tar.gz',
+            relativePath: 'v1/supplements/2401.00002_source.tar.gz',
+            sha256: 's',
+            sizeBytes: 100,
+            sourceUrl: 'https://arxiv.org/e-print/2401.00002',
+            addedAt: '',
+          },
+        ],
+        retractionAlert: {
+          isRetracted: true,
+          hasCorrection: false,
+          updateTypes: ['retraction'],
+          notices: [{ type: 'retraction' }],
+        },
+      },
+    ];
+
+    await i18n.changeLanguage('en-US');
+    let unmountFirst: (() => void) | undefined;
+    try {
+      const { container, unmount } = render(
+        <LiteratureBatchProgressCard
+          job={completedJob}
+          ledgerEntries={ledgerEntries}
+          onOpenExternalItem={vi.fn()}
+          onClaimLocalFile={vi.fn()}
+        />,
+      );
+      unmountFirst = unmount;
+
+      // B5: unconfirmed item is NOT counted in verified saved count (only 1 saved, not 2)
+      expect(screen.getByText('1 saved')).toBeInTheDocument();
+      expect(screen.getByTestId('literature-access-state-NEEDS_REVIEW')).toBeInTheDocument();
+      expect(container.textContent).not.toContain('No legal free full text');
+
+      // N2: n=1 singularization in en-US
+      expect(screen.getByTestId('literature-supplements-badge')).toHaveTextContent('1 supplement');
+      expect(screen.getByTestId('literature-arxiv-source-badge')).toHaveTextContent('1 arXiv source');
+
+      // B2: Retraction banner uses --error / --error-bg instead of nonexistent --danger
+      const retractionBanner = screen.getByTestId('literature-retraction-banner');
+      expect(retractionBanner.className).toContain('var(--error)');
+      expect(retractionBanner.className).toContain('var(--error-bg)');
+      expect(retractionBanner.className).not.toContain('--danger');
+
+      // B1: POLICY_RESTRICTED badge allows wrapping (no shrink-0, has max-w-full & break-words)
+      const policyBadge = screen.getByTestId('literature-access-state-POLICY_RESTRICTED');
+      expect(policyBadge.className).not.toContain('shrink-0');
+      expect(policyBadge.className).toContain('max-w-full');
+      expect(policyBadge.className).toContain('break-words');
+
+      // B4-1: VERIFIED badge reachable via collapsible saved-papers toggle
+      fireEvent.click(screen.getByTestId('literature-verified-list-toggle'));
+      expect(screen.getByTestId('literature-access-state-VERIFIED')).toHaveTextContent(
+        'Verified and archived',
+      );
+    } finally {
+      unmountFirst?.();
+      await i18n.changeLanguage('zh-CN');
+    }
+
+    // 2) B4-2: waiting_user batch with mixed login_needed + CHALLENGE_REQUIRED renders per-item handoff
+    const waitingMixedJob = makeBaseJob(
+      [
+        { itemId: 'l1', rawQuery: 'q1', title: 'School Paper', status: 'login_needed', updatedAt: '' },
+        {
+          itemId: 'c1',
+          rawQuery: 'q2',
+          title: 'Cloudflare Blocked Paper',
+          status: 'failed',
+          accessState: 'CHALLENGE_REQUIRED',
+          landingUrl: 'https://cf.example/2',
+          updatedAt: '',
+        },
+      ],
+      'waiting_user',
+    );
+    render(
+      <LiteratureBatchProgressCard
+        job={waitingMixedJob}
+        onOpenSchoolLogin={vi.fn()}
+        onOpenExternalItem={vi.fn()}
+        onClaimLocalFile={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('literature-access-state-CHALLENGE_REQUIRED')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '用系统浏览器打开' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '认领本地文件' })).toBeInTheDocument();
+  });
 });

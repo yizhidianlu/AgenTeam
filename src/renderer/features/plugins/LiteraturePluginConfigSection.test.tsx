@@ -465,11 +465,17 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       '本机受限文件',
     );
 
-    // P2-9: real POST /institution/resolve-access button
+    // P1-8 & P2-15: real POST /institution/resolve-access sends { doi } (never targetUrl, never school portal URL)
+    mocks.resolveInstitutionAccess.mockClear();
     fireEvent.click(screen.getByTestId('literature-resolve-access-btn'));
     await waitFor(() => {
-      expect(mocks.resolveInstitutionAccess).toHaveBeenCalled();
+      expect(mocks.resolveInstitutionAccess).toHaveBeenCalledWith({
+        doi: '10.1038/s41586-020-2649-2',
+      });
     });
+    const probeCall = mocks.resolveInstitutionAccess.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(probeCall).not.toHaveProperty('targetUrl');
+    expect(JSON.stringify(probeCall)).not.toContain('ezproxy.lib.pku.edu.cn');
     expect(screen.getByTestId('literature-access-plan-result')).toHaveTextContent('EZProxy');
 
     // 3A: Federation, WebVPN, EZProxy mode, OpenURL, campus proxy controls exist
@@ -649,5 +655,79 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     } finally {
       await i18n.changeLanguage('zh-CN');
     }
+  });
+
+  it('B3 & N3: translates host-rewrite EZProxy pattern so {host_dashed} never appears in inputs, serializes valid backend format, and mirrors 503 error near 2B login controls', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: {
+        defaultDiscipline: 'all',
+        institution: {
+          schoolName: '北京大学',
+          ezproxyMode: 'host_rewrite',
+          ezproxyHostPattern: 'https://{host_dashed}.ezproxy.lib.pku.edu.cn{path_and_query}',
+        },
+      },
+      secrets: {
+        ncbiApiKey: { configured: false },
+        openAlexApiKey: { configured: false },
+        elsevierApiKey: { configured: false },
+        wileyTdmToken: { configured: false },
+        springerApiKey: { configured: false },
+      },
+      configPath: '/home/user/.agenteam/plugins/literature/config.json',
+      browserSessionReady: false,
+    });
+    mocks.openInstitutionLogin.mockResolvedValueOnce({
+      success: false,
+      status: 503,
+      code: 'BROWSER_KERNEL_UNAVAILABLE',
+      error: 'No browser found',
+    });
+
+    const { container } = render(<LiteraturePluginConfigSection />);
+    await waitFor(() => {
+      expect(screen.getByText('北京大学')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+
+    // B3: Visible host-pattern input MUST NOT contain {host_dashed} or {path_and_query}
+    const patternInput = screen.getByTestId(
+      'literature-ezproxy-host-pattern-input',
+    ) as HTMLInputElement;
+    expect(patternInput.value).toBe('*.ezproxy.lib.pku.edu.cn');
+
+    // Scan ALL inputs and textareas (value & placeholder) for forbidden terms
+    const fields = container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      'input, textarea',
+    );
+    for (const el of fields) {
+      for (const term of FORBIDDEN_TERMS) {
+        expect(el.value).not.toContain(term);
+        expect(el.placeholder).not.toContain(term);
+      }
+    }
+
+    // Editing human-readable domain serializes back to backend template on blur
+    fireEvent.change(patternInput, { target: { value: '*.ezproxy.tsinghua.edu.cn' } });
+    fireEvent.blur(patternInput);
+    await waitFor(() => {
+      expect(mocks.saveLiteratureConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          institution: expect.objectContaining({
+            ezproxyHostPattern: 'https://{host_dashed}.ezproxy.tsinghua.edu.cn{path_and_query}',
+          }),
+        }),
+      );
+    });
+
+    // N3: Clicking 2B open-login 503 surfaces error right inside 2B section
+    fireEvent.click(screen.getByTestId('literature-open-login-window-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('literature-config-login-error-2b')).toHaveTextContent(
+        '未检测到可用浏览器内核',
+      );
+    });
   });
 });

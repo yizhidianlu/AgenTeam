@@ -103,7 +103,11 @@ function useHost(props: Props) {
           setConfig(res.config);
         }
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        if (active) {
+          console.warn('[LiteratureHost] Failed to load literature config:', err);
+        }
+      });
     return () => {
       active = false;
     };
@@ -443,16 +447,20 @@ function JobCard({ job }: { job: Job }) {
   const openSchool = (targetItem?: LiteratureJobItem) => {
     setLoginNotice('');
     const inst = h.config?.institution;
-    const schoolId = inst?.schoolId?.trim() || inst?.schoolName?.trim() || undefined;
-    const ephemeral = Boolean(targetItem?.ephemeralSession);
-    const persistence = ephemeral ? 'ephemeral' : (inst?.sessionPersistence ?? 'shared');
     const loginUrl = inst ? (resolveInstitutionLoginUrl(inst) ?? undefined) : undefined;
+    if (!inst || !loginUrl) {
+      setLoginNotice(t('schoolNotConfigured'));
+      return;
+    }
+    const schoolId = inst.schoolId?.trim() || inst.schoolName?.trim() || undefined;
+    const ephemeral = Boolean(targetItem?.ephemeralSession);
+    const persistence = ephemeral ? 'ephemeral' : (inst.sessionPersistence ?? 'shared');
     void v3Api
       .openInstitutionLogin({
         ...(schoolId ? { schoolId } : {}),
         persistence,
         ...(ephemeral ? { batchSessionId: id } : {}),
-        ...(loginUrl ? { loginUrl } : {}),
+        loginUrl,
       })
       .then((res) => {
         if (res.success) return;
@@ -520,12 +528,10 @@ function JobCard({ job }: { job: Job }) {
         }
         h.retry();
       })
-      .catch(() => {
-        setActionNotice(
-          t('rateLimitedCooldown', {
-            until: item.retryAfterIso ? ` (${item.retryAfterIso})` : '',
-          }),
-        );
+      .catch((err) => {
+        const msg =
+          err instanceof Error && err.message ? err.message : t('rateLimitedResumeFailed');
+        setActionNotice(msg);
       });
   };
   const retryableFailedItems = items.filter(isRetryableFailedItem);

@@ -272,7 +272,7 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
 
     for (const [label, callback] of [['导出 BibTeX (.bib)', onExportBibtex], ['导出 RIS (.ris)', onExportRis]] as const) {
       fireEvent.click(screen.getByRole('button', {name: '更多操作'}));
-      expect(screen.getByRole('menuitem', { name: '加入知识库' })).toBeDisabled();
+      expect(screen.getByRole('menuitem', { name: '整理到知识库' })).toBeDisabled();
       fireEvent.click(screen.getByRole('menuitem', {name: label}));
       expect(callback).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole('menu')).toBeNull();

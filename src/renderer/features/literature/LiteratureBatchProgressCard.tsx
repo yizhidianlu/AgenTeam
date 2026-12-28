@@ -198,6 +198,7 @@ export function LiteratureBatchProgressCard({
   const { t } = useTranslation('chat', { keyPrefix: 'literatureCards' });
   const [ambigExpanded, setAmbigExpanded] = useState(false);
   const [loginListExpanded, setLoginListExpanded] = useState(false);
+  const [verifiedListExpanded, setVerifiedListExpanded] = useState(false);
   const [browserClaimPhase, setBrowserClaimPhase] = useState<LiteratureBrowserClaimPhase>('idle');
   const [openMenu, setOpenMenu] = useState<'wait' | 'done' | null>(null);
   const [claimingItemId, setClaimingItemId] = useState<string | null>(null);
@@ -234,16 +235,14 @@ export function LiteratureBatchProgressCard({
 
   const counts = useMemo(() => summarizeLiteratureJobCounts(job.items), [job.items]);
 
-  const verifiedCount = useMemo(
+  const verifiedItems = useMemo(
     () =>
       job.items.filter(
-        (it) =>
-          it.status === 'completed' &&
-          it.accessState !== 'NEEDS_REVIEW' &&
-          !it.reviewRequired,
-      ).length,
+        (it) => it.status === 'completed' && resolveItemAccessState(it) === 'VERIFIED',
+      ),
     [job.items],
   );
+  const verifiedCount = verifiedItems.length;
 
   const disambiguationItems = useMemo(
     () => job.items.filter((it) => it.status === 'disambiguation_needed'),
@@ -261,13 +260,26 @@ export function LiteratureBatchProgressCard({
 
   const attentionItems = useMemo(
     () =>
-      job.items.filter(
-        (it) =>
-          (it.status !== 'completed' && it.status !== 'skipped') ||
-          it.accessState === 'NEEDS_REVIEW' ||
-          Boolean(it.reviewRequired),
-      ),
+      job.items.filter((it) => {
+        if (it.status === 'skipped') return false;
+        if (it.status !== 'completed') return true;
+        return resolveItemAccessState(it) !== 'VERIFIED';
+      }),
     [job.items],
+  );
+
+  const waitingHandoffItems = useMemo(
+    () =>
+      attentionItems.filter((it) => {
+        const st = resolveItemAccessState(it);
+        return (
+          st === 'CHALLENGE_REQUIRED' ||
+          st === 'POLICY_RESTRICTED' ||
+          st === 'NEEDS_REVIEW' ||
+          st === 'AUTH_EXPIRED'
+        );
+      }),
+    [attentionItems],
   );
 
   const { supplementsTotal, arxivSourceCount, retractedTitles, correctedTitles } = useMemo(() => {
@@ -377,7 +389,7 @@ export function LiteratureBatchProgressCard({
             data-testid="literature-supplements-badge"
             className="inline-flex items-center rounded-md border border-[var(--line)] bg-[var(--paper-inset)] px-2 py-0.5 tabular-nums"
           >
-            {t('supplementsCount', { n: supplementsTotal })}
+            {t('supplementsCount', { count: supplementsTotal })}
           </span>
         )}
         {arxivSourceCount > 0 && (
@@ -385,7 +397,7 @@ export function LiteratureBatchProgressCard({
             data-testid="literature-arxiv-source-badge"
             className="inline-flex items-center rounded-md border border-[var(--line)] bg-[var(--paper-inset)] px-2 py-0.5 tabular-nums"
           >
-            {t('arxivSourceCount', { n: arxivSourceCount })}
+            {t('arxivSourceCount', { count: arxivSourceCount })}
           </span>
         )}
       </div>
@@ -399,10 +411,10 @@ export function LiteratureBatchProgressCard({
         {retractedTitles.length > 0 && (
           <div
             data-testid="literature-retraction-banner"
-            className="rounded-lg border border-[var(--danger)] bg-[var(--paper-inset)] px-3 py-2 text-xs text-[var(--ink)]"
+            className="rounded-lg border border-[var(--error)] bg-[var(--error-bg)] px-3 py-2 text-xs text-[var(--ink)]"
           >
-            <span className="font-semibold text-[var(--danger)]">{t('retractionAlert')}</span>
-            <span className="ml-1.5 text-[var(--ink-secondary)]">
+            <span className="font-semibold text-[var(--error)]">{t('retractionAlert')}</span>
+            <span className="ml-1.5 text-[var(--ink)]">
               {retractedTitles.join(' · ')}
             </span>
           </div>
@@ -447,15 +459,15 @@ export function LiteratureBatchProgressCard({
         className="space-y-2 py-2.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-1 basis-44 flex-col gap-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="truncate text-sm leading-[1.55] font-medium text-[var(--ink)]">
+          <div className="flex min-w-0 max-w-full flex-1 basis-44 flex-col gap-1">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+              <span className="min-w-0 max-w-full truncate text-sm leading-[1.55] font-medium text-[var(--ink)]">
                 {formatItemTitle(item)}
               </span>
               {effectiveState && effectiveState !== 'VERIFIED' && (
                 <span
                   data-testid={`literature-access-state-${effectiveState}`}
-                  className={`inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass(effectiveState)}`}
+                  className={`inline-flex max-w-full items-center whitespace-normal break-words text-left rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass(effectiveState)}`}
                 >
                   {t(`accessStates.${effectiveState}`)}
                 </span>
@@ -739,7 +751,7 @@ export function LiteratureBatchProgressCard({
               {openMenu === 'done' && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-full z-20 mt-1 flex min-w-[168px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
+                  className="absolute right-0 top-full z-20 mt-1 flex min-w-[192px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
                 >
                   <button
                     disabled={!onExportBibtex}
@@ -749,9 +761,9 @@ export function LiteratureBatchProgressCard({
                       setOpenMenu(null);
                       onExportBibtex?.();
                     }}
-                    className="disabled:cursor-not-allowed disabled:opacity-50 flex h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 text-left text-xs leading-[1.55] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                    className="disabled:cursor-not-allowed disabled:opacity-50 flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                   >
-                    <DownloadIcon className="h-3.5 w-3.5" />
+                    <DownloadIcon className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('bib')}</span>
                   </button>
                   <button
@@ -762,9 +774,9 @@ export function LiteratureBatchProgressCard({
                       setOpenMenu(null);
                       onExportRis?.();
                     }}
-                    className="disabled:cursor-not-allowed disabled:opacity-50 flex h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 text-left text-xs leading-[1.55] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                    className="disabled:cursor-not-allowed disabled:opacity-50 flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                   >
-                    <DownloadIcon className="h-3.5 w-3.5" />
+                    <DownloadIcon className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('ris')}</span>
                   </button>
                   <button
@@ -775,9 +787,9 @@ export function LiteratureBatchProgressCard({
                       setOpenMenu(null);
                       onAddToKnowledgeBase?.();
                     }}
-                    className="disabled:cursor-not-allowed disabled:opacity-50 flex h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 text-left text-xs leading-[1.55] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                    className="disabled:cursor-not-allowed disabled:opacity-50 flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                   >
-                    <FolderIcon className="h-3.5 w-3.5" />
+                    <FolderIcon className="h-3.5 w-3.5 shrink-0" />
                     <span>{t('knowledge')}</span>
                   </button>
                 </div>
@@ -804,6 +816,40 @@ export function LiteratureBatchProgressCard({
             className="border-b border-[var(--line-subtle)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink-secondary)]"
           >
             {actionNotice}
+          </div>
+        )}
+
+        {verifiedItems.length > 0 && (
+          <div className="border-b border-[var(--line-subtle)] px-4 py-2">
+            <button
+              type="button"
+              data-testid="literature-verified-list-toggle"
+              aria-expanded={verifiedListExpanded}
+              onClick={() => setVerifiedListExpanded((prev) => !prev)}
+              className="rounded-md px-1.5 py-0.5 text-xs font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+            >
+              {verifiedListExpanded ? t('hideSavedPapers') : t('showSavedPapers')}
+            </button>
+            {verifiedListExpanded && (
+              <ul className="mt-2 divide-y divide-[var(--line-subtle)]">
+                {verifiedItems.map((item) => (
+                  <li
+                    key={item.itemId}
+                    className="flex flex-wrap items-center justify-between gap-2 py-1.5"
+                  >
+                    <span className="min-w-0 max-w-full flex-1 truncate text-xs font-medium text-[var(--ink)]">
+                      {formatItemTitle(item)}
+                    </span>
+                    <span
+                      data-testid="literature-access-state-VERIFIED"
+                      className={`inline-flex max-w-full items-center whitespace-normal break-words text-left rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass('VERIFIED')}`}
+                    >
+                      {t('accessStates.VERIFIED')}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 
@@ -1163,7 +1209,7 @@ export function LiteratureBatchProgressCard({
                           {openMenu === 'wait' && (
                             <div
                               role="menu"
-                              className="absolute right-0 top-full z-20 mt-1 flex min-w-[148px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
+                              className="absolute right-0 top-full z-20 mt-1 flex min-w-[172px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
                             >
                               <button
                                 type="button"
@@ -1173,7 +1219,7 @@ export function LiteratureBatchProgressCard({
                                   setOpenMenu(null);
                                   onSkipLoginItems?.();
                                 }}
-                                className="disabled:opacity-50 flex h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 text-left text-xs leading-[1.55] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                                className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                               >
                                 {t('skip', { n: loginItems.length })}
                               </button>
@@ -1185,7 +1231,7 @@ export function LiteratureBatchProgressCard({
                                   setOpenMenu(null);
                                   onRecheckLogin?.();
                                 }}
-                                className="disabled:opacity-50 flex h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 text-left text-xs leading-[1.55] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                                className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                               >
                                 {t('check')}
                               </button>
@@ -1233,8 +1279,20 @@ export function LiteratureBatchProgressCard({
           </div>
         )}
 
+        {/* B4: Per-item manual handoffs (CHALLENGE_REQUIRED / POLICY_RESTRICTED / NEEDS_REVIEW / AUTH_EXPIRED) while waiting_user */}
+        {waitingHandoffItems.length > 0 && (
+          <div className="space-y-2 px-4 py-3">
+            <div className="text-xs leading-[1.55] font-semibold text-[var(--ink-secondary)] tabular-nums">
+              {t('issues', { n: waitingHandoffItems.length })}
+            </div>
+            <div className="divide-y divide-[var(--line-subtle)]">
+              {waitingHandoffItems.map((item) => renderAttentionItemRow(item))}
+            </div>
+          </div>
+        )}
+
         {/* Unavailable / failed summary while batch is still in progress */}
-        {failedItems.length > 0 && (
+        {failedItems.length > 0 && waitingHandoffItems.length === 0 && (
           <div className="flex items-center gap-2 px-4 py-3 [&>span:last-child]:flex [&>span:last-child]:min-h-7 [&>span:last-child]:items-center text-sm text-[var(--ink-muted)]">
             <span
               aria-hidden="true"
