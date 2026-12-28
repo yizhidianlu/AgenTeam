@@ -229,6 +229,20 @@ pub(super) fn content(row: &Value) -> String {
 pub(super) fn check_anchor(root: &Path, anchor: &SourceAnchor, agent: bool) -> Result<(), String> {
     let row = message(root, &anchor.session_id, &anchor.message_id)?;
     let source = row["metadata"]["source"].as_str().unwrap_or_default();
+    if source == "desktop"
+        && [
+            "sourceId",
+            "senderName",
+            "senderId",
+            "channelId",
+            "imGroup",
+            "platform",
+        ]
+        .iter()
+        .any(|key| !row["metadata"][*key].is_null())
+    {
+        return Err("Unverified message channel".into());
+    }
     if source.is_empty() {
         let meta = &row["metadata"];
         if [

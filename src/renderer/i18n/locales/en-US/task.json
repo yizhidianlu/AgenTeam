@@ -1253,6 +1253,8 @@
     "openCabinet": "View all deliverables",
     "status": {
       "needs_me": "Needs me",
+      "ended": "Ended",
+      "dormant": "Dormant",
       "in_progress": "In progress",
       "delivered": "Delivered",
       "archived": "Archived"

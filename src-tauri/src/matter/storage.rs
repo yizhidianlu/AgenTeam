@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const LIMIT: usize = 4 * 1024 * 1024;
 const ID: &str = "matters";
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     pub sequence: u64,
@@ -70,7 +70,63 @@ impl Snapshot {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyIndex {
+    version: u32,
+    migrated_at_ms: i64,
+    record_ids: BTreeSet<String>,
+}
+
+fn legacy_ids(dir: &Path, snapshot: &Snapshot) -> Result<BTreeSet<String>, String> {
+    let path = dir.join("legacy-history-v1.json");
+    if path.try_exists().map_err(err)? {
+        let index: LegacyIndex =
+            serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?;
+        if index.version != 1 {
+            return Err("Unsupported legacy history version".into());
+        }
+        return Ok(index.record_ids);
+    }
+    let ids: BTreeSet<_> = snapshot
+        .records
+        .keys()
+        .chain(&snapshot.archived)
+        .cloned()
+        .collect();
+    if !ids.is_empty() {
+        let backup = dir.join("legacy-v1-readonly");
+        fs::create_dir_all(&backup).map_err(err)?;
+        for name in ["snapshot.json", "wal.jsonl"] {
+            let source = dir.join(name);
+            if source.try_exists().map_err(err)? && source.metadata().map_err(err)?.len() > 0 {
+                let dest = backup.join(name);
+                let bytes = fs::read(source).map_err(err)?;
+                if !dest.try_exists().map_err(err)? {
+                    write_atomic_text(&dest, std::str::from_utf8(&bytes).map_err(err)?)?;
+                }
+                if fs::read(&dest).map_err(err)? != bytes {
+                    return Err("Legacy backup mismatch".into());
+                }
+                let mut perms = dest.metadata().map_err(err)?.permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(dest, perms).map_err(err)?;
+            }
+        }
+    }
+    let index = LegacyIndex {
+        version: 1,
+        migrated_at_ms: now(),
+        record_ids: ids,
+    };
+    write_atomic_text(&path, &serde_json::to_string(&index).map_err(err)?)?;
+    Ok(index.record_ids)
+}
+
 pub(super) struct State {
+    pub legacy_history_ids: BTreeSet<String>,
+    // Exclude history from all mutation, merge and scheduler scans.
+    pub history: BTreeMap<String, MatterRecord>,
     dir: PathBuf,
     pub snapshot: Snapshot,
     journal: Option<DurableRecordJournal<Event>>,
@@ -96,16 +152,28 @@ impl State {
             }
             snapshot.apply(entry.event);
         }
+        let legacy_history_ids = legacy_ids(&dir, &snapshot)?;
+        let history = legacy_history_ids
+            .iter()
+            .filter_map(|id| snapshot.records.remove(id).map(|row| (id.clone(), row)))
+            .collect();
         let journal = DurableRecordJournal::open(wal, ID, 1, LIMIT)?;
         Ok(Self {
             dir,
+            legacy_history_ids,
+            history,
             snapshot,
             journal: Some(journal),
         })
     }
 
     pub fn get(&self, id: &str) -> Result<MatterRecord, String> {
-        if let Some(row) = self.snapshot.records.get(id) {
+        if let Some(row) = self
+            .snapshot
+            .records
+            .get(id)
+            .or_else(|| self.history.get(id))
+        {
             return Ok(row.clone());
         }
         if !self.snapshot.archived.contains(id) || uuid::Uuid::parse_str(id).is_err() {
@@ -120,6 +188,9 @@ impl State {
     }
 
     pub fn save(&mut self, row: &MatterRecord) -> Result<(), String> {
+        if self.legacy_history_ids.contains(&row.id) {
+            return Err("Read-only matter".into());
+        }
         if row.status == Status::Archived {
             // Publish immutable content before making the cold index visible.
             let path = self.dir.join("archive").join(format!("{}.json", row.id));
@@ -131,6 +202,13 @@ impl State {
     }
 
     pub fn commit(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        if changes.iter().any(|c| match c {
+            Change::Save(r) => self.legacy_history_ids.contains(&r.id),
+            Change::Suppress(id, ..) | Change::Archive(id) => self.legacy_history_ids.contains(id),
+            Change::Retired(_) => false,
+        }) {
+            return Err("Read-only matter".into());
+        }
         let event = Event {
             sequence: self.snapshot.sequence + 1,
             changes,
@@ -153,9 +231,17 @@ impl State {
     }
 
     fn checkpoint(&mut self, seq: u64) -> Result<(), String> {
+        let mut combined;
+        let disk = if self.history.is_empty() {
+            &self.snapshot
+        } else {
+            combined = self.snapshot.clone();
+            combined.records.extend(self.history.clone());
+            &combined
+        };
         write_atomic_text(
             &self.dir.join("snapshot.json"),
-            &serde_json::to_string(&self.snapshot).map_err(err)?,
+            &serde_json::to_string(disk).map_err(err)?,
         )?;
         if seq >= 128 {
             let wal = self.dir.join("wal.jsonl");

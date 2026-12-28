@@ -1167,6 +1167,9 @@ pub fn run() {
             thought::cmd_thought_set_archived,
             // Task Center — Task commands (v0.1.69)
             matter::ipc::cmd_matter_list,
+            matter::ipc::cmd_matter_list_wechat_confirmations,
+            matter::ipc::cmd_matter_confirm_wechat_sender,
+            matter::ipc::cmd_matter_revoke_wechat_sender,
             matter::ipc::cmd_matter_evaluate_sessions,
             matter::ipc::cmd_matter_plan_source,
             matter::ipc::capsules::cmd_employee_capsules,

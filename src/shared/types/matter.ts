@@ -3,7 +3,7 @@ export const MATTER_COMMANDS = [
 ] as const;
 
 export type MatterCommand = typeof MATTER_COMMANDS[number];
-export type MatterStatus = 'needs_me' | 'in_progress' | 'delivered' | 'archived';
+export type MatterStatus = 'needs_me' | 'in_progress' | 'delivered' | 'ended' | 'dormant' | 'archived';
 export interface MatterSourceAnchor {
   sourceKind?: 'chat' | 'manual' | 'goal' | 'legacy_migration';
   goalId?: string | null;
@@ -120,6 +120,12 @@ export interface MatterRecord extends MatterFields {
   createdAtMs: number;
   updatedAtMs: number;
   status: MatterStatus;
+  readonly derivedStatus?: MatterStatus;
+  readonly section?: 'needs_me' | 'in_progress' | 'completed_today' | 'earlier';
+  readonly hasActiveEvidence?: boolean;
+  readonly reminderMuted?: boolean;
+  readonly legacyHistory?: boolean;
+  readonly dormantGraceElapsed?: boolean;
   teamId: string;
   workspaceId: string;
   sourceAnchor: MatterSourceAnchor;

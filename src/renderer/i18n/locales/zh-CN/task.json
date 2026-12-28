@@ -1253,6 +1253,8 @@
     "openCabinet": "查看全部成果",
     "status": {
       "needs_me": "待我拍板",
+      "ended": "已结束",
+      "dormant": "已休眠",
       "in_progress": "推进中",
       "delivered": "已交付",
       "archived": "已归档"

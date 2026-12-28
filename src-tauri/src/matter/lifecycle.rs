@@ -1,8 +1,6 @@
 use super::decision::{Outcome, Reason, Trace};
 use super::*;
 
-pub(super) const CANDIDATE_TTL_MS: i64 = 2 * 3_600_000;
-
 /// The receipt behind a receipt turn. The host read it from its own record of
 /// that turn, so it proves which earlier requests are being answered.
 #[derive(Clone, Debug)]
@@ -53,6 +51,9 @@ pub(super) fn find(state: &State, input: &Create) -> Result<Option<MatterRecord>
         return Ok(Some(row.clone()));
     }
     for id in &state.snapshot.archived {
+        if state.legacy_history_ids.contains(id) {
+            continue;
+        }
         let row = state.get(id)?;
         if matches(&row) {
             return Err("Source archived".into());
@@ -73,7 +74,7 @@ impl MatterRecord {
         if trace.finished.contains_key(key) || trace.pending.contains_key(key) {
             return Ok(false);
         }
-        if trace.ended.take().is_some() {
+        if trace.ended.take().is_some() || trace.pending.is_empty() {
             trace.blocked = false;
         }
         trace.pending.insert(key.into(), target.into());
@@ -166,13 +167,8 @@ impl MatterStore {
         }
         trace.finished.insert(key.into(), target.into());
         trace.blocked |= blocked;
-        if trace.pending.is_empty() {
-            if !key.starts_with("reply:") && trace.ended.is_none() {
-                trace.ended = Some(at);
-            }
-            if row.confidence_tier == Confidence::Candidate {
-                row.expires_at_ms = Some(at.saturating_add(CANDIDATE_TTL_MS));
-            }
+        if trace.pending.is_empty() && !key.starts_with("reply:") && trace.ended.is_none() {
+            trace.ended = Some(at);
         }
         row.bump();
         state.save(&row)?;
@@ -199,6 +195,9 @@ impl MatterStore {
         let mut hits = state.snapshot.records.values().filter(|r| chain.links(r));
         let Some(mut row) = hits.next().cloned() else {
             for id in &state.snapshot.archived {
+                if state.legacy_history_ids.contains(id) {
+                    continue;
+                }
                 if chain.links(&state.get(id)?) {
                     return Err("Source archived".into());
                 }
@@ -243,9 +242,7 @@ impl MatterStore {
         let changed = !rows.is_empty();
         for mut row in rows {
             row.host_trace.as_mut().ok_or("Missing host proof")?.ended = Some(at);
-            if row.confidence_tier == Confidence::Candidate {
-                row.expires_at_ms = Some(at.saturating_add(CANDIDATE_TTL_MS));
-            }
+
             row.bump();
             state.save(&row)?;
         }
@@ -343,7 +340,7 @@ pub(crate) fn prepare(
     caller: &Caller,
     input: &mut Value,
     goal: Option<&str>,
-    task: Option<&str>,
+    _task: Option<&str>,
 ) -> Result<(), String> {
     evidence::bind_input(data, "create", input, caller)?;
     if let Some(id) = goal {
@@ -352,15 +349,8 @@ pub(crate) fn prepare(
     let quote = input["sourceAnchor"]["quote"]
         .as_str()
         .ok_or("No safe quote")?;
-    let short_quote = quote.chars().filter(|c| !c.is_whitespace()).count() < 6;
-    let fallback = task
-        .filter(|_| short_quote)
-        .and_then(evidence::safe_excerpt)
-        .filter(|s| s.chars().count() >= 6);
-    if short_quote && fallback.is_none() {
-        return Err("Short confirmation without anchor".into());
-    }
-    input["title"] = json!(fallback.as_deref().unwrap_or(quote));
+
+    input["title"] = json!(quote);
     Ok(())
 }
 
@@ -400,4 +390,34 @@ pub(crate) fn mature_title(session: &str, title: &str) {
         drop(state);
         ipc::broadcast();
     }
+}
+
+pub(super) fn check_new_title(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() || evidence::has_wrapper_noise(text) {
+        return Err("No safe quote".into());
+    }
+    let query = text.trim_matches(|c: char| c.is_whitespace() || "。？?！!，,.".contains(c));
+    if matches!(
+        query,
+        "汇报进度"
+            | "查看整体进度"
+            | "整体进度"
+            | "好了吗"
+            | "进度怎么样"
+            | "进展如何"
+            | "到哪一步了"
+            | "开始发版了吗"
+            | "做完了吗"
+            | "还在跑吗"
+            | "查看进度"
+            | "进度如何"
+            | "汇报一下进度"
+            | "进度"
+    ) {
+        return Err("Progress query filtered".into());
+    }
+    if ownership::is_short_confirmation(query) {
+        return Err("Short confirmation without anchor".into());
+    }
+    Ok(())
 }

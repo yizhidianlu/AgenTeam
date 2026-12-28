@@ -12,7 +12,40 @@ pub(super) fn is_short_confirmation(text: &str) -> bool {
         c.is_whitespace() || "，。；、！？,.!?;:()（）【】[]\"'「」".contains(c)
     });
     let count = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-    count > 0 && count < 6
+    let compact = trimmed
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        compact.as_str(),
+        "放行"
+            | "确认"
+            | "收到"
+            | "好的"
+            | "好"
+            | "行"
+            | "可以"
+            | "同意"
+            | "批准"
+            | "通过"
+            | "要"
+            | "继续"
+            | "ok"
+            | "yes"
+            | "lgtm"
+    ) || (count > 0
+        && count < 4
+        && ![
+            "改", "修", "发版", "写", "做", "查", "部署", "开发", "发布", "跑", "建", "删", "加",
+        ]
+        .iter()
+        .any(|v| trimmed.contains(v)))
+        || {
+            static CODE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^(?:全?[a-z]|(?:[0-9]+[a-z]|[a-z][0-9]+)+)$").unwrap()
+            });
+            CODE.is_match(&compact)
+        }
 }
 
 fn remember(list: &mut Vec<String>, value: &str, limit: usize) {
@@ -175,7 +208,8 @@ fn equivalent(left: &str, right: &str) -> bool {
 
 impl Evidence<'_> {
     pub fn resolve(&mut self, state: &State, input: &Create) -> Option<MatterRecord> {
-        let short_confirm = self.keys.is_empty() && is_short_confirmation(&input.source_anchor.quote);
+        let short_confirm =
+            self.keys.is_empty() && is_short_confirmation(&input.source_anchor.quote);
         if self.keys.is_empty() && !short_confirm {
             return None;
         }

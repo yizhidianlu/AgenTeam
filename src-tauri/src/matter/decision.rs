@@ -62,6 +62,9 @@ pub(crate) enum Reason {
     // A standalone session has no employee, yet may send and receive requests.
     OwnerMissing,
     TargetUnregistered,
+    EmployeeSession,
+    ShortConfirmation,
+    ProgressQuery,
     // The request never reached its target.
     DeliveryFailed,
     // The host lost track of work it should have been able to register.
@@ -120,6 +123,8 @@ impl Reason {
             "Matter not found" => Self::SourceExpired,
             "Source turn missing" => Self::SourceTurnMissing,
             "Source message missing" => Self::SourceMessageMissing,
+            "Short confirmation without anchor" => Self::ShortConfirmation,
+            "Progress query filtered" => Self::ProgressQuery,
             "No safe quote" => Self::NoTitle,
             "Message anchor does not match the original turn" => Self::AnchorMismatch,
             "Internal receipt" => Self::InternalReceipt,

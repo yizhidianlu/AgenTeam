@@ -6,7 +6,10 @@ mod interaction;
 pub(crate) mod ipc;
 pub(crate) mod lifecycle;
 pub(crate) mod ownership;
+mod projection;
 mod storage;
+pub(crate) mod wechat_owners;
+use projection::LiveActivityEvidence;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -59,22 +62,6 @@ impl MatterRecord {
                 .is_some_and(|t| !t.pending.is_empty())
     }
 
-    fn is_stale_legacy_candidate(&self, ts: i64) -> bool {
-        if self.confidence_tier != Confidence::Candidate {
-            return false;
-        }
-        if self.expires_at_ms.is_some_and(|at| at <= ts) {
-            return true;
-        }
-        if !self.is_candidate_active()
-            && ts.saturating_sub(self.updated_at_ms) >= lifecycle::CANDIDATE_TTL_MS
-        {
-            return true;
-        }
-        evidence::has_wrapper_noise(&self.title)
-            || evidence::has_wrapper_noise(&self.source_anchor.quote)
-    }
-
     fn attribution_projection(&self) -> Value {
         let mut turns = std::collections::HashSet::new();
         if !self.source_anchor.turn_id.is_empty() {
@@ -114,7 +101,12 @@ impl MatterRecord {
         let resolved_decisions = self
             .decisions
             .iter()
-            .filter(|d| matches!(d.status, DecisionStatus::Resolved | DecisionStatus::Dismissed))
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DecisionStatus::Resolved | DecisionStatus::Dismissed
+                )
+            })
             .count();
         let manual_edits = self
             .undo_history
@@ -122,12 +114,9 @@ impl MatterRecord {
             .filter(|u| u.manual && u.revision > 1)
             .count();
         let first_pass_accepted = if self.status == Status::Delivered {
-            Some(
-                !self
-                    .undo_history
-                    .iter()
-                    .any(|u| u.before.contains_key("deliverables") || u.after.contains_key("deliverables")),
-            )
+            Some(!self.undo_history.iter().any(|u| {
+                u.before.contains_key("deliverables") || u.after.contains_key("deliverables")
+            }))
         } else {
             None
         };
@@ -144,33 +133,29 @@ impl MatterRecord {
     }
 
     fn visible(&self, caller: Option<&Caller>) -> bool {
-        !self.is_stale_legacy_candidate(now())
-            && self.expires_at_ms.is_none_or(|at| at > now())
-            && caller.is_none_or(|c| {
-                if self.team_id != c.team_id || self.source_anchor.channel_kind == "im_group" {
-                    return false;
-                }
-                if (!c.bound_only || c.delegated)
-                    && self.source_anchor.session_id == c.session_id
-                    && self.source_anchor.channel_kind == c.channel_kind
-                {
-                    return true;
-                }
-                if self.confidence_tier != Confidence::Confirmed {
-                    return false;
-                }
-                if let Some(w) = &c.watcher {
-                    return self.workspace_id == w.workspace
-                        && w.parents.contains(&self.id)
-                        && self.watcher_generations.get(&w.task_id) == Some(&w.generation);
-                }
-                c.bound_only
-                    && (c.actor_session_id == self.source_anchor.session_id
-                        || c.employee_ids.iter().any(|id| {
-                            id == &self.owner_employee_id
-                                || self.participant_employee_ids.contains(id)
-                        }))
-            })
+        caller.is_none_or(|c| {
+            if self.team_id != c.team_id || self.source_anchor.channel_kind == "im_group" {
+                return false;
+            }
+            if (!c.bound_only || c.delegated)
+                && self.source_anchor.session_id == c.session_id
+                && self.source_anchor.channel_kind == c.channel_kind
+            {
+                return true;
+            }
+            if self.confidence_tier != Confidence::Confirmed {
+                return false;
+            }
+            if let Some(w) = &c.watcher {
+                return self.workspace_id == w.workspace
+                    && w.parents.contains(&self.id)
+                    && self.watcher_generations.get(&w.task_id) == Some(&w.generation);
+            }
+            c.bound_only
+                && c.employee_ids.iter().any(|id| {
+                    id == &self.owner_employee_id || self.participant_employee_ids.contains(id)
+                })
+        })
     }
 
     fn check_revision(&self, revision: u64) -> Result<(), String> {
@@ -224,11 +209,30 @@ impl MatterRecord {
     }
 
     fn projection(&self, root: &Path) -> Result<Value, String> {
+        self.project(root, true, false, &LiveActivityEvidence::default())
+    }
+    fn project(
+        &self,
+        root: &Path,
+        include_attribution: bool,
+        legacy: bool,
+        live: &LiveActivityEvidence,
+    ) -> Result<Value, String> {
         let mut out = serde_json::to_value(self).map_err(err)?;
         out.as_object_mut().unwrap().remove("watcherGenerations");
         out["awaitingAcceptance"] = json!(self.awaiting_acceptance(root));
         out["candidateActive"] = json!(self.is_candidate_active());
-        out["attribution"] = self.attribution_projection();
+        if include_attribution {
+            out["attribution"] = self.attribution_projection();
+        }
+        let derived = projection::derive_lifecycle_projection(self, live, legacy, now());
+        out["status"] = json!(derived.status);
+        out["derivedStatus"] = json!(derived.status);
+        out["section"] = json!(derived.section);
+        out["legacyHistory"] = json!(legacy);
+        out["hasActiveEvidence"] = json!(derived.active);
+        out["reminderMuted"] = json!(derived.muted);
+        out["dormantGraceElapsed"] = json!(derived.grace);
         if let Some(trace) = &self.host_trace {
             if !trace.suggested_merge_matter_ids.is_empty() {
                 out["suggestedMergeMatterIds"] = json!(trace.suggested_merge_matter_ids);
@@ -479,7 +483,10 @@ impl MatterStore {
             }
             return existing.projection(&self.root);
         }
-        let candidate = caller.is_some() || host.is_some();
+        let automated = caller.is_some() || host.is_some();
+        if automated && a.goal_id.is_none() {
+            lifecycle::check_new_title(&a.quote)?;
+        }
         let ts = now();
         let mut row = MatterRecord {
             id: uuid::Uuid::new_v4().to_string(),
@@ -509,15 +516,11 @@ impl MatterStore {
             external_waits: vec![],
             snoozed_until_ms: None,
             watcher_generations: BTreeMap::new(),
-            confidence_tier: if candidate {
-                Confidence::Candidate
-            } else {
-                Confidence::Confirmed
-            },
-            expires_at_ms: caller.map(|_| ts.saturating_add(lifecycle::CANDIDATE_TTL_MS)),
+            confidence_tier: Confidence::Confirmed,
+            expires_at_ms: None,
             undo_history: vec![UndoStep {
                 revision: 1,
-                manual: !candidate,
+                manual: !automated,
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
             }],
@@ -533,11 +536,21 @@ impl MatterStore {
         row.projection(&self.root)
     }
 
+    #[cfg(test)]
     fn execute(
+        &self,
+        action: &str,
+        input: Value,
+        caller: Option<&Caller>,
+    ) -> Result<Value, String> {
+        self.execute_live(action, input, caller, &LiveActivityEvidence::default())
+    }
+    fn execute_live(
         &self,
         action: &str,
         mut input: Value,
         caller: Option<&Caller>,
+        live: &LiveActivityEvidence,
     ) -> Result<Value, String> {
         if caller.is_some()
             && input["sourceAnchor"]
@@ -556,19 +569,29 @@ impl MatterStore {
         }
         if action == "list" {
             let mut rows = Vec::new();
+            let history = input["includeHistory"] == true || input["includeArchived"] == true;
             for row in state
                 .snapshot
                 .records
                 .values()
+                .chain(state.history.values().filter(|_| history))
                 .filter(|r| r.visible(caller))
             {
-                rows.push(row.projection(&self.root)?);
+                let legacy = state.legacy_history_ids.contains(&row.id);
+                let value = row.project(&self.root, false, legacy, live)?;
+                if history || value["status"] != "archived" {
+                    rows.push(value);
+                }
             }
-            if input["includeArchived"] == true {
+            if history {
                 for id in &state.snapshot.archived {
+                    let legacy = state.legacy_history_ids.contains(id);
+                    if !legacy && input["includeArchived"] != true {
+                        continue;
+                    }
                     let row = state.get(id)?;
                     if row.visible(caller) {
-                        rows.push(row.projection(&self.root)?);
+                        rows.push(row.project(&self.root, false, legacy, live)?);
                     }
                 }
             }
@@ -586,6 +609,13 @@ impl MatterStore {
         if !row.visible(caller) {
             return Err("Matter not found".into());
         }
+        if state.legacy_history_ids.contains(&row.id) {
+            return if action == "get" {
+                row.project(&self.root, true, true, live)
+            } else {
+                Err("Read-only matter".into())
+            };
+        }
         if matches!(action, "get" | "deliver" | "accept")
             && !matches!(row.status, Status::Delivered | Status::Archived)
             && row.invalidate()
@@ -599,7 +629,7 @@ impl MatterStore {
         }
         if action == "get" {
             // Report drift without modifying sealed evidence or reviving any watchers.
-            let mut out = row.projection(&self.root)?;
+            let mut out = row.project(&self.root, true, false, live)?;
             for (i, d) in row.deliverables.iter().enumerate() {
                 if d.sha256.is_some()
                     && (matches!(row.status, Status::Delivered | Status::Archived)
@@ -805,6 +835,9 @@ impl MatterStore {
         answer: &str,
     ) -> Result<Value, String> {
         let mut state = self.lock()?;
+        if state.legacy_history_ids.contains(id) {
+            return Err("Read-only matter".into());
+        }
         let mut row = state.get(id)?;
         let d = row
             .decisions
@@ -857,6 +890,9 @@ impl MatterStore {
         action_id: &str,
     ) -> Result<Value, String> {
         let mut state = self.lock()?;
+        if state.legacy_history_ids.contains(id) {
+            return Err("Read-only matter".into());
+        }
         let mut row = state.get(id)?;
         let d = row
             .decisions
@@ -895,34 +931,33 @@ impl MatterStore {
                 && !matches!(row.status, Status::Archived | Status::Delivered)
                 && row.visible(None)
         };
-        let found = if let Some(id) = matter_id.map(str::trim).filter(|s| !s.is_empty()) {
-            state.snapshot.records.get(id).filter(|row| is_active(row))
-        } else {
-            let turn = caller_turn_id.map(str::trim).filter(|s| !s.is_empty());
-            state
-                .snapshot
-                .records
-                .values()
-                .filter(|row| {
-                    if !is_active(row) {
-                        return false;
-                    }
-                    let matches_turn = turn.is_some_and(|t| {
-                        row.source_anchor.session_id == caller_session_id
-                            && (row.source_anchor.turn_id == t
-                                || row
-                                    .host_trace
-                                    .as_ref()
-                                    .is_some_and(|ht| ht.source_turn_ids.iter().any(|x| x == t)))
-                    });
-                    let matches_pending = row
-                        .host_trace
-                        .as_ref()
-                        .is_some_and(|ht| ht.pending.values().any(|sid| sid == caller_session_id));
-                    matches_turn || matches_pending
-                })
-                .max_by_key(|row| row.updated_at_ms)
-        };
+        let found =
+            if let Some(id) = matter_id.map(str::trim).filter(|s| !s.is_empty()) {
+                state.snapshot.records.get(id).filter(|row| is_active(row))
+            } else {
+                let turn = caller_turn_id.map(str::trim).filter(|s| !s.is_empty());
+                state
+                    .snapshot
+                    .records
+                    .values()
+                    .filter(|row| {
+                        if !is_active(row) {
+                            return false;
+                        }
+                        let matches_turn = turn.is_some_and(|t| {
+                            row.source_anchor.session_id == caller_session_id
+                                && (row.source_anchor.turn_id == t
+                                    || row.host_trace.as_ref().is_some_and(|ht| {
+                                        ht.source_turn_ids.iter().any(|x| x == t)
+                                    }))
+                        });
+                        let matches_pending = row.host_trace.as_ref().is_some_and(|ht| {
+                            ht.pending.values().any(|sid| sid == caller_session_id)
+                        });
+                        matches_turn || matches_pending
+                    })
+                    .max_by_key(|row| row.updated_at_ms)
+            };
         match found {
             Some(row) => Ok(json!({
                 "found": true,
@@ -988,4 +1023,31 @@ pub(crate) fn admits(root: &Path, input: Value) -> Result<Value, String> {
     MatterStore::open(root)?
         .host_start(input, "reply:test", "child")
         .map(|(row, ..)| row)
+}
+
+#[cfg(test)]
+pub(crate) fn replay_dispatches(root: &Path, inputs: Vec<Value>) -> Result<(), String> {
+    let store = MatterStore::open(root)?;
+    let count = inputs.len();
+    for (i, input) in inputs.into_iter().enumerate() {
+        let row = store.host_start(input, &format!("reply:{i}"), "desk")?.0;
+        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["pendingDelegations"], i + 1);
+    }
+    for i in 0..count {
+        assert!(store.host_finish(&format!("reply:{i}"), "desk", false, now())?);
+    }
+    let chain = lifecycle::Chain {
+        session: "root".into(),
+        team: "team".into(),
+        child: "desk".into(),
+        requests: vec!["0".into()],
+    };
+    let continued = store.host_continue(&chain, "reply:review", "review")?.0;
+    assert_eq!(continued["status"], "in_progress");
+    assert!(store.host_finish("reply:review", "review", false, now())?);
+    let list = store.execute("list", json!({}), None)?;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["status"], "ended");
+    Ok(())
 }

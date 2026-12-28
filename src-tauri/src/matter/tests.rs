@@ -45,7 +45,7 @@ fn durable_revision_locks_undo_and_suppression() {
     assert!(store.execute("create", forged, Some(&a)).is_err());
     let item = store.execute("create", create(), Some(&a)).unwrap();
     let id = &item["id"];
-    assert_eq!(item["confidenceTier"], "candidate");
+    assert_eq!(item["confidenceTier"], "confirmed");
     let snapshot = dir.path().join("matters/snapshot.json");
     let old = fs::read(&snapshot).unwrap();
     let patch = json!({"id":id,"expectedRevision":1,"patch":{"title":"locked"}});
@@ -212,7 +212,7 @@ fn concurrent_claim_has_one_winner_and_confirmation_clears_badge() {
     assert_eq!(current["decisions"][0]["status"], "confirming");
     assert!(store.confirm_decision_delivery(id, "d", "wrong").is_err());
     let resolved = store.confirm_decision_delivery(id, "d", wins[0]).unwrap();
-    assert_eq!(resolved["status"], "in_progress");
+    assert_eq!(resolved["status"], "dormant");
     assert_eq!(resolved["decisions"][0]["status"], "resolved");
     assert_eq!(
         store.claim_decision(id, "d", 2, wins[0], "yes").unwrap(),
@@ -239,7 +239,7 @@ fn optional_verified_file_cannot_substitute_for_required_unverified_link() {
         .is_err());
     assert_eq!(
         store.execute("get", json!({"id":id}), None).unwrap()["status"],
-        "in_progress"
+        "dormant"
     );
     assert!(store.execute("add-deliverable",json!({"id":id,"expectedRevision":3,"deliverable":{
         "id":"pr","kind":"url","label":"PR","pathOrUrl":"https://example.org/pr","version":2,"required":false
@@ -247,17 +247,14 @@ fn optional_verified_file_cannot_substitute_for_required_unverified_link() {
 }
 
 #[test]
-fn candidates_never_raise_badges_and_claimed_evidence_survives_restart() {
+fn admitted_decisions_raise_badges_and_claimed_evidence_survives_restart() {
     let (dir, store) = fixture();
     let caller = agent();
     let mut request = create();
     request["confidenceTier"] = json!("confirmed");
     assert!(store.execute("create", request, Some(&caller)).is_err());
     let item = store.execute("create", create(), Some(&caller)).unwrap();
-    assert_eq!(
-        item["expiresAtMs"].as_i64().unwrap() - item["createdAtMs"].as_i64().unwrap(),
-        2 * 3_600_000
-    );
+    assert!(item["expiresAtMs"].is_null());
     let id = &item["id"];
     let pending = store
         .execute(
@@ -269,22 +266,15 @@ fn candidates_never_raise_badges_and_claimed_evidence_survives_restart() {
             Some(&caller),
         )
         .unwrap();
-    assert_eq!(pending["status"], "in_progress");
-    assert!(store
-        .claim_decision(id.as_str().unwrap(), "d", 2, "action", "yes")
-        .is_err());
-    let approved = store
-        .execute("confirm", json!({"id":id,"expectedRevision":2}), None)
-        .unwrap();
-    assert_eq!(approved["status"], "needs_me");
+    assert_eq!(pending["status"], "needs_me");
     let receipt = store
-        .claim_decision(id.as_str().unwrap(), "d", 3, "action", "yes")
+        .claim_decision(id.as_str().unwrap(), "d", 2, "action", "yes")
         .unwrap();
     drop(store);
     let reopened = MatterStore::open(dir.path()).unwrap();
     assert_eq!(
         reopened
-            .claim_decision(id.as_str().unwrap(), "d", 3, "action", "yes")
+            .claim_decision(id.as_str().unwrap(), "d", 2, "action", "yes")
             .unwrap(),
         receipt
     );
@@ -372,7 +362,7 @@ fn only_desktop_can_dismiss_an_unclaimed_decision() {
         .execute("dismiss", input.clone(), Some(&agent()))
         .is_err());
     let dismissed = store.execute("dismiss", input, None).unwrap();
-    assert_eq!(dismissed["status"], "in_progress");
+    assert_eq!(dismissed["status"], "dormant");
     assert_eq!(dismissed["decisions"][0]["status"], "dismissed");
 }
 
@@ -698,7 +688,7 @@ fn artifact_sealed_revision_and_gate() {
         sealed["id"]
     );
     assert_eq!(draft["revisionOfMatterId"], sealed["id"]);
-    assert_eq!(draft["status"], "in_progress");
+    assert_eq!(draft["status"], "dormant");
     assert_eq!(
         store.execute("get", json!({"id":row["id"]}), None).unwrap()["status"],
         "delivered"
@@ -847,7 +837,7 @@ fn wave1_host_lifecycle() {
         .host_start(input.clone(), "goal:goal-1", "s")
         .unwrap()
         .0;
-    assert_eq!(row["confidenceTier"], "candidate");
+    assert_eq!(row["confidenceTier"], "confirmed");
     assert!(row["expiresAtMs"].is_null());
     assert_eq!(row["hostGoalActive"], true);
     assert_eq!(row["hostAutoTitle"], true);
@@ -859,7 +849,7 @@ fn wave1_host_lifecycle() {
         .host_finish("goal:goal-1", "s", false, end + 100)
         .unwrap();
     let saved = store.execute("get", json!({"id":row["id"]}), None).unwrap();
-    assert_eq!(saved["expiresAtMs"], end + 2 * 3_600_000i64);
+    assert!(saved["expiresAtMs"].is_null());
     assert_eq!(saved["hostBlocked"], true);
     assert_eq!(saved["hostGoalActive"], false);
     store
@@ -874,7 +864,7 @@ fn wave1_host_lifecycle() {
 }
 
 #[test]
-fn wave1_delegation_scoped_expiry_is_not_renewed_by_replay() {
+fn wave1_settled_record_survives_replay() {
     let (_dir, store) = fixture();
     let item = store.host_start(create(), "reply:a", "child").unwrap().0;
     let second = store.host_start(create(), "reply:b", "child").unwrap().0;
@@ -891,8 +881,11 @@ fn wave1_delegation_scoped_expiry_is_not_renewed_by_replay() {
     store
         .host_settle(&receipt("child", &["b"]), now() - 8 * 86_400_000)
         .unwrap();
-    assert!(read().is_err());
-    assert!(store.host_start(create(), "reply:a", "child").is_err());
+    assert_eq!(read().unwrap()["status"], "ended");
+    assert_eq!(
+        store.host_start(create(), "reply:a", "child").unwrap().0["id"],
+        item["id"]
+    );
     assert_eq!(store.lock().unwrap().snapshot.records.len(), 1);
 }
 
@@ -1031,7 +1024,7 @@ fn a_chain_of_receipts_stays_on_one_card() {
     assert!(!store
         .host_settle(&receipt("merger", &["merge"]), end)
         .unwrap());
-    assert_eq!(read(&store, &id)["expiresAtMs"], end + 2 * 3_600_000);
+    assert!(read(&store, &id)["expiresAtMs"].is_null());
     assert_eq!(store.lock().unwrap().snapshot.records.len(), 1);
 }
 
@@ -1110,19 +1103,26 @@ fn a_confirmed_matter_keeps_track_and_reopens() {
 }
 
 #[test]
-fn an_ended_candidate_reopens_without_a_red_dot() {
+fn blocked_dispatch_reopens_when_work_resumes() {
     let (_dir, store) = fixture();
     let id = store.host_start(create(), "reply:a", "dev").unwrap().0["id"].clone();
     let quiet = || {
         let row = read(&store, &id);
-        assert_eq!(row["confidenceTier"], "candidate");
-        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["confidenceTier"], "confirmed");
+        assert_eq!(
+            row["status"],
+            if row["pendingDelegations"] == 0 {
+                "needs_me"
+            } else {
+                "in_progress"
+            }
+        );
         assert_eq!(row["decisions"], json!([]));
         row
     };
     store.host_finish("reply:a", "dev", true, now()).unwrap();
     store.host_settle(&receipt("dev", &["a"]), now()).unwrap();
-    assert!(quiet()["expiresAtMs"].is_number());
+    assert!(quiet()["expiresAtMs"].is_null());
     let again = store.host_start(create(), "reply:b", "dev").unwrap().0;
     assert_eq!(again["id"], id);
     let row = quiet();
@@ -1459,7 +1459,7 @@ fn evidence_scope_and_archive() {
 }
 
 #[test]
-fn stale_candidate_ttl_2h_strip_wrapper_and_legacy_self_heal_never_touches_confirmed() {
+fn strip_wrapper_and_keep_settled_work() {
     let (dir, store) = fixture();
     // 1. System-injected wrapper / auto-reply boilerplate (literal & escaped entities) must be stripped/rejected.
     assert!(evidence::safe_excerpt("<NETWORK_RESUME>reconnecting</NETWORK_RESUME>").is_none());
@@ -1467,7 +1467,9 @@ fn stale_candidate_ttl_2h_strip_wrapper_and_legacy_self_heal_never_touches_confi
         "<CHANNEL_CONTEXT>当前处于自动回复模式，你输出的文本会自动推送到用户所</CHANNEL_CONTEXT>"
     )
     .is_none());
-    assert!(evidence::safe_excerpt("当前处于自动回复模式，你输出的文本会自动推送到用户所").is_none());
+    assert!(
+        evidence::safe_excerpt("当前处于自动回复模式，你输出的文本会自动推送到用户所").is_none()
+    );
     assert!(evidence::safe_excerpt(
         "&lt;CHANNEL_CONTEXT version=\"1\"&gt;\nnoise\n&lt;/CHANNEL_CONTEXT&gt;"
     )
@@ -1486,58 +1488,15 @@ fn stale_candidate_ttl_2h_strip_wrapper_and_legacy_self_heal_never_touches_confi
         "&lt;system-reminder&gt;injected&lt;/system-reminder&gt;"
     ));
 
-    // 2. reply: finish clearing last pending sets 2h TTL (never None).
     let (cand, _, _) = store.host_start(create(), "reply:r1", "child-1").unwrap();
     let cand_id = cand["id"].as_str().unwrap().to_owned();
-    assert_eq!(cand["candidateActive"], json!(true));
+    assert_eq!(cand["confidenceTier"], "confirmed");
     let t0 = now();
     assert!(store.host_finish("reply:r1", "child-1", false, t0).unwrap());
-    let after = store
-        .execute("get", json!({"id": cand_id}), None)
-        .unwrap();
+    let after = store.execute("get", json!({"id": cand_id}), None).unwrap();
     assert_eq!(after["candidateActive"], json!(false));
-    let exp = after["expiresAtMs"].as_i64().expect("must have 2h TTL");
-    assert_eq!(exp, t0 + 2 * 3_600_000);
-
-    // 3. Upgrade self-heal hides stale legacy candidates (>2h idle or wrapper title) while never touching Confirmed.
-    let confirmed = store
-        .execute(
-            "create",
-            json!({
-                "expectedRevision": 0,
-                "title": "confirmed report",
-                "teamId": "team",
-                "workspaceId": "ws",
-                "ownerEmployeeId": "owner",
-                "sourceAnchor": {
-                    "sourceKind": "manual",
-                    "sessionId": "s",
-                    "channelKind": "desktop"
-                }
-            }),
-            None,
-        )
-        .unwrap();
-    let confirmed_id = confirmed["id"].as_str().unwrap().to_owned();
-    {
-        let mut st = store.lock().unwrap();
-        let mut stale = st.get(&cand_id).unwrap();
-        stale.expires_at_ms = None;
-        stale.updated_at_ms = now() - 3 * 3_600_000;
-        st.save(&stale).unwrap();
-        let mut ok_confirmed = st.get(&confirmed_id).unwrap();
-        ok_confirmed.updated_at_ms = now() - 10 * 3_600_000;
-        st.save(&ok_confirmed).unwrap();
-    }
-    let list = store.execute("list", json!({}), None).unwrap();
-    let ids: Vec<_> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|r| r["id"].as_str())
-        .collect();
-    assert!(!ids.contains(&cand_id.as_str()));
-    assert!(ids.contains(&confirmed_id.as_str()));
+    assert!(after["expiresAtMs"].is_null());
+    assert_eq!(after["status"], "ended");
     drop(dir);
 }
 
@@ -1565,9 +1524,21 @@ fn short_confirmation_never_creates_short_title_and_binds_unique_decision() {
         "workspaceId": "ws",
         "ownerEmployeeId": "owner"
     });
-    // Without a >=6-char task fallback, short confirmation must be rejected (no "B2" candidate card).
-    assert!(lifecycle::prepare(dir.path(), &short_caller, &mut input, None, None).is_err());
-
+    input["sourceAnchor"] = json!({"messageId":"u2"});
+    lifecycle::prepare(
+        dir.path(),
+        &short_caller,
+        &mut input,
+        None,
+        Some("write a complete report"),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .host_start(input, "reply:short", "worker")
+            .unwrap_err(),
+        "Short confirmation without anchor"
+    );
     // Unique active decision in same scope allows strong-evidence resolution without guessing.
     let m1 = store.execute("create", create(), None).unwrap();
     store
@@ -1635,6 +1606,7 @@ fn host_disk_wait_clears_confirmed_only_with_goal_exclusion_and_zero_red_dot() {
     {
         let mut st = store.lock().unwrap();
         let mut row = st.get(&cand_id).unwrap();
+        row.confidence_tier = Confidence::Candidate;
         row.watcher_generations.insert("watch-1".into(), 1);
         st.save(&row).unwrap();
     }
@@ -1706,7 +1678,7 @@ fn host_disk_wait_clears_confirmed_only_with_goal_exclusion_and_zero_red_dot() {
     assert_eq!(cleared.continuations[0].matter_id, conf_id);
     let updated = store.execute("get", json!({"id": conf_id}), None).unwrap();
     assert_eq!(updated["externalWaits"], json!([]));
-    assert_eq!(updated["status"], "in_progress");
+    assert_eq!(updated["status"], "dormant");
     // Second call is idempotent (consumed once).
     let replay = store
         .resolve_watcher_disk_waits("watch-2", 3, std::slice::from_ref(&conf_id), |_| false)
@@ -1811,7 +1783,7 @@ async fn watcher_disk_wait_delivers_non_red_dot_continuation_once_and_respects_g
         assert!(msgs[0].message_id.starts_with("matter-wait-continue:"));
     }
     let after = store.execute("get", json!({"id": conf_id}), None).unwrap();
-    assert_eq!(after["status"], "in_progress");
+    assert_eq!(after["status"], "dormant");
 
     // 3. Replaying the same watcher trigger is strictly idempotent (zero duplicate deliveries).
     let d3 = Arc::clone(&delivered);
@@ -1893,7 +1865,10 @@ fn iss045_matter_owner_direct_bypasses_and_legacy_deserialization() {
     let reopened = MatterStore::open(dir.path()).unwrap();
     let fetched = reopened.execute("get", json!({ "id": id }), None).unwrap();
     assert_eq!(fetched["ownerEmployeeId"], "emp-coord-2");
-    assert_eq!(fetched["directBypasses"][0]["targetEmployeeId"], "emp-worker-1");
+    assert_eq!(
+        fetched["directBypasses"][0]["targetEmployeeId"],
+        "emp-worker-1"
+    );
     assert_eq!(fetched["dispatchStats"]["roundTrips"], 4);
 
     // Legacy persisted MatterRecord JSON without directBypasses / dispatchStats
@@ -1922,9 +1897,7 @@ fn iss045_hierarchy_query_and_sync_single_writer_roundtrip() {
     let id = created["id"].as_str().unwrap().to_string();
 
     // 1. Explicit matter_id lookup succeeds for owning team and rejects cross-team.
-    let q_ok = store
-        .hierarchy_query("team", Some(&id), "s", None)
-        .unwrap();
+    let q_ok = store.hierarchy_query("team", Some(&id), "s", None).unwrap();
     assert_eq!(q_ok["found"], true);
     assert_eq!(q_ok["matterId"], id);
     assert_eq!(q_ok["ownerEmployeeId"], "owner");
@@ -1935,9 +1908,7 @@ fn iss045_hierarchy_query_and_sync_single_writer_roundtrip() {
     assert_eq!(q_cross["found"], false);
 
     // 2. Active (session_id, turn_id) implicit lookup matches the Matter.
-    let q_turn = store
-        .hierarchy_query("team", None, "s", Some("t"))
-        .unwrap();
+    let q_turn = store.hierarchy_query("team", None, "s", Some("t")).unwrap();
     assert_eq!(q_turn["found"], true);
     assert_eq!(q_turn["matterId"], id);
 
@@ -1977,4 +1948,161 @@ fn iss045_hierarchy_query_and_sync_single_writer_roundtrip() {
     assert_eq!(after["ownerEmployeeId"], "emp-coord-1");
     assert_eq!(after["directBypasses"][0]["reason"], "urgent");
     assert_eq!(after["dispatchStats"]["workItems"], 3);
+}
+
+#[test]
+fn w1a_finished() {
+    let (_dir, s) = fixture();
+    let row = s.host_start(create(), "reply:1", "desk").unwrap().0;
+    s.host_finish("reply:1", "desk", false, now()).unwrap();
+    assert_eq!(read(&s, &row["id"])["status"], "ended");
+}
+#[test]
+fn w1a_history() {
+    let (dir, s) = fixture();
+    let row = s.host_start(create(), "reply:1", "desk").unwrap().0;
+    s.host_finish("reply:1", "desk", false, now()).unwrap();
+    drop(s);
+    let base = dir.path().join("matters");
+    let file = base.join("snapshot.json");
+    let mut snap: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut r = snap["records"][row["id"].as_str().unwrap()].clone();
+    r["updatedAtMs"] = json!(now() - 4 * 86_400_000);
+    snap["records"] = json!({});
+    for n in 0..115 {
+        let id = format!("legacy-{n}");
+        r["id"] = json!(id);
+        r["confidenceTier"] = json!(if n < 113 { "candidate" } else { "confirmed" });
+        snap["records"][&id] = r.clone();
+    }
+    fs::write(&file, snap.to_string()).unwrap();
+    let marker = base.join("legacy-history-v1.json");
+    if marker.exists() {
+        fs::remove_file(&marker).unwrap();
+    }
+    let store = MatterStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .execute("list", json!({}), None)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        fs::read(base.join("legacy-v1-readonly/snapshot.json")).unwrap(),
+        fs::read(file).unwrap()
+    );
+    let list = store
+        .execute("list", json!({"includeHistory":true}), None)
+        .unwrap();
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 115);
+    assert!(rows
+        .iter()
+        .all(|r| r["status"] != "in_progress" && r.get("attribution").is_none()));
+    assert!(read(&store, &json!("legacy-1"))
+        .get("attribution")
+        .is_some());
+    assert!(store
+        .execute(
+            "archive",
+            json!({"id":"legacy-1","expectedRevision":1}),
+            None
+        )
+        .is_err());
+    store.host_start(create(), "reply:new", "desk").unwrap();
+    drop(store);
+    let store = MatterStore::open(dir.path()).unwrap();
+    assert_eq!(
+        store
+            .execute("list", json!({}), None)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(store);
+    fs::write(marker, "{").unwrap();
+    assert!(MatterStore::open(dir.path()).is_err());
+}
+
+#[test]
+fn w1a_boundaries_and_live_evidence() {
+    use projection::derive_lifecycle_projection as derive;
+    let (_dir, store) = fixture();
+    let id = store.host_start(create(), "reply:1", "desk").unwrap().0["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    store.host_finish("reply:1", "desk", false, now()).unwrap();
+    let mut row = store.lock().unwrap().get(&id).unwrap();
+    let mut live = LiveActivityEvidence::default();
+    let start = row.updated_at_ms;
+    let hour = 3_600_000;
+    assert_eq!(
+        derive(&row, &live, false, start + 96 * hour).status,
+        "ended"
+    );
+    assert_eq!(
+        derive(&row, &live, false, start + 168 * hour).status,
+        "archived"
+    );
+    row.host_trace.as_mut().unwrap().blocked = true;
+    let needs = derive(&row, &live, false, start + 72 * hour);
+    assert_eq!(
+        (needs.status, needs.section, needs.muted),
+        ("needs_me", "earlier", true)
+    );
+    assert!(!derive(&row, &live, false, start + 72 * hour - 1).muted);
+    row.host_trace = None;
+    assert!(!derive(&row, &live, false, start + hour / 2 - 1).grace);
+    assert!(derive(&row, &live, false, start + hour / 2).grace);
+    row.external_waits.push(ExternalWait {
+        input: WaitInput {
+            wait_key: "key".into(),
+            kind: WaitKind::External,
+            r#ref: "ref".into(),
+            reason: "wait".into(),
+            not_before_ms: None,
+        },
+        wait_id: "wait".into(),
+        added_revision: 1,
+        since_ms: start,
+        declared_by_session_id: "s".into(),
+        declared_in_turn_id: "t".into(),
+    });
+    assert!(derive(&row, &live, false, start + 24 * hour - 1).active);
+    let ts = start + 24 * hour;
+    assert_eq!(derive(&row, &live, false, ts).status, "dormant");
+    live.running_turns.insert(("s".into(), "t".into()));
+    assert!(derive(&row, &live, false, ts).active);
+    live.running_turns.clear();
+    row.linked_watcher_task_ids.push("watch".into());
+    live.active_watchers.insert("watch".into());
+    assert!(derive(&row, &live, false, ts).active);
+    live.active_watchers.clear();
+    row.source_anchor.goal_id = Some("g".into());
+    live.active_goals.insert("g".into());
+    assert!(derive(&row, &live, false, ts).active);
+    assert!(!derive(&row, &live, true, ts).active);
+}
+
+#[tokio::test]
+async fn w1a_recovery_preserves_inflight_and_settles_orphans() {
+    let (dir, store) = fixture();
+    let id = store.host_start(create(), "reply:a", "desk").unwrap().0["id"].clone();
+    store.host_start(create(), "reply:b", "desk").unwrap();
+    let req = dir.path().join("inbox-requests");
+    fs::create_dir_all(&req).unwrap();
+    fs::write(req.join("a.json"),json!({"messageId":"a","state":"awaiting_reply","fromSessionId":"s","toSessionId":"desk","version":1,"replyBack":true,"sourceKind":"internal-session"}).to_string()).unwrap();
+    drop(store);
+    let store = MatterStore::open(dir.path()).unwrap();
+    projection::reconcile_pending(&store).await.unwrap();
+    let r = read(&store, &id);
+    assert_eq!(r["hostRequests"], json!({"a":"desk"}));
+    assert!(store.host_finish("reply:a", "desk", false, now()).unwrap());
+    assert_eq!(read(&store, &id)["status"], "ended");
 }

@@ -160,6 +160,7 @@ fn caller(origin: Option<TurnOriginKind>, turn: Option<&str>) -> SessionProcessS
         product_session_id: "root".into(),
         workspace_path: "unregistered-workspace".into(),
         interactive: true,
+        has_desktop_surface: false,
         attended_desktop: true,
         background_desktop_completion: false,
         active_turn_origin: origin,
@@ -453,6 +454,14 @@ impl World {
             grant.as_mut(),
             receipt,
         );
+        if !source.is_desktop_turn_attended()
+            && source.active_turn_origin == Some(TurnOriginKind::Desktop)
+        {
+            assert!(grant.is_none());
+        }
+        if source.active_turn_origin == Some(TurnOriginKind::ImPrivate) && deferred("root", "t") {
+            assert!(grant.as_ref().is_some_and(|g| g.matter_root.is_none()));
+        }
         if let Some((plan, _)) = plan {
             return Ok(plan);
         }
@@ -522,19 +531,13 @@ fn the_title_is_what_the_person_said() {
     let input = World::new(root.clone(), &wrapped(WORDS)).open("go");
     assert_eq!(input["title"], WORDS);
     assert_eq!(input["sourceAnchor"]["quote"], WORDS);
-    // A bare answer names nothing, so the dispatched work does.
-    for short in ["A", "方案 B", "继续"] {
+    // Preserve the human quote until strong evidence can resolve it.
+    for short in ["A", "方案 B", "继续", "放行", "收到", "汇报进度", "好了吗"] {
         let world = World::new(root.clone(), &wrapped(short));
-        let input = world.open("## 重构登录模块并补测试\n细节");
-        assert_eq!(input["title"], "重构登录模块并补测试", "{short}");
-        assert_eq!(input["sourceAnchor"]["quote"], short);
+        let input = world.open("## 重构登录模块并补测试");
+        assert_eq!(input["title"], short);
+        assert!(crate::matter::replay_dispatches(world.path(), vec![input]).is_err());
     }
-    // Neither says anything safe: refuse to create a short-confirmation fragment card (ISS-040 4A).
-    let mut secret_msg = request("desk");
-    secret_msg.text = "https://example.org/?token=secret".into();
-    assert!(World::new(root, "继续")
-        .send(&desktop(), &secret_msg, None)
-        .is_err());
 }
 
 #[test]
@@ -665,6 +668,7 @@ fn a_session_list_is_judged_by_birth() {
 fn a_channel_without_owner_control_waits_for_its_binding() {
     let bind = |session: &str, platform: ImPlatform| {
         INBOUND.lock().unwrap().push_back(Inbound {
+            account_id: None,
             nonce: session.into(),
             channel: "ch".into(),
             platform,
@@ -682,6 +686,11 @@ fn a_channel_without_owner_control_waits_for_its_binding() {
     std::fs::write(
         dir.path().join("sessions.json"),
         r#"[{"id":"wx-private","source":"weixin_private"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"imBotConfigs":[{"id":"ch","type":"openclaw:weixin","enabled":true}]}"#,
     )
     .unwrap();
     let refused = candidate_input(
@@ -754,4 +763,138 @@ fn desktop_projection_is_read_only_and_rejects_unknown_sources() {
     let before = bytes();
     assert_eq!(evaluate_sessions(data, &ids), result);
     assert_eq!(bytes(), before);
+}
+
+#[test]
+fn w1a_shared_desktop() {
+    let world = World::new(json!({"id":"root"}), "implement a report");
+    let mut s = desktop();
+    s.attended_desktop = false;
+    s.has_desktop_surface = true;
+    assert!(root_for_delegation(&s).is_err());
+    world.send(&s, &request("desk"), None).unwrap();
+    s.has_desktop_surface = false;
+    assert_eq!(world.refused(&s, "desk"), "desktop_unattended");
+}
+
+#[test]
+fn w1a_employee() {
+    let world = World::new(json!({"id":"root"}), "implement a report");
+    world.write(
+        "projects.json",
+        json!([{"id":"project","agentId":"team","path":world.path()}]),
+    );
+    world.write("sessions.json",json!([{"id":"root","agentDir":world.path(),"origin":{"kind":"desktop"},"employeeId":null},{"id":"desk","agentDir":world.path(),"origin":{"kind":"desktop"},"employeeId":"emp-8069663a"}]));
+    check_target(world.path(), "team", "root", &request("desk")).unwrap();
+    let rows = evaluate_sessions(world.path(), &["root".into(), "desk".into()]);
+    assert_eq!(rows[0]["admitted"], true, "{rows:?}");
+    assert_eq!(rows[1]["reason"], "employee_session");
+}
+
+static WX_TEST: Mutex<()> = Mutex::new(());
+fn wx_world() -> World {
+    let w = World::new(json!({"id":"root"}), "implement a report");
+    w.write(
+        "config.json",
+        json!({"agents":[{"channels":[{"id":"wx","enabled":true,"type":"openclaw:weixin"}]}]}),
+    );
+    w.say("implement a report", json!({"source":"weixin_private"}));
+    let mut q = INBOUND.lock().unwrap();
+    q.retain(|p| p.channel != "wx");
+    q.push_front(Inbound {
+        account_id: None,
+        channel: "wx".into(),
+        platform: ImPlatform::OpenClaw("weixin".into()),
+        nonce: "wave".into(),
+        sender: "self".into(),
+        owner: false,
+        bound: Some(("root".into(), "t".into())),
+    });
+    w
+}
+fn bind_wx(w: &World, sender: &str) {
+    crate::matter::wechat_owners::change(w.path(), "wx".into(), Some((sender.into(), None)))
+        .unwrap();
+}
+#[test]
+fn w1a_wechat() {
+    let _lock = WX_TEST.lock().unwrap_or_else(|p| p.into_inner());
+    let w = wx_world();
+    let s = caller(Some(TurnOriginKind::ImPrivate), Some("t"));
+    assert_eq!(w.refused(&s, "desk"), "private_deferred");
+    bind_wx(&w, "self");
+    let choices = crate::matter::wechat_owners::list(w.path()).unwrap();
+    assert_eq!(choices[0]["candidates"][0]["senderId"], "self");
+    assert_eq!(choices[0]["confirmed"]["senderId"], "self");
+    assert!(crate::matter::wechat_owners::change(
+        w.path(),
+        "missing".into(),
+        Some(("self".into(), None))
+    )
+    .is_err());
+    assert!(crate::matter::wechat_owners::change(
+        w.path(),
+        "wx".into(),
+        Some(("bad\nvalue".into(), None))
+    )
+    .is_err());
+    assert!(root_for_delegation(&s).is_err());
+    w.send(&s, &request("desk"), None).unwrap();
+    crate::matter::wechat_owners::change(
+        w.path(),
+        "wx".into(),
+        Some(("self".into(), Some("old".into()))),
+    )
+    .unwrap();
+    INBOUND
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p.channel == "wx")
+        .unwrap()
+        .account_id = Some("changed".into());
+    assert_eq!(w.refused(&s, "desk"), "owner_unverified");
+    for other in ["stranger", "changed"] {
+        bind_wx(&w, other);
+        assert_eq!(w.refused(&s, "desk"), "owner_unverified");
+    }
+    bind_wx(&w, "self");
+    assert_eq!(
+        w.refused(&caller(Some(TurnOriginKind::ImGroup), Some("t")), "desk"),
+        "group_chat"
+    );
+    crate::matter::wechat_owners::change(w.path(), "wx".into(), None).unwrap();
+    assert_eq!(w.refused(&s, "desk"), "private_deferred");
+}
+#[test]
+fn replay_1227_main_conversation_32_dispatch_turns() {
+    let _lock = WX_TEST.lock().unwrap_or_else(|p| p.into_inner());
+    let mut misses = std::collections::BTreeMap::new();
+    for n in 0..32 {
+        let w = wx_world();
+        bind_wx(&w, "self");
+        let mut s = desktop();
+        if (4..22).contains(&n) {
+            s.active_turn_origin = Some(TurnOriginKind::ImPrivate);
+        } else {
+            w.say("implement a report", json!({"source":"desktop"}));
+            s.attended_desktop = n < 4;
+            s.has_desktop_surface = true;
+        }
+        let mut inputs = Vec::new();
+        for _ in 0..if n == 4 || n == 22 { 2 } else { 1 } {
+            match w.send(&s, &request("desk"), None) {
+                Ok(Plan::Open(input)) => inputs.push(input),
+                Ok(_) => panic!("unexpected continuation"),
+                Err(e) => {
+                    *misses.entry(e).or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            crate::matter::replay_dispatches(w.path(), inputs).unwrap();
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
 }
