@@ -2059,7 +2059,7 @@ it.each([
     const turn = async () => {
       events.length = 0;
       await client.sendMessage(handle, "额度已恢复");
-      await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(1);
+      await expect.poll(() => events.filter(e => e.kind === "turn_complete").length, { timeout: 5000 }).toBe(1);
       expect(events.some(e => e.kind === "session_complete")).toBe(false);
       return events.flatMap(e => e.kind === "text_delta" ? [e.text] : []).join("");
     };
@@ -2103,3 +2103,82 @@ it.each([
     expect(prompts[0][0]).not.toBe(prompts[1][0]);
   },
 );
+
+it("widens retireChild kill budget beyond 1s for slow Windows tree teardown while returning fast on quick exit (#135)", async () => {
+  const snapshot = (reset: number, used: number) => JSON.stringify({
+    version: 1,
+    readings: [["gemini-5h", used, reset]].map(([windowKey, utilization, resetsAt]) => ({
+      provider: "antigravity",
+      windowKey,
+      utilization,
+      resetsAt,
+      observedAt: reset - 1000,
+      source: "antigravity-cli",
+      status: "allowed",
+    })),
+  });
+  const reset = Date.now() + 1_000_000;
+  const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+    "const f = JSON.parse(line);",
+    `
+      const f = JSON.parse(line);
+      if (f.method === 'session/resume') {
+        live = true;
+        return send({id:f.id,result:{configOptions:configOptions()}});
+      }
+      if (f.method === 'session/prompt') {
+        const update = update => send({method:'session/update',params:{sessionId:'native',update}});
+        update({sessionUpdate:'agent_message_chunk',content:{type:'text',text: live ? 'recycled-ok' : 'first-ok'}});
+        return send({id:f.id,result:{stopReason:'end_turn'}});
+      }
+    `,
+  );
+  directory = await mkdtemp(join(tmpdir(), "AgenTeam-retire-135-"));
+  let spawnCount = 0;
+  vi.spyOn(subprocess, "spawn").mockImplementation((_argv, options) => {
+    spawnCount += 1;
+    const realChild = originalSpawn([process.execPath, "-e", script], options);
+    if (spawnCount === 1) {
+      // Simulate Windows taskkill /T /F + child exit event taking ~1.25s (> old 500+500ms budget, < new 1000+3000ms budget).
+      const delayedExited = realChild.exited.then(
+        (code) => new Promise<number>((resolve) => setTimeout(() => resolve(code), 1250)),
+      );
+      return {
+        ...realChild,
+        pid: realChild.pid,
+        stdin: realChild.stdin,
+        stdout: realChild.stdout,
+        stderr: realChild.stderr,
+        exited: delayedExited,
+        kill: (signal?: NodeJS.Signals | number) => realChild.kill(signal),
+      };
+    }
+    return realChild;
+  });
+  const quotaPath = join(directory, "subscription-quota.json");
+  await writeFile(quotaPath, snapshot(reset, 10));
+  const client = new AntigravityRuntime(quotaPath);
+  const events: UnifiedEvent[] = [];
+  const handle = processHandle = await client.startSession(
+    {
+      workspacePath: directory,
+      sessionId: "retire-slow-exit",
+      scenario: { type: "desktop" },
+      model: "gemini-2.5-pro",
+      permissionMode: "plan",
+    },
+    (e) => { events.push(e); },
+  );
+
+  // Trigger a quota reset change so setModel -> ensureLiveChild() -> recycleChild() -> retireChild() runs.
+  await writeFile(quotaPath, snapshot(reset + 120_000, 1));
+  await client.setModel(handle, "gemini-2.5-pro");
+  expect(spawnCount).toBe(2);
+
+  // Fast exit must resolve promptly without waiting out the 4.5s stopSession ceiling.
+  const stopStartedAt = Date.now();
+  await client.stopSession(handle);
+  const stopElapsedMs = Date.now() - stopStartedAt;
+  processHandle = undefined;
+  expect(stopElapsedMs).toBeLessThan(1500);
+});

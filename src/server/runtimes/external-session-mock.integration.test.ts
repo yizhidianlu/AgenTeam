@@ -10642,3 +10642,214 @@ describe('Antigravity toggle4', () => {
     expect(stop).toHaveBeenCalledTimes(start.mock.calls.length);
   });
 });
+
+describe('Antigravity #135 message-snapshot recoverable process lifecycle retry', () => {
+  it.each([
+    ['retire timeout', new Error('Antigravity CLI 尚未退出')],
+    ['broken pipe EPIPE', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })],
+    ['rpc connection closed', new Error('ACP rpc connection closed unexpectedly')],
+  ])(
+    'retries once seamlessly via resume without retracting user message on %s',
+    async (_label, recoverableErr) => {
+      const harness = await createHarness(
+        [
+          { kind: 'success', text: 'turn 1 ok' },
+          { kind: 'success', text: 'turn 2 recovered ok' },
+        ],
+        { runtimeType: 'antigravity' },
+      );
+      const sessionId = `agy-135-recover-${_label.replace(/\s+/g, '-')}`;
+      const workspacePath = join(harness.home, 'workspace');
+
+      const first = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, 'warm up turn 1'),
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+        reasoningEffort: 'high',
+      });
+      await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+      const originalResumeId = harness.sessionStore.getSessionMetadata(sessionId)?.runtimeSessionId;
+      expect(originalResumeId).toBeTruthy();
+
+      const startSpy = vi.spyOn(harness.runtime, 'startSession');
+      const stopSpy = vi.spyOn(harness.runtime, 'stopSession');
+      vi.spyOn(harness.runtime, 'setModel').mockRejectedValueOnce(recoverableErr);
+      broadcastEvents.length = 0;
+
+      const second = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, 'second turn with image intent'),
+        clientRequestId: 'req-135-recover-second',
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+        reasoningEffort: 'high',
+      });
+      await expect(second.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(3_000, 10)).resolves.toBe(true);
+
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(startSpy.mock.calls[0][0]).toMatchObject({
+        resumeSessionId: originalResumeId,
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+        reasoningEffort: 'high',
+      });
+      expect(
+        broadcastEvents.filter((e) => e.event === 'chat:messages-retracted'),
+      ).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      'AntigravityModelBlockedError',
+      async () => {
+        const { AntigravityModelBlockedError } = await import('./runtime-terminal-guard');
+        return new AntigravityModelBlockedError('bad-model', 'ACP -32602');
+      },
+    ],
+    [
+      'JSON-RPC -32602 invalid model',
+      async () => Object.assign(new Error('Invalid params: unknown model ID (-32602)'), { code: -32602 }),
+    ],
+    [
+      'not authenticated',
+      async () => new Error('agy 未登录（not authenticated）'),
+    ],
+    [
+      'quota exceeded',
+      async () => new Error('Individual quota exceeded for this account'),
+    ],
+    [
+      'COORDINATOR_WRITE_DENIED',
+      async () => new Error('COORDINATOR_WRITE_DENIED: select read-only mode'),
+    ],
+  ])(
+    'never retries or silently switches model on deterministic error: %s',
+    async (_label, makeError) => {
+      const harness = await createHarness(
+        [{ kind: 'success', text: 'turn 1 ok' }],
+        { runtimeType: 'antigravity' },
+      );
+      const sessionId = `agy-135-deterministic-${_label.replace(/[^a-z0-9]+/gi, '-')}`;
+      const workspacePath = join(harness.home, 'workspace');
+
+      const first = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, 'warm up'),
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+      });
+      await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+      const startSpy = vi.spyOn(harness.runtime, 'startSession');
+      vi.spyOn(harness.runtime, 'setModel').mockRejectedValueOnce(await makeError());
+      broadcastEvents.length = 0;
+
+      const second = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, 'should fail fast'),
+        clientRequestId: 'req-135-deterministic',
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+      });
+      await expect(second.dispatchAcceptance).resolves.toMatchObject({
+        accepted: false,
+        error: expect.any(String),
+      });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+      expect(startSpy).not.toHaveBeenCalled();
+      expect(harness.runtime.effectiveModel).toBe('gemini-4-neon');
+      expect(
+        broadcastEvents.some((e) => e.event === 'chat:messages-retracted'),
+      ).toBe(true);
+    },
+  );
+
+  it('retries at most once and retracts cleanly when recovery startSession also fails', async () => {
+    const harness = await createHarness(
+      [{ kind: 'success', text: 'turn 1 ok' }],
+      { runtimeType: 'antigravity' },
+    );
+    const sessionId = 'agy-135-bounded-once';
+    const workspacePath = join(harness.home, 'workspace');
+
+    const first = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'warm up'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    vi.spyOn(harness.runtime, 'setModel').mockRejectedValueOnce(
+      new Error('Antigravity CLI 尚未退出'),
+    );
+    const startSpy = vi
+      .spyOn(harness.runtime, 'startSession')
+      .mockRejectedValueOnce(new Error('Antigravity CLI 已退出'));
+    broadcastEvents.length = 0;
+
+    const second = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'bounded retry test'),
+      clientRequestId: 'req-135-bounded',
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(second.dispatchAcceptance).resolves.toMatchObject({
+      accepted: false,
+      error: expect.stringContaining('Antigravity CLI 已退出'),
+    });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(
+      broadcastEvents.some((e) => e.event === 'chat:messages-retracted'),
+    ).toBe(true);
+  });
+
+  it('does not retry and reports unconfirmed termination when stopExternalSession fails to stop old process', async () => {
+    const harness = await createHarness(
+      [{ kind: 'success', text: 'turn 1 ok' }],
+      { runtimeType: 'antigravity', unconfirmedStop: true },
+    );
+    const sessionId = 'agy-135-unconfirmed-stop';
+    const workspacePath = join(harness.home, 'workspace');
+
+    const first = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'warm up'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const startSpy = vi.spyOn(harness.runtime, 'startSession');
+    vi.spyOn(harness.runtime, 'setModel').mockRejectedValueOnce(
+      new Error('Antigravity CLI 尚未退出'),
+    );
+    broadcastEvents.length = 0;
+
+    const second = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(sessionId, workspacePath, 'must not spawn duplicate'),
+      clientRequestId: 'req-135-unconfirmed-stop',
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await second.dispatchAcceptance;
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(harness.externalSession.hasExternalRuntimeProcess()).toBe(true);
+    expect(
+      broadcastEvents.some(
+        (e) =>
+          e.event === 'chat:agent-error' &&
+          JSON.stringify(e.data).includes('未能停止异常运行中的运行时进程'),
+      ),
+    ).toBe(true);
+    harness.runtime.allowStop();
+  });
+});

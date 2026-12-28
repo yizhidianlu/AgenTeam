@@ -3391,6 +3391,83 @@ function getActiveRuntimeConfigCapabilities(): RuntimeConfigCapabilities {
   );
 }
 
+const DETERMINISTIC_CONFIG_ERROR_NAMES = new Set([
+  'AntigravityModelBlockedError',
+  'AntigravityResumeCatalogEmptyError',
+  'AntigravityModelQueryError',
+  'CoordinatorWriteDeniedError',
+]);
+
+const DETERMINISTIC_CONFIG_ERROR_CODES = new Set<string | number>([
+  'model_blocked',
+  'MODEL_BLOCKED',
+  'RESUME_CATALOG_EMPTY',
+  'COORDINATOR_WRITE_DENIED',
+  -32600,
+  -32601,
+  -32602,
+  '-32600',
+  '-32601',
+  '-32602',
+]);
+
+const DETERMINISTIC_CONFIG_ERROR_MESSAGE_RE =
+  /(?:-32600|-32601|-32602|unknown model|invalid model|unsupported model|model not found|invalid params|没有报告默认模型|模型目录尚未就绪|not authenticated|未登录|auth_required|unauthorized|forbidden|\b401\b|\b403\b|api key|quota|额度|billing|insufficient|balance|read-only|guardrail|permission denied|unsupported|COORDINATOR_WRITE_DENIED)/i;
+
+const RECOVERABLE_PROCESS_ERROR_CODES = new Set([
+  'EPIPE',
+  'ECONNRESET',
+  'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_WRITE_AFTER_END',
+]);
+
+const RECOVERABLE_PROCESS_ERROR_MESSAGE_RE =
+  /(?:Antigravity CLI 尚未退出|Antigravity CLI 正在停止|Antigravity CLI 已退出|connection closed|stream closed|stream destroyed|broken pipe|write after end|socket hang up|transport closed|process exited|channel closed|rpc connection closed|peer closed|\bEPIPE\b|\bECONNRESET\b|\bERR_STREAM_DESTROYED\b|\bERR_STREAM_WRITE_AFTER_END\b)/i;
+
+/**
+ * Classify whether a message-snapshot config-apply failure is a transient
+ * runtime process/transport lifecycle fault safe for a single clean-resume
+ * retry once the unhealthy process is confirmed stopped.
+ *
+ * Two-stage fail-closed decision:
+ * 1. Deterministic errors (stale session, invalid/blocked model, JSON-RPC
+ *    -32600/-32601/-32602, auth/quota/billing, read-only guardrails) are
+ *    vetoed first and NEVER retried.
+ * 2. Only explicit process teardown / RPC transport disconnect faults match
+ *    the allowlist.
+ */
+export function isRecoverableRuntimeConfigLifecycleError(
+  err: unknown,
+): boolean {
+  if (!err) return false;
+  if (isStaleRuntimeSessionError(err)) return false;
+
+  const record =
+    typeof err === 'object'
+      ? (err as { name?: unknown; code?: unknown; message?: unknown })
+      : null;
+  const name = typeof record?.name === 'string' ? record.name : '';
+  if (name && DETERMINISTIC_CONFIG_ERROR_NAMES.has(name)) return false;
+
+  const code = record?.code;
+  if (typeof code === 'string' || typeof code === 'number') {
+    if (DETERMINISTIC_CONFIG_ERROR_CODES.has(code)) return false;
+  }
+
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof record?.message === 'string'
+        ? record.message
+        : String(err);
+  if (DETERMINISTIC_CONFIG_ERROR_MESSAGE_RE.test(message)) return false;
+
+  if (typeof code === 'string' && RECOVERABLE_PROCESS_ERROR_CODES.has(code)) {
+    return true;
+  }
+  return RECOVERABLE_PROCESS_ERROR_MESSAGE_RE.test(message);
+}
+
 async function applyRuntimeConfigFieldAtBoundary(
   key: keyof ExternalRuntimeConfigPatch,
   value: string | undefined,
@@ -3401,6 +3478,7 @@ async function applyRuntimeConfigFieldAtBoundary(
       error: string;
       staleRuntimeSession?: boolean;
       staleRuntimeSessionId?: string;
+      recoverableProcessError?: boolean;
     }
   | undefined
 > {
@@ -3450,6 +3528,8 @@ async function applyRuntimeConfigFieldAtBoundary(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const isStale = isStaleRuntimeSessionError(err);
+    const isRecoverableProcess =
+      !isStale && isRecoverableRuntimeConfigLifecycleError(err);
     console.warn(
       `[external-session] external-config ${mode} failed: field=${key} runtime=${active.runtime.type ?? getCurrentRuntimeType()} sessionId=${getExternalLifecycleSessionId() || '(none)'} error=${message}`,
     );
@@ -3469,6 +3549,7 @@ async function applyRuntimeConfigFieldAtBoundary(
               staleRuntimeSessionId: err.runtimeSessionId,
             }
           : {}),
+        ...(isRecoverableProcess ? { recoverableProcessError: true } : {}),
       };
     }
     warnings.push(`${key} ${mode} failed: ${message}`);
@@ -3479,7 +3560,7 @@ async function applyRuntimeConfigFieldAtBoundary(
 async function applyExternalRuntimeConfigToActiveProcess(
   patch: ExternalRuntimeConfigPatch,
   source: ExternalConfigSource,
-): Promise<ExternalConfigApplyResult> {
+): Promise<ExternalConfigApplyResult & { recoverableProcessError?: boolean }> {
   const warnings: string[] = [];
   if (patch.permissionMode !== undefined) {
     assertCoordinatorRuntimePermission({
@@ -3506,6 +3587,9 @@ async function applyExternalRuntimeConfigToActiveProcess(
               staleRuntimeSession: true,
               staleRuntimeSessionId: failure.staleRuntimeSessionId,
             }
+          : {}),
+        ...(failure.recoverableProcessError
+          ? { recoverableProcessError: true }
           : {}),
       };
     }
@@ -6039,6 +6123,7 @@ async function dispatchExternalMessageOperation(
   operation: ExternalMessageOperation,
   onDispatchAccepted: (() => void) | undefined,
   staleConfigRecoveryRetried = false,
+  processLifecycleRecoveryRetried = false,
 ): Promise<ExternalSendResult> {
   const hasInputImages = images && images.length > 0;
   if (hasInputImages && !context?.sessionId) {
@@ -6741,6 +6826,33 @@ async function dispatchExternalMessageOperation(
           context ?? operation.context,
           operation,
           onDispatchAccepted,
+          true,
+          processLifecycleRecoveryRetried,
+        );
+      }
+
+      if (
+        !isStaleSession &&
+        Boolean(applyResult.recoverableProcessError) &&
+        !processLifecycleRecoveryRetried &&
+        stopped &&
+        !hasExternalRuntimeProcess() &&
+        getExternalOperationGeneration() === operationGeneration
+      ) {
+        assertExternalTurnPromotionCurrent(dispatchPromotion);
+        console.warn(
+          `[external-session] message-snapshot recoverable runtime process fault (${applyResult.error}); old process stopped cleanly, retrying once via resume`,
+        );
+        if (dispatchPromotion) finishExternalTurnPromotion(dispatchPromotion);
+        return dispatchExternalMessageOperation(
+          text,
+          images,
+          _permissionMode,
+          _model,
+          context ?? operation.context,
+          operation,
+          onDispatchAccepted,
+          staleConfigRecoveryRetried,
           true,
         );
       }
