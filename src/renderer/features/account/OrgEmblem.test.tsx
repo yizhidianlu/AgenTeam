@@ -184,6 +184,37 @@ describe('OrgEmblem & 4-slot integration (ISS-029 7A)', () => {
     expect(container.querySelector('img')).toBeNull();
   });
 
+  function expectEmblemSize(root: HTMLElement, px: number, glyph: number, stroke: number, radius: number) {
+    expect.soft(root.style.width).toBe(`${px}px`);
+    expect.soft(root.style.height).toBe(`${px}px`);
+    expect.soft(root.style.borderRadius).toBe(`${radius}px`);
+    const svg = root.querySelector('svg.app-icon');
+    expect.soft(svg).toHaveAttribute('width', String(glyph));
+    expect.soft(svg).toHaveAttribute('height', String(glyph));
+    expect.soft(svg).toHaveAttribute('stroke-width', String(stroke));
+  }
+
+  it.each([
+    [16, 12, 2, 5],
+    [18, 14, 2, 5],
+    [22, 16, 2, 6],
+    [24, 18, 2, 6],
+    [42, 30, 1.75, 11],
+  ])('sizes the preset glyph at %ipx', (size, glyph, stroke, radius) => {
+    const { container } = render(
+      <OrgEmblem name="Test Org" iconMode="preset" iconPreset="flask" size={size} />,
+    );
+    expectEmblemSize(container.querySelector<HTMLElement>('[data-org-emblem]')!, size, glyph, stroke, radius);
+  });
+
+  it.each([
+    [24, 18, 2, 6],
+    [42, 30, 1.75, 11],
+  ])('sizes the default building glyph at %ipx', (size, glyph, stroke, radius) => {
+    const { container } = render(<OrgEmblem name="" size={size} />);
+    expectEmblemSize(container.querySelector<HTMLElement>('[data-org-emblem]')!, size, glyph, stroke, radius);
+  });
+
   it('renders all 11 official preset icons and falls back for unknown presets', () => {
     expect(ORG_ICON_PRESETS).toEqual([
       'agenteam',
@@ -358,6 +389,7 @@ describe('OrgEmblem & 4-slot integration (ISS-029 7A)', () => {
     const railEmblem = pickerContainer.querySelector('[role="toolbar"] [data-org-emblem]') as HTMLElement;
     expect(railEmblem).not.toBeNull();
     expect(railEmblem).toHaveAttribute('data-org-icon-preset', 'flask');
+    expectEmblemSize(railEmblem, 22, 16, 2, 6);
 
     // Now switch to needsRelogin: expired org placeholder group still renders muted OrgEmblem
     mocks.accountStatus = {

@@ -195,7 +195,8 @@ export function OrgEmblem({
   const isCjk = /[\u3400-\u9FFF]/.test(monogram);
   const fontSize =
     px <= 18 ? (isCjk ? 8 : 9) : px <= 26 ? (isCjk ? 9 : 10) : isCjk ? 14 : 15;
-  const iconGlyphPx = Math.max(11, Math.round(px * 0.56));
+  const iconGlyphPx = 2 * Math.round((px * 0.73) / 2);
+  const iconStrokeWidth = px >= 32 ? 1.75 : 2;
   const showVerifiedDot = verified && px >= 32;
 
   const mode = showUploaded ? 'uploaded' : PresetIcon ? 'preset' : 'fallback';
@@ -266,10 +267,10 @@ export function OrgEmblem({
         isFramelessPreset ? (
           <PresetIcon size={px} />
         ) : (
-          <PresetIcon size={iconGlyphPx} strokeWidth={2} />
+          <PresetIcon size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
         )
       ) : showDefaultBuilding ? (
-        <DefaultBuildingGlyph size={iconGlyphPx} strokeWidth={2} />
+        <DefaultBuildingGlyph size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
       ) : (
         <span>{monogram}</span>
       )}
