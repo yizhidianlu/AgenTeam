@@ -237,6 +237,8 @@ html[data-color-scheme='dark'] .pm-root {
 .pm-root .card.leave { opacity: 0; transform: translateY(8px); }
 .pm-root .card .tt { font-size: 14px; line-height: 21px; font-weight: 600; text-align: left; max-width: 100%; }
 .pm-root .card .tt::after { content: ''; position: absolute; inset: -1px; border-radius: var(--cd-radius); }
+/* 全局 button:active 的缩放会让标题变成 ::after 的定位容器，整卡点击区随之塌缩 */
+.pm-root .card .tt:active { transform: none !important; }
 .pm-root .card .tt:focus-visible { outline: 0; }
 .pm-root .card .tt:focus-visible::after { outline: 2px solid var(--accent); outline-offset: 2px; }
 .pm-root .card :is(.btn,.ib,.tag,.lnk,input) { position: relative; z-index: 1; }
@@ -649,6 +651,7 @@ html[data-color-scheme='dark'] .pm-root .tag { background: var(--hover-bg); }
 .pm-root .tag.pl { background: none; color: var(--ink-muted); }
 .pm-root .tag.calm { display: inline-flex; align-items: center; color: var(--ink-muted); white-space: nowrap; flex: none; }
 .pm-root .tag.calm:hover { box-shadow: none; }
+html[data-color-scheme='dark'] .pm-root :is(.tag.pl, .tag.calm) { background: none; }
 .pm-root .void { display: flex; flex-direction: column; }
 .pm-root .nd .a { height: auto; min-height: 22px; align-items: flex-start; overflow-wrap: anywhere; }
 .pm-root .nd .a > span { min-width: 0; }
@@ -813,4 +816,5 @@ html[data-color-scheme='dark'] .pm-root .tag { background: var(--hover-bg); }
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
   }
+  .pm-root .card.hv:hover { transform: none; }
 }
