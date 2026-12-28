@@ -237,7 +237,7 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
         sha256: 'aaa',
         localPdfPath: 'C:/ws/papers/ok1.pdf',
         localMdPath: '',
-        localSourcePath: 'C:/ws/papers/ok1/source.tar.gz',
+        localSourcePath: 'C:/ws/papers/ok1.pdf',
         sourceTier: 'oa',
         sourceName: 'arXiv',
         landingUrl: '',
@@ -245,10 +245,11 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
         updatedAt: '2026-12-28T00:00:00.000Z',
         supplements: [
           {
-            fileName: 'supp1.pdf',
-            relativePath: 'ok1/supplements/supp1.pdf',
+            fileName: '2401.00001_source.tar.gz',
+            relativePath: 'ok1/supplements/2401.00001_source.tar.gz',
             sha256: 's1',
             sizeBytes: 100,
+            sourceUrl: 'https://arxiv.org/e-print/2401.00001',
             addedAt: '2026-12-28T00:00:00.000Z',
           },
           {
@@ -379,5 +380,141 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
 
     expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('未检测到可用浏览器内核');
     expectCompliantText(container);
+  });
+
+  it('P1-2: does NOT count non-arXiv completed papers with localSourcePath as arXiv sources', () => {
+    const job = makeBaseJob([
+      {
+        itemId: 'pub-1',
+        rawQuery: '10.1016/j.cell.2024.01',
+        doi: '10.1016/j.cell.2024.01',
+        bibKey: 'cell2024',
+        title: 'Elsevier Paper',
+        status: 'completed',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+    ]);
+    const ledgerEntries: LiteratureLedgerEntry[] = [
+      {
+        bibKey: 'cell2024',
+        title: 'Elsevier Paper',
+        year: 2024,
+        journal: 'Cell',
+        authors: ['Alice'],
+        doi: '10.1016/j.cell.2024.01',
+        pmid: '',
+        pmcid: '',
+        arxivId: '',
+        sha256: 'abc',
+        localPdfPath: 'C:/ws/papers/cell2024.pdf',
+        localMdPath: '',
+        localSourcePath: 'C:/ws/papers/cell2024.pdf',
+        sourceTier: 'manual_claim',
+        sourceName: 'Local PDF Claim',
+        landingUrl: '',
+        bibtex: '',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+    ];
+
+    render(<LiteratureBatchProgressCard job={job} ledgerEntries={ledgerEntries} />);
+    expect(screen.queryByTestId('literature-arxiv-source-badge')).not.toBeInTheDocument();
+  });
+
+  it('P1-7 & P1-3: maps legacy-only fields (without accessState) to 9-state badges and routes RATE_LIMITED retry to onResumeRateLimited', () => {
+    const onResumeRateLimited = vi.fn();
+    const onRecheckLogin = vi.fn();
+    const job = makeBaseJob([
+      {
+        itemId: 'leg-auth',
+        rawQuery: 'q1',
+        title: 'Legacy Login Paper',
+        status: 'login_needed',
+        updatedAt: '',
+      },
+      {
+        itemId: 'leg-rate',
+        rawQuery: 'q2',
+        title: 'Legacy Rate Paper',
+        status: 'rate_limited',
+        retryAfterIso: '2026-12-28T15:00:00Z',
+        updatedAt: '',
+      },
+      {
+        itemId: 'leg-unsub',
+        rawQuery: 'q3',
+        title: 'Legacy Unsubscribed Paper',
+        status: 'failed',
+        failureCode: 'institution_not_subscribed',
+        updatedAt: '',
+      },
+      {
+        itemId: 'leg-mismatch',
+        rawQuery: 'q4',
+        title: 'Legacy Mismatch Paper',
+        status: 'failed',
+        failureCode: 'content_mismatch',
+        verificationStatus: 'mismatch',
+        updatedAt: '',
+      },
+    ]);
+
+    render(
+      <LiteratureBatchProgressCard
+        job={job}
+        onOpenSchoolLogin={vi.fn()}
+        onRecheckLogin={onRecheckLogin}
+        onResumeRateLimited={onResumeRateLimited}
+        onIssueAction={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('literature-access-state-AUTH_REQUIRED')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-access-state-RATE_LIMITED')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-access-state-NOT_ENTITLED')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-access-state-NEEDS_REVIEW')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('literature-resume-rate-limited-leg-rate'));
+    expect(onResumeRateLimited).toHaveBeenCalledWith(job.items[1]);
+    expect(onRecheckLogin).not.toHaveBeenCalled();
+  });
+
+  it('P2-3: treats thrown error and undefined return from onClaimLocalFile as failure feedback (never success)', async () => {
+    const onClaimLocalFile = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network down'))
+      .mockResolvedValueOnce(undefined);
+
+    const job = makeBaseJob([
+      {
+        itemId: 'cf-err',
+        rawQuery: '10.1000/cf-err',
+        title: 'Challenge Paper',
+        status: 'failed',
+        accessState: 'CHALLENGE_REQUIRED',
+        updatedAt: '',
+      },
+    ]);
+
+    render(
+      <LiteratureBatchProgressCard
+        job={job}
+        onClaimLocalFile={onClaimLocalFile}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '认领本地文件' }));
+    const input = screen.getByTestId('literature-claim-path-input-cf-err');
+    fireEvent.change(input, { target: { value: 'C:/Downloads/a.pdf' } });
+    fireEvent.click(screen.getByTestId('literature-claim-submit-cf-err'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('literature-claim-feedback-cf-err')).toHaveTextContent('Network down');
+    });
+
+    fireEvent.click(screen.getByTestId('literature-claim-submit-cf-err'));
+    await waitFor(() => {
+      expect(screen.getByTestId('literature-claim-feedback-cf-err')).not.toHaveTextContent('已认领并校验入库');
+    });
   });
 });

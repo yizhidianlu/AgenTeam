@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   fetchInstitutionSession: vi.fn(),
   clearInstitutionSession: vi.fn(),
   openInstitutionLogin: vi.fn(),
+  resolveInstitutionAccess: vi.fn(),
   fetchZoteroStatus: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
@@ -31,6 +32,7 @@ vi.mock('@/api/literatureV3', () => ({
   fetchInstitutionSession: (...args: unknown[]) => mocks.fetchInstitutionSession(...args),
   clearInstitutionSession: (...args: unknown[]) => mocks.clearInstitutionSession(...args),
   openInstitutionLogin: (...args: unknown[]) => mocks.openInstitutionLogin(...args),
+  resolveInstitutionAccess: (...args: unknown[]) => mocks.resolveInstitutionAccess(...args),
   fetchZoteroStatus: (...args: unknown[]) => mocks.fetchZoteroStatus(...args),
 }));
 
@@ -87,7 +89,24 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       clearedSchools: ['pku'],
       authEpochs: { pku: 2 },
     });
-    mocks.openInstitutionLogin.mockRejectedValue(new Error('fallback'));
+    mocks.openInstitutionLogin.mockResolvedValue({
+      success: true,
+      schoolId: 'default',
+      engine: 'system_chrome',
+      profileDir: '/tmp/default',
+    });
+    mocks.resolveInstitutionAccess.mockResolvedValue({
+      success: true,
+      candidates: [
+        {
+          channel: 'ezproxy_prefix',
+          url: 'https://ezproxy.lib.pku.edu.cn/login?url=https%3A%2F%2Fwww.nature.com',
+          requiresVisibleBrowser: true,
+          requiresHumanClick: false,
+          description: '通过本校前缀式 EZProxy 通道访问',
+        },
+      ],
+    });
     mocks.fetchZoteroStatus.mockResolvedValue({
       success: true,
       running: false,
@@ -311,9 +330,9 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     expect(screen.getByTestId('literature-school-status')).toHaveTextContent('需要重新登录');
   });
 
-  it('opens the institution login URL via Tauri shell and rejects unsafe non-HTTP(S) URLs', async () => {
+  it('opens the institution login window via openInstitutionLogin (never touching personal browser on non-503 error) and rejects unsafe non-HTTP(S) URLs', async () => {
     mocks.tauri = true;
-    mocks.shellOpen.mockResolvedValue(undefined);
+    const windowOpenSpy = vi.spyOn(window, 'open').mockReturnValue(null);
     mocks.fetchLiteratureConfig.mockResolvedValueOnce({
       success: true,
       config: {
@@ -333,6 +352,11 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       configPath: '/home/user/.agenteam/plugins/literature/config.json',
       browserSessionReady: false,
     });
+    mocks.openInstitutionLogin.mockResolvedValueOnce({
+      success: false,
+      status: 500,
+      error: 'Internal login error',
+    });
 
     render(<LiteraturePluginConfigSection />);
 
@@ -342,10 +366,19 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
 
     fireEvent.click(screen.getByRole('button', { name: '登录学校' }));
     await waitFor(() => {
-      expect(mocks.shellOpen).toHaveBeenCalledWith(
-        `https://ezproxy.fudan.edu.cn/login?url=${encodeURIComponent('https://scholar.google.com')}`,
+      expect(mocks.openInstitutionLogin).toHaveBeenCalledWith(
+        expect.objectContaining({
+          schoolId: '复旦大学',
+          persistence: 'shared',
+          loginUrl: `https://ezproxy.fudan.edu.cn/login?url=${encodeURIComponent('https://scholar.google.com')}`,
+        }),
       );
     });
+    // P2-6: non-503 failure MUST NOT fall back to Tauri shell or window.open
+    expect(mocks.shellOpen).not.toHaveBeenCalled();
+    expect(windowOpenSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('literature-config-login-error')).toHaveTextContent('Internal login error');
+    windowOpenSpy.mockRestore();
 
     // Reject unsafe non-HTTP(S) schemes cleanly without opening shell
     expect(resolveInstitutionLoginUrl({ ezproxyPrefix: 'javascript:alert(1)' })).toBeNull();
@@ -389,7 +422,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     expect(mocks.shellOpen).not.toHaveBeenCalled();
   });
 
-  it('v3 Stage C: renders 1B engine probes, 2B session persistence/clear/legacy hint, 3A federation/WebVPN/EZProxy/OpenURL, Keychain storage label, and Zotero status', async () => {
+  it('v3 Stage C: renders 1B engine probes, 2B session persistence, 3A federation/WebVPN/EZProxy/OpenURL, honest storage label when backend omits storage (P1-1), resolve-access (P2-9), and Zotero status', async () => {
     mocks.fetchLiteratureConfig.mockResolvedValueOnce({
       success: true,
       config: {
@@ -405,11 +438,11 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
         },
       },
       secrets: {
-        ncbiApiKey: { configured: false, storage: 'none' },
-        openAlexApiKey: { configured: true, last4: 'oa99', storage: 'keychain' },
+        ncbiApiKey: { configured: false },
+        openAlexApiKey: { configured: true, last4: 'oa99' },
         elsevierApiKey: { configured: true, last4: '4f9a', storage: 'owner_only_file' },
-        wileyTdmToken: { configured: false, storage: 'none' },
-        springerApiKey: { configured: false, storage: 'none' },
+        wileyTdmToken: { configured: false },
+        springerApiKey: { configured: false },
       },
       configPath: '/home/user/.agenteam/plugins/literature/config.json',
       browserSessionReady: true,
@@ -423,13 +456,21 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
 
     fireEvent.click(screen.getByRole('button', { name: /高级/ }));
 
-    // Keychain redacted storage labels (without forbidden word "Keychain")
-    expect(screen.getByTestId('literature-key-storage-openAlexApiKey')).toHaveTextContent(
-      '已安全存入系统钥匙串',
+    // P1-1: when backend omits storage (real summarizeLiteratureSecret shape), show neutral "已配置" and NEVER fabricate Keychain claim
+    expect(screen.getByTestId('literature-key-storage-openAlexApiKey')).toHaveTextContent('已配置');
+    expect(screen.getByTestId('literature-key-storage-openAlexApiKey')).not.toHaveTextContent(
+      '系统钥匙串',
     );
     expect(screen.getByTestId('literature-key-storage-elsevierApiKey')).toHaveTextContent(
       '本机受限文件',
     );
+
+    // P2-9: real POST /institution/resolve-access button
+    fireEvent.click(screen.getByTestId('literature-resolve-access-btn'));
+    await waitFor(() => {
+      expect(mocks.resolveInstitutionAccess).toHaveBeenCalled();
+    });
+    expect(screen.getByTestId('literature-access-plan-result')).toHaveTextContent('EZProxy');
 
     // 3A: Federation, WebVPN, EZProxy mode, OpenURL, campus proxy controls exist
     expect(screen.getByTestId('literature-federation-select')).toBeInTheDocument();
@@ -556,6 +597,57 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     const renderedText = container.textContent ?? '';
     for (const term of FORBIDDEN_TERMS) {
       expect(renderedText).not.toContain(term);
+    }
+  });
+
+  it('P2-7 & P2-2: enables clear button when only legacyProfileDetected is true, and leaks zero Chinese placeholders in en-US', async () => {
+    const { i18n } = await import('@/i18n');
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: { defaultDiscipline: 'all' },
+      secrets: {
+        ncbiApiKey: { configured: false },
+        openAlexApiKey: { configured: false },
+        elsevierApiKey: { configured: false },
+        wileyTdmToken: { configured: false },
+        springerApiKey: { configured: false },
+      },
+      configPath: '/home/user/.agenteam/plugins/literature/config.json',
+      browserSessionReady: false,
+    });
+    mocks.fetchInstitutionSession.mockResolvedValueOnce({
+      success: true,
+      session: {
+        schoolId: 'default',
+        authEpoch: 1,
+        sessionReady: false,
+        activeContextOpen: false,
+        persistence: 'shared',
+        availableEngines: [],
+        legacyProfileDetected: true,
+      },
+    });
+
+    await i18n.changeLanguage('en-US');
+    try {
+      const { container } = render(<LiteraturePluginConfigSection />);
+      await waitFor(() => {
+        expect(screen.getByText('School')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+
+      // P2-7: Clear button enabled when legacyProfileDetected=true even if sessionReady=false
+      const clearBtn = screen.getByTestId('literature-clear-login-btn');
+      expect(clearBtn).toBeEnabled();
+
+      // P2-2: Secret placeholder localized in en-US (no Chinese leak)
+      fireEvent.click(screen.getByTestId('literature-key-edit-elsevierApiKey'));
+      const input = screen.getByTestId('literature-key-input-elsevierApiKey') as HTMLInputElement;
+      expect(input.placeholder).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(container.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      await i18n.changeLanguage('zh-CN');
     }
   });
 });

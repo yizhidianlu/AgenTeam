@@ -10,8 +10,8 @@ import {
   fetchInstitutionSession,
   fetchZoteroStatus,
   openInstitutionLogin,
+  resolveInstitutionAccess,
 } from '@/api/literatureV3';
-import { isTauriEnvironment } from '@/utils/browserMock';
 import {
   DEFAULT_LITERATURE_CONFIG,
   normalizeLiteratureConfig,
@@ -54,57 +54,16 @@ const FEDERATION_OPTIONS: readonly {
 const PUBLISHER_SECRET_ROWS: readonly {
   field: LiteratureSecretFieldName;
   label: string;
-  placeholder: string;
   inTdm: boolean;
 }[] = [
-  {
-    field: 'elsevierApiKey',
-    label: 'Elsevier',
-    placeholder: '粘贴 Elsevier 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'wileyTdmToken',
-    label: 'Wiley',
-    placeholder: '粘贴 Wiley 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'springerApiKey',
-    label: 'Springer Nature',
-    placeholder: '粘贴 Springer Nature 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'ieeeApiKey',
-    label: 'IEEE Xplore',
-    placeholder: '粘贴 IEEE 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'ncbiApiKey',
-    label: 'NCBI',
-    placeholder: '粘贴 NCBI 接口密钥',
-    inTdm: false,
-  },
-  {
-    field: 'openAlexApiKey',
-    label: 'OpenAlex',
-    placeholder: '粘贴 OpenAlex 免费密钥',
-    inTdm: false,
-  },
-  {
-    field: 'coreApiKey',
-    label: 'CORE',
-    placeholder: '粘贴 CORE 接口密钥',
-    inTdm: false,
-  },
-  {
-    field: 'semanticScholarApiKey',
-    label: 'Semantic Scholar',
-    placeholder: '粘贴 Semantic Scholar 接口密钥',
-    inTdm: false,
-  },
+  { field: 'elsevierApiKey', label: 'Elsevier', inTdm: true },
+  { field: 'wileyTdmToken', label: 'Wiley', inTdm: true },
+  { field: 'springerApiKey', label: 'Springer Nature', inTdm: true },
+  { field: 'ieeeApiKey', label: 'IEEE Xplore', inTdm: true },
+  { field: 'ncbiApiKey', label: 'NCBI', inTdm: false },
+  { field: 'openAlexApiKey', label: 'OpenAlex', inTdm: false },
+  { field: 'coreApiKey', label: 'CORE', inTdm: false },
+  { field: 'semanticScholarApiKey', label: 'Semantic Scholar', inTdm: false },
 ];
 
 const EMPTY_SECRETS: LiteratureRedactedSecrets = {
@@ -205,6 +164,9 @@ export function LiteraturePluginConfigSection() {
   const [zoteroStatus, setZoteroStatus] = useState<LiteratureZoteroStatus | null>(null);
   const [zoteroChecking, setZoteroChecking] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [resolvingAccess, setResolvingAccess] = useState(false);
+  const [accessPlanChannels, setAccessPlanChannels] = useState<string[] | null>(null);
+  const [accessPlanError, setAccessPlanError] = useState('');
 
   const [config, setConfig] = useState<LiteratureConfig>(DEFAULT_LITERATURE_CONFIG);
   const [secrets, setSecrets] = useState<LiteratureRedactedSecrets>(EMPTY_SECRETS);
@@ -433,22 +395,49 @@ export function LiteraturePluginConfigSection() {
         toast.error(msg);
         return;
       }
-    } catch {
-      // Fall through to legacy external shell fallback if sidecar open-login is unavailable
-    }
-
-    try {
-      if (isTauriEnvironment()) {
-        const { open } = await import('@tauri-apps/plugin-shell');
-        await open(targetUrl);
-      } else {
-        window.open(targetUrl, '_blank', 'noopener,noreferrer');
-      }
+      const msg = resp.error || t('openLoginFailed');
+      setLoginError(msg);
+      toast.error(msg);
     } catch (error) {
-      console.error('[LiteraturePluginConfigSection] Failed to open school login URL:', error);
-      toast.error(t('openLoginFailed'));
+      const msg = error instanceof Error && error.message ? error.message : t('openLoginFailed');
+      setLoginError(msg);
+      toast.error(msg);
     }
   }, [config.institution, currentSchoolId, refreshInstitutionSession, t, toast]);
+
+  const handleResolveAccessPlan = useCallback(async () => {
+    setResolvingAccess(true);
+    setAccessPlanError('');
+    try {
+      const probeUrl =
+        normalizeHttpUrl(libraryUrlDraft) ??
+        normalizeHttpUrl(portalUrlDraft) ??
+        normalizeHttpUrl(webvpnUrlDraft) ??
+        'https://www.nature.com/articles/s41586-020-2649-2';
+      const resp = await resolveInstitutionAccess({ targetUrl: probeUrl });
+      if (!resp.success) {
+        setAccessPlanChannels(null);
+        setAccessPlanError(resp.error || t('resolveAccessFailed'));
+        return;
+      }
+      const rawCandidates = Array.isArray(resp.candidates)
+        ? (resp.candidates as Array<{ channel?: string }>)
+        : [];
+      const labels = rawCandidates
+        .map((c) => {
+          const ch = typeof c.channel === 'string' ? c.channel : '';
+          if (!ch) return '';
+          return t(`accessChannels.${ch}`, { defaultValue: ch });
+        })
+        .filter(Boolean);
+      setAccessPlanChannels(labels);
+    } catch {
+      setAccessPlanChannels(null);
+      setAccessPlanError(t('resolveAccessFailed'));
+    } finally {
+      setResolvingAccess(false);
+    }
+  }, [libraryUrlDraft, portalUrlDraft, t, webvpnUrlDraft]);
 
   const handleCommitEmail = useCallback(async () => {
     const trimmed = emailDraft.trim();
@@ -606,8 +595,10 @@ export function LiteraturePluginConfigSection() {
         return t('storageOwnerFile');
       case 'memory':
         return t('storageMemory');
+      case 'none':
+        return t('storageUnconfigured');
       default:
-        return t('storageKeychain');
+        return t('storageConfigured');
     }
   };
 
@@ -1105,6 +1096,37 @@ export function LiteraturePluginConfigSection() {
                   />
                 </div>
               </div>
+
+              {/* P2-9: Resolve institution access plan preview */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-2.5">
+                <button
+                  type="button"
+                  data-testid="literature-resolve-access-btn"
+                  disabled={resolvingAccess}
+                  onClick={() => void handleResolveAccessPlan()}
+                  className="inline-flex h-7 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
+                >
+                  {resolvingAccess ? t('resolveAccessChecking') : t('resolveAccessButton')}
+                </button>
+                {accessPlanError && (
+                  <span
+                    data-testid="literature-access-plan-result"
+                    className="text-xs text-[var(--ink-secondary)]"
+                  >
+                    {accessPlanError}
+                  </span>
+                )}
+                {!accessPlanError && accessPlanChannels !== null && (
+                  <span
+                    data-testid="literature-access-plan-result"
+                    className="text-xs text-[var(--ink-secondary)]"
+                  >
+                    {accessPlanChannels.length > 0
+                      ? accessPlanChannels.join(' → ')
+                      : t('resolveAccessEmpty')}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* 2. Cross-workspace School Login Session Management (2B) */}
@@ -1131,7 +1153,9 @@ export function LiteraturePluginConfigSection() {
                   <button
                     type="button"
                     data-testid="literature-clear-login-btn"
-                    disabled={!effectiveSessionReady || saving}
+                    disabled={
+                      (!effectiveSessionReady && !sessionStatus?.legacyProfileDetected) || saving
+                    }
                     onClick={() => void handleClearLogin()}
                     className="inline-flex h-7 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
                   >
@@ -1345,8 +1369,8 @@ export function LiteraturePluginConfigSection() {
                                 setSecretDraftValue('');
                               }
                             }}
-                            placeholder={row.placeholder}
-                            aria-label={row.placeholder}
+                            placeholder={t(`secretPlaceholders.${row.field}`)}
+                            aria-label={t(`secretPlaceholders.${row.field}`)}
                             className={`${INPUT_CLASS} font-mono`}
                           />
                           <button

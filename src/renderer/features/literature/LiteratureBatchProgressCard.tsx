@@ -13,6 +13,7 @@ import {
 } from '../../../shared/literatureV2';
 import type {
   LiteratureAccessState,
+  LiteratureSupplementRecord,
   LiteratureZoteroStatus,
 } from '../../../shared/literatureV3';
 
@@ -26,6 +27,10 @@ export interface LiteratureBatchProgressCardProps {
   zoteroStatus?: LiteratureZoteroStatus | null;
   /** Optional non-blocking notice for login / browser kernel errors (e.g. 503). */
   loginNotice?: string;
+  /** Optional non-blocking feedback notice for Zotero / KB / external-open / rate-limit actions. */
+  actionNotice?: string;
+  /** True while one-click retry missing is in flight. */
+  retryingMissing?: boolean;
   /** Whether the user has already granted one-time Downloads auto-claim consent. */
   hasDownloadsClaimConsent?: boolean;
   /** Count of papers automatically claimed from the Downloads folder so far. */
@@ -34,12 +39,14 @@ export interface LiteratureBatchProgressCardProps {
   lastClaimedFileName?: string;
   onResolveDisambiguation?: (itemId: string, candidateId: string | 'none') => void;
   onOpenSchoolLogin?: () => void;
+  onOpenSchoolLoginFor?: (item: LiteratureJobItem) => void;
   onOpenInUserBrowser?: () => void;
   onOpenExternalItem?: (item: LiteratureJobItem) => void;
   onClaimLocalFile?: (
     item: LiteratureJobItem,
     filePath: string,
   ) => Promise<ClaimLiteratureJobFileResponse | void> | void;
+  onResumeRateLimited?: (item: LiteratureJobItem) => void;
   onRetryMissing?: () => void;
   onStopClaim?: () => void;
   onConfirmDownloadsClaim?: (allowAutoClaim: boolean) => void;
@@ -91,18 +98,32 @@ function resolveFailureActions(
 
 export function resolveItemAccessState(item: LiteratureJobItem): LiteratureAccessState | null {
   if (item.accessState) return item.accessState;
-  if (item.reviewRequired || item.verificationStatus === 'unconfirmed') return 'NEEDS_REVIEW';
+  if (
+    item.reviewRequired ||
+    item.verificationStatus === 'unconfirmed' ||
+    item.verificationStatus === 'mismatch' ||
+    item.failureCode === 'content_mismatch'
+  ) {
+    return 'NEEDS_REVIEW';
+  }
   if (item.status === 'login_needed' || item.failureCode === 'institution_login_needed') {
     return 'AUTH_REQUIRED';
   }
   if (item.status === 'rate_limited' || item.failureCode === 'publisher_rate_limited') {
     return 'RATE_LIMITED';
   }
-  if (item.status === 'failed' && item.failureCode === 'institution_not_subscribed') {
+  if (item.failureCode === 'institution_not_subscribed') {
     return 'NOT_ENTITLED';
   }
   if (item.status === 'completed') return 'VERIFIED';
   return null;
+}
+
+function isArxivSourceSupplement(record: LiteratureSupplementRecord): boolean {
+  return Boolean(
+    record.sourceUrl?.includes('arxiv.org/e-print/') ||
+      /_source\.(?:tar\.gz|tex)$/i.test(record.fileName),
+  );
 }
 
 function extractSafeFileName(filePath: string | undefined): string | null {
@@ -148,14 +169,18 @@ export function LiteratureBatchProgressCard({
   ledgerEntries,
   zoteroStatus,
   loginNotice,
+  actionNotice,
+  retryingMissing = false,
   hasDownloadsClaimConsent = false,
   claimedCount = 0,
   lastClaimedFileName,
   onResolveDisambiguation,
   onOpenSchoolLogin,
+  onOpenSchoolLoginFor,
   onOpenInUserBrowser,
   onOpenExternalItem,
   onClaimLocalFile,
+  onResumeRateLimited,
   onRetryMissing,
   onStopClaim,
   onConfirmDownloadsClaim,
@@ -257,10 +282,11 @@ export function LiteratureBatchProgressCard({
       const entrySupp = entry?.supplements?.length ?? 0;
       supp += Math.max(item.supplementsCount ?? 0, entrySupp);
 
-      if (
-        (entry?.localSourcePath && entry.localSourcePath.trim().length > 0) ||
-        (item.includeSource && item.arxivId && item.status === 'completed')
-      ) {
+      const hasArxivIdentity = Boolean(item.arxivId || entry?.arxivId);
+      const hasArchivedArxivSource = Boolean(
+        hasArxivIdentity && entry?.supplements?.some(isArxivSourceSupplement),
+      );
+      if (hasArchivedArxivSource) {
         arxivSrc += 1;
       }
 
@@ -311,17 +337,17 @@ export function LiteratureBatchProgressCard({
     setClaimSubmitting(true);
     try {
       const res = await onClaimLocalFile(item, trimmed);
-      if (res && !res.success) {
-        const qName = extractSafeFileName(res.quarantinePath);
+      if (!res || !res.success) {
+        const qName = extractSafeFileName(res?.quarantinePath);
         const detail = [
-          res.error || (res.failureCode ? t(res.failureCode) : ''),
+          res?.error || (res?.failureCode ? t(res.failureCode) : ''),
           qName ? t('claimFileQuarantined', { fileName: qName }) : '',
         ]
           .filter(Boolean)
           .join(' · ');
         setClaimFeedbackByItem((prev) => ({
           ...prev,
-          [item.itemId]: { ok: false, message: detail || t('content_mismatch') },
+          [item.itemId]: { ok: false, message: detail || t('claimFileFailed') },
         }));
       } else {
         setClaimFeedbackByItem((prev) => ({
@@ -330,6 +356,13 @@ export function LiteratureBatchProgressCard({
         }));
         setClaimPathDraft('');
       }
+    } catch (error) {
+      const msg =
+        error instanceof Error && error.message ? error.message : t('claimFileFailed');
+      setClaimFeedbackByItem((prev) => ({
+        ...prev,
+        [item.itemId]: { ok: false, message: msg },
+      }));
     } finally {
       setClaimSubmitting(false);
     }
@@ -390,21 +423,22 @@ export function LiteratureBatchProgressCard({
   };
 
   const renderAttentionItemRow = (item: LiteratureJobItem) => {
-    const explicitState = item.accessState;
-    const resolvedState = resolveItemAccessState(item);
+    const effectiveState = resolveItemAccessState(item);
     const quarantineName = extractSafeFileName(item.quarantinePath);
     const isClaimOpen = claimingItemId === item.itemId;
     const claimFeedback = claimFeedbackByItem[item.itemId];
 
     const needsExternalHandoff =
-      explicitState === 'CHALLENGE_REQUIRED' || explicitState === 'POLICY_RESTRICTED';
+      effectiveState === 'CHALLENGE_REQUIRED' || effectiveState === 'POLICY_RESTRICTED';
     const needsAuthHandoff =
-      explicitState === 'AUTH_REQUIRED' || explicitState === 'AUTH_EXPIRED';
+      effectiveState === 'AUTH_REQUIRED' || effectiveState === 'AUTH_EXPIRED';
     const isReadOnlyOrNotEntitled =
-      explicitState === 'READ_ONLY' || explicitState === 'NOT_ENTITLED';
-    const isNeedsReview = explicitState === 'NEEDS_REVIEW' || Boolean(item.reviewRequired);
+      effectiveState === 'READ_ONLY' || effectiveState === 'NOT_ENTITLED';
+    const isNeedsReview = effectiveState === 'NEEDS_REVIEW' || Boolean(item.reviewRequired);
+    const isRateLimited = effectiveState === 'RATE_LIMITED';
 
-    const legacyActions = !explicitState ? resolveFailureActions(item) : [];
+    const legacyActions = !effectiveState ? resolveFailureActions(item) : [];
+    const canOpenSchoolLogin = Boolean(onOpenSchoolLoginFor || onOpenSchoolLogin);
 
     return (
       <div
@@ -418,17 +452,17 @@ export function LiteratureBatchProgressCard({
               <span className="truncate text-sm leading-[1.55] font-medium text-[var(--ink)]">
                 {formatItemTitle(item)}
               </span>
-              {explicitState && (
+              {effectiveState && effectiveState !== 'VERIFIED' && (
                 <span
-                  data-testid={`literature-access-state-${explicitState}`}
-                  className={`inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass(explicitState)}`}
+                  data-testid={`literature-access-state-${effectiveState}`}
+                  className={`inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass(effectiveState)}`}
                 >
-                  {t(`accessStates.${explicitState}`)}
+                  {t(`accessStates.${effectiveState}`)}
                 </span>
               )}
             </div>
 
-            {!explicitState && (
+            {!item.accessState && (item.failureMessage?.trim() || item.failureCode) && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {item.failureMessage?.trim() ||
                   t(item.failureCode ?? 'no_legal_free_fulltext') +
@@ -436,17 +470,17 @@ export function LiteratureBatchProgressCard({
               </span>
             )}
 
-            {explicitState === 'CHALLENGE_REQUIRED' && (
+            {effectiveState === 'CHALLENGE_REQUIRED' && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {t('challengeHint')}
               </span>
             )}
-            {explicitState === 'POLICY_RESTRICTED' && (
+            {effectiveState === 'POLICY_RESTRICTED' && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {t('policyHint')}
               </span>
             )}
-            {explicitState === 'RATE_LIMITED' && item.retryAfterIso && (
+            {isRateLimited && item.retryAfterIso && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {item.retryAfterIso}
               </span>
@@ -456,7 +490,7 @@ export function LiteratureBatchProgressCard({
                 {t('needsReviewFile', { fileName: quarantineName })}
               </span>
             )}
-            {explicitState && item.failureMessage?.trim() && (
+            {item.accessState && item.failureMessage?.trim() && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {item.failureMessage.trim()}
               </span>
@@ -468,8 +502,11 @@ export function LiteratureBatchProgressCard({
               <>
                 <button
                   type="button"
-                  disabled={!onOpenSchoolLogin}
-                  onClick={() => onOpenSchoolLogin?.()}
+                  disabled={!canOpenSchoolLogin}
+                  onClick={() => {
+                    if (onOpenSchoolLoginFor) onOpenSchoolLoginFor(item);
+                    else onOpenSchoolLogin?.();
+                  }}
                   className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)]"
                 >
                   {t('openLoginWindow')}
@@ -527,7 +564,7 @@ export function LiteratureBatchProgressCard({
               </button>
             )}
 
-            {isNeedsReview && explicitState === 'NEEDS_REVIEW' && (
+            {isNeedsReview && (
               <>
                 {onIssueAction && (
                   <button
@@ -553,7 +590,7 @@ export function LiteratureBatchProgressCard({
               </>
             )}
 
-            {!explicitState &&
+            {!effectiveState &&
               legacyActions.map((act) => (
                 <button
                   key={act}
@@ -565,10 +602,11 @@ export function LiteratureBatchProgressCard({
                 </button>
               ))}
 
-            {explicitState === 'RATE_LIMITED' && resolvedState === 'RATE_LIMITED' && onRecheckLogin && (
+            {isRateLimited && onResumeRateLimited && (
               <button
                 type="button"
-                onClick={() => onRecheckLogin()}
+                data-testid={`literature-resume-rate-limited-${item.itemId}`}
+                onClick={() => onResumeRateLimited(item)}
                 className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
               >
                 {t('retry')}
@@ -760,6 +798,15 @@ export function LiteratureBatchProgressCard({
           </div>
         )}
 
+        {actionNotice && (
+          <div
+            data-testid="literature-action-notice"
+            className="border-b border-[var(--line-subtle)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink-secondary)]"
+          >
+            {actionNotice}
+          </div>
+        )}
+
         {attentionItems.length > 0 && (
           <div className="space-y-2.5 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -770,8 +817,9 @@ export function LiteratureBatchProgressCard({
                 <button
                   type="button"
                   data-testid="literature-retry-missing-btn"
+                  disabled={retryingMissing}
                   onClick={() => onRetryMissing()}
-                  className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                  className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
                 >
                   {t('retryMissing')}
                 </button>
@@ -852,6 +900,15 @@ export function LiteratureBatchProgressCard({
           className="border-b border-[var(--line-subtle)] bg-[var(--accent-warm-subtle)] px-4 py-2 text-xs text-[var(--ink)]"
         >
           {loginNotice}
+        </div>
+      )}
+
+      {actionNotice && (
+        <div
+          data-testid="literature-action-notice"
+          className="border-b border-[var(--line-subtle)] bg-[var(--paper-inset)] px-4 py-2 text-xs text-[var(--ink-secondary)]"
+        >
+          {actionNotice}
         </div>
       )}
 
