@@ -20,6 +20,7 @@ import { track } from '@/analytics';
 import AttachmentPreviewList from '@/components/AttachmentPreviewList';
 import BlockGroup from '@/components/BlockGroup';
 import { TurnProcessHeader, TurnProcessSegment } from '@/components/TurnProcessSection';
+import { computeUserCollapseHeight } from '@/utils/chatRowLayout';
 import { projectCitationMarkdown, type CitationSources } from '@/utils/runtimeCitations';
 import Markdown from '@/components/Markdown';
 import { useToastOptional } from '@/components/Toast';
@@ -458,21 +459,38 @@ const Message = memo(function Message({
     };
   }, []);
 
-  // Collapse threshold: 50vh at mount time (no resize reactivity needed — memo prevents re-render)
-  const USER_COLLAPSE_HEIGHT = useMemo(() => typeof window !== 'undefined' ? window.innerHeight * 0.5 : 400, []);
-  // Measure content height after DOM commit to determine if collapse is needed.
-  // Uses rAF to avoid synchronous setState in effect body (react-hooks/set-state-in-effect).
+  const [userCollapseHeight, setUserCollapseHeight] = useState(() =>
+    computeUserCollapseHeight(typeof window !== 'undefined' ? window.innerHeight : 0),
+  );
   useEffect(() => {
-    if (message.role !== 'user' || userExpanded || userOverflows) return;
-    const rafId = requestAnimationFrame(() => {
+    if (message.role !== 'user' || userExpanded) return;
+    let frame: number | undefined;
+    const measure = () => {
+      frame = undefined;
       const el = userContentRef.current;
-      if (el && el.scrollHeight > USER_COLLAPSE_HEIGHT) {
-        notifyRowLayoutChanged('user-message-collapse-measured');
-        setUserOverflows(true);
+      if (!el) return;
+      const height = el.scrollHeight;
+      // A hidden row has no reliable measurement yet. Keep its initial estimate.
+      if (height === 0 && el.clientHeight === 0) return;
+
+      const limit = computeUserCollapseHeight(window.innerHeight);
+      const overflows = height > limit;
+      if (limit !== userCollapseHeight) setUserCollapseHeight(limit);
+      if (overflows !== userOverflows) {
+        notifyRowLayoutChanged(overflows ? 'user-message-collapse-measured' : 'user-message-collapse-cleared');
+        setUserOverflows(overflows);
       }
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [message.role, userExpanded, userOverflows, USER_COLLAPSE_HEIGHT, notifyRowLayoutChanged]);
+    };
+    const schedule = () => {
+      if (frame === undefined) frame = requestAnimationFrame(measure);
+    };
+    schedule();
+    window.addEventListener('resize', schedule);
+    return () => {
+      window.removeEventListener('resize', schedule);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, [message.role, userExpanded, userOverflows, userCollapseHeight, notifyRowLayoutChanged]);
 
   const handleRetryImDelivery = useMemo(
     () =>
@@ -599,7 +617,7 @@ const Message = memo(function Message({
               <div
                 ref={userContentRef}
                 className={!userExpanded && userOverflows ? 'overflow-hidden' : ''}
-                style={!userExpanded && userOverflows ? { maxHeight: `${USER_COLLAPSE_HEIGHT}px` } : undefined}
+                style={!userExpanded && userOverflows ? { maxHeight: `${userCollapseHeight}px` } : undefined}
               >
                 {hasAttachments && (
                   <div className={hasText ? 'mb-2' : ''}>

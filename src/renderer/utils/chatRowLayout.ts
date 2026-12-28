@@ -155,8 +155,13 @@ function estimateContentBlocks(blocks: ContentBlock[]): {
   return { height, containsHeavyMarkdown, containsLongCodeBlock, canGrow };
 }
 
+export function computeUserCollapseHeight(viewportHeight: number): number {
+  if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return 400;
+  return Math.max(320, Math.round(viewportHeight * USER_COLLAPSE_VIEWPORT_RATIO));
+}
+
 function userCollapseThreshold(viewportHeight: number): number {
-  return Math.max(320, viewportHeight * USER_COLLAPSE_VIEWPORT_RATIO);
+  return computeUserCollapseHeight(viewportHeight);
 }
 
 function computeMessageRowHeight(message: MessageType, viewportHeight: number): RowLayoutContract {

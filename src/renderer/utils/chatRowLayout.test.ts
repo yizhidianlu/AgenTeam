@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  computeUserCollapseHeight,
   buildHeightEstimateSeed,
   buildMessageLayoutFingerprint,
   estimateMessageRowHeight,
@@ -111,5 +112,19 @@ describe('chatRowLayout', () => {
     // Viewport changes are real layout inputs and recompute.
     buildMessageLayoutFingerprint(history, 400);
     expect(contentReads).toBeGreaterThan(readsAfterFirstCommit);
+  });
+});
+
+describe('computeUserCollapseHeight', () => {
+  it.each([
+    [0, 400], [-100, 400], [NaN, 400], [Infinity, 400], [-Infinity, 400],
+    [100, 320], [640, 320], [800, 400], [900, 450], [901, 451], [1440, 720],
+  ])('uses a safe pixel limit at viewport %s', (viewport, expected) => {
+    expect(computeUserCollapseHeight(viewport)).toBe(expected);
+  });
+
+  it('estimates a minimized viewport like the fallback viewport', () => {
+    const row = message({ id: 'long', role: 'user', content: 'line\n'.repeat(80) });
+    expect(estimateMessageRowHeight(row, 0)).toEqual(estimateMessageRowHeight(row, 800));
   });
 });
