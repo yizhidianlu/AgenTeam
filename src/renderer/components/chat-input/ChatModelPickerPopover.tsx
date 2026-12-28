@@ -31,7 +31,7 @@ import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
 import type { RuntimeDetections, RuntimeType } from '../../../shared/types/runtime';
 
-const DEFAULT_VISIBLE_MODEL_LIMIT = 5;
+const DEFAULT_VISIBLE_MODEL_LIMIT = 6;
 const QUICK_SHORTCUT_COUNT = 4;
 
 const KNOWN_EFFORT_KEYS = new Set([
@@ -994,7 +994,7 @@ function ChatModelPickerContent({
             })}
           </div>
 
-          {/* Expand / collapse secondary models when a provider has > 5 models */}
+          {/* Expand / collapse secondary models when a provider has > 6 models */}
           {activeGroup && (hiddenCount > 0 || (isGroupExpanded && activeGroup.models.length > DEFAULT_VISIBLE_MODEL_LIMIT)) && (
             <button
               type="button"

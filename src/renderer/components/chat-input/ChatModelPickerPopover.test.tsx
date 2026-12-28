@@ -167,7 +167,44 @@ describe('ChatModelPickerPopover', () => {
     expect(group).not.toHaveTextContent(/关闭|极低|低|中|高|超高|最高|持久/);
   });
 
-  it('switches providers via left rail without favorites, folds >5 models, and updates right reasoning column live', async () => {
+  function renderSevenModels(selectedModelId = 'claude-opus-4-6') {
+    const groups = buildGroups(vi.fn());
+    groups[0].models.push({
+      id: 'seventh', name: 'Seventh model', groupId: 'anthropic-sub', groupName: 'Claude',
+      effortChoices: null, select: vi.fn(),
+    });
+    render(
+      <PickerHarness
+        groups={groups}
+        selectedGroupId="anthropic-sub"
+        selectedModelId={selectedModelId}
+        reasoningEffort="high"
+        onReasoningEffortChange={vi.fn()}
+      />,
+    );
+    return groups[0].models;
+  }
+
+  it('shows the first six models and reveals the seventh on expansion', async () => {
+    const user = userEvent.setup();
+    const models = renderSevenModels();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Claude Opus 4.6' })).toBeVisible());
+    for (const { name } of models.slice(0, 6)) {
+      expect(screen.getByRole('button', { name })).toBeVisible();
+    }
+    expect(screen.queryByRole('button', { name: 'Seventh model' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '展开更多' }));
+    expect(screen.getByRole('button', { name: 'Seventh model' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '收起' })).toBeVisible();
+  });
+
+  it('automatically expands when the seventh model is selected', async () => {
+    renderSevenModels('seventh');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Seventh model' })).toBeVisible());
+    expect(screen.getByRole('button', { name: '收起' })).toBeVisible();
+  });
+
+  it('switches providers via left rail without favorites, shows all six models, and updates right reasoning column live', async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
     const onEffort = vi.fn();
@@ -201,11 +238,12 @@ describe('ChatModelPickerPopover', () => {
     const selected = screen.getByRole('button', { name: 'Claude Opus 4.6' });
     expect(selected.querySelector('svg[class*="--accent"]')).not.toBeNull();
 
-    // Default shows first 5 models and hides the 6th behind "展开更多"
+    // All six models fit without folding.
     await waitFor(() => expect(screen.getByRole('button', { name: 'Claude Opus 4.6' })).toBeVisible());
-    expect(screen.queryByRole('button', { name: 'Claude 3.5 Haiku' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '展开更多' }));
-    expect(screen.getByRole('button', { name: 'Claude 3.5 Haiku' })).toBeVisible();
+    for (const { name } of groups[0].models) {
+      expect(screen.getByRole('button', { name })).toBeVisible();
+    }
+    expect(screen.queryByRole('button', { name: '展开更多' })).not.toBeInTheDocument();
 
     // Right column reflects Claude Opus 4.6 efforts directly
     const efforts = screen.getByRole('group', { name: '推理强度' });
