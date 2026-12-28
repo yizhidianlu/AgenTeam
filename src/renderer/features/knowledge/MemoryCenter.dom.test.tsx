@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import MemoryCenter, { MemoryAccess } from './MemoryCenter';
-import { clearMemoryCache } from './memoryModel';
+import { clearMemoryCache, getCachedMemory, lockMemoryVault } from './memoryModel';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -680,6 +680,69 @@ it('clears SWR cache and hides unlocked content immediately upon vault lock', as
   render(<MemoryCenter />);
   expect(screen.queryByText('普通文本')).toBeNull();
   expect(document.querySelector('[data-testid="memory-skeleton"]')).toBeTruthy();
+});
+
+it('ignores a stale in-flight unlocked bootstrap that resolves after vault lock', async () => {
+  let changeHandler: ((event: { kind: string; kbId: string }) => void) | undefined;
+  vi.mocked(useKnowledgeChangeSubscription).mockImplementation((cb) => {
+    changeHandler = cb as (event: { kind: string; kbId: string }) => void;
+  });
+
+  const unlockedPayload = {
+    rows: [],
+    profiles: [
+      { global: true, identity: 'g', body: '', version: 1, expected: 'e', sections: {} },
+    ],
+    proposals: [],
+    candidates: [{ id: 'y', text: '普通文本', flags: [] }],
+    privacy: { locked: false, protected: true, hits: 0, fields: {}, retention: {} },
+    feeds: [],
+    access: { grants: {}, knowledgeBases: [] },
+    catalog: [],
+  };
+
+  let calls = 0;
+  let releaseStale!: () => void;
+  const staleGate = new Promise<void>((resolve) => {
+    releaseStale = resolve;
+  });
+
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_vault_lock') {
+      return true;
+    }
+    if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') {
+      calls += 1;
+      if (calls === 2) {
+        await staleGate;
+      }
+      return unlockedPayload;
+    }
+    return {};
+  });
+
+  render(<MemoryCenter />);
+  await click('导入记录');
+  expect(await screen.findByText('普通文本')).toBeTruthy();
+
+  // Trigger a second in-flight bootstrap while unlocked
+  changeHandler?.({ kind: 'metadata-changed', kbId: 'kb_test' });
+  await waitFor(() => expect(calls).toBe(2));
+
+  // Lock the vault before the in-flight unlocked bootstrap resolves
+  await act(async () => {
+    await lockMemoryVault(null);
+  });
+  expect(getCachedMemory()).toBeUndefined();
+  expect(screen.queryByText('普通文本')).toBeNull();
+
+  // Now let the stale unlocked bootstrap resolve: must neither repopulate cache nor leak text
+  await act(async () => {
+    releaseStale();
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  expect(getCachedMemory()).toBeUndefined();
+  expect(screen.queryByText('普通文本')).toBeNull();
 });
 
 it('coalesces knowledge change event storms while a refresh is in flight', async () => {

@@ -206,21 +206,18 @@ type Locks = BTreeMap<String, Block>;
 fn key(t: &Team) -> String {
     format!("memory/file-locks/{}.json", sha(&t.id))
 }
-fn blocks_with_revisions(
-    f: &StoreFiles,
-    t: &Team,
-) -> StoreResult<(BTreeMap<String, Block>, BTreeMap<String, String>)> {
+fn collect_team_paths(app: &Path, t: &Team) -> Vec<(String, &'static str)> {
     let mut paths = vec![(
         format!("{}/.claude/rules/04-MEMORY.md", t.root),
         "long_term",
     )];
     paths.extend(
-        names(&f.app, &format!("{}/memory/topics", t.root))
+        names(app, &format!("{}/memory/topics", t.root))
             .into_iter()
             .map(|s| (s, "topic")),
     );
     paths.extend(
-        names(&f.app, &format!("{}/memory", t.root))
+        names(app, &format!("{}/memory", t.root))
             .into_iter()
             .filter(|s| {
                 chrono::NaiveDate::parse_from_str(s.rsplit('/').next().unwrap_or(""), "%Y-%m-%d.md")
@@ -228,6 +225,13 @@ fn blocks_with_revisions(
             })
             .map(|s| (s, "journal")),
     );
+    paths
+}
+fn blocks_with_revisions(
+    f: &StoreFiles,
+    t: &Team,
+) -> StoreResult<(BTreeMap<String, Block>, BTreeMap<String, String>)> {
+    let paths = collect_team_paths(&f.app, t);
     let mut map = BTreeMap::new();
     let mut revisions = BTreeMap::new();
     for (path, category) in paths {
@@ -246,8 +250,12 @@ fn blocks_with_revisions(
 fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
     Ok(blocks_with_revisions(f, t)?.0)
 }
-pub(super) fn rows(f: &StoreFiles, t: &Team) -> StoreResult<Vec<Value>> {
-    let (mut blocks, mut revisions) = blocks_with_revisions(f, t)?;
+fn build_team_rows(
+    f: &StoreFiles,
+    t: &Team,
+    mut blocks: BTreeMap<String, Block>,
+    mut revisions: BTreeMap<String, String>,
+) -> StoreResult<Vec<Value>> {
     let locks: Locks = f.read_json(&key(t))?.unwrap_or_default();
     for (id, b) in &locks {
         blocks.entry(id.clone()).or_insert_with(|| b.clone());
@@ -270,6 +278,89 @@ pub(super) fn rows(f: &StoreFiles, t: &Team) -> StoreResult<Vec<Value>> {
         rows.push(json!({"id":id,"teamName":t.name,"workspaceId":t.id,"owner":format!("team:{}",t.id),"origin":"team_file","category":b.category,"title":b.title,"path":b.path,"revision":revision,"currentDiskText":if missing{""}else{&b.text},"text":if missing{""}else{&b.text},"locked":lock.is_some(),"lockedText":lock.map(|l|&l.text),"state":if conflict{"conflict"}else{"active"}}));
     }
     Ok(rows)
+}
+pub(super) fn rows(f: &StoreFiles, t: &Team) -> StoreResult<Vec<Value>> {
+    let (blocks, revisions) = blocks_with_revisions(f, t)?;
+    build_team_rows(f, t, blocks, revisions)
+}
+pub(super) fn rows_for_teams(f: &StoreFiles, teams: &[Team]) -> StoreResult<Vec<Value>> {
+    if teams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items: Vec<(usize, String, &'static str)> = Vec::new();
+    for (team_idx, t) in teams.iter().enumerate() {
+        for (path, category) in collect_team_paths(&f.app, t) {
+            items.push((team_idx, path, category));
+        }
+    }
+    if items.len() <= 4 {
+        let mut out = Vec::new();
+        for t in teams {
+            out.extend(rows(f, t)?);
+        }
+        return Ok(out);
+    }
+
+    type ReadItem = (usize, String, StoreResult<Option<(String, Vec<Block>)>>);
+    let app = &f.app;
+    let workers = items.len().min(12);
+    let chunk_size = items.len().div_ceil(workers);
+    let mut results: Vec<ReadItem> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in items.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (team_idx, path, category) in chunk {
+                    let team = &teams[*team_idx];
+                    let res = profile::disk_at_app(app, path).map(|opt| {
+                        opt.map(|raw| {
+                            let revision = sha(&raw);
+                            let parsed = split_with_rev(team, path, &raw, category, &revision);
+                            (revision, parsed)
+                        })
+                    });
+                    local.push((*team_idx, path.clone(), res));
+                }
+                local
+            }));
+        }
+        let mut combined = Vec::with_capacity(items.len());
+        for handle in handles {
+            combined.extend(handle.join().expect("team file reader thread panicked"));
+        }
+        combined
+    });
+
+    let empty_sha = sha("");
+    let mut per_team_blocks: Vec<BTreeMap<String, Block>> = vec![BTreeMap::new(); teams.len()];
+    let mut per_team_revs: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); teams.len()];
+    for (team_idx, path, res) in results.drain(..) {
+        match res? {
+            Some((revision, parsed)) => {
+                #[cfg(test)]
+                if path.ends_with(".md") {
+                    crate::knowledge::store::io_metrics::record_md_disk_read(&path);
+                }
+                for block in parsed {
+                    per_team_blocks[team_idx].insert(block.id.clone(), block);
+                }
+                per_team_revs[team_idx].insert(path, revision);
+            }
+            None => {
+                per_team_revs[team_idx].insert(path, empty_sha.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((t, blocks), revisions) in teams
+        .iter()
+        .zip(per_team_blocks)
+        .zip(per_team_revs)
+    {
+        out.extend(build_team_rows(f, t, blocks, revisions)?);
+    }
+    Ok(out)
 }
 pub(super) fn change(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
     let id = r["id"].as_str().ok_or(KbInvalidInput)?;

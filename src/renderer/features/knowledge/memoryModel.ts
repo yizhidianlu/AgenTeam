@@ -165,12 +165,14 @@ function buildMemoryData(
 }
 
 let cachedMemory: ReturnType<typeof buildMemoryData> | undefined;
+let vaultEpoch = 0;
 
 export function getCachedMemory(): Data | undefined {
   return cachedMemory;
 }
 
 export function clearMemoryCache(): void {
+  vaultEpoch += 1;
   cachedMemory = undefined;
 }
 
@@ -189,6 +191,7 @@ export async function lockMemoryVault(password: string | null): Promise<boolean>
 }
 
 export async function loadMemory() {
+  const epoch = vaultEpoch;
   try {
     const boot = await center<unknown>('bootstrap');
     if (isBootstrapPayload(boot)) {
@@ -207,7 +210,9 @@ export async function loadMemory() {
         boot.access ?? { grants: {} },
         boot.catalog,
       );
-      cachedMemory = data;
+      if (epoch === vaultEpoch) {
+        cachedMemory = data;
+      }
       return data;
     }
   } catch (e) {
@@ -244,7 +249,9 @@ export async function loadMemory() {
     access,
     catalog.items,
   );
-  cachedMemory = data;
+  if (epoch === vaultEpoch) {
+    cachedMemory = data;
+  }
   return data;
 }
 export type Data = Awaited<ReturnType<typeof loadMemory>>;

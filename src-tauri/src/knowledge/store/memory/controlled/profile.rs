@@ -60,21 +60,26 @@ pub(crate) struct Review {
     locked:Option<bool>,
 }
 
-pub(super) fn disk(f: &StoreFiles, path: &str) -> StoreResult<Option<String>> {
-    match fs::symlink_metadata(storage_join(&f.app, path)) {
+pub(super) fn disk_at_app(app: &Path, path: &str) -> StoreResult<Option<String>> {
+    match fs::symlink_metadata(storage_join(app, path)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Ok(m) if m.is_file() && !metadata_is_link_like(&m) => {}
         _ => return Err(KbStoreUnavailable),
     }
     let (_, bytes) =
-        read_app_data_file_no_follow(&f.app, path, LIMIT).map_err(|_| KbStoreUnavailable)?;
-    #[cfg(test)]
-    if path.ends_with(".md") {
-        crate::knowledge::store::io_metrics::record_md_disk_read(path);
-    }
+        read_app_data_file_no_follow(app, path, LIMIT).map_err(|_| KbStoreUnavailable)?;
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| KbStoreCorrupt)
+}
+
+pub(super) fn disk(f: &StoreFiles, path: &str) -> StoreResult<Option<String>> {
+    let content = disk_at_app(&f.app, path)?;
+    #[cfg(test)]
+    if content.is_some() && path.ends_with(".md") {
+        crate::knowledge::store::io_metrics::record_md_disk_read(path);
+    }
+    Ok(content)
 }
 
 fn fingerprint(content: Option<&str>) -> String {

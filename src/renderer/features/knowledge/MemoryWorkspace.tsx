@@ -185,6 +185,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     const onVaultChanged = (event: Event) => {
       const detail = (event as CustomEvent<{ locked?: boolean }>).detail;
       if (detail?.locked) {
+        generation.current += 1;
+        inFlight.current = false;
+        trailing.current = false;
         clearMemoryCache();
         set((prev) =>
           prev ? { ...prev, privacy: { ...prev.privacy, locked: true } } : undefined,

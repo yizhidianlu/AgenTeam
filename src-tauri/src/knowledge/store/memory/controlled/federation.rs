@@ -65,10 +65,7 @@ pub(super) fn all_and_catalog_items(
 ) -> StoreResult<(Vec<Value>, Vec<Value>)> {
     #[cfg(test)]
     crate::knowledge::store::io_metrics::record_federation_scan();
-    let mut out = vec![];
-    for t in teams {
-        out.extend(team_files::rows(f, t)?);
-    }
+    let mut out = team_files::rows_for_teams(f, teams)?;
     for path in targets.keys() {
         let text = match profile_texts {
             Some(map) => map.get(path).cloned(),
@@ -169,12 +166,9 @@ pub(super) fn all_and_catalog_items(
 pub(super) fn all(f: &StoreFiles) -> StoreResult<Vec<Value>> {
     #[cfg(test)]
     crate::knowledge::store::io_metrics::record_federation_scan();
-    let mut out = vec![];
     let (targets, project_rows) = profile::targets_with_projects(f)?;
     let teams = team_files::teams_from_loaded(f, &targets, &project_rows)?;
-    for t in &teams {
-        out.extend(team_files::rows(f, t)?);
-    }
+    let mut out = team_files::rows_for_teams(f, &teams)?;
     for path in targets.keys() {
         if let Some(text) = profile::disk(f, path)? {
             let team = teams
