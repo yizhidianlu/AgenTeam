@@ -1471,7 +1471,7 @@
       "endTitle": "End \"{{title}}\"?",
       "endHide": "Hide from page only",
       "endStop": "Stop and end",
-      "endHint": "Hiding from the page can be undone; stopping and ending archives the matter and stops further monitoring. Undo restores this page only and does not resume any interrupted execution",
+      "endHint": "Hiding from the page can be undone; stopping and ending archives the matter and stops further monitoring. It can be undone within 5 seconds; once applied, any interrupted execution is not resumed",
       "reopenTitle": "Reopen \"{{title}}\"?",
       "restartTitle": "Restart \"{{title}}\"?",
       "reopenNeed": "What should change?",

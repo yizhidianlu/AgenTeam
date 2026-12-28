@@ -436,7 +436,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('结束「夜间回归构建」？')).toBeTruthy();
     expect(dialog.textContent).toContain('归档事项并停止后续监视');
-    expect(dialog.textContent).toContain('撤销只恢复本次页面，不会恢复已中断的执行');
+    expect(dialog.textContent).toContain('5 秒内可撤销，生效后不会恢复已中断的执行');
     expect(dialog.textContent).not.toContain('不会中断');
     expect(within(dialog).getByRole('button', { name: '取消' })).toBeTruthy();
 
@@ -450,15 +450,123 @@ describe('ProjectManagementPage Wave 1B', () => {
     const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
     await user.click(within(failCard).getByRole('button', { name: '更多' }));
     await user.click(screen.getByRole('menuitem', { name: '移除' }));
-    await waitFor(() => {
-      expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
-      expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
-    });
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    expect(mock.matterDismissDecision).not.toHaveBeenCalled();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
     expect(screen.getByRole('status').textContent).toContain('已移除');
     await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
     expect(await screen.findByText('夜间回归构建')).toBeTruthy();
     expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+  });
+
+  it('keeps an undone removal actionable and visible across focus reloads', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    const card = screen.getByText('分阶段发版清单').closest('.card') as HTMLElement;
+    await user.click(within(card).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '移除' }));
+    await waitFor(() => expect(screen.queryByText('分阶段发版清单')).toBeNull());
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('分阶段发版清单')).toBeNull();
+
+    await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
+    expect(await screen.findByText('分阶段发版清单')).toBeTruthy();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('分阶段发版清单')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+
+    const current = records.find((r) => r.id === 'm-choice')!;
+    mock.submitMatterDecision.mockResolvedValueOnce({
+      status: 'resolved',
+      actionId: 'a-after-undo',
+      matter: {
+        ...current,
+        revision: current.revision + 1,
+        status: 'in_progress',
+        decisions: current.decisions.map((d) => ({ ...d, status: 'resolved', answer: '周五晚' })),
+      },
+    });
+    await user.click(screen.getByRole('button', { name: '周五晚' }));
+    await waitFor(() => expect(mock.submitMatterDecision).toHaveBeenCalledWith(expect.objectContaining({
+      answer: '周五晚',
+      decision: expect.objectContaining({ decisionId: 'd-choice' }),
+    })));
+    expect(screen.queryByText('已在微信处理')).toBeNull();
+  });
+
+  it('commits the pending archive immediately when leaving the page', async () => {
+    const user = userEvent.setup();
+    const { container, unmount } = renderPage();
+    await screen.findByText('夜间回归构建');
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    await user.click(within(failCard).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '移除' }));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+    unmount();
+    await waitFor(() => {
+      expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
+      expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
+    });
+  });
+
+  it('commits the pending archive immediately when the page becomes inactive', async () => {
+    const user = userEvent.setup();
+    const { container, rerender } = renderPage();
+    await screen.findByText('夜间回归构建');
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    await user.click(within(failCard).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '移除' }));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+    rerender(
+      <ProjectManagementPage
+        isActive={false}
+        onOpenSession={vi.fn()}
+        onOpenWorkspace={vi.fn()}
+        onNewChat={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
+      expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
+    });
+  });
+
+  it('commits the deferred archive after the undo window expires', async () => {
+    const { container } = renderPage();
+    await screen.findByText('夜间回归构建');
+    vi.useFakeTimers();
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    fireEvent.click(within(failCard).getByRole('button', { name: '更多' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '移除' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    expect(mock.matterDismissDecision).not.toHaveBeenCalled();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
+    expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
   });
 
   it('stops a running matter from the drawer and restores the page item on undo', async () => {
@@ -469,14 +577,15 @@ describe('ProjectManagementPage Wave 1B', () => {
     const drawer = await screen.findByRole('complementary');
     await user.click(within(drawer).getByRole('button', { name: '结束事项' }));
     const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('撤销只恢复本次页面，不会恢复已中断的执行');
+    expect(dialog.textContent).toContain('5 秒内可撤销，生效后不会恢复已中断的执行');
     await user.click(within(dialog).getByRole('button', { name: '停止执行并结束' }));
-    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1' })));
     await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
     await waitFor(() => expect(screen.queryByRole('button', { name: '推进事项 01' })).toBeNull());
+    expect(mock.matterArchive).not.toHaveBeenCalled();
     expect(screen.getByRole('status').textContent).toContain('已结束');
     await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
     expect(await screen.findByRole('button', { name: '推进事项 01' })).toBeTruthy();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
   });
 
   it('archives a dormant matter from the drawer with undo', async () => {
@@ -489,11 +598,12 @@ describe('ProjectManagementPage Wave 1B', () => {
     const drawer = await screen.findByRole('complementary');
     expect(within(drawer).getAllByText('已休眠').length).toBeGreaterThan(0);
     await user.click(within(drawer).getByRole('button', { name: '归档' }));
-    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-dormant' })));
+    await waitFor(() => expect(within(drawer).getAllByText('已归档').length).toBeGreaterThan(0));
+    expect(mock.matterArchive).not.toHaveBeenCalled();
     expect(screen.getByRole('status').textContent).toContain('已归档');
-    expect(within(drawer).getAllByText('已归档').length).toBeGreaterThan(0);
     await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
     await waitFor(() => expect(within(drawer).getAllByText('已休眠').length).toBeGreaterThan(0));
+    expect(mock.matterArchive).not.toHaveBeenCalled();
   });
 
   it('merges into a target and restores both page items on undo', async () => {
@@ -510,14 +620,16 @@ describe('ProjectManagementPage Wave 1B', () => {
     const dialog = await screen.findByRole('dialog');
     await user.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
     await user.click(within(dialog).getByRole('button', { name: '合并' }));
-    await waitFor(() => expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1' })));
-    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-choice' })));
     await waitFor(() => expect(within(screen.getByRole('complementary')).getByText('合并文档.md')).toBeTruthy());
+    expect(mock.matterAddDeliverable).not.toHaveBeenCalled();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
     expect(screen.getByRole('status').textContent).toContain('已合并');
     await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
     await waitFor(() => expect(within(screen.getByRole('complementary')).queryByText('合并文档.md')).toBeNull());
     await user.click(within(screen.getByRole('complementary')).getByRole('button', { name: '关闭' }));
     expect(await screen.findByRole('button', { name: '分阶段发版清单' })).toBeTruthy();
+    expect(mock.matterAddDeliverable).not.toHaveBeenCalled();
+    expect(mock.matterArchive).not.toHaveBeenCalled();
   });
 
   it('keeps artifact type chips usable when a type filter has zero matches', async () => {

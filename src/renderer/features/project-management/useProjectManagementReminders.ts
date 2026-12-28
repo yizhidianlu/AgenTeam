@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 import {
@@ -13,6 +13,11 @@ import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import type { MatterRecord } from '../../../shared/types/matter';
 import { countNeedsMeMatters, isStrictNeedsMeMatter } from './matterViewModel';
+import {
+  applyPendingMatterOverlay,
+  getPendingMatterOverlaySnapshot,
+  subscribePendingMatterOverlay,
+} from './matterPendingOverlay';
 
 const REMINDER_POLL_INTERVAL_MS = 60_000;
 const LOCAL_DEDUP_COOLDOWN_MS = 30 * 60 * 1000;
@@ -103,6 +108,15 @@ export function useProjectManagementReminders({
   const { projects } = useConfig();
   const [matters, setMatters] = useState<MatterRecord[]>([]);
   const [loadState, setLoadState] = useState<ProjectManagementLoadState>('loading');
+  const pendingOverlay = useSyncExternalStore(
+    subscribePendingMatterOverlay,
+    getPendingMatterOverlaySnapshot,
+    getPendingMatterOverlaySnapshot,
+  );
+  const effectiveMatters = useMemo(
+    () => applyPendingMatterOverlay(matters, pendingOverlay),
+    [matters, pendingOverlay],
+  );
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -193,20 +207,20 @@ export function useProjectManagementReminders({
   }, [refresh]);
 
   useEffect(() => {
-    if (loadState !== 'ready' || matters.length === 0) return;
+    if (loadState !== 'ready' || effectiveMatters.length === 0) return;
     void dispatchMatterReminders({
-      matters,
+      matters: effectiveMatters,
       workspacePathById,
       osNotificationsEnabled: osNotificationsRef.current,
       activeProjectManagementTabId: tabIdRef.current,
       inMemoryLastFired: lastFiredRef.current,
     });
-  }, [matters, workspacePathById, loadState]);
+  }, [effectiveMatters, workspacePathById, loadState]);
 
   const alertCount = useMemo(
-    () => (loadState === 'ready' ? countNeedsMeMatters(matters) : 0),
-    [loadState, matters],
+    () => (loadState === 'ready' ? countNeedsMeMatters(effectiveMatters) : 0),
+    [loadState, effectiveMatters],
   );
 
-  return { matters, alertCount, loadState, refresh };
+  return { matters: effectiveMatters, alertCount, loadState, refresh };
 }

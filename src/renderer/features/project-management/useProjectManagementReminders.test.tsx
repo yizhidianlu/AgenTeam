@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { i18n } from '@/i18n';
@@ -34,6 +34,7 @@ vi.mock('@/api/matterClient', async (importOriginal) => {
 });
 
 import { dispatchMatterReminders, useProjectManagementReminders } from './useProjectManagementReminders';
+import { clearPendingMatterOverlay, setPendingMatterOverlay } from './matterPendingOverlay';
 
 function decision(overrides: Partial<MatterDecision> = {}): MatterDecision {
   return {
@@ -121,6 +122,27 @@ describe('useProjectManagementReminders', () => {
       body: '选哪个？',
       sessionId: 'sess-1',
     }));
+  });
+
+  it('reflects deferred archive overlays in the badge and clears them on undo', async () => {
+    mock.matterList.mockResolvedValue([matter('real-1'), matter('real-2')]);
+    const { result } = renderHook(() => useProjectManagementReminders(options));
+    await waitFor(() => expect(result.current.loadState).toBe('ready'));
+    expect(result.current.alertCount).toBe(2);
+
+    act(() => {
+      setPendingMatterOverlay([
+        { ...matter('real-1'), status: 'archived', section: 'earlier', decisions: [] },
+      ]);
+    });
+    expect(result.current.alertCount).toBe(1);
+    expect(result.current.matters.find((item) => item.id === 'real-1')?.status).toBe('archived');
+
+    act(() => {
+      clearPendingMatterOverlay(['real-1']);
+    });
+    expect(result.current.alertCount).toBe(2);
+    expect(result.current.matters.find((item) => item.id === 'real-1')?.status).toBe('needs_me');
   });
 
   it('hides the badge on error and recovers on a later refresh', async () => {
