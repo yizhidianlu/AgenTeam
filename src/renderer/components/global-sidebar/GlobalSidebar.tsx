@@ -420,6 +420,8 @@ interface SidebarNavButtonProps {
   disabled?: boolean;
   hasPopup?: 'menu';
   ariaExpanded?: boolean;
+  /** Rail-only 6px dot at the icon's top-right; expanded rows use a numeric badge instead. */
+  dot?: boolean;
   onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
@@ -468,6 +470,7 @@ function SidebarNavButton({
   disabled,
   hasPopup,
   ariaExpanded,
+  dot = false,
   onClick,
 }: SidebarNavButtonProps) {
   const button = (
@@ -489,6 +492,9 @@ function SidebarNavButton({
       data-global-sidebar-nav-button
     >
       <span className="absolute left-3 flex h-4 w-4 shrink-0 items-center justify-center">{icon}</span>
+      {!expanded && dot && (
+        <span className="global-sidebar-rail-dot" data-global-sidebar-rail-dot aria-hidden="true" />
+      )}
       <span className="global-sidebar-copy global-sidebar-nav-label global-sidebar-label min-w-0 truncate text-left" aria-hidden={!expanded}>
         {label}
       </span>
@@ -2106,6 +2112,7 @@ export default memo(function GlobalSidebar({
                 expanded={false}
                 active={isProjectManagementActive}
                 disabled={!onOpenProjectManagement}
+                dot={projectManagementAlertCount > 0}
                 icon={<GanttIcon className="h-4 w-4" />}
                 label={t('globalSidebar.projectManagement')}
                 onClick={() => onOpenProjectManagement?.()}

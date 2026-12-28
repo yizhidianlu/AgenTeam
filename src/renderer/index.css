@@ -4335,7 +4335,18 @@ html[data-theme-id='agenteam-warm'] .global-sidebar-mode-seg-slider {
 }
 
 .global-sidebar-nav-dot-accent {
-  background: var(--error);
+  background: var(--accent);
+}
+
+.global-sidebar-rail-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--accent);
+  pointer-events: none;
 }
 
 .global-sidebar-nav-dot-success {

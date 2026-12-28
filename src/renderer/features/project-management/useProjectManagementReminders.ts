@@ -1,5 +1,4 @@
-import { useWaitingInbox } from './waitingInbox';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 import {
@@ -13,6 +12,12 @@ import { i18n } from '@/i18n';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import type { MatterRecord } from '../../../shared/types/matter';
+import { countNeedsMeMatters, isStrictNeedsMeMatter } from './matterViewModel';
+import {
+  applyPendingMatterOverlay,
+  getPendingMatterOverlaySnapshot,
+  subscribePendingMatterOverlay,
+} from './matterPendingOverlay';
 
 const REMINDER_POLL_INTERVAL_MS = 60_000;
 const LOCAL_DEDUP_COOLDOWN_MS = 30 * 60 * 1000;
@@ -47,7 +52,7 @@ export async function dispatchMatterReminders({
   const firedIds: string[] = [];
 
   for (const matter of matters) {
-    if ((matter.snoozedUntilMs ?? 0) > nowMs || matter.confidenceTier !== 'confirmed' || matter.status !== 'needs_me') {
+    if ((matter.snoozedUntilMs ?? 0) > nowMs || !isStrictNeedsMeMatter(matter)) {
       continue;
     }
     const decision = getActiveMatterDecision(matter);
@@ -89,16 +94,29 @@ export interface UseProjectManagementRemindersOptions {
   projectManagementTabId: string | null;
 }
 
+export type ProjectManagementLoadState = 'loading' | 'ready' | 'error' | 'unavailable';
+
 export function useProjectManagementReminders({
   osNotificationsEnabled,
   projectManagementTabId,
 }: UseProjectManagementRemindersOptions): {
   matters: MatterRecord[];
   alertCount: number;
+  loadState: ProjectManagementLoadState;
   refresh: () => Promise<void>;
 } {
   const { projects } = useConfig();
   const [matters, setMatters] = useState<MatterRecord[]>([]);
+  const [loadState, setLoadState] = useState<ProjectManagementLoadState>('loading');
+  const pendingOverlay = useSyncExternalStore(
+    subscribePendingMatterOverlay,
+    getPendingMatterOverlaySnapshot,
+    getPendingMatterOverlaySnapshot,
+  );
+  const effectiveMatters = useMemo(
+    () => applyPendingMatterOverlay(matters, pendingOverlay),
+    [matters, pendingOverlay],
+  );
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -128,7 +146,13 @@ export function useProjectManagementReminders({
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!matterStoreAvailable()) return;
+    if (!matterStoreAvailable()) {
+      if (mountedRef.current) {
+        setMatters([]);
+        setLoadState('unavailable');
+      }
+      return;
+    }
     if (inFlightRef.current) {
       pendingRefreshRef.current = true;
       return;
@@ -138,9 +162,13 @@ export function useProjectManagementReminders({
       const list = await matterList(false);
       if (mountedRef.current) {
         setMatters(list);
+        setLoadState('ready');
       }
     } catch {
-      // Ignore early boot transient errors; next tick or event will resync.
+      // Never show a stale or unverified badge: the next tick or event resyncs without a red dot.
+      if (mountedRef.current) {
+        setLoadState('error');
+      }
     } finally {
       inFlightRef.current = false;
       if (pendingRefreshRef.current && mountedRef.current) {
@@ -179,17 +207,20 @@ export function useProjectManagementReminders({
   }, [refresh]);
 
   useEffect(() => {
-    if (matters.length === 0) return;
+    if (loadState !== 'ready' || effectiveMatters.length === 0) return;
     void dispatchMatterReminders({
-      matters,
+      matters: effectiveMatters,
       workspacePathById,
       osNotificationsEnabled: osNotificationsRef.current,
       activeProjectManagementTabId: tabIdRef.current,
       inMemoryLastFired: lastFiredRef.current,
     });
-  }, [matters, workspacePathById]);
+  }, [effectiveMatters, workspacePathById, loadState]);
 
-  const { alertCount } = useWaitingInbox(matters);
+  const alertCount = useMemo(
+    () => (loadState === 'ready' ? countNeedsMeMatters(effectiveMatters) : 0),
+    [loadState, effectiveMatters],
+  );
 
-  return { matters, alertCount, refresh };
+  return { matters: effectiveMatters, alertCount, loadState, refresh };
 }
