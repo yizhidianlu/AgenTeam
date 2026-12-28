@@ -59,8 +59,12 @@ pub(super) fn valid_scope(scope: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Entry {
     home: String,
-    kind: Kind,
+    pub(super) kind: Kind,
     state: State,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    team_confirmed: bool,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    manual_lock:bool,
     scopes: BTreeSet<String>,
     sensitivity: Sensitivity,
     evidence: BTreeSet<String>,
@@ -84,7 +88,7 @@ impl Entry {
     pub(super) fn legacy(home: &str, aliases: Vec<String>) -> Self {
         Self {
             home: home.into(), kind: Kind::Episode, state: State::Active,
-            scopes: BTreeSet::new(), sensitivity: Sensitivity::Normal, evidence: BTreeSet::new(),
+            team_confirmed:false, manual_lock:false, scopes: BTreeSet::new(), sensitivity: Sensitivity::Normal, evidence: BTreeSet::new(),
             pending: false, watermark: None, aliases, effective_from: None, effective_until: None,
             supersedes: None, superseded_by: None, retained:false, lease_until:None,
         }
@@ -96,12 +100,16 @@ impl Entry {
         }
     }
     pub(super) fn set_note(&mut self, scope:&str) {
+        self.team_confirmed=scope.starts_with("team:");
         self.kind = Kind::AgentNote;
         self.scopes = BTreeSet::from([scope.to_owned()]);
     }
 
+    fn quarantined(&self)->bool{
+        !self.team_confirmed && self.scopes.iter().any(|s|s.starts_with("team:"))
+    }
     fn live(&self) -> bool {
-        !self.pending && self.visible_in_inbox()
+        !self.pending && !self.quarantined() && self.visible_in_inbox()
     }
 
     fn visible_in_inbox(&self) -> bool {
@@ -158,6 +166,7 @@ impl Catalog {
             out.evidence.insert(id.clone());
         }
         if out.scopes.is_empty() || !out.scopes.iter().all(|s| valid_scope(s)) { return Err(KnowledgeErrorCode::KbAccessDenied); }
+        out.team_confirmed=out.scopes.iter().any(|s|s.starts_with("team:"));
         Ok(out)
     }
 
@@ -188,6 +197,12 @@ impl Catalog {
             if !visited.insert(parent.clone()) { continue; }
             for (key, item) in &mut self.entries {
                 if item.evidence.contains(&parent) {
+                    if let Some(d)=self.derived.get_mut(key).filter(|d|d.user_locked){
+                        d.refs.remove(&parent);
+                        item.evidence.remove(&parent);
+                        d.evidence_removed=true;
+                        continue;
+                    }
                     item.state = State::Archived;
                     queue.push(key.clone());
                 }
@@ -262,7 +277,21 @@ impl StoreFiles {
                 }
             }
         }
+        self.team_audit(&c)?;
         Ok(c)
+    }
+
+    fn team_audit(&self,c:&Catalog)->StoreResult<()> {
+        const AUDIT:&str="memory/team-scope-audit-v1.json";
+        #[derive(Serialize,Deserialize)]
+        struct Audit{version:u8,quarantined_ids:BTreeSet<String>}
+        let old:Option<Audit>=self.read_json(AUDIT)?;
+        if old.as_ref().is_some_and(|a|a.version!=1){return Err(KbStoreCorrupt)}
+        let quarantined_ids=c.entries.iter().filter(|(_,e)|e.quarantined() && !e.pending && e.state==State::Active).map(|(id,_)|id.clone()).collect();
+        if old.is_none_or(|a|a.quarantined_ids!=quarantined_ids){
+            self.write_json(AUDIT,&Audit{version:1,quarantined_ids})?;
+        }
+        Ok(())
     }
 
     fn prepare_memory(&self, c: &Catalog, change: Option<&Projection>) -> StoreResult<Manifest> {

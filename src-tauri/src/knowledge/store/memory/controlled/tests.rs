@@ -62,7 +62,10 @@ fn approval_survives_sync_and_user_switch_is_live() {
     };
     let id = publish(1).unwrap().id;
     assert!(store.controlled(&a, "read", json!({"id":id})).is_err());
-    store.controlled(&a, "approve", json!({"id":id})).unwrap();
+    for args in [json!({"id":id}),json!({"id":id,"owner":""}),json!({"id":id,"owner":"team:ghost"})] {
+        assert_eq!(store.controlled(&a,"approve",args),Err(KbInvalidInput));
+    }
+    store.controlled(&a, "approve", json!({"id":id,"owner":"user"})).unwrap();
     assert_eq!(
         publish(2).unwrap().provenance.unwrap().admission,
         Admission::Admitted

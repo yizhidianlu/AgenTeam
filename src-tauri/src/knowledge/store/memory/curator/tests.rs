@@ -34,7 +34,7 @@ fn source(store: &KnowledgeStore, name: &str, text: &str) -> String {
                 audience: controlled::Audience::Desktop,
             },
             "approve",
-            json!({"id":id}),
+            json!({"id":id,"owner":"user"}),
         )
         .unwrap();
     id
@@ -88,6 +88,28 @@ fn local_round_undo_preserves_locked_and_forgotten() {
             assert!(!c.entries.contains_key(&b));
             assert_eq!(c.derived[&beta].text, "manual");
             assert!(c.entries.contains_key(&a));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn wave_forget_keeps_locked_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = KnowledgeStore::new(dir.path().into());
+    let a = source(&store, "a", "@Alpha first\n@Beta second");
+    let round = store
+        .curate(Policy::default(), |_, _, _, _| panic!("local"))
+        .unwrap();
+    let id = &round.changes[0].id;
+    store.edit_derived(id, "manual").unwrap();
+    store.dismiss_pool_source(&a).unwrap();
+    store
+        .locked(|f, _| {
+            let c = f.snapshot()?;
+            let fact = &c.derived[id];
+            assert!(fact.evidence_removed && fact.valid(f, &c)?);
+            assert_eq!(c.derived.len(), 1);
             Ok(())
         })
         .unwrap();
@@ -214,7 +236,7 @@ fn simultaneous_budget_and_single_undo_are_durable() {
     let fact = first.changes.iter().find(|x| x.kind == Kind::Fact).unwrap();
     let mut rx = store.subscribe_changes();
     let receipt = store.undo_curator(&first.round_id, Some(&fact.id)).unwrap();
-    assert_eq!(receipt.undone, [fact.id.clone()]);
+    assert_eq!(receipt.undone.as_slice(), std::slice::from_ref(&fact.id));
     assert!(
         matches!(rx.try_recv(),Ok(KnowledgeChange::SourceRemoved{source_id,..}) if source_id==fact.id)
     );

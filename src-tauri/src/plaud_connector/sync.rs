@@ -423,6 +423,7 @@ pub fn sync_once(
     let listed = list_all(session)?;
     let mut report = SyncReport::default();
     for recording in listed {
+        session.before_write()?;
         let key = match &state.account_id {
             Some(account) => format!("{}@{account}:{}", region.as_str(), recording.file_id),
             None => item_key(region, &recording.file_id),
@@ -487,6 +488,7 @@ pub fn sync_once(
                         if revision == item.record_revision
                             && item.fingerprint.as_deref() != Some(print.as_str()) =>
                     {
+                        session.before_write()?;
                         match sink.update(&record_id, &fetched.content, revision) {
                             Ok(revision) => {
                                 item.record_revision = revision;
@@ -509,6 +511,7 @@ pub fn sync_once(
                 item.record_id = Some(id.to_string());
                 state.items.insert(key.clone(), item.clone());
                 persist(state)?;
+                session.before_write()?;
                 match sink.import(id, &fetched.content, fetched.recorded_at_ms.unwrap_or(0)) {
                     Ok((record_id, revision)) => {
                         item.record_id = Some(record_id);

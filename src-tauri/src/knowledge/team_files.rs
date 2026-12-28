@@ -1,0 +1,393 @@
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Team {
+    pub bound: Vec<String>,
+    pub id: String,
+    pub name: String,
+    pub agent: String,
+    pub root: String,
+    pub cwd: PathBuf,
+}
+pub(super) fn teams(f: &StoreFiles) -> StoreResult<Vec<Team>> {
+    let targets = profile::targets(f)?;
+    if targets.len() <= 1 {
+        return Ok(vec![]);
+    }
+    let (_, bytes) = read_app_data_file_no_follow(&f.app, "projects.json", MAX_JSON_BYTES)
+        .map_err(|_| KbStoreUnavailable)?;
+    let rows: Vec<Value> =
+        serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
+            .map_err(|_| KbStoreCorrupt)?;
+    let config: Value = if f
+        .app
+        .join("config.json")
+        .try_exists()
+        .map_err(|_| KbStoreUnavailable)?
+    {
+        let (_, raw) = read_app_data_file_no_follow(&f.app, "config.json", MAX_JSON_BYTES)
+            .map_err(|_| KbStoreUnavailable)?;
+        serde_json::from_slice(raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw))
+            .map_err(|_| KbStoreCorrupt)?
+    } else {
+        Value::Null
+    };
+    let mut out = vec![];
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let (Some(id), Some(agent), Some(path)) = (
+            row["id"].as_str(),
+            row["agentId"].as_str(),
+            row["path"].as_str(),
+        ) else {
+            continue;
+        };
+        if !valid_scope(&format!("team:{id}")) || !ids.insert(id.to_owned()) {
+            return Err(KbStoreCorrupt);
+        }
+        if row["internal"] == true || row["isInternal"] == true {
+            continue;
+        }
+        let home = Path::new(
+            row["teamHomePath"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(path),
+        );
+        let Some(base) = home.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if !home.is_absolute()
+            || fs::canonicalize(base).ok().as_ref() != Some(&f.app)
+            || !fs::symlink_metadata(home).is_ok_and(|m| m.is_dir() && !metadata_is_link_like(&m))
+            || !fs::symlink_metadata(home.parent().ok_or(KbInvalidInput)?)
+                .is_ok_and(|m| m.is_dir() && !metadata_is_link_like(&m))
+        {
+            continue;
+        }
+        let root = home
+            .strip_prefix(base)
+            .map_err(|_| KbInvalidInput)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !targets
+            .get(&format!("{root}/.claude/rules/03-USER.md"))
+            .is_some_and(|set| set.contains(agent))
+        {
+            continue;
+        }
+        let cfg = config["agents"]
+            .as_array()
+            .and_then(|v| v.iter().find(|a| a["id"] == agent))
+            .unwrap_or(&Value::Null);
+        let bound = cfg["knowledgeBaseIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let name = cfg["name"]
+            .as_str()
+            .or(row["displayName"].as_str())
+            .or(row["name"].as_str())
+            .or_else(|| home.file_name()?.to_str())
+            .unwrap_or(id);
+        out.push(Team {
+            bound,
+            id: id.into(),
+            name: name.into(),
+            agent: agent.into(),
+            root,
+            cwd: path.into(),
+        });
+    }
+    Ok(out)
+}
+pub(super) fn owner(f: &StoreFiles, v: Option<&str>) -> StoreResult<String> {
+    let value = v.ok_or(KbInvalidInput)?;
+    if value == "user"
+        || (value.starts_with("team:")
+            && teams(f)?.iter().any(|t| format!("team:{}", t.id) == value))
+    {
+        Ok(value.into())
+    } else {
+        Err(KbInvalidInput)
+    }
+}
+pub(super) fn sha(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+pub(super) fn names(root: &Path, dir: &str) -> Vec<String> {
+    let mut names = vec![];
+    let mut path = root.to_owned();
+    for part in dir.split('/') {
+        path.push(part);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !metadata_is_link_like(&m)) {
+            return vec![];
+        }
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            if let Some(name) = e
+                .file_name()
+                .to_str()
+                .filter(|s| s.ends_with(".md") && !s.contains([':', '\\']))
+            {
+                names.push(format!("{dir}/{name}"))
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Block {
+    id: String,
+    path: String,
+    title: String,
+    category: String,
+    text: String,
+    start: usize,
+    end: usize,
+    revision: String,
+}
+fn split(team: &Team, path: &str, raw: &str, category: &str) -> Vec<Block> {
+    let mut out = vec![];
+    let revision = sha(raw);
+    let mut title = String::new();
+    let mut seen = BTreeMap::new();
+    let mut at = 0;
+    let mut start = 0;
+    for line in raw.split_inclusive('\n').chain(std::iter::once("")) {
+        let stripped = line.trim_start_matches('#');
+        if line.is_empty() || (stripped.len() != line.len() && stripped.starts_with(' ')) {
+            let chunk = &raw[start..at];
+            let text = chunk.trim_matches(['\n', '\r']);
+            if !text.trim().is_empty() {
+                let offset = start + chunk.len() - chunk.trim_start_matches(['\n', '\r']).len();
+                let index = seen.entry(title.clone()).or_insert(0);
+                let id = format!("tf:{}:{}:{}:{}", team.id, path, sha(&title), index);
+                *index += 1;
+                out.push(Block {
+                    id,
+                    path: path.into(),
+                    title: title.clone(),
+                    category: category.into(),
+                    text: text.into(),
+                    start: offset,
+                    end: offset + text.len(),
+                    revision: revision.clone(),
+                });
+            }
+            title = stripped.trim().into();
+            start = at + line.len();
+        }
+        at += line.len();
+    }
+    out
+}
+type Locks = BTreeMap<String, Block>;
+fn key(t: &Team) -> String {
+    format!("memory/file-locks/{}.json", sha(&t.id))
+}
+fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
+    let mut paths = vec![(
+        format!("{}/.claude/rules/04-MEMORY.md", t.root),
+        "long_term",
+    )];
+    paths.extend(
+        names(&f.app, &format!("{}/memory/topics", t.root))
+            .into_iter()
+            .map(|s| (s, "topic")),
+    );
+    paths.extend(
+        names(&f.app, &format!("{}/memory", t.root))
+            .into_iter()
+            .filter(|s| {
+                chrono::NaiveDate::parse_from_str(s.rsplit('/').next().unwrap_or(""), "%Y-%m-%d.md")
+                    .is_ok()
+            })
+            .map(|s| (s, "journal")),
+    );
+    let mut map = BTreeMap::new();
+    for (path, category) in paths {
+        if let Some(raw) = profile::disk(f, &path)? {
+            for block in split(t, &path, &raw, category) {
+                map.insert(block.id.clone(), block);
+            }
+        }
+    }
+    Ok(map)
+}
+pub(super) fn rows(f: &StoreFiles, t: &Team) -> StoreResult<Vec<Value>> {
+    let mut blocks = blocks(f, t)?;
+    let locks: Locks = f.read_json(&key(t))?.unwrap_or_default();
+    for (id, b) in &locks {
+        blocks.entry(id.clone()).or_insert_with(|| b.clone());
+    }
+    let mut rows = vec![];
+    let mut revisions = BTreeMap::new();
+    for (id, b) in blocks {
+        let lock = locks.get(&id);
+        if !b.path.starts_with(&format!("{}/", t.root)) {
+            return Err(KbStoreCorrupt);
+        }
+        if !revisions.contains_key(&b.path) {
+            revisions.insert(
+                b.path.clone(),
+                sha(&profile::disk(f, &b.path)?.unwrap_or_default()),
+            );
+        }
+        let revision = &revisions[&b.path];
+        let missing = revision != &b.revision;
+        let conflict = missing || lock.is_some_and(|l| l.text != b.text);
+        rows.push(json!({"id":id,"teamName":t.name,"workspaceId":t.id,"owner":format!("team:{}",t.id),"origin":"team_file","category":b.category,"title":b.title,"path":b.path,"revision":revision,"currentDiskText":if missing{""}else{&b.text},"text":if missing{""}else{&b.text},"locked":lock.is_some(),"lockedText":lock.map(|l|&l.text),"state":if conflict{"conflict"}else{"active"}}));
+    }
+    Ok(rows)
+}
+pub(super) fn change(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
+    let id = r["id"].as_str().ok_or(KbInvalidInput)?;
+    let t = teams(f)?
+        .into_iter()
+        .find(|t| id.starts_with(&format!("tf:{}:", t.id)))
+        .ok_or(KbNotFound)?;
+    let mut locks: Locks = f.read_json(&key(&t))?.unwrap_or_default();
+    let current = blocks(f, &t)?.remove(id);
+    let missing = current.is_none();
+    let mut b = current
+        .or_else(|| locks.get(id).cloned())
+        .ok_or(KbNotFound)?;
+    if !b.path.starts_with(&format!("{}/", t.root)) || b.category == "journal" {
+        return Err(KbAccessDenied);
+    }
+    let mut raw = profile::disk(f, &b.path)?.unwrap_or_default();
+    if r["revision"] != sha(&raw) {
+        return Err(KbJobConflict);
+    }
+    if r["action"] != "merge" && (missing || locks.get(id).is_some_and(|l| l.text != b.text)) {
+        return Err(KbJobConflict);
+    }
+    let locked = r["locked"].as_bool().unwrap_or(true);
+    if r["action"] != "lock" {
+        let text = if r["action"] == "forget" {
+            ""
+        } else {
+            r["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 65536)
+                .ok_or(KbInvalidInput)?
+        };
+        if text.lines().any(|s| s.starts_with('#')) {
+            return Err(KbInvalidInput);
+        }
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        b.text = text.replace("\r\n", "\n").replace('\n', nl);
+        if missing {
+            let heading = if b.title.is_empty() {
+                String::new()
+            } else {
+                format!("## {}{nl}", b.title)
+            };
+            if b.title.is_empty() {
+                raw.insert_str(0, &format!("{}{nl}", b.text));
+            } else {
+                raw.push_str(&format!("{nl}{heading}{}{nl}", b.text));
+            }
+        } else {
+            raw.replace_range(b.start..b.end, &b.text);
+        }
+        if raw.len() > 256 * 1024 {
+            return Err(KbLimitExceeded);
+        }
+        if r["revision"] != sha(&profile::disk(f, &b.path)?.unwrap_or_default()) {
+            return Err(KbJobConflict);
+        }
+        write_app_data_file_no_follow(&f.app, &b.path, raw.as_bytes())
+            .map_err(|_| KbStoreUnavailable)?;
+        b.revision = sha(&raw);
+    }
+    if locked && r["action"] != "forget" {
+        locks.insert(id.into(), b);
+    } else {
+        locks.remove(id);
+    }
+    f.write_json(&key(&t), &locks)?;
+    Ok(json!({"id":id,"revision":sha(&raw),"affected":1}))
+}
+
+pub(super) fn copy(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
+    let teams = teams(f)?;
+    let target = teams
+        .iter()
+        .find(|t| r["targetWorkspaceId"] == t.id)
+        .ok_or(KbInvalidInput)?;
+    let id = r["id"].as_str().ok_or(KbInvalidInput)?;
+    let src = teams
+        .iter()
+        .find(|t| id.starts_with(&format!("tf:{}:", t.id)))
+        .ok_or(KbNotFound)?;
+    let block = blocks(f, src)?.remove(id).ok_or(KbNotFound)?;
+    if r["revision"] != block.revision {
+        return Err(KbJobConflict);
+    }
+    let path = format!("{}/.claude/rules/04-MEMORY.md", target.root);
+    let before = profile::disk(f, &path)?.unwrap_or_default();
+    let nl = if before.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let next = format!(
+        "{before}{nl}## {}{nl}{}{nl}",
+        block.title,
+        block.text.replace("\r\n", "\n").replace('\n', nl)
+    );
+    if next.len() > 256 * 1024 {
+        return Err(KbLimitExceeded);
+    }
+    if profile::disk(f, &path)?.unwrap_or_default() != before {
+        return Err(KbJobConflict);
+    }
+    write_app_data_file_no_follow(&f.app, &path, next.as_bytes())
+        .map_err(|_| KbStoreUnavailable)?;
+    Ok(json!({"revision":sha(&next)}))
+}
+
+const RECEIPTS: &str = "memory/file-lock-receipts.json";
+pub(super) fn receipts(f: &StoreFiles) -> StoreResult<Vec<Value>> {
+    Ok(f.read_json(RECEIPTS)?.unwrap_or_default())
+}
+
+// The automatic writer must supply the exact bytes it published. A later
+// external edit wins. Never expose writer attribution as a renderer parameter.
+impl KnowledgeStore {
+    pub fn reconcile_team_file_locks(
+        &self,
+        workspace: &str,
+        published: &BTreeMap<String, String>,
+    ) -> StoreResult<Value> {
+        self.locked(|f,_|{
+        let team=teams(f)?.into_iter().find(|t|t.id==workspace).ok_or(KbNotFound)?;
+        let mut restored=vec![];
+        let mut expected=published.clone();
+        for row in rows(f,&team)?{
+            if row["state"]!="conflict"{continue}
+            let path=row["path"].as_str().ok_or(KbStoreCorrupt)?;
+            let Some(revision)=expected.get(path) else{continue};
+            if published.get(path).map(String::as_str)!=row["revision"].as_str(){continue}
+            let result=change(f,&json!({"action":"merge","id":row["id"],"revision":revision,"text":row["lockedText"]}))?;
+            expected.insert(path.to_string(),result["revision"].as_str().ok_or(KbStoreCorrupt)?.into());
+            restored.push(row["id"].clone());
+        }
+        let result=json!({"restoredBlocks":restored.len(),"ids":restored,"workspaceId":workspace,"at":Utc::now().timestamp_millis()});
+        if !restored.is_empty(){
+            let mut history=receipts(f)?;
+            history.push(result.clone());
+            f.write_json(RECEIPTS,&history)?;
+        }
+        Ok(result)
+    })
+    }
+}

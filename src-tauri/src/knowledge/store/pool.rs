@@ -152,7 +152,7 @@ impl StoreFiles {
             .collect())
     }
 
-    fn source_ids(&self, kb: &str) -> StoreResult<Vec<KnowledgeSourceId>> {
+    pub(super) fn source_ids(&self, kb: &str) -> StoreResult<Vec<KnowledgeSourceId>> {
         let Some(parent) = self.source_parent(kb)? else {
             return Ok(Vec::new());
         };
@@ -366,7 +366,7 @@ impl KnowledgeStore {
             }
             let parent = files.root.join(&pool).join("sources");
             let aliases = files.aliases(&pool, RECORD_FEED, &owner)?;
-            let feed = if checked.note_scope().is_some() { "note" } else if aliases.len() > 2 { "plaud" } else { RECORD_FEED };
+            let feed = if checked.note_scope().is_some_and(|s|!s.starts_with("project:")) {"external_ai:memory"} else if checked.note_scope().is_some() { "note" } else if aliases.len() > 2 { "plaud" } else { RECORD_FEED };
             let Some(policy) = checked.authorize(files, feed, &owner.id)? else { return Ok(None); };
             if markdown.len() > policy.max_bytes { return Err(KbLimitExceeded); }
             let admission = if policy.default_admission == "auto" { Admission::Admitted } else { Admission::Pending };
@@ -416,7 +416,10 @@ impl KnowledgeStore {
                 let entry = catalog.entries.get_mut(&source.id).ok_or(KbStoreCorrupt)?;
                 entry.watermark = Some(watermark.clone());
                 entry.pending = source.provenance.as_ref().is_some_and(|p| p.admission == Admission::Pending);
-                if let Some(scope) = checked.note_scope() { entry.set_note(scope); }
+                if let Some(scope) = checked.note_scope() {
+                    entry.set_note(scope);
+                    if feed.starts_with("external_ai:"){entry.kind=memory::Kind::Episode;}
+                }
                 else if selected.is_none() {
                     let rules: BTreeMap<String,i64> = files.read_json("memory/feed-retention.json")?.unwrap_or_default();
                     entry.set_feed_expiry(rules.get(feed).copied().unwrap_or_default());

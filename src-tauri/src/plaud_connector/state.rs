@@ -45,6 +45,8 @@ pub struct SyncedItem {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_disabled_plugin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,7 +78,6 @@ impl StateFile {
         Self { path }
     }
 
-    #[cfg(test)]
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }

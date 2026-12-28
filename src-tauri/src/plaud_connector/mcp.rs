@@ -189,6 +189,7 @@ impl<'a> McpSession<'a> {
         }
     }
 
+    pub fn before_write(&self)->PlaudResult<()> {self.http.before_write()}
     fn post(&mut self, body: Value) -> PlaudResult<Response> {
         let mut headers = vec![
             (

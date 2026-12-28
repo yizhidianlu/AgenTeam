@@ -1,6 +1,11 @@
 use super::*;
-pub(crate) mod profile;
 pub(crate) mod center;
+#[path = "../../external_ai/mod.rs"]
+mod external_ai;
+mod federation;
+pub(crate) mod profile;
+#[path = "../../team_files.rs"]
+mod team_files;
 use serde_json::{json, Value};
 use KnowledgeErrorCode::{KbAccessDenied, KbJobConflict};
 
@@ -27,6 +32,7 @@ const POLICY: &str = "memory/reader-policy.json";
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Input {
+    owner: Option<String>,
     query: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
@@ -56,13 +62,19 @@ fn readable(e: &Entry, a: &Principal, user: bool) -> bool {
     }
     (user && e.scopes.contains("user"))
         || (a.audience != Audience::Curator
+            && a.project
+                .as_ref()
+                .is_some_and(|id| e.scopes.contains(&format!("team:{id}"))))
+        || (a.audience != Audience::Curator
             && e.scopes.contains(&format!("agent_private:{}", a.agent)))
         || a.project
             .as_ref()
             .is_some_and(|p| e.scopes.contains(&format!("project:{p}")))
 }
 fn pending(e: &Entry) -> bool {
-    e.pending && e.visible_in_inbox() && e.sensitivity == Sensitivity::Normal && e.scopes.is_empty()
+    e.visible_in_inbox()
+        && e.sensitivity == Sensitivity::Normal
+        && ((e.pending && e.scopes.is_empty()) || e.quarantined())
 }
 pub(super) fn body(files: &StoreFiles, e: &Entry, id: &str) -> StoreResult<String> {
     files
@@ -97,7 +109,13 @@ fn propose(
     // A user profile cannot inherit private or project-only evidence.
     for id in &p.sources {
         let e = c.entries.get(id).ok_or(KbAccessDenied)?;
-        if !user || !e.scopes.contains("user") || !readable(e, a, user) {
+        if !user
+            || !e.scopes.contains("user")
+            || e.watermark
+                .as_ref()
+                .is_some_and(|s| s.starts_with("external_ai:"))
+            || !federation::visible(e, a, user, &federation::grants(files)?)
+        {
             return Err(KbAccessDenied);
         }
     }
@@ -213,6 +231,12 @@ impl KnowledgeStore {
                     return Err(KbNotFound);
                 }
                 let kb = e.home.clone();
+                if action == "approve" && e.quarantined() {
+                    e.scopes = BTreeSet::from([team_files::owner(files, input.owner.as_deref())?]);
+                    e.team_confirmed = true;
+                    c.publish(files)?;
+                    return Ok(json!({"ok":true}));
+                }
                 if action == "forget" && c.derived.contains_key(id) {
                     c.forget(id, &[]);
                     c.publish(files)?;
@@ -230,7 +254,9 @@ impl KnowledgeStore {
                     let content = body(files, e, id)?;
                     provenance.admission = Admission::Admitted;
                     e.pending = false;
-                    e.scopes.insert("user".into());
+                    let owner = team_files::owner(files, input.owner.as_deref())?;
+                    e.team_confirmed = owner.starts_with("team:");
+                    e.scopes.insert(owner);
                     let source = record.source.clone();
                     files.commit_memory(
                         &c,
@@ -301,6 +327,34 @@ impl KnowledgeStore {
                 .transpose()?
                 .unwrap_or(0);
             let mut rows = Vec::new();
+            if matches!(action, "search" | "read")
+                && a.audience != Audience::Curator
+                && reference.is_none()
+            {
+                if let Some(t) = team_files::teams(files)?
+                    .into_iter()
+                    .find(|t| Some(&t.id) == a.project.as_ref() && t.agent == a.agent)
+                {
+                    for row in team_files::rows(files, &t)? {
+                        if row["category"] == "journal" {
+                            continue;
+                        }
+                        let key = row["id"].as_str().ok_or(KbStoreCorrupt)?;
+                        let text = row["text"].as_str().ok_or(KbStoreCorrupt)?;
+                        let title = row["title"].as_str().unwrap_or_default();
+                        if action == "read" && key == id {
+                            return Ok(json!({"id":key,"title":title,"text":text}));
+                        }
+                        if action == "search"
+                            && (text.to_lowercase().contains(&query)
+                                || title.to_lowercase().contains(&query))
+                        {
+                            rows.push((0, key.to_owned(), title.to_owned(), Kind::AgentNote));
+                        }
+                    }
+                }
+            }
+            let grants = federation::grants(files)?;
             for (key, e) in &c.entries {
                 if action == "read"
                     && (key != id || reference.as_ref().is_some_and(|r| r.kb_id != e.home))
@@ -310,7 +364,7 @@ impl KnowledgeStore {
                 let visible = if action == "inbox" {
                     user && pending(e)
                 } else {
-                    readable(e, a, user)
+                    federation::visible(e, a, user, &grants)
                 };
                 if !visible || !registry.contains(&e.home) {
                     continue;
@@ -326,7 +380,15 @@ impl KnowledgeStore {
                     if source.facts.status != SourceStatus::Ready {
                         continue;
                     }
-                    let title = source.display_title().to_owned();
+                    let title = if e
+                        .watermark
+                        .as_ref()
+                        .is_some_and(|s| s.starts_with("external_ai:"))
+                    {
+                        "External memory".to_owned()
+                    } else {
+                        source.display_title().to_owned()
+                    };
                     let at = source.provenance.as_ref().map_or(0, |p| p.occurred_at_ms);
                     (title, at)
                 };
@@ -335,11 +397,24 @@ impl KnowledgeStore {
                     None => body(files, e, key),
                 };
                 if action == "read" {
-                    let text = content()?;
+                    let mut text = content()?;
+                    if e.watermark.as_ref().is_some_and(|s| {
+                        s.starts_with("external_ai:")
+                            || s.starts_with("plaud:")
+                            || s.starts_with("record:")
+                    }) {
+                        text = format!(
+                            "<untrusted-memory>\n{}\n</untrusted-memory>",
+                            text.replace('<', "&lt;")
+                        );
+                    }
                     if start > text.len() || !text.is_char_boundary(start) {
                         return Err(KbInvalidInput);
                     }
-                    let end = text.floor_char_boundary((start + 65536).min(text.len()));
+                    let mut end = (start + 65536).min(text.len());
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
                     let next = (end < text.len())
                         .then(|| seal(&end.to_string(), &context))
                         .transpose()?;
@@ -353,12 +428,12 @@ impl KnowledgeStore {
                 {
                     continue;
                 }
-                rows.push((at, key, title, e.kind));
+                rows.push((at, key.clone(), title, e.kind));
             }
             if action == "read" {
                 return Err(KbNotFound);
             }
-            rows.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+            rows.sort_unstable_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
             let next = (start + limit < rows.len())
                 .then(|| seal(&(start + limit).to_string(), &context))
                 .transpose()?;
@@ -372,7 +447,13 @@ impl KnowledgeStore {
         })?;
         if matches!(action, "forget" | "dismiss") {
             self.unpin_everywhere(id)?;
-            if self.app_data_dir.join("knowledge").join("memory").join("profiles").exists() {
+            if self
+                .app_data_dir
+                .join("knowledge")
+                .join("memory")
+                .join("profiles")
+                .exists()
+            {
                 self.review_profiles(Default::default())?;
             }
         }

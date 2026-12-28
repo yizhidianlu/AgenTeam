@@ -17,10 +17,12 @@ mod tests;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Derived {
     pub(super) text: String,
-    refs: BTreeMap<String, String>,
+    pub(super) refs: BTreeMap<String, String>,
     pub(super) at: i64,
-    rev: String,
-    user_locked: bool,
+    pub(super) rev: String,
+    pub(super) user_locked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) evidence_removed: bool,
 }
 fn revision(f: &StoreFiles, e: &Entry, id: &str) -> StoreResult<String> {
     let s = f.require_source(&e.home, id)?;
@@ -45,7 +47,7 @@ impl Derived {
                 return Ok(false);
             }
         }
-        Ok(!self.refs.is_empty())
+        Ok(!self.refs.is_empty() || (self.user_locked && self.evidence_removed))
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -179,6 +181,7 @@ impl Catalog {
             refs,
             at: r.at,
             rev: Uuid::new_v4().to_string(),
+            evidence_removed: false,
             user_locked: false,
         };
         if !after.valid(f, self)? {
@@ -303,6 +306,9 @@ impl KnowledgeStore {
                     continue;
                 }
                 if !matches!(e.kind, Kind::Episode | Kind::Material)
+                    || e.watermark
+                        .as_ref()
+                        .is_some_and(|s| s.starts_with("external_ai:"))
                     || !e.live()
                     || e.scopes.is_empty()
                     || e.sensitivity == Sensitivity::Sensitive
@@ -403,6 +409,7 @@ impl KnowledgeStore {
                     at: r.at,
                     rev: String::new(),
                     refs: batch.clone(),
+                    evidence_removed: false,
                     user_locked: false,
                 };
                 let selected = f.read_json::<Policy>(SETTINGS)?;
@@ -501,8 +508,10 @@ impl KnowledgeStore {
                 let mut rounds = c.rounds.values().collect::<Vec<_>>();
                 rounds.sort_by_key(|r| std::cmp::Reverse(r.at));
                 let policy = f.read_json::<Policy>(SETTINGS)?.unwrap_or_default();
-                Ok(json!({"rounds":rounds,"receipts":c.receipts,"archives":c.archives,
-                    "policy":policy,"used":policy.usage(f)?}))
+                Ok(
+                    json!({"rounds":rounds,"receipts":c.receipts,"archives":c.archives,
+                    "policy":policy,"used":policy.usage(f)?}),
+                )
             })?,
             Request::Edit { id, text } => {
                 self.edit_derived(&id, &text)?;

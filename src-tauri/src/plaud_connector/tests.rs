@@ -687,10 +687,18 @@ fn state_file_round_trips_and_rejects_corruption() {
 #[test]
 fn endpoints_must_stay_on_the_region_origin() {
     let fake = FakePlaud::new();
-    for key in ["authorization_endpoint", "registration_endpoint", "token_endpoint"] {
-        for bad in ["https://evil.example/", "https://mcp.plaud.cn/token",
-                    "https://mcp.plaud.ai:8443/t", "http://mcp.plaud.ai/t",
-                    "https://user@mcp.plaud.ai/t"] {
+    for key in [
+        "authorization_endpoint",
+        "registration_endpoint",
+        "token_endpoint",
+    ] {
+        for bad in [
+            "https://evil.example/",
+            "https://mcp.plaud.cn/token",
+            "https://mcp.plaud.ai:8443/t",
+            "http://mcp.plaud.ai/t",
+            "https://user@mcp.plaud.ai/t",
+        ] {
             *fake.override_endpoint.lock().unwrap() = Some((key.into(), bad.into()));
             assert!(discover(fake.as_ref(), PlaudRegion::Ai).is_err());
         }
@@ -703,8 +711,11 @@ fn endpoints_must_stay_on_the_region_origin() {
 
 #[test]
 fn cn_requires_explicit_preview() {
-    for value in [json!({}), json!({"enablePlaudCnPreview": false}),
-                  json!({"enablePlaudCnPreview": "true"})] {
+    for value in [
+        json!({}),
+        json!({"enablePlaudCnPreview": false}),
+        json!({"enablePlaudCnPreview": "true"}),
+    ] {
         assert!(!PlaudRegion::Cn.enabled(&value));
         assert!(PlaudRegion::Ai.enabled(&value));
     }
@@ -735,4 +746,73 @@ fn sync_once_is_usable_without_the_app() {
     // Compile-time check that the pipeline only needs the sink trait.
     fn _assert(_: &dyn RecordSink) {}
     let _ = sync_once;
+}
+
+#[tokio::test]
+async fn wave_disabled_and_paused_stop_before_refresh() {
+    let env = TestEnv::new();
+    env.connect();
+    let fake = FakePlaud::new();
+    let root = env._dir.path();
+    std::fs::create_dir(root.join("knowledge")).unwrap();
+    for (path, data, code) in [
+        (
+            "config.json",
+            r#"{"disabledOfficialPlugins":["plaud"]}"#,
+            "plugin_disabled",
+        ),
+        (
+            "knowledge/feeds.json",
+            r#"[{"id":"plaud","enabled":false}]"#,
+            "feed_paused",
+        ),
+        ("config.json", "{", "state_corrupt"),
+    ] {
+        std::fs::write(root.join(path), data).unwrap();
+        let result = env.sync(&fake, &vault_with("expired")).await;
+        assert!(fake.token_requests.lock().unwrap().is_empty());
+        assert!(fake.tools_called.lock().unwrap().is_empty());
+        assert_eq!(result.err().unwrap().code.as_str(), code);
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wave_status_and_manual_gate() {
+    let env = TestEnv::new();
+    env.connect();
+    let fake = FakePlaud::new();
+    let root = env._dir.path();
+    let connector = super::PlaudConnector::new(
+        fake.clone(),
+        vault_with("expired"),
+        StateFile::new(root.join("plaud_connector.json")),
+    );
+    std::fs::write(
+        root.join("config.json"),
+        "\u{feff}{\"disabledOfficialPlugins\":[\"plaud\"]}",
+    )
+    .unwrap();
+    let status = connector.status().await.unwrap();
+    assert!(status.stopped_by_disabled_plugin && !status.plugin_enabled);
+    assert_eq!(status.effective_state, "plugin_disabled");
+    assert_eq!(
+        connector.sync_now().await.err().unwrap().code.as_str(),
+        "plugin_disabled"
+    );
+    std::fs::write(root.join("config.json"), "{}").unwrap();
+    std::fs::create_dir(root.join("knowledge")).unwrap();
+    std::fs::write(
+        root.join("knowledge/feeds.json"),
+        r#"[{"id":"plaud","enabled":false}]"#,
+    )
+    .unwrap();
+    assert_eq!(connector.status().await.unwrap().effective_state, "paused");
+    assert_eq!(
+        connector.sync_now().await.err().unwrap().code.as_str(),
+        "feed_paused"
+    );
+    assert!(!env.state().stopped_by_disabled_plugin);
+    assert!(fake.token_requests.lock().unwrap().is_empty());
+    assert!(fake.tools_called.lock().unwrap().is_empty());
 }
