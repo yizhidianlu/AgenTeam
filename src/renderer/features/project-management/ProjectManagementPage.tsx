@@ -1,1591 +1,2520 @@
-import { normalizeWorkspacePathIdentity } from '../../../shared/workspacePath';
-import { AUTO_TITLE_MIN_ROUNDS } from '../../../shared/sessionTitle';
-import { getSessionGoal } from '@/api/sessionGoalClient';
-import { candidateSubtitle, cleanTitle, desktopAnchor, desktopRows, matterSubtitle, projectTitle, type Draft } from './conversationRows';
-import { useLivePlans } from './livePlans';
-import { useWaitingInbox, decisionKey, snooze } from './waitingInbox';
-import { subscribeMatterFocus } from './matterFocus';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
-  evaluateMatterSessions,
-  matterAccept,
   matterAddDeliverable,
   matterArchive,
-  matterConfirmCandidate,
   matterCreate,
-  matterDeliver,
+  matterDismissDecision,
   matterList,
-  matterMarkUnavailable,
+  matterSnooze,
   matterStoreAvailable,
   matterUndo,
   openMatterDeliverable,
   submitMatterDecision,
   subscribeMatterChanged,
 } from '@/api/matterClient';
-import { getSessionDetails } from '@/api/sessionClient';
-import { recoveryAnchor } from './recovery';
-import { listProjectManagementItems } from '@/api/projectManagement';
-import { taskCenterAvailable, taskList } from '@/api/taskCenter';
-import CustomSelect from '@/components/CustomSelect';
 import {
-  ArchiveIcon,
+  AlertIcon,
+  ArrowRightIcon,
+  AttachIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
+  CloseIcon,
   ExternalIcon,
   FolderOpenIcon,
-  PlusIcon,
-  UndoIcon,
+  GitBranchIcon,
+  LayersIcon,
+  LinkIcon,
+  LoaderIcon,
+  LocateIcon,
+  MoreIcon,
+  RefreshIcon,
+  ScissorsIcon,
   SearchIcon,
+  SquarePenIcon,
 } from '@/components/icons';
-import { useToast } from '@/components/Toast';
 import type { Project } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
 import { useEmployees } from '@/hooks/useEmployees';
-import { usePassiveWorkspaceSessions } from '@/hooks/useTaskCenterData';
 import { isTauriEnvironment } from '@/utils/browserMock';
+import { copyPlainText } from '@/utils/clipboard';
 import { listenWithCleanup } from '@/utils/tauriListen';
-import type {
-  MatterCreate,
-  MatterDecision,
-  MatterDeliverableInput,
-  MatterRecord,
-} from '../../../shared/types/matter';
-import type { ProjectItem } from '../../../shared/types/projectManagement';
-import type { Task } from '../../../shared/types/task';
-import { MatterDetailDrawer } from './MatterDetailDrawer';
+import type { MatterDeliverable, MatterRecord } from '../../../shared/types/matter';
+import { useLivePlans } from './livePlans';
+import { subscribeMatterFocus } from './matterFocus';
 import {
-  CreateMatterModal,
-  RecoverRecentMattersModal,
-  type RecentSessionBackfillCandidate,
-} from './MatterDialogs';
+  buildArtifactList,
+  buildMatterViews,
+  defaultPmLabels,
+  getOpenDecision,
+  type PmArtifact,
+  type PmArtifactType,
+  type PmDayGroup,
+  type PmDecisionKind,
+  type PmDecisionView,
+  type PmEvidence,
+  type PmLabels,
+  type PmMatterView,
+  type PmState,
+  type PmTimelineNode,
+} from './matterViewModel';
+import './projectManagement.css';
 
 export interface ProjectManagementPageProps {
   isActive?: boolean;
   onOpenSession?: (sessionId: string, messageId?: string) => void;
   onOpenWorkspace?: (project: Project) => void;
+  onNewChat?: () => void;
 }
 
-type MatterViewMode = 'overview' | 'deliverables';
+type ViewMode = 'matters' | 'artifacts';
+type EarlyFilter = 'all' | 'completed' | 'dormant' | 'stopped' | 'ended' | 'archived';
+type TypeFilter = 'all' | PmArtifactType;
+type LoadState = 'loading' | 'ready' | 'error';
 
-interface UndoToastState {
-  matterId: string;
-  matterTitle: string;
-  revision: number;
-  targetRevision: number;
+interface DecisionUi {
+  phase: 'idle' | 'busy' | 'ok' | 'else' | 'fail';
+  busyValue?: string;
 }
 
-const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
-
-function CardSubtitle({ text }: { text: string }) {
-  return text ? <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">{text}</div> : null;
+interface MenuItem {
+  key: string;
+  label: string;
+  icon?: ReactNode;
+  checked?: boolean;
+  onSelect: () => void;
 }
 
-export default function ProjectManagementPage({
-  isActive = true,
-  onOpenSession,
-}: ProjectManagementPageProps) {
+interface MenuState {
+  kind: 'team' | 'card' | 'drawer' | 'artifact';
+  items: MenuItem[];
+  anchor: DOMRect;
+  triggerEl: HTMLElement | null;
+}
+
+type DialogState =
+  | { kind: 'end'; matterId: string }
+  | { kind: 'reopen'; matterId: string; mode: 'reopen' | 'restart' }
+  | { kind: 'merge'; matterId: string }
+  | { kind: 'split'; matterId: string }
+  | { kind: 'preview'; artifactId: string }
+  | { kind: 'conclusion'; matterId: string };
+
+interface ToastState {
+  id: number;
+  message: string;
+  undo?: () => void | Promise<void>;
+}
+
+interface TeamOption {
+  key: string;
+  ids: Set<string>;
+  label: string;
+  project: Project;
+}
+
+const HIDDEN_ARTIFACTS_KEY = 'agenteam.pm.hiddenArtifacts.v1';
+const MOVED_OUT_KEY = 'agenteam.pm.movedOut.v1';
+
+function readStoredSet(key: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeStoredSet(key: string, value: ReadonlySet<string>) {
+  try {
+    localStorage.setItem(key, JSON.stringify([...value]));
+  } catch {
+    /* ignore quota / privacy mode */
+  }
+}
+
+function formatFullTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function typeBadgeLabel(type: PmArtifactType): string {
+  switch (type) {
+    case 'PR': return 'PR';
+    case 'MD': return 'MD';
+    case 'HTML': return 'HTML';
+    case 'XLS': return 'XLS';
+    default: return '发布';
+  }
+}
+
+function typeClass(type: PmArtifactType): string {
+  switch (type) {
+    case 'PR': return 'pr';
+    case 'MD': return 'doc';
+    case 'HTML': return 'html';
+    case 'XLS': return 'xls';
+    default: return 'release';
+  }
+}
+
+function statusOfState(state: PmState): { dot: string; labelKey: string } {
+  switch (state) {
+    case 'waiting': return { dot: 'w', labelKey: 'statusWaiting' };
+    case 'running': return { dot: '', labelKey: 'statusRunning' };
+    case 'completed': return { dot: 'ok', labelKey: 'statusCompleted' };
+    case 'dormant': return { dot: 'z', labelKey: 'statusDormant' };
+    case 'stopped': return { dot: 'z', labelKey: 'statusStopped' };
+    case 'ended': return { dot: 'z', labelKey: 'statusEnded' };
+    default: return { dot: 'z', labelKey: 'statusArchived' };
+  }
+}
+
+function evidenceOf(evidence: PmEvidence): { key: string; className: string; icon: ReactNode } {
+  switch (evidence) {
+    case 'merged':
+      return { key: 'artifactMerged', className: 'ev merged', icon: <GitBranchIcon size={14} /> };
+    case 'verified':
+      return { key: 'artifactVerified', className: 'ev ok', icon: <CheckIcon size={14} /> };
+    case 'attached':
+      return { key: 'artifactAttached', className: 'ev att', icon: <AttachIcon size={14} /> };
+    default:
+      return { key: 'artifactMissing', className: 'ev gone', icon: <AlertIcon size={14} /> };
+  }
+}
+
+function randomId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    /* fall through */
+  }
+  return `id-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+function menuPosition(
+  rootRect: DOMRect,
+  anchor: DOMRect,
+  menuRect: { width: number; height: number },
+): CSSProperties {
+  const width = menuRect.width || 160;
+  const height = menuRect.height || 40;
+  const left = Math.min(Math.max(anchor.right - rootRect.left - width, 8), Math.max(8, rootRect.width - width - 8));
+  const below = anchor.bottom - rootRect.top + 4;
+  const top = below + height > rootRect.height - 8
+    ? Math.max(8, anchor.top - rootRect.top - height - 4)
+    : below;
+  return { left, top };
+}
+
+function MenuPopover({
+  rootRef,
+  menu,
+  onClose,
+}: {
+  rootRef: RefObject<HTMLDivElement | null>;
+  menu: MenuState;
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [style, setStyle] = useState<CSSProperties>({ left: 0, top: 0, visibility: 'hidden' });
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const el = menuRef.current;
+    if (!root || !el) return;
+    const rect = el.getBoundingClientRect();
+    setStyle({ ...menuPosition(root.getBoundingClientRect(), menu.anchor, rect), visibility: 'visible' });
+  }, [rootRef, menu]);
+
+  useEffect(() => {
+    const el = menuRef.current;
+    const first = el?.querySelector<HTMLButtonElement>('button');
+    first?.focus();
+  }, [menu]);
+
+  useEffect(() => {
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (menuRef.current?.contains(target)) return;
+      if (menu.triggerEl?.contains(target)) return;
+      menu.triggerEl?.setAttribute('aria-expanded', 'false');
+      onClose(false);
+    };
+    document.addEventListener('mousedown', onMouseDown, true);
+    return () => document.removeEventListener('mousedown', onMouseDown, true);
+  }, [menu, onClose]);
+
+  const moveFocus = (delta: number) => {
+    const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+    if (buttons.length === 0) return;
+    const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const next = (index + delta + buttons.length) % buttons.length;
+    buttons[next].focus();
+  };
+
+  return (
+    <div
+      ref={menuRef}
+      className="menu"
+      role="menu"
+      style={style}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          moveFocus(1);
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          moveFocus(-1);
+        } else if (event.key === 'Tab') {
+          event.preventDefault();
+          onClose(true);
+        }
+      }}
+    >
+      {menu.items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onClose(false);
+            item.onSelect();
+          }}
+        >
+          {item.icon}
+          <span>{item.label}</span>
+          {item.checked ? <CheckIcon size={14} className="ck" /> : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function EvidenceBadge({ evidence }: { evidence: PmEvidence }) {
   const { t } = useTranslation('task');
-  const toast = useToast();
+  const meta = evidenceOf(evidence);
+  return (
+    <span className={meta.className}>
+      {meta.icon}
+      {t(`matter.pm.${meta.key}`)}
+    </span>
+  );
+}
+
+function TypeBadge({ type }: { type: PmArtifactType }) {
+  return <span className={`ty ${typeClass(type)}`}>{typeBadgeLabel(type)}</span>;
+}
+
+export default function ProjectManagementPage(props: ProjectManagementPageProps) {
+  const { t } = useTranslation('task');
   const { projects } = useConfig();
   const employees = useEmployees();
+  const livePlans = useLivePlans();
 
-  const visibleProjects = useMemo(
-    () => projects.filter((p) => !p.hidden && !p.internal),
-    [projects],
-  );
-  const visibleWorkspacePaths = useMemo(
-    () => visibleProjects.map((p) => p.path),
-    [visibleProjects],
-  );
-  const { sessions } = usePassiveWorkspaceSessions(visibleWorkspacePaths);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
+  const dialogTriggerRef = useRef<HTMLElement | null>(null);
+  const composingRef = useRef(false);
+  const aliveRef = useRef(true);
+  const submittingRef = useRef(0);
+  const timersRef = useRef<Set<number>>(new Set());
+  const toastTimerRef = useRef<number | null>(null);
+  const toastSeqRef = useRef(0);
 
+  const [loadState, setLoadState] = useState<LoadState>('loading');
   const [matters, setMatters] = useState<MatterRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<MatterViewMode>('overview');
-  const [selectedTeamId, setSelectedTeamId] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedMatterId, setSelectedMatterId] = useState<string | null>(null);
-  const [archivedOpen, setArchivedOpen] = useState(false);
-  const [legacyOpen, setLegacyOpen] = useState(false);
-  const [draft,setDraft]=useState<Draft>();
-  const plans=useLivePlans();
-  const [createOpen, setCreateOpen] = useState(false);
-  const [recoverOpen, setRecoverOpen] = useState(false);
-  const [decisionInputs, setDecisionInputs] = useState<Record<string, string>>({});
-  const [undoBanner, setUndoBanner] = useState<UndoToastState | null>(null);
-  const [watcherTasks, setWatcherTasks] = useState<Task[]>([]);
-  const [legacyItems, setLegacyManualItems] = useState<ProjectItem[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [view, setView] = useState<ViewMode>('matters');
+  const [teamFilter, setTeamFilter] = useState('all');
+  const [query, setQuery] = useState('');
+  const [earlyOpen, setEarlyOpen] = useState(false);
+  const [earlyFilter, setEarlyFilter] = useState<EarlyFilter>('all');
+  const [runAll, setRunAll] = useState(false);
+  const [doneAll, setDoneAll] = useState(false);
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [drawerId, setDrawerId] = useState<string | null>(null);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [procOpen, setProcOpen] = useState(false);
+  const [freeFor, setFreeFor] = useState<string | null>(null);
+  const [freeText, setFreeText] = useState('');
+  const [decisionUi, setDecisionUi] = useState<Record<string, DecisionUi>>({});
+  const [leavingIds, setLeavingIds] = useState<Set<string>>(new Set());
+  const [newIds, setNewIds] = useState<Set<string>>(new Set());
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [dialogInput, setDialogInput] = useState('');
+  const [dialogPick, setDialogPick] = useState('');
+  const [dialogChecked, setDialogChecked] = useState<Set<string>>(new Set());
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(() => readStoredSet(HIDDEN_ARTIFACTS_KEY));
+  const [movedOut, setMovedOut] = useState<Set<string>>(() => readStoredSet(MOVED_OUT_KEY));
 
-  const teamNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of visibleProjects) {
-      const label = p.displayName || p.name;
-      if (p.id) map.set(p.id, label);
-      if (p.agentId) map.set(p.agentId, label);
-    }
-    return map;
-  }, [visibleProjects]);
+  const later = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      if (aliveRef.current) fn();
+    }, ms);
+    timersRef.current.add(id);
+  }, []);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    const timers = timersRef.current;
+    return () => {
+      aliveRef.current = false;
+      for (const id of timers) window.clearTimeout(id);
+      timers.clear();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const labels = useMemo<PmLabels>(() => {
+    const tx = (key: string, options?: Record<string, unknown>) => String(t(key, options));
+    return {
+      ...defaultPmLabels,
+      fallbackTitle: tx('matter.pm.labelFallbackTitle'),
+      fallbackDecisionPrompt: tx('matter.pm.labelFallbackDecisionPrompt'),
+      fallbackOwnerName: tx('matter.pm.labelFallbackOwnerName'),
+      yesterday: tx('matter.pm.yesterday'),
+      received: tx('matter.pm.labelReceived'),
+      assigned: (name) => tx('matter.pm.labelAssigned', { name }),
+      waitingPrompt: (kind: PmDecisionKind, prompt: string) => tx(
+        kind === 'perm'
+          ? 'matter.pm.labelWaitPerm'
+          : kind === 'fail'
+            ? 'matter.pm.labelWaitFail'
+            : 'matter.pm.labelWaitChoose',
+        { prompt },
+      ),
+      progress: (text) => tx('matter.pm.labelProgress', { text }),
+      completedReply: tx('matter.pm.labelCompletedReply'),
+      delivered: (names) => tx('matter.pm.labelDelivered', { names }),
+      ended: tx('matter.pm.labelEnded'),
+      endedReadOnly: tx('matter.pm.labelEnded'),
+      archived: tx('matter.pm.labelArchived'),
+      dormant: tx('matter.pm.labelDormant'),
+      stopped: tx('matter.pm.labelStopped'),
+      inProgress: tx('matter.pm.labelInProgress'),
+      youAnswered: (answer) => tx('matter.pm.labelYouAnswered', { answer }),
+      justNow: tx('matter.pm.labelJustNow'),
+      minutes: (n) => tx('matter.pm.labelMinutes', { n }),
+      hours: (n) => tx('matter.pm.labelHours', { n }),
+      days: (n) => tx('matter.pm.labelDays', { n }),
+    };
+  }, [t]);
 
   const employeeNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const emp of employees) {
-      map.set(emp.id, emp.name);
+    for (const employee of employees ?? []) {
+      if (employee?.id && employee?.name) map.set(employee.id, employee.name);
     }
     return map;
   }, [employees]);
 
-  const watcherTasksById = useMemo(() => {
-    const map = new Map<string, Task>();
-    for (const task of watcherTasks) {
-      map.set(task.id, task);
+  const teams = useMemo<TeamOption[]>(() => {
+    const list: TeamOption[] = [];
+    for (const project of projects) {
+      if (project.hidden || project.internal) continue;
+      const ids = new Set<string>([project.id]);
+      if (project.agentId) ids.add(project.agentId);
+      list.push({
+        key: project.id,
+        ids,
+        label: project.displayName || project.name || project.id,
+        project,
+      });
     }
-    return map;
-  }, [watcherTasks]);
+    return list;
+  }, [projects]);
 
-  const loadAll = useCallback(async () => {
+  const activeTeam = useMemo(
+    () => (teamFilter === 'all' ? null : teams.find((team) => team.key === teamFilter) ?? null),
+    [teamFilter, teams],
+  );
+
+  const inTeam = useCallback((teamId: string): boolean => {
+    if (!activeTeam) return true;
+    return activeTeam.ids.has(teamId);
+  }, [activeTeam]);
+
+  const load = useCallback(async (mode: 'initial' | 'silent' | 'retry') => {
+    if (!matterStoreAvailable()) {
+      setMatters([]);
+      setLoadState('ready');
+      return;
+    }
+    if (mode !== 'silent') setLoadState('loading');
     try {
-      const [matterRows, tasksRes, legacyDocRes] = await Promise.allSettled([
-        matterStoreAvailable() ? matterList(true) : Promise.resolve([] as MatterRecord[]),
-        taskCenterAvailable() ? taskList() : Promise.resolve([] as Task[]),
-        listProjectManagementItems(),
-      ]);
-      if (matterRows.status === 'fulfilled') {
-        setMatters(matterRows.value);
-      }
-      if (tasksRes.status === 'fulfilled' && Array.isArray(tasksRes.value)) {
-        setWatcherTasks(tasksRes.value.filter((item) => item.audience === 'internal_watcher'));
-      }
-      if (legacyDocRes.status === 'fulfilled' && Array.isArray(legacyDocRes.value?.items)) {
-        setLegacyManualItems(
-          legacyDocRes.value.items.filter((item) => item.source === 'manual'),
-        );
-      }
+      const list = await matterList(true);
+      if (!aliveRef.current) return;
+      setMatters(Array.isArray(list) ? list : []);
+      setNowMs(Date.now());
+      setLoadState('ready');
     } catch {
-      // Tolerate transient boot errors.
-    } finally {
-      setLoading(false);
+      if (!aliveRef.current) return;
+      setLoadState('error');
     }
   }, []);
 
   useEffect(() => {
-    if (!isActive) return;
-    void loadAll();
-    return subscribeMatterFocus(setSelectedMatterId);
-  }, [isActive, loadAll]);
+    void load('initial');
+  }, [load]);
 
   useEffect(() => {
-    const unsub = subscribeMatterChanged(() => {
-      void loadAll();
+    const unsubscribe = subscribeMatterChanged(() => {
+      if (submittingRef.current > 0) return;
+      void load('silent');
     });
+    const onFocus = () => {
+      if (submittingRef.current > 0) return;
+      void load('silent');
+    };
+    window.addEventListener('focus', onFocus);
     const controller = new AbortController();
     if (isTauriEnvironment()) {
       void listenWithCleanup('matter:changed', () => {
-        void loadAll();
+        if (submittingRef.current > 0) return;
+        void load('silent');
       }, controller.signal);
     }
-    return () => {
-      unsub();
-      controller.abort();
-    };
-  }, [loadAll]);
-
-  const teamFilterOptions = useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const p of visibleProjects) {
-      const id = p.agentId || p.id;
-      if (id && !seen.has(id)) {
-        seen.set(id, p.displayName || p.name);
-      }
-    }
-    for (const m of matters) {
-      if (m.teamId && !seen.has(m.teamId)) {
-        seen.set(m.teamId, teamNameById.get(m.teamId) ?? m.teamId);
-      }
-    }
-    return [...seen.entries()];
-  }, [matters, teamNameById, visibleProjects]);
-
-  const titles = useMemo(() => {
-    const roots = new Map<string, number>();
-    for (const m of matters) {
-      const id = m.sourceAnchor.sessionId;
-      roots.set(id, (roots.get(id) ?? 0) + 1);
-    }
-    for (const p of plans) {
-      if (
-        !matters.some((m) => m.sourceAnchor.sessionId === p.sessionId && m.sourceAnchor.turnId === p.turnId)
-      )
-        roots.set(p.sessionId, (roots.get(p.sessionId) ?? 0) + 1);
-    }
-    return matters.map((m) => ({
-      ...m,
-      title: projectTitle(
-        m,
-        roots.get(m.sourceAnchor.sessionId) ?? 1,
-        (teamNameById.get(m.teamId) ?? '') + ' · ' + t('matter.collaborating'),
-      ),
-    }));
-  }, [matters, plans, teamNameById, t]);
-  const filteredMatters = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return titles.filter((m) => {
-      if (selectedTeamId !== 'all' && m.teamId !== selectedTeamId && m.workspaceId !== selectedTeamId) {
-        return false;
-      }
-      if (!q) return true;
-      const haystack = [
-        m.title,
-        m.progressSummary,
-        m.sourceAnchor.quote,
-        teamNameById.get(m.teamId) ?? '',
-        employeeNameById.get(m.ownerEmployeeId) ?? '',
-        ...m.deliverables.map((d) => d.label),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
+    const unsubscribeFocus = subscribeMatterFocus((matterId) => {
+      setView('matters');
+      setDrawerId(matterId);
+      setTreeOpen(false);
+      setProcOpen(false);
     });
-  }, [employeeNameById, titles, searchQuery, selectedTeamId, teamNameById]);
+    return () => {
+      controller.abort();
+      unsubscribe();
+      unsubscribeFocus();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [load]);
 
-  const confirmedMatters = useMemo(
-    () => filteredMatters.filter((m) => m.confidenceTier === 'confirmed'),
-    [filteredMatters],
-  );
-  const candidateMatters = useMemo(
-    () => filteredMatters.filter((m) => m.confidenceTier === 'candidate' && m.status !== 'archived'),
-    [filteredMatters],
-  );
-
-  const allInbox = useWaitingInbox(matters);
-  const teamForPath = (path: string) => {
-    if (!path) return undefined;
-    const matches = visibleProjects.filter(
-      (p) => normalizeWorkspacePathIdentity(p.path) === normalizeWorkspacePathIdentity(path),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
-  };
-  // Reject stale replies when a workspace or session identity changes.
-  const request = JSON.stringify(!isActive ? [] : sessions.map(s => [
-    s.id, teamForPath(s.agentDir)?.agentId, s.agentDir, s.source, s.origin, s.cronTaskId,
-  ]));
-  const [admission, setAdmission] = useState<{ request: string; ids: Set<string> }>();
   useEffect(() => {
-    let active = true;
-    const teams = new Map<string, string | null>(JSON.parse(request));
-    void evaluateMatterSessions([...teams.keys()]).then(rows => {
-      if (!active) return;
-      const ids = new Set(rows.filter(row => row.admitted && row.teamId &&
-        teams.get(row.sessionId) === row.teamId).map(row => row.sessionId));
-      setAdmission({ request, ids });
-    }).catch(() => { if (active) setAdmission(undefined); });
-    return () => { active = false; };
-  }, [request]);
-  const admitted = admission?.request === request ? admission.ids : new Set<string>();
-  const matchesView = (team: string, text: string) =>
-    (selectedTeamId === 'all' || selectedTeamId === team) &&
-    text.toLowerCase().includes(searchQuery.trim().toLowerCase());
-  const visibleRow = (row: (typeof allInbox.active)[number]) => {
-    if ('matter' in row) return confirmedMatters.some((m) => m.id === row.matter.id);
-    if (selectedTeamId === 'all' && !searchQuery.trim()) return true;
-    const session = sessions.find((s) => s.id === row.block.sessionId);
-    const team = session && teamForPath(session.agentDir);
-    return !!team && matchesView(team.agentId || team.id, session?.title ?? '');
-  };
-  const inbox = {
-    active: allInbox.active.filter(visibleRow),
-    later: allInbox.later.filter(visibleRow),
-    other: allInbox.other.filter((row) => confirmedMatters.some((m) => m.id === row.matter.id)),
-  };
-  const defer = async (row: typeof inbox.active[number], restore=false) => {
-    try {
-      await snooze(row,restore);
-      if ('matter' in row) await loadAll();
-    } catch { toast.error(t('matter.decisionSessionUnavailable')); }
-  };
-  const inProgressMatters = useMemo(
-    () => confirmedMatters.filter((m) => m.status === 'in_progress' && !('awaitingAcceptance' in m && m.awaitingAcceptance)),
-    [confirmedMatters],
-  );
-  const deliveredMatters = useMemo(
-    () => confirmedMatters.filter((m) => m.status === 'delivered'),
-    [confirmedMatters],
-  );
-  const archivedMatters = useMemo(
-    () => confirmedMatters.filter((m) => m.status === 'archived'),
-    [confirmedMatters],
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const visibleRecords = useMemo(
+    () => matters.filter((matter) => !movedOut.has(matter.id)),
+    [matters, movedOut],
   );
 
-  const selectedMatter = useMemo(
-    () => titles.find((m) => m.id === selectedMatterId) ?? null,
-    [titles, selectedMatterId],
+  const views = useMemo(() => buildMatterViews(visibleRecords, {
+    nowMs,
+    employeeNameById,
+    fallbackOwnerName: labels.fallbackOwnerName,
+    hiddenArtifactKeys: hiddenKeys,
+    livePlans,
+    labels,
+  }), [visibleRecords, nowMs, employeeNameById, labels, hiddenKeys, livePlans]);
+
+  const artifacts = useMemo(
+    () => buildArtifactList(views, { nowMs, hiddenArtifactKeys: hiddenKeys }),
+    [views, nowMs, hiddenKeys],
   );
 
-  // User-triggered 14-day desktop session candidates (excludes group chats).
-  const [recoverCandidates, setRecoverCandidates] = useState<RecentSessionBackfillCandidate[]>([]);
-  const previewGeneration = useRef(0);
-  async function loadPreview() {
-    const generation = ++previewGeneration.current;
-    setRecoverCandidates([]);
-    setRecoverOpen(true);
-    const cutoffMs = Date.now() - FOURTEEN_DAYS_MS;
+  const drawerView = useMemo(
+    () => (drawerId ? views.find((v) => v.id === drawerId) ?? null : null),
+    [drawerId, views],
+  );
 
-    // Channel bindings may change without a sessions.json update.
-    const fresh = await evaluateMatterSessions([...admitted]).catch(() => []);
-    if (previewGeneration.current !== generation) return;
-    const allowedTeams = new Map(fresh.filter(row => row.admitted).map(row => [row.sessionId, row.teamId]));
-    const results: RecentSessionBackfillCandidate[] = [];
+  useEffect(() => {
+    if (drawerId) closeBtnRef.current?.focus();
+  }, [drawerId]);
 
-    for (const session of sessions) {
-      if (!admitted.has(session.id)) continue;
-      const updatedMs = session.lastActiveAt ? Date.parse(session.lastActiveAt) : 0;
-      if (!Number.isFinite(updatedMs) || updatedMs < cutoffMs) continue;
-      const title = cleanTitle(session.title);
-      if (!title) continue;
-      const matchedProject = session.agentDir
-        ? teamForPath(session.agentDir)
-        : undefined;
-      if (!matchedProject) continue;
-      const teamId = matchedProject.agentId ?? matchedProject.id;
-      if (allowedTeams.get(session.id) !== teamId) continue;
-      const details = await getSessionDetails(session.id);
-      if (previewGeneration.current !== generation) return;
-      if (!details || details.id !== session.id || details.agentDir !== session.agentDir) continue;
-      const anchor = recoveryAnchor(details);
-      if (!anchor || matters.some(({ sourceAnchor: a }) => a.sessionId === session.id &&
-        (a.messageId === anchor.messageId || a.turnId === anchor.turnId))) continue;
-      const owners=employees.filter(e=>e.teamAgentId===teamId && (!details.employeeId||e.id===details.employeeId));
-      if(owners.length!==1)continue;
-      const ownerEmp=owners[0]!;
-      results.push({
-        session,
-        teamId,
-        workspaceId: matchedProject.id,
-        teamName: matchedProject.displayName || matchedProject.name,
-        ownerEmployeeId: ownerEmp.id,
-        title,
-        ...anchor,
-      });
-      if (results.length === 30) break;
+  const showToast = useCallback((message: string, undo?: () => void | Promise<void>) => {
+    toastSeqRef.current += 1;
+    const id = toastSeqRef.current;
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    setToast({ id, message, undo });
+    toastTimerRef.current = window.setTimeout(() => {
+      if (!aliveRef.current) return;
+      setToast((current) => (current?.id === id ? null : current));
+    }, 5000);
+  }, []);
+
+  const applyMatter = useCallback((record: MatterRecord) => {
+    setMatters((prev) => {
+      const exists = prev.some((r) => r.id === record.id);
+      if (!exists) return [record, ...prev];
+      return prev.map((r) => (r.id === record.id ? record : r));
+    });
+  }, []);
+
+  const closeMenu = useCallback((restoreFocus: boolean) => {
+    setMenu((current) => {
+      if (restoreFocus && current?.triggerEl) {
+        current.triggerEl.setAttribute('aria-expanded', 'false');
+        current.triggerEl.focus();
+      }
+      return null;
+    });
+  }, []);
+
+  const openMenu = useCallback((
+    kind: MenuState['kind'],
+    triggerEl: HTMLElement,
+    items: MenuItem[],
+  ) => {
+    setMenu((current) => {
+      if (current && current.triggerEl === triggerEl) {
+        triggerEl.setAttribute('aria-expanded', 'false');
+        return null;
+      }
+      current?.triggerEl?.setAttribute('aria-expanded', 'false');
+      triggerEl.setAttribute('aria-expanded', 'true');
+      return { kind, items, anchor: triggerEl.getBoundingClientRect(), triggerEl };
+    });
+  }, []);
+
+  const closeDialog = useCallback((restoreFocus = true) => {
+    setDialog(null);
+    setDialogInput('');
+    setDialogPick('');
+    setDialogChecked(new Set());
+    const trigger = dialogTriggerRef.current;
+    dialogTriggerRef.current = null;
+    if (restoreFocus && trigger && trigger.isConnected) trigger.focus();
+  }, []);
+
+  const openDialog = useCallback((next: DialogState, triggerEl?: HTMLElement | null) => {
+    dialogTriggerRef.current = triggerEl ?? null;
+    setDialogInput('');
+    setDialogPick('');
+    setDialogChecked(new Set());
+    setDialog(next);
+  }, []);
+
+  useEffect(() => {
+    if (!dialog) return;
+    const el = dialogRef.current;
+    const target = el?.querySelector<HTMLElement>('[data-autofocus], button:not(:disabled), textarea, input');
+    target?.focus();
+  }, [dialog]);
+
+  const closeDrawer = useCallback(() => {
+    setDrawerId(null);
+    setTreeOpen(false);
+    setProcOpen(false);
+    const trigger = drawerTriggerRef.current;
+    drawerTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      window.setTimeout(() => trigger.focus(), 0);
     }
-    setRecoverCandidates(results);
-  }
+  }, []);
 
-  const handleJumpToSource = useCallback(
-    (sessionId: string, messageId?: string) => {
-      onOpenSession?.(sessionId, messageId);
-    },
-    [onOpenSession],
-  );
+  const openDrawer = useCallback((id: string, triggerEl?: HTMLElement | null) => {
+    if (drawerId === id) return;
+    setTreeOpen(false);
+    setProcOpen(false);
+    setDrawerId(id);
+    drawerTriggerRef.current = triggerEl ?? null;
+  }, [drawerId]);
 
-  const handleCreateMatter = useCallback(
-    async (input: MatterCreate) => {
-      setBusy(true);
-      try {
-        const created = await matterCreate(input);
-        if(created.confidenceTier==='candidate'){
-          await matterConfirmCandidate({id:created.id,expectedRevision:created.revision});
-          await loadAll();
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        if (menu) {
+          event.preventDefault();
+          closeMenu(true);
           return;
         }
-        setSelectedMatterId(created.id);
-        setUndoBanner({
-          matterId: created.id,
-          matterTitle: created.title,
-          revision: created.revision,
-          targetRevision: 1,
-        });
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, toast],
-  );
-
-  const handleImportRecovered = useCallback(
-    async (selected: RecentSessionBackfillCandidate[]) => {
-      setBusy(true);
-      try {
-        let importedCount = 0;
-        for (const item of selected) {
-          await matterCreate({
-            expectedRevision: 0,
-            title: item.title,
-            progressSummary: '',
-            teamId: item.teamId,
-            workspaceId: item.workspaceId,
-            ownerEmployeeId: item.ownerEmployeeId,
-            participantEmployeeIds: [],
-            initiativeId: null,
-            requireHumanAcceptance: false,
-            sourceAnchor: {
-              sessionId: item.session.id,
-              messageId: item.messageId,
-              turnId: item.turnId,
-              quote: item.quote,
-              channelKind: 'desktop',
-            },
-          });
-          importedCount += 1;
+        if (dialog) {
+          event.preventDefault();
+          closeDialog(true);
+          return;
         }
-        toast.success(t('matter.recoverImported', { count: importedCount }));
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, t, toast],
-  );
-
-  const handleMigrateLegacyItem = (legacy: ProjectItem) => {
-    const matches = visibleProjects.filter(
-      (p) =>
-        (legacy.teamId ? p.id === legacy.teamId || p.agentId === legacy.teamId : true) &&
-        (!legacy.teamAgentId || legacy.teamAgentId === p.agentId) &&
-        (!legacy.workspacePath || teamForPath(legacy.workspacePath) === p),
-    );
-    const team = matches.length === 1 ? matches[0] : undefined;
-    const owners = employees.filter(
-      (e) =>
-        legacy.targetSessionId &&
-        e.activeSessionId === legacy.targetSessionId &&
-        e.teamAgentId === (team?.agentId || team?.id),
-    );
-    setDraft({
-      title: legacy.title,
-      progress: legacy.blockerNote,
-      workspaceId: team?.id ?? '',
-      owner: owners.length === 1 ? owners[0]?.id : undefined,
-      anchor: desktopAnchor({ sourceKind: 'legacy_migration', legacyId: legacy.id }),
-    });
-    setCreateOpen(true);
-  };
-
-  const handleDecisionReply = useCallback(
-    async (matter: MatterRecord, decision: MatterDecision, answer: string) => {
-      const trimmed = answer.trim();
-      if (!trimmed) return;
-      setBusy(true);
-      try {
-        const result = await submitMatterDecision({ matter, decision, answer: trimmed });
-        if (result.status === 'resolved') {
-          toast.success(t('matter.decisionResolved'));
-          setDecisionInputs((prev) => ({ ...prev, [decisionKey(matter,decision)]: '' }));
-        } else if (result.reason === 'navigate_approval') {
-          toast.info(t('matter.decisionOpenApproval'));
-          handleJumpToSource(decision.sourceSessionId, matter.sourceAnchor.messageId);
-        } else if (result.reason === 'session_unavailable') {
-          toast.warning(t('matter.decisionSessionUnavailable'));
-        } else {
-          toast.info(t('matter.decisionConfirming'));
+        if (freeFor) {
+          event.preventDefault();
+          setFreeFor(null);
+          setFreeText('');
+          return;
         }
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [handleJumpToSource, loadAll, t, toast],
-  );
-
-  const handleConfirmCandidate = useCallback(
-    async (matter: MatterRecord) => {
-      setBusy(true);
-      try {
-        await matterConfirmCandidate({ id: matter.id, expectedRevision: matter.revision });
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, toast],
-  );
-
-  const handleUndo = useCallback(
-    async (matter: Pick<MatterRecord, 'id' | 'revision'>, targetRevision: number) => {
-      setBusy(true);
-      try {
-        const res = await matterUndo({
-          id: matter.id,
-          expectedRevision: matter.revision,
-          targetRevision,
-        });
-        if ('removed' in res) {
-          if (selectedMatterId === matter.id) setSelectedMatterId(null);
+        if (query) {
+          event.preventDefault();
+          setQuery('');
+          searchRef.current?.focus();
+          return;
         }
-        setUndoBanner(null);
-        toast.info(t('matter.undone'));
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, selectedMatterId, t, toast],
-  );
-
-  const handleAddDeliverable = useCallback(
-    async (matter: MatterRecord, deliverable: MatterDeliverableInput) => {
-      setBusy(true);
-      try {
-        const updated = await matterAddDeliverable({
-          id: matter.id,
-          expectedRevision: matter.revision,
-          deliverable,
-        });
-        setUndoBanner(updated.undoHistory.some(step => step.revision === updated.revision) ? {
-          matterId: updated.id,
-          matterTitle: updated.title,
-          revision: updated.revision,
-          targetRevision: updated.revision,
-        } : null);
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, toast],
-  );
-
-  const handleMarkUnavailable = useCallback(
-    async (matter: MatterRecord, deliverableId: string) => {
-      setBusy(true);
-      try {
-        await matterMarkUnavailable({
-          id: matter.id,
-          expectedRevision: matter.revision,
-          deliverableId,
-        });
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, toast],
-  );
-
-  const handleDeliver = useCallback(
-    async (matter: MatterRecord) => {
-      setBusy(true);
-      try {
-        await matterDeliver({ id: matter.id, expectedRevision: matter.revision });
-        toast.success(t('matter.deliveredToast'));
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, t, toast],
-  );
-
-  const handleAccept = useCallback(
-    async (matter: MatterRecord) => {
-      setBusy(true);
-      try {
-        await matterAccept({ id: matter.id, expectedRevision: matter.revision });
-        toast.success(t('matter.acceptedToast'));
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, t, toast],
-  );
-
-  const handleArchive = useCallback(
-    async (matter: MatterRecord) => {
-      setBusy(true);
-      try {
-        await matterArchive({ id: matter.id, expectedRevision: matter.revision });
-        if (selectedMatterId === matter.id) setSelectedMatterId(null);
-        await loadAll();
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, selectedMatterId, toast],
-  );
-
-  const handleIgnoreAllCandidates = useCallback(
-    async (targets: MatterRecord[]) => {
-      if (targets.length === 0) return;
-      setBusy(true);
-      const errors: string[] = [];
-      try {
-        for (const matter of targets) {
-          try {
-            await matterArchive({ id: matter.id, expectedRevision: matter.revision });
-            if (selectedMatterId === matter.id) setSelectedMatterId(null);
-          } catch (err) {
-            errors.push(err instanceof Error ? err.message : String(err));
-          }
+        if (drawerId) {
+          event.preventDefault();
+          closeDrawer();
         }
-        await loadAll();
-        if (errors.length > 0) {
-          toast.error(errors[0]!);
-        }
-      } finally {
-        setBusy(false);
-      }
-    },
-    [loadAll, selectedMatterId, toast],
-  );
-
-  const migrated = new Set(matters.map((m) => m.sourceAnchor.legacyId));
-  const legacyManualItems = legacyItems.filter((item) => !migrated.has(item.id));
-  const [expandedOwners, setExpandedOwners] = useState<Set<string>>(new Set());
-  const [pendingCandidatesOpen, setPendingCandidatesOpen] = useState(false);
-  const isCandidateActive = (m: MatterRecord) =>
-    m.candidateActive === true || (m.pendingDelegations ?? 0) > 0 || m.hostGoalActive === true;
-  const activeCandidateMatters = candidateMatters.filter(isCandidateActive);
-  const pendingReviewCandidates = candidateMatters.filter((m) => !isCandidateActive(m));
-  const groupByOwner = (items: MatterRecord[]) => {
-    const map = new Map<string, MatterRecord[]>();
-    for (const matter of items) {
-      const key = JSON.stringify([matter.teamId, matter.ownerEmployeeId || matter.sourceAnchor.sessionId]);
-      const group = map.get(key) ?? [];
-      group.push(matter);
-      map.set(key, group);
-    }
-    return map;
-  };
-  const activeCandidateGroups = groupByOwner(activeCandidateMatters);
-  const pendingCandidateGroups = groupByOwner(pendingReviewCandidates);
-  const assigned = new Set(matters.map((m) => m.sourceAnchor.sessionId));
-  const planRows = plans.flatMap((p, i) => {
-    const session = sessions.find((s) => s.id === p.sessionId);
-    const team = visibleProjects.find((t) => (t.agentId || t.id) === p.teamId);
-    if (
-      !session ||
-      !team ||
-      !admitted.has(session.id) ||
-      teamForPath(session.agentDir) !== team ||
-      plans.findIndex((x) => x.sessionId === p.sessionId) !== i ||
-      matters.some((m) => m.sourceAnchor.sessionId === p.sessionId && m.sourceAnchor.turnId === p.turnId)
-    )
-      return [];
-    const mature =
-      session.titleSource === 'auto' &&
-      (session.runtime === 'antigravity' || (session.stats?.turnCount ?? 0) >= AUTO_TITLE_MIN_ROUNDS);
-    const name =
-      cleanTitle(!assigned.has(session.id) && mature ? session.title : p.excerpt) ||
-      (team.displayName || team.name) + ' · ' + t('matter.collaborating');
-    return matchesView(p.teamId, name) ? [{ ...p, name, session }] : [];
-  });
-  const recent = desktopRows(
-    sessions.filter((s) => {
-      if (!s.agentDir) return false;
-      const team = teamForPath(s.agentDir);
-      return team && matchesView(team.agentId || team.id, cleanTitle(s.title));
-    }),
-    admitted,
-  );
-  const addSession = async (session: (typeof sessions)[number], title: string, turn?: string) => {
-    const team = teamForPath(session.agentDir);
-    if (!team) return;
-    const teamId = team.agentId || team.id;
-    const current = await evaluateMatterSessions([session.id]).catch(() => []);
-    if (!current.some(row => row.sessionId === session.id && row.teamId === teamId && row.admitted)) {
-      toast.error(t('matter.decisionSessionUnavailable'));
-      return;
-    }
-    const owners = employees.filter(
-      (e) =>
-        e.teamAgentId === teamId &&
-        e.activeSessionId === session.id &&
-        (!session.employeeId || session.employeeId === e.id),
-    );
-    const owner = owners.length === 1 ? owners[0]?.id : undefined;
-    let anchor = desktopAnchor({ sourceKind: 'manual', sessionId: owner ? session.id : '' });
-    if (turn) {
-      try {
-        const data = await getSessionDetails(session.id);
-        const root = data?.messages.find((m) => m.role === 'user' && (m.turnId ?? m.id) === turn);
-        if (
-          !data ||
-          data.id !== session.id ||
-          data.agentDir !== session.agentDir ||
-          !root
-        )
-          throw Error();
-        const source = recoveryAnchor({ ...data, messages: [root] });
-        if (!source) throw Error();
-        anchor = { sourceKind: 'chat', sessionId: session.id, channelKind: 'desktop', ...source };
-      } catch {
-        toast.error(t('matter.decisionSessionUnavailable'));
         return;
       }
-    }
-    if (!owner) {
-      setDraft({ title, workspaceId: team.id, anchor });
-      setCreateOpen(true);
+      if (event.key === 'Tab' && dialog && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), textarea:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menu, dialog, freeFor, query, drawerId, closeMenu, closeDialog, closeDrawer]);
+
+  const applyHiddenKeys = useCallback((next: Set<string>) => {
+    setHiddenKeys(next);
+    writeStoredSet(HIDDEN_ARTIFACTS_KEY, next);
+  }, []);
+
+  const applyMovedOut = useCallback((next: Set<string>) => {
+    setMovedOut(next);
+    writeStoredSet(MOVED_OUT_KEY, next);
+  }, []);
+
+  const openChat = useCallback((viewItem: PmMatterView) => {
+    if (!viewItem.chat?.sessionId) return;
+    props.onOpenSession?.(viewItem.chat.sessionId, viewItem.chat.messageId);
+  }, [props]);
+
+  const openDecisionChat = useCallback((viewItem: PmMatterView) => {
+    const decision = viewItem.decision?.decision;
+    if (!decision) {
+      openChat(viewItem);
       return;
     }
-    await handleCreateMatter({
-      expectedRevision: 0,
-      title,
-      teamId,
-      workspaceId: team.id,
-      ownerEmployeeId: owner,
-      sourceAnchor: anchor,
-      progressSummary: '',
-      participantEmployeeIds: [],
-      initiativeId: null,
-      requireHumanAcceptance: false,
-    });
-  };
-  const addCandidate = async (m: MatterRecord) => {
-    const { sessionId, goalId } = m.sourceAnchor;
-    if (!goalId || !m.hostAutoTitle || !m.hostGoalActive) return handleConfirmCandidate(m);
+    const sessionId = decision.sourceSessionId?.trim() || viewItem.record.sourceAnchor.sessionId;
+    if (!sessionId) return;
+    const messageId = sessionId === viewItem.record.sourceAnchor.sessionId
+      ? viewItem.record.sourceAnchor.messageId || undefined
+      : undefined;
+    props.onOpenSession?.(sessionId, messageId);
+  }, [openChat, props]);
+
+  const markNew = useCallback((id: string) => {
+    setNewIds((prev) => new Set(prev).add(id));
+    later(() => {
+      setNewIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }, 1700);
+  }, [later]);
+
+  const finishDecision = useCallback((
+    matterId: string,
+    outcome: 'ok' | 'else',
+    options?: { updatedMatter?: MatterRecord; replaceList?: MatterRecord[] },
+  ) => {
+    later(() => {
+      setLeavingIds((prev) => new Set(prev).add(matterId));
+      later(() => {
+        setDecisionUi((prev) => {
+          const next = { ...prev };
+          delete next[matterId];
+          return next;
+        });
+        setLeavingIds((prev) => {
+          if (!prev.has(matterId)) return prev;
+          const next = new Set(prev);
+          next.delete(matterId);
+          return next;
+        });
+        if (options?.replaceList) {
+          setMatters(options.replaceList);
+        } else if (options?.updatedMatter) {
+          applyMatter(options.updatedMatter);
+        }
+        if (outcome === 'ok') setFreeFor(null);
+        markNew(matterId);
+        submittingRef.current = Math.max(0, submittingRef.current - 1);
+      }, 200);
+    }, 600);
+  }, [applyMatter, later, markNew]);
+
+  const answerDecision = useCallback(async (
+    viewItem: PmMatterView,
+    decision: PmDecisionView,
+    answer: string,
+  ) => {
+    const current = decisionUi[viewItem.id];
+    if (current && (current.phase === 'busy' || current.phase === 'ok' || current.phase === 'else')) return;
+    submittingRef.current += 1;
+    setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'busy', busyValue: answer } }));
+    let result: Awaited<ReturnType<typeof submitMatterDecision>>;
     try {
-      const goal = await getSessionGoal(sessionId);
-      if (goal?.id !== goalId || goal.sessionId !== sessionId) throw Error();
-      await handleCreateMatter({
+      result = await submitMatterDecision({
+        matter: viewItem.record,
+        decision: decision.decision,
+        answer,
+      });
+    } catch {
+      if (!aliveRef.current) return;
+      let latestList: MatterRecord[] | null = null;
+      try {
+        latestList = await matterList(true);
+      } catch {
+        latestList = null;
+      }
+      if (!aliveRef.current) return;
+      const latest = latestList?.find((r) => r.id === viewItem.id) ?? null;
+      const openDecision = latest ? getOpenDecision(latest) : undefined;
+      const stillOpen = Boolean(
+        latest
+        && latest.status === 'needs_me'
+        && latest.section !== 'earlier'
+        && !latest.reminderMuted
+        && openDecision?.decisionId === decision.decision.decisionId
+        && openDecision?.status === 'pending',
+      );
+      if (latestList && latest && !stillOpen) {
+        setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'else' } }));
+        finishDecision(viewItem.id, 'else', { replaceList: latestList });
+      } else {
+        setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'fail' } }));
+        submittingRef.current = Math.max(0, submittingRef.current - 1);
+      }
+      return;
+    }
+    if (!aliveRef.current) return;
+    if (result.status === 'resolved') {
+      setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'ok' } }));
+      finishDecision(viewItem.id, 'ok', { updatedMatter: result.matter });
+    } else {
+      // Server is still confirming receipt; refetch to pick up claimedActionId for an idempotent retry.
+      setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'fail' } }));
+      submittingRef.current = Math.max(0, submittingRef.current - 1);
+      try {
+        const list = await matterList(true);
+        if (aliveRef.current) setMatters(list);
+      } catch {
+        /* keep local state */
+      }
+    }
+  }, [decisionUi, finishDecision]);
+
+  const snoozeMatter = useCallback(async (viewItem: PmMatterView, untilMs: number | null, announce: boolean) => {
+    try {
+      const updated = await matterSnooze({
+        id: viewItem.id,
+        expectedRevision: viewItem.record.revision,
+        snoozedUntilMs: untilMs,
+      });
+      applyMatter(updated);
+      if (announce) {
+        showToast(t('matter.pm.toastSnoozed'), async () => {
+          try {
+            const restored = await matterSnooze({
+              id: updated.id,
+              expectedRevision: updated.revision,
+              snoozedUntilMs: null,
+            });
+            applyMatter(restored);
+          } catch {
+            showToast(t('matter.pm.toastActionFailed'));
+          }
+        });
+      }
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+    }
+  }, [applyMatter, showToast, t]);
+
+  const archiveLatest = useCallback(async (record: MatterRecord): Promise<MatterRecord> => {
+    let current = record;
+    const pending = current.decisions.find((d) => d.status === 'pending');
+    if (pending) {
+      current = await matterDismissDecision({
+        id: current.id,
+        expectedRevision: current.revision,
+        decisionId: pending.decisionId,
+      });
+    }
+    if (current.decisions.some((d) => d.status === 'confirming')) {
+      throw new Error('confirming-decision');
+    }
+    return matterArchive({ id: current.id, expectedRevision: current.revision });
+  }, []);
+
+  const endMatterFlow = useCallback(async (viewItem: PmMatterView, toastKey: string) => {
+    try {
+      const archived = await archiveLatest(viewItem.record);
+      applyMatter(archived);
+      if (drawerId === viewItem.id) setDrawerId(null);
+      showToast(t(`matter.pm.${toastKey}`));
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+    }
+  }, [applyMatter, archiveLatest, drawerId, showToast, t]);
+
+  const createManualMatter = useCallback(async (input: {
+    title: string;
+    instructions: string;
+    viewItem: PmMatterView;
+    toastKey: string;
+  }) => {
+    try {
+      const created = await matterCreate({
         expectedRevision: 0,
-        title: cleanTitle(goal.objective) || m.title,
-        teamId: m.teamId,
-        workspaceId: m.workspaceId,
-        ownerEmployeeId: m.ownerEmployeeId,
-        sourceAnchor: desktopAnchor({ sourceKind: 'goal', goalId, sessionId }),
-        progressSummary: '',
+        title: input.title,
+        progressSummary: input.instructions,
+        ownerEmployeeId: input.viewItem.record.ownerEmployeeId,
         participantEmployeeIds: [],
         initiativeId: null,
         requireHumanAcceptance: false,
+        teamId: input.viewItem.record.teamId,
+        workspaceId: input.viewItem.record.workspaceId,
+        sourceAnchor: {
+          sourceKind: 'manual',
+          channelKind: 'desktop',
+          sessionId: '',
+          messageId: '',
+          turnId: '',
+          quote: input.instructions,
+        },
+      });
+      applyMatter(created);
+      showToast(t(`matter.pm.${input.toastKey}`), async () => {
+        try {
+          await matterUndo({ id: created.id, expectedRevision: created.revision, targetRevision: 1 });
+          setMatters((prev) => prev.filter((r) => r.id !== created.id));
+        } catch {
+          showToast(t('matter.pm.toastActionFailed'));
+        }
       });
     } catch {
-      toast.error(t('matter.decisionSessionUnavailable'));
+      showToast(t('matter.pm.toastActionFailed'));
     }
-  };
-  const chatRow = (id: string, session: string, label: string, add: () => void) => (
-    <div key={id} className="flex items-center gap-3 px-4 py-2 text-xs text-[var(--ink-secondary)]">
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-      <button type="button" onClick={() => handleJumpToSource(session)}>
-        {t('matter.backChat')}
-      </button>
-      <button type="button" disabled={busy} onClick={add}>
-        {t('matter.addChat')}
-      </button>
+  }, [applyMatter, showToast, t]);
 
+  const archiveAction = useCallback(async (viewItem: PmMatterView) => {
+    try {
+      const archived = await archiveLatest(viewItem.record);
+      applyMatter(archived);
+      showToast(t('matter.pm.toastArchived'));
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+    }
+  }, [applyMatter, archiveLatest, showToast, t]);
+
+  const resumeDormant = useCallback(async (viewItem: PmMatterView) => {
+    await createManualMatter({
+      title: viewItem.title,
+      instructions: t('matter.pm.toastContinued'),
+      viewItem,
+      toastKey: 'toastContinued',
+    });
+  }, [createManualMatter, t]);
+
+  const openArtifactPreview = useCallback((artifact: PmArtifact) => {
+    openDialog({ kind: 'preview', artifactId: artifact.hiddenKey });
+  }, [openDialog]);
+
+  const relocateArtifact = useCallback(async (deliverable: MatterDeliverable) => {
+    try {
+      const result = await openMatterDeliverable(deliverable);
+      if (result.ok) {
+        showToast(t('matter.pm.toastRelocated'));
+        void load('silent');
+      } else {
+        showToast(t('matter.pm.toastRelocateFailed'));
+      }
+    } catch {
+      showToast(t('matter.pm.toastRelocateFailed'));
+    }
+  }, [load, showToast, t]);
+
+  const copyArtifactLink = useCallback(async (artifact: PmArtifact) => {
+    try {
+      await copyPlainText(artifact.pathOrUrl);
+      showToast(t('matter.pm.toastCopied'));
+    } catch {
+      showToast(t('matter.pm.toastCopyFailed'));
+    }
+  }, [showToast, t]);
+
+  const hideArtifact = useCallback((artifact: PmArtifact) => {
+    if (hiddenKeys.has(artifact.hiddenKey)) return;
+    const next = new Set(hiddenKeys);
+    next.add(artifact.hiddenKey);
+    applyHiddenKeys(next);
+    showToast(t('matter.pm.toastArtifactRemoved'), () => {
+      const restored = new Set(hiddenKeys);
+      restored.delete(artifact.hiddenKey);
+      applyHiddenKeys(restored);
+    });
+  }, [applyHiddenKeys, hiddenKeys, showToast, t]);
+
+  const openArtifactMenu = useCallback((artifact: PmArtifact, triggerEl: HTMLElement) => {
+    if (artifact.evidence === 'missing') {
+      openMenu('artifact', triggerEl, [
+        {
+          key: 'relocate',
+          label: t('matter.pm.relocate'),
+          icon: <LocateIcon size={16} />,
+          onSelect: () => { void relocateArtifact(artifact.deliverable); },
+        },
+        {
+          key: 'hide',
+          label: t('matter.pm.moveOutArtifact'),
+          icon: <CloseIcon size={16} />,
+          onSelect: () => hideArtifact(artifact),
+        },
+      ]);
+      return;
+    }
+    const items: MenuItem[] = [
+      {
+        key: 'open',
+        label: t('matter.pm.open'),
+        icon: <ExternalIcon size={16} />,
+        onSelect: () => openArtifactPreview(artifact),
+      },
+    ];
+    if (artifact.type !== 'PR' && artifact.type !== '发布') {
+      items.push({
+        key: 'locate',
+        label: t('matter.pm.locateFile'),
+        icon: <FolderOpenIcon size={16} />,
+        onSelect: () => { void relocateArtifact(artifact.deliverable); },
+      });
+    }
+    items.push(
+      {
+        key: 'copy',
+        label: t('matter.pm.copyLink'),
+        icon: <LinkIcon size={16} />,
+        onSelect: () => { void copyArtifactLink(artifact); },
+      },
+      {
+        key: 'hide',
+        label: t('matter.pm.moveOutArtifact'),
+        icon: <CloseIcon size={16} />,
+        onSelect: () => hideArtifact(artifact),
+      },
+    );
+    openMenu('artifact', triggerEl, items);
+  }, [copyArtifactLink, hideArtifact, openArtifactPreview, openMenu, relocateArtifact, t]);
+
+  const removeWaitingMatter = useCallback(async (viewItem: PmMatterView) => {
+    await endMatterFlow(viewItem, 'toastRemoved');
+  }, [endMatterFlow]);
+
+  const openCardMenu = useCallback((viewItem: PmMatterView, triggerEl: HTMLElement) => {
+    const items: MenuItem[] = [
+      {
+        key: 'snooze',
+        label: t('matter.pm.menuSnooze'),
+        icon: <ClockIcon size={16} />,
+        onSelect: () => { void snoozeMatter(viewItem, Date.now() + 60 * 60_000, true); },
+      },
+      {
+        key: 'remove',
+        label: t('matter.pm.menuRemove'),
+        icon: <CloseIcon size={16} />,
+        onSelect: () => { void removeWaitingMatter(viewItem); },
+      },
+    ];
+    openMenu('card', triggerEl, items);
+  }, [openMenu, removeWaitingMatter, snoozeMatter, t]);
+
+  const openDrawerMenu = useCallback((viewItem: PmMatterView, triggerEl: HTMLElement) => {
+    const items: MenuItem[] = [];
+    if (viewItem.state === 'waiting' && !viewItem.later) {
+      items.push({
+        key: 'snooze',
+        label: t('matter.pm.menuSnooze'),
+        icon: <ClockIcon size={16} />,
+        onSelect: () => { void snoozeMatter(viewItem, Date.now() + 60 * 60_000, true); },
+      });
+    }
+    items.push(
+      {
+        key: 'merge',
+        label: t('matter.pm.menuMerge'),
+        icon: <LayersIcon size={16} />,
+        onSelect: () => openDialog({ kind: 'merge', matterId: viewItem.id }, triggerEl),
+      },
+      {
+        key: 'split',
+        label: t('matter.pm.menuSplit'),
+        icon: <ScissorsIcon size={16} />,
+        onSelect: () => openDialog({ kind: 'split', matterId: viewItem.id }, triggerEl),
+      },
+      {
+        key: 'remove',
+        label: t('matter.pm.menuRemove'),
+        icon: <CloseIcon size={16} />,
+        onSelect: () => { void removeWaitingMatter(viewItem); },
+      },
+    );
+    openMenu('drawer', triggerEl, items);
+  }, [openDialog, openMenu, removeWaitingMatter, snoozeMatter, t]);
+
+  const selectTeam = useCallback((key: string) => {
+    setTeamFilter(key);
+    setRunAll(false);
+    setDoneAll(false);
+    if (drawerId) {
+      const target = key === 'all' ? teams : teams.filter((team) => team.key === key);
+      const ids = new Set<string>();
+      for (const team of target) {
+        for (const id of team.ids) ids.add(id);
+      }
+      const record = matters.find((m) => m.id === drawerId);
+      if (record && !ids.has(record.teamId)) {
+        setDrawerId(null);
+        setTreeOpen(false);
+        setProcOpen(false);
+      }
+    }
+  }, [drawerId, matters, teams]);
+
+  const openTeamMenu = useCallback((triggerEl: HTMLElement) => {
+    const items: MenuItem[] = [
+      {
+        key: 'all',
+        label: t('matter.pm.allTeams'),
+        checked: teamFilter === 'all',
+        onSelect: () => selectTeam('all'),
+      },
+      ...teams.map((team) => ({
+        key: team.key,
+        label: team.label,
+        checked: teamFilter === team.key,
+        onSelect: () => selectTeam(team.key),
+      })),
+    ];
+    openMenu('team', triggerEl, items);
+  }, [openMenu, selectTeam, t, teamFilter, teams]);
+
+  const openEndDialog = useCallback((viewItem: PmMatterView, triggerEl?: HTMLElement | null) => {
+    openDialog({ kind: 'end', matterId: viewItem.id }, triggerEl);
+  }, [openDialog]);
+
+  const confirmEndHide = useCallback(() => {
+    if (!dialog || dialog.kind !== 'end') return;
+    const viewItem = views.find((v) => v.id === dialog.matterId);
+    closeDialog(false);
+    if (!viewItem) return;
+    const next = new Set(movedOut);
+    next.add(viewItem.id);
+    applyMovedOut(next);
+    if (drawerId === viewItem.id) setDrawerId(null);
+    showToast(t('matter.pm.toastHidden'), () => {
+      const restored = new Set(movedOut);
+      restored.delete(viewItem.id);
+      applyMovedOut(restored);
+    });
+  }, [applyMovedOut, closeDialog, dialog, drawerId, movedOut, showToast, t, views]);
+
+  const confirmEndStop = useCallback(async () => {
+    if (!dialog || dialog.kind !== 'end') return;
+    const viewItem = views.find((v) => v.id === dialog.matterId);
+    closeDialog(false);
+    if (!viewItem) return;
+    await endMatterFlow(viewItem, 'toastEnded');
+  }, [closeDialog, dialog, endMatterFlow, views]);
+
+  const confirmReopen = useCallback(async () => {
+    if (!dialog || dialog.kind !== 'reopen') return;
+    const instructions = dialogInput.trim();
+    if (!instructions) return;
+    const viewItem = views.find((v) => v.id === dialog.matterId);
+    closeDialog(false);
+    if (!viewItem) return;
+    await createManualMatter({
+      title: viewItem.title,
+      instructions,
+      viewItem,
+      toastKey: dialog.mode === 'restart' ? 'toastRestarted' : 'toastReopened',
+    });
+  }, [closeDialog, createManualMatter, dialog, dialogInput, views]);
+
+  const confirmSplit = useCallback(async () => {
+    if (!dialog || dialog.kind !== 'split') return;
+    const viewItem = views.find((v) => v.id === dialog.matterId);
+    if (!viewItem || dialogChecked.size === 0) return;
+    const nodes = viewItem.timeline.slice(1);
+    const selected = nodes.filter((_, index) => dialogChecked.has(String(index))).map((node) => node.text);
+    if (selected.length === 0) return;
+    closeDialog(false);
+    await createManualMatter({
+      title: `${viewItem.title}（${t('matter.pm.splitTitle')}）`,
+      instructions: selected.join('；'),
+      viewItem,
+      toastKey: 'toastSplit',
+    });
+  }, [closeDialog, createManualMatter, dialog, dialogChecked, t, views]);
+
+  const confirmMerge = useCallback(async () => {
+    if (!dialog || dialog.kind !== 'merge') return;
+    const sourceView = views.find((v) => v.id === dialog.matterId);
+    const targetView = views.find((v) => v.id === dialogPick);
+    if (!sourceView || !targetView) return;
+    closeDialog(false);
+    try {
+      let targetRecord = targetView.record;
+      for (const deliverable of sourceView.record.deliverables) {
+        if (deliverable.kind === 'summary_anchor') continue;
+        targetRecord = await matterAddDeliverable({
+          id: targetRecord.id,
+          expectedRevision: targetRecord.revision,
+          deliverable: {
+            ...deliverable,
+            id: `merge-${randomId()}`,
+            version: 1,
+          },
+        });
+        applyMatter(targetRecord);
+      }
+      const archived = await archiveLatest(sourceView.record);
+      applyMatter(archived);
+      if (drawerId === sourceView.id) {
+        setDrawerId(targetView.id);
+        setTreeOpen(false);
+        setProcOpen(false);
+      }
+      showToast(t('matter.pm.toastMerged'));
+    } catch {
+      showToast(t('matter.pm.toastActionFailed'));
+    }
+  }, [applyMatter, archiveLatest, closeDialog, dialog, dialogPick, drawerId, showToast, t, views]);
+
+  const selectView = useCallback((next: ViewMode) => {
+    if (view === next) return;
+    setView(next);
+    setQuery('');
+    setFreeFor(null);
+    setFreeText('');
+    setDrawerId(null);
+    setTreeOpen(false);
+    setProcOpen(false);
+    setRunAll(false);
+    setDoneAll(false);
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [view]);
+
+  const clearSearch = () => {
+    setQuery('');
+    searchRef.current?.focus();
+  };
+
+  const triggerRefCapture = (event: ReactMouseEvent<HTMLElement>): HTMLElement | null => {
+    return event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  };
+
+  // ----- Derived lists -----
+  const teamViews = useMemo(() => views.filter((v) => inTeam(v.teamId)), [views, inTeam]);
+  const queryTrimmed = query.trim().toLowerCase();
+  const matchesMatter = useCallback((viewItem: PmMatterView): boolean => {
+    if (!queryTrimmed) return true;
+    return viewItem.title.toLowerCase().includes(queryTrimmed);
+  }, [queryTrimmed]);
+
+  const waitingAll = useMemo(
+    () => teamViews
+      .filter((v) => v.state === 'waiting')
+      .sort((a, b) => {
+        if (a.later !== b.later) return a.later ? 1 : -1;
+        if (a.later && b.later) return a.updatedAtMs - b.updatedAtMs;
+        return b.updatedAtMs - a.updatedAtMs;
+      }),
+    [teamViews],
+  );
+  const runningAll = useMemo(
+    () => teamViews.filter((v) => v.state === 'running').sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    [teamViews],
+  );
+  const doneTodayAll = useMemo(
+    () => teamViews.filter((v) => v.section === 'completed_today').sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    [teamViews],
+  );
+  const earlierAll = useMemo(
+    () => teamViews.filter((v) => v.section === 'earlier').sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    [teamViews],
+  );
+
+  const waitingVisible = waitingAll.filter(matchesMatter);
+  const runningVisible = runningAll.filter(matchesMatter);
+  const doneVisible = doneTodayAll.filter(matchesMatter);
+  const earlierVisible = earlierAll.filter(matchesMatter);
+  const searchActive = queryTrimmed.length > 0;
+  const hasAnyMatterForTeam = teamViews.length > 0;
+  const hasAnyMatterMatch = waitingVisible.length + runningVisible.length + doneVisible.length + earlierVisible.length > 0;
+
+  const teamArtifacts = useMemo(
+    () => artifacts.filter((artifact) => inTeam(artifact.teamId)),
+    [artifacts, inTeam],
+  );
+  const filteredArtifacts = useMemo(() => teamArtifacts.filter((artifact) => {
+    if (typeFilter !== 'all' && artifact.type !== typeFilter) return false;
+    if (!queryTrimmed) return true;
+    return artifact.name.toLowerCase().includes(queryTrimmed)
+      || artifact.tagName.toLowerCase().includes(queryTrimmed)
+      || artifact.matterTitle.toLowerCase().includes(queryTrimmed);
+  }), [teamArtifacts, typeFilter, queryTrimmed]);
+
+  const artifactGroups = useMemo(() => {
+    const groups: { group: PmDayGroup; items: PmArtifact[] }[] = [
+      { group: 'today', items: [] },
+      { group: 'yesterday', items: [] },
+      { group: 'earlier', items: [] },
+    ];
+    for (const artifact of filteredArtifacts) {
+      const target = groups.find((g) => g.group === artifact.group);
+      target?.items.push(artifact);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  }, [filteredArtifacts]);
+
+  const groupLabel = (group: PmDayGroup): string => {
+    if (group === 'today') return t('matter.pm.today');
+    if (group === 'yesterday') return t('matter.pm.yesterday');
+    return t('matter.pm.earlier');
+  };
+
+  // ----- Render helpers -----
+
+  const renderMoreButton = (
+    key: string,
+    remaining: number,
+    onClick: () => void,
+  ) => (
+    <button key={key} type="button" className="more" onClick={onClick}>
+      {t('matter.pm.showMore', { count: remaining })}
+    </button>
+  );
+
+  const renderArtifactTag = (viewItem: PmMatterView) => {
+    const artifact = viewItem.primaryArtifact;
+    if (artifact) {
+      return (
+        <button
+          type="button"
+          className="tag"
+          title={artifact.name}
+          onClick={() => openArtifactPreview(artifact)}
+        >
+          {artifact.tagName}
+        </button>
+      );
+    }
+    if (viewItem.conclusion) {
+      return (
+        <button
+          type="button"
+          className="tag pl"
+          onClick={(event) => {
+            const trigger = triggerRefCapture(event);
+            openDialog({ kind: 'conclusion', matterId: viewItem.id }, trigger);
+          }}
+        >
+          {t('matter.pm.onlyConclusion')}
+        </button>
+      );
+    }
+    return <span />;
+  };
+
+  const renderTraceNodeIcon = (state: PmTimelineNode['state']) => {
+    if (state === 'ok') {
+      return <CheckIcon size={14} style={{ color: 'var(--success)' }} />;
+    }
+    if (state === 'err') {
+      return <AlertIcon size={14} style={{ color: 'var(--error)' }} />;
+    }
+    if (state === 'wait') {
+      return <span className="dot w" style={{ margin: '6.5px auto 0' }} />;
+    }
+    return <span className="dot" style={{ margin: '6.5px auto 0' }} />;
+  };
+
+  const renderDecisionCard = (viewItem: PmMatterView, inDrawer: boolean) => {
+    const decision = viewItem.decision;
+    if (!decision) return null;
+    const ui = decisionUi[viewItem.id] ?? { phase: 'idle' as const };
+    const busy = ui.phase === 'busy';
+    const showingResult = ui.phase === 'ok' || ui.phase === 'else';
+    const leaving = leavingIds.has(viewItem.id);
+    const freeOpen = freeFor === decision.decision.decisionId;
+
+    const submit = (answer: string) => { void answerDecision(viewItem, decision, answer); };
+    const submitFree = (event?: FormEvent) => {
+      event?.preventDefault();
+      const text = freeText.trim();
+      if (!text || busy) return;
+      submit(text);
+    };
+    const openFree = () => {
+      if (busy) return;
+      setFreeFor(decision.decision.decisionId);
+      setFreeText('');
+    };
+    const cancelFree = () => {
+      if (busy) return;
+      setFreeFor(null);
+      setFreeText('');
+    };
+
+    if (viewItem.later && !inDrawer) {
+      return (
+        <article key={viewItem.id} className="card later" data-card={viewItem.id}>
+          <div className="top">
+            <button
+              type="button"
+              className="tt ell"
+              onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+            >
+              {viewItem.title}
+            </button>
+            <button
+              type="button"
+              className="btn sm now"
+              onClick={() => { void snoozeMatter(viewItem, null, false); }}
+            >
+              {t('matter.pm.nowHandle')}
+            </button>
+          </div>
+        </article>
+      );
+    }
+
+    let acts: ReactNode = null;
+    if (showingResult) {
+      acts = (
+        <span className="ok-line" role="status">
+          <CheckIcon size={16} />
+          {ui.phase === 'ok' ? t('matter.pm.doneProcessed') : t('matter.pm.doneElsewhere')}
+        </span>
+      );
+    } else if (decision.kind === 'perm') {
+      acts = (
+        <button
+          type="button"
+          className="btn pri"
+          onClick={() => openDecisionChat(viewItem)}
+        >
+          {t('matter.pm.approveInChat')}
+        </button>
+      );
+    } else if (decision.kind === 'fail') {
+      const continueBusy = busy && ui.busyValue === t('matter.pm.continueAction');
+      acts = (
+        <>
+          <button
+            type="button"
+            className={`btn pri${continueBusy ? ' busy' : ''}`}
+            disabled={busy}
+            onClick={() => submit(t('matter.pm.continueAction'))}
+          >
+            {continueBusy ? <LoaderIcon size={14} className="spin" /> : null}
+            {continueBusy ? t('matter.pm.busySubmitting') : t('matter.pm.continueAction')}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={(event) => openEndDialog(viewItem, triggerRefCapture(event))}
+          >
+            {t('matter.pm.stopAction')}
+          </button>
+        </>
+      );
+    } else if (freeOpen) {
+      const sendBusy = busy && ui.busyValue !== undefined && !decision.options.includes(ui.busyValue);
+      acts = (
+        <form className="reply" onSubmit={submitFree}>
+          <input
+            className="inp"
+            aria-label={t('matter.pm.reply')}
+            placeholder={t('matter.pm.replyPlaceholder')}
+            value={freeText}
+            disabled={busy}
+            onChange={(event) => setFreeText(event.target.value)}
+          />
+          <button
+            type="submit"
+            className={`btn pri${sendBusy ? ' busy' : ''}`}
+            disabled={busy || !freeText.trim()}
+          >
+            {sendBusy ? <LoaderIcon size={14} className="spin" /> : null}
+            {sendBusy ? t('matter.pm.busySubmitting') : t('matter.pm.send')}
+          </button>
+          <button type="button" className="btn gho" disabled={busy} onClick={cancelFree}>
+            {t('matter.pm.cancel')}
+          </button>
+        </form>
+      );
+    } else {
+      const extraBusy = busy && ui.busyValue !== undefined && !decision.options.includes(ui.busyValue);
+      acts = (
+        <>
+          {decision.options.map((option) => {
+            const optionBusy = busy && ui.busyValue === option;
+            return (
+              <button
+                key={option}
+                type="button"
+                className={`btn${optionBusy ? ' busy' : ''}`}
+                disabled={busy}
+                onClick={() => submit(option)}
+              >
+                {optionBusy ? <LoaderIcon size={14} className="spin" /> : null}
+                {optionBusy ? t('matter.pm.busySubmitting') : option}
+              </button>
+            );
+          })}
+          {extraBusy ? (
+            <button type="button" className="btn busy" disabled>
+              <LoaderIcon size={14} className="spin" />
+              {t('matter.pm.busySubmitting')}
+            </button>
+          ) : null}
+          <button type="button" className="btn" disabled={busy} onClick={openFree}>
+            {t('matter.pm.other')}
+          </button>
+        </>
+      );
+    }
+
+    return (
+      <article
+        key={viewItem.id}
+        className={`card${leaving ? ' leave' : ''}`}
+        data-card={viewItem.id}
+      >
+        <div className="info">
+          <div className="top">
+            <button
+              type="button"
+              className="tt ell"
+              onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+            >
+              {viewItem.title}
+            </button>
+            <span className="wt num">{t('matter.pm.elapsedWaiting', { elapsed: viewItem.elapsedLabel })}</span>
+          </div>
+          <p className="q">{decision.prompt}</p>
+        </div>
+        <div className="acts">{acts}</div>
+        <div className="cx">
+          {decision.kind !== 'perm' ? (
+            <button
+              type="button"
+              className="btn gho"
+              onClick={() => openDecisionChat(viewItem)}
+            >
+              {t('matter.pm.goChat')}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="ib"
+            aria-label={t('matter.pm.more')}
+            aria-haspopup="menu"
+            aria-expanded={false}
+            onClick={(event) => openCardMenu(viewItem, triggerRefCapture(event) ?? event.currentTarget)}
+          >
+            <MoreIcon size={16} />
+          </button>
+        </div>
+        {ui.phase === 'fail' ? (
+          <div className="err-line" role="alert">
+            <AlertIcon size={14} />
+            {t('matter.pm.submitFailed')}
+          </div>
+        ) : null}
+      </article>
+    );
+  };
+
+  const renderSkeleton = () => (
+    <div className="wrap" aria-busy="true" aria-label={t('matter.pm.loading')}>
+      <section>
+        {Array.from({ length: 6 }, (_, index) => (
+          <div key={index} className="sk"><i /><i /><i /></div>
+        ))}
+      </section>
     </div>
   );
-  const running = inProgressMatters.length + activeCandidateMatters.length + planRows.length;
-  const isEmptyAll =
-    !loading &&
-    !legacyManualItems.length &&
-    !running &&
-    !pendingReviewCandidates.length &&
-    !matters.some((m) => m.status !== 'archived' || m.confidenceTier === 'confirmed') &&
-    !inbox.active.length &&
-    !inbox.later.length;
 
-  return (
-    <div data-matter-page className="flex h-full min-h-0 flex-1 bg-[var(--paper)] text-[var(--ink)]">
-      {/* Main column */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--page-header-surface)] px-6 py-3.5">
-          <div className="flex items-center gap-3">
-            <h1 className="text-base font-semibold text-[var(--ink)]">{t('matter.pageTitle')}</h1>
-            <div className="inline-flex rounded-xl border border-[var(--line)] bg-[var(--paper-inset)] p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode('overview')}
-                className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === 'overview'
-                    ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-xs'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {t('matter.viewOverview')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('deliverables')}
-                className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === 'deliverables'
-                    ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-xs'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {t('matter.viewDeliverables')} ({deliveredMatters.length})
-              </button>
-            </div>
-          </div>
+  const renderError = () => (
+    <div className="void">
+      <span>{view === 'matters' ? t('matter.pm.loadMattersFailed') : t('matter.pm.loadArtifactsFailed')}</span>
+      <button type="button" className="btn" onClick={() => { void load('retry'); }}>
+        <RefreshIcon size={16} />
+        {t('matter.pm.retry')}
+      </button>
+    </div>
+  );
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Search */}
-            <div className="relative">
-              <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-muted)]" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t('matter.searchPlaceholder')}
-                className="h-8 w-44 rounded-xl border border-[var(--line)] bg-[var(--paper)] pl-8 pr-2.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
-              />
-            </div>
+  const startNewChat = () => {
+    if (props.onNewChat) {
+      props.onNewChat();
+      return;
+    }
+    const project = activeTeam?.project ?? teams[0]?.project;
+    if (project) props.onOpenWorkspace?.(project);
+  };
 
-            {/* Team filter */}
-            {teamFilterOptions.length > 0 && (
-              <CustomSelect
-                size="sm"
-                value={selectedTeamId}
-                onChange={setSelectedTeamId}
-                options={[
-                  { value: 'all', label: t('matter.allTeams') },
-                  ...teamFilterOptions.map(([id, label]) => ({ value: id, label })),
-                ]}
-                className="w-36"
-              />
-            )}
+  const renderMattersBody = () => {
+    if (loadState === 'loading') return renderSkeleton();
+    if (loadState === 'error') return renderError();
+    if (!hasAnyMatterForTeam) {
+      return (
+        <div className="void">
+          <span>{t('matter.pm.emptyMatters')}</span>
+          <button type="button" className="btn pri" onClick={startNewChat}>
+            <SquarePenIcon size={16} />
+            {t('matter.pm.newChat')}
+          </button>
+        </div>
+      );
+    }
+    if (searchActive && !hasAnyMatterMatch) {
+      return (
+        <div className="void">
+          <span>{t('matter.pm.noMatchMatters')}</span>
+          <button type="button" className="btn" onClick={clearSearch}>
+            {t('matter.pm.clearSearch')}
+          </button>
+        </div>
+      );
+    }
 
-            <button
-              type="button"
-              onClick={() => void loadPreview()}
-              className="h-8 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]"
-            >
-              {t('matter.recoverBtn')}
-            </button>
+    const runCut = searchActive || runAll ? runningVisible : runningVisible.slice(0, 8);
+    const doneCut = searchActive || doneAll ? doneVisible : doneVisible.slice(0, 5);
+    const runRemaining = runningVisible.length - runCut.length;
+    const doneRemaining = doneVisible.length - doneCut.length;
 
-            <button
-              type="button"
-              onClick={() => {setDraft(undefined);setCreateOpen(true);}}
-              className="inline-flex h-8 items-center gap-1 rounded-xl bg-[var(--button-primary-bg)] px-3 text-xs font-medium text-[var(--button-primary-text)] hover:opacity-95"
-            >
-              <PlusIcon className="h-3.5 w-3.5" />
-              {t('matter.createBtn')}
-            </button>
-          </div>
-        </header>
+    const earlyExpanded = earlyOpen || searchActive;
+    const earlierRows = earlyFilter === 'all'
+      ? earlierVisible
+      : earlierVisible.filter((item) => item.state === earlyFilter);
 
-        {/* Soft Undo banner */}
-        {undoBanner && (
-          <div
-            data-matter-undo-banner
-            className="flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--paper-inset)] px-6 py-2 text-xs text-[var(--ink-secondary)]"
+    const earlyFilterDefs: { key: EarlyFilter; label: string }[] = [
+      { key: 'all', label: t('matter.pm.filterAll') },
+      { key: 'completed', label: t('matter.pm.filterDone') },
+      { key: 'dormant', label: t('matter.pm.filterDormant') },
+      { key: 'stopped', label: t('matter.pm.filterStopped') },
+      { key: 'ended', label: t('matter.pm.filterEnded') },
+      { key: 'archived', label: t('matter.pm.filterArchived') },
+    ];
+    const activeEarlyLabel = earlyFilterDefs.find((item) => item.key === earlyFilter)?.label ?? '';
+
+    const renderOldRow = (viewItem: PmMatterView) => {
+      const status = statusOfState(viewItem.state);
+      let icon: ReactNode;
+      if (viewItem.state === 'completed') {
+        icon = (
+          <span role="img" aria-label={t('matter.pm.statusCompleted')} style={{ color: 'var(--success)', display: 'inline-flex' }}>
+            <CheckIcon size={16} />
+          </span>
+        );
+      } else if (viewItem.state === 'ended') {
+        icon = (
+          <span role="img" aria-label={t('matter.pm.statusEnded')} style={{ color: 'var(--ink-muted)', display: 'inline-flex' }}>
+            <CheckIcon size={16} />
+          </span>
+        );
+      } else {
+        icon = <span className={`dot ${status.dot}`} />;
+      }
+      return (
+        <div
+          key={viewItem.id}
+          className={`row r-old${drawerId === viewItem.id ? ' on' : ''}${newIds.has(viewItem.id) ? ' new' : ''}`}
+          data-matter-id={viewItem.id}
+        >
+          {icon}
+          <button
+            type="button"
+            className="tt ell"
+            onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
           >
-            <span>{t('matter.undoBannerText', { title: undoBanner.matterTitle })}</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  const target = matters.find((m) => m.id === undoBanner.matterId);
-                  void handleUndo(
-                    { id: undoBanner.matterId, revision: target?.revision ?? undoBanner.revision },
-                    undoBanner.targetRevision,
-                  );
-                }}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--paper-elevated)] px-2.5 py-1 font-medium text-[var(--accent)] shadow-xs hover:bg-[var(--hover-bg)]"
-              >
-                <UndoIcon className="h-3 w-3" />
-                {t('matter.undo')}
-              </button>
-              <button
-                type="button"
-                onClick={() => setUndoBanner(null)}
-                className="text-[var(--ink-muted)] hover:text-[var(--ink)]"
-              >
-                {t('matter.dismiss')}
-              </button>
-            </div>
-          </div>
-        )}
+            {viewItem.title}
+          </button>
+          {viewItem.state === 'dormant' ? (
+            <button type="button" className="btn sm" onClick={() => { void resumeDormant(viewItem); }}>
+              {t('matter.pm.resume')}
+            </button>
+          ) : renderArtifactTag(viewItem)}
+          <span className="m r">{t(`matter.pm.${status.labelKey}`)}</span>
+          <span className="m r num">{viewItem.timeLabel}</span>
+        </div>
+      );
+    };
 
-        {/* Content body */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-          {!!recent.length && viewMode!=='deliverables' && !loading &&
-            <details className="mx-auto mb-4 max-w-4xl" open={!allInbox.active.length&&!plans.length&&!matters.some(m=>m.status==='needs_me'||m.status==='in_progress')}>
-              <summary className="cursor-pointer text-xs text-[var(--ink-muted)]">{t('matter.recentChats')}</summary>
-              {recent.map(s=>chatRow(s.id,s.id,cleanTitle(s.title),()=>void addSession(s,cleanTitle(s.title))))}
-            </details>}
-          {isEmptyAll ? (
-            <div
-              data-matter-empty-state
-              className="mx-auto mt-16 flex max-w-md flex-col items-center rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] px-6 py-10 text-center"
+    return (
+      <div className="wrap">
+        {waitingVisible.length > 0 ? (
+          <section className="sec" data-sec="waiting">
+            <h2>{t('matter.pm.sectionWaiting')} <i>{waitingVisible.length}</i></h2>
+            <div className="cards">
+              {waitingVisible.map((viewItem) => renderDecisionCard(viewItem, false))}
+            </div>
+          </section>
+        ) : null}
+
+        {runningVisible.length > 0 ? (
+          <section className="sec" data-sec="running">
+            <h2>{t('matter.pm.sectionRunning')} <i>{runningVisible.length}</i></h2>
+            <div className="rows">
+              {runCut.map((viewItem) => (
+                <div
+                  key={viewItem.id}
+                  className={`row r-run${drawerId === viewItem.id ? ' on' : ''}${newIds.has(viewItem.id) ? ' new' : ''}`}
+                  data-matter-id={viewItem.id}
+                >
+                  <span className={`dot${viewItem.hold ? ' hold' : ''}`} />
+                  <button
+                    type="button"
+                    className="tt ell"
+                    onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+                  >
+                    {viewItem.title}
+                  </button>
+                  <span className="m ell">
+                    {viewItem.execName}{viewItem.activity ? ` · ${viewItem.activity}` : ''}
+                  </span>
+                  <span className="m r num">{viewItem.steps}</span>
+                  <span className="m r num">{viewItem.elapsedLabel}</span>
+                </div>
+              ))}
+              {runRemaining > 0 ? renderMoreButton('more-run', runRemaining, () => setRunAll(true)) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {doneVisible.length > 0 ? (
+          <section className="sec" data-sec="done">
+            <h2>{t('matter.pm.sectionDone')} <i>{doneVisible.length}</i></h2>
+            <div className="rows">
+              {doneCut.map((viewItem) => (
+                <div
+                  key={viewItem.id}
+                  className={`row r-done${drawerId === viewItem.id ? ' on' : ''}`}
+                  data-matter-id={viewItem.id}
+                >
+                  <span role="img" aria-label={t('matter.pm.statusCompleted')} style={{ color: 'var(--success)', display: 'inline-flex' }}>
+                    <CheckIcon size={16} />
+                  </span>
+                  <button
+                    type="button"
+                    className="tt ell"
+                    onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+                  >
+                    {viewItem.title}
+                  </button>
+                  {renderArtifactTag(viewItem)}
+                  <span className="m r num">{viewItem.timeLabel}</span>
+                </div>
+              ))}
+              {doneRemaining > 0 ? renderMoreButton('more-done', doneRemaining, () => setDoneAll(true)) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {earlierAll.length > 0 ? (
+          <section className="sec" data-sec="old">
+            <button
+              type="button"
+              className="disc"
+              aria-expanded={earlyExpanded}
+              onClick={() => setEarlyOpen((open) => !open)}
             >
-              <h2 className="text-sm font-semibold text-[var(--ink)]">{t('matter.emptyTitle')}</h2>
-              <div className="mt-5 flex items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {setDraft(undefined);setCreateOpen(true);}}
-                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--button-primary-bg)] px-4 py-2 text-xs font-medium text-[var(--button-primary-text)] hover:opacity-95"
-                >
-                  <PlusIcon className="h-3.5 w-3.5" />
-                  {t('matter.createBtn')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void loadPreview()}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-4 py-2 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]"
-                >
-                  {t('matter.recoverBtn')}
-                </button>
+              {t('matter.pm.sectionEarlier')} <i>{earlierAll.length}</i>
+              <ChevronRightIcon size={14} />
+            </button>
+            {earlyExpanded ? (
+              <div style={{ marginTop: 8 }}>
+                <div className="chips" role="group" aria-label={t('matter.pm.sectionEarlier')}>
+                  {earlyFilterDefs.map((def) => (
+                    <button
+                      key={def.key}
+                      type="button"
+                      className="chip"
+                      aria-pressed={earlyFilter === def.key}
+                      onClick={() => setEarlyFilter(def.key)}
+                    >
+                      {def.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="rows">
+                  {earlierRows.length > 0 ? earlierRows.map(renderOldRow) : (
+                    <div className="row" style={{ display: 'flex' }}>
+                      <span className="m">{t('matter.pm.noFiltered', { label: activeEarlyLabel })}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderArtifactRow = (artifact: PmArtifact) => {
+    const gone = artifact.evidence === 'missing';
+    const sourceView = views.find((v) => v.id === artifact.matterId);
+    return (
+      <div
+        key={artifact.hiddenKey}
+        className={`row r-art${gone ? ' gone' : ''}${drawerId === artifact.matterId ? ' on' : ''}`}
+        data-artifact-id={artifact.id}
+      >
+        <TypeBadge type={artifact.type} />
+        <span className="nm">
+          <button
+            type="button"
+            className="tt ell"
+            onClick={() => openArtifactPreview(artifact)}
+          >
+            {artifact.name}
+          </button>
+          {artifact.version ? <span className="ver">{artifact.version}</span> : null}
+        </span>
+        <EvidenceBadge evidence={artifact.evidence} />
+        <button
+          type="button"
+          className="lnk ell src-title"
+          onClick={(event) => {
+            if (sourceView) openDrawer(sourceView.id, triggerRefCapture(event));
+          }}
+        >
+          {sourceView?.title ?? artifact.matterTitle}
+        </button>
+        <span className="m r num">{artifact.timeLabel}</span>
+        <button
+          type="button"
+          className="ib s"
+          aria-label={t('matter.pm.more')}
+          aria-haspopup="menu"
+          aria-expanded={false}
+          onClick={(event) => openArtifactMenu(artifact, triggerRefCapture(event) ?? event.currentTarget)}
+        >
+          <MoreIcon size={16} />
+        </button>
+      </div>
+    );
+  };
+
+  const renderArtifactsBody = () => {
+    if (loadState === 'loading') return renderSkeleton();
+    if (loadState === 'error') return renderError();
+    if (teamArtifacts.length === 0) {
+      return (
+        <div className="void">
+          <span>{t('matter.pm.emptyArtifacts')}</span>
+        </div>
+      );
+    }
+    if (filteredArtifacts.length === 0) {
+      return (
+        <div className="void">
+          <span>{t('matter.pm.noMatchArtifacts')}</span>
+          <button type="button" className="btn" onClick={clearSearch}>
+            {t('matter.pm.clearSearch')}
+          </button>
+        </div>
+      );
+    }
+    const typeDefs: { key: TypeFilter; label: string }[] = [
+      { key: 'all', label: t('matter.pm.allTypes') },
+      { key: 'PR', label: t('matter.pm.typePr') },
+      { key: 'MD', label: t('matter.pm.typeDoc') },
+      { key: 'HTML', label: t('matter.pm.typeHtml') },
+      { key: 'XLS', label: t('matter.pm.typeSheet') },
+      { key: '发布', label: t('matter.pm.typeRelease') },
+    ];
+    return (
+      <div className="wrap artifacts">
+        <section className="sec">
+          <div className="chips" role="group" aria-label={t('matter.pm.allTypes')} style={{ marginTop: 0 }}>
+            {typeDefs.map((def) => (
+              <button
+                key={def.key}
+                type="button"
+                className="chip"
+                aria-pressed={typeFilter === def.key}
+                onClick={() => setTypeFilter(def.key)}
+              >
+                {def.label}
+              </button>
+            ))}
+          </div>
+          {artifactGroups.map(({ group, items }) => (
+            <div key={group} data-group={group} style={{ marginBottom: 16 }}>
+              <div className="group-h">{groupLabel(group)}</div>
+              <div className="rows">
+                {items.map(renderArtifactRow)}
               </div>
             </div>
-          ) : viewMode === 'deliverables' ? (
-            /* Deliverables cabinet grouped by delivered matter */
-            <div data-matter-deliverables-cabinet className="mx-auto max-w-4xl space-y-4">
-              {deliveredMatters.length === 0 ? (
-                <p className="py-12 text-center text-xs text-[var(--ink-muted)]">
-                  {t('matter.cabinetEmpty')}
-                </p>
-              ) : (
-                deliveredMatters.map((matter) => (
-                  <section
-                    key={matter.id}
-                    data-cabinet-matter={matter.id}
-                    className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4"
+          ))}
+        </section>
+      </div>
+    );
+  };
+
+  // ----- Drawer -----
+  const renderDrawer = () => {
+    if (!drawerView) return null;
+    const status = statusOfState(drawerView.state);
+    const metaElapsed = drawerView.state === 'waiting'
+      ? t('matter.pm.elapsedWaiting', { elapsed: drawerView.elapsedLabel })
+      : drawerView.state === 'running'
+        ? (drawerView.elapsedLabel === labels.justNow
+          ? drawerView.elapsedLabel
+          : t('matter.pm.elapsedUsed', { elapsed: drawerView.elapsedLabel }))
+        : '';
+    const traceNodes = treeOpen ? drawerView.fullTimeline : drawerView.timeline;
+    const showWaitCard = drawerView.state === 'waiting' && drawerView.decision !== null;
+    const hasResults = drawerView.artifacts.length > 0 || drawerView.processFiles.length > 0 || Boolean(drawerView.conclusion);
+
+    const footerButtons: ReactNode[] = [];
+    if (drawerView.state === 'running') {
+      if (drawerView.chat?.sessionId) {
+        footerButtons.push(
+          <button key="chat" type="button" className="btn pri" onClick={() => openChat(drawerView)}>
+            {t('matter.pm.backToChat')}
+          </button>,
+        );
+      }
+      footerButtons.push(
+        <button
+          key="end"
+          type="button"
+          className={`btn${drawerView.chat?.sessionId ? '' : ' pri'}`}
+          onClick={(event) => openEndDialog(drawerView, triggerRefCapture(event))}
+        >
+          {t('matter.pm.endMatter')}
+        </button>,
+      );
+    } else if (drawerView.state === 'completed' || drawerView.state === 'archived') {
+      if (drawerView.primaryArtifact) {
+        const artifact = drawerView.primaryArtifact;
+        footerButtons.push(
+          <button key="open" type="button" className="btn pri" onClick={() => openArtifactPreview(artifact)}>
+            {t('matter.pm.openArtifact')}
+          </button>,
+        );
+      } else if (drawerView.conclusion) {
+        footerButtons.push(
+          <button
+            key="concl"
+            type="button"
+            className="btn pri"
+            onClick={(event) => openDialog({ kind: 'conclusion', matterId: drawerView.id }, triggerRefCapture(event))}
+          >
+            {t('matter.pm.viewConclusion')}
+          </button>,
+        );
+      } else if (drawerView.chat?.sessionId) {
+        footerButtons.push(
+          <button key="chat" type="button" className="btn pri" onClick={() => openChat(drawerView)}>
+            {t('matter.pm.backToChat')}
+          </button>,
+        );
+      }
+      footerButtons.push(
+        <button
+          key="reopen"
+          type="button"
+          className={`btn${footerButtons.length === 0 ? ' pri' : ''}`}
+          onClick={(event) => openDialog({ kind: 'reopen', matterId: drawerView.id, mode: 'reopen' }, triggerRefCapture(event))}
+        >
+          {t('matter.pm.reopen')}
+        </button>,
+      );
+    } else if (drawerView.state === 'dormant') {
+      footerButtons.push(
+        <button key="resume" type="button" className="btn pri" onClick={() => { void resumeDormant(drawerView); }}>
+          {t('matter.pm.resume')}
+        </button>,
+        <button key="archive" type="button" className="btn" onClick={() => { void archiveAction(drawerView); }}>
+          {t('matter.pm.archive')}
+        </button>,
+      );
+    } else if (drawerView.state === 'stopped') {
+      footerButtons.push(
+        <button
+          key="restart"
+          type="button"
+          className="btn pri"
+          onClick={(event) => openDialog({ kind: 'reopen', matterId: drawerView.id, mode: 'restart' }, triggerRefCapture(event))}
+        >
+          {t('matter.pm.restart')}
+        </button>,
+        <button key="archive" type="button" className="btn" onClick={() => { void archiveAction(drawerView); }}>
+          {t('matter.pm.archive')}
+        </button>,
+      );
+    } else if (drawerView.state === 'ended' && !drawerView.legacy && drawerView.chat?.sessionId) {
+      footerButtons.push(
+        <button key="chat" type="button" className="btn pri" onClick={() => openChat(drawerView)}>
+          {t('matter.pm.backToChat')}
+        </button>,
+      );
+    }
+
+    return (
+      <>
+        <div className="scrim" onClick={closeDrawer} />
+        <aside className="drawer in" aria-labelledby="dt" data-id={drawerView.id}>
+          <div className="d-h">
+            <div className="top">
+              <span className="st">
+                <span className={`dot ${status.dot}${drawerView.state === 'running' && drawerView.hold ? ' hold' : ''}`} />
+                {t(`matter.pm.${status.labelKey}`)}
+              </span>
+              <span className="sp" />
+              <button
+                type="button"
+                className="ib"
+                aria-label={t('matter.pm.more')}
+                aria-haspopup="menu"
+                aria-expanded={false}
+                onClick={(event) => openDrawerMenu(drawerView, triggerRefCapture(event) ?? event.currentTarget)}
+              >
+                <MoreIcon size={16} />
+              </button>
+              <button
+                ref={closeBtnRef}
+                type="button"
+                className="ib"
+                aria-label={t('matter.pm.close')}
+                onClick={closeDrawer}
+              >
+                <CloseIcon size={16} />
+              </button>
+            </div>
+            <h2 id="dt">{drawerView.title}</h2>
+            <div className="d-meta">
+              <span className="ell">
+                {drawerView.execName}{drawerView.activity ? ` · ${drawerView.activity}` : ''}
+              </span>
+              {metaElapsed ? <span className="num" style={{ whiteSpace: 'nowrap' }}>{metaElapsed}</span> : null}
+              {drawerView.chat?.sessionId ? (
+                <button
+                  type="button"
+                  className="lnk"
+                  title={t('matter.pm.locateHandoff', { time: drawerView.clockLabel })}
+                  onClick={() => openChat(drawerView)}
+                >
+                  {t('matter.pm.backToChat')} <span className="mut num">{drawerView.clockLabel}</span>
+                  <ArrowRightIcon size={14} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="d-b">
+            {showWaitCard ? renderDecisionCard(drawerView, true) : null}
+            <section>
+              <h3>{t('matter.pm.goal')}</h3>
+              <p className="goal">{drawerView.goal}</p>
+            </section>
+            <section>
+              <h3>
+                <span className="prog-h">
+                  {t('matter.pm.progress')}
+                  {drawerView.steps ? <span className="num" style={{ fontWeight: 400 }}>{drawerView.steps}</span> : null}
+                </span>
+                <button
+                  type="button"
+                  className="lnk"
+                  aria-expanded={treeOpen}
+                  onClick={() => setTreeOpen((open) => !open)}
+                >
+                  {treeOpen ? t('matter.pm.collapseProgress') : t('matter.pm.fullProgress')}
+                </button>
+              </h3>
+              <ol className={`tl${treeOpen ? ' full' : ''}`}>
+                {traceNodes.map((node, index) => (
+                  <li
+                    key={`${index}-${node.time}-${node.text}`}
+                    className={`d${node.depth ?? 0}${node.state === 'todo' ? ' todo' : ''}`}
                   >
-                    <div className="flex items-center justify-between gap-3">
+                    {renderTraceNodeIcon(node.state)}
+                    <span className="t num">{node.time}</span>
+                    <span className="x">{node.text}</span>
+                    {node.anchorSessionId ? (
                       <button
                         type="button"
-                        onClick={() => setSelectedMatterId(matter.id)}
-                        className="flex min-w-0 items-center gap-2 text-left"
+                        className="lnk"
+                        onClick={() => props.onOpenSession?.(node.anchorSessionId!, node.anchorMessageId)}
                       >
-                        <span className="truncate text-sm font-semibold text-[var(--ink)]">
-                          {matter.title}
-                        </span>
-                        {matter.acceptedAtMs && (
-                          <span
-                            data-matter-accepted-badge
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--success)]/12 px-2 py-0.5 text-xs font-medium text-[var(--success)]"
-                          >
-                            <CheckIcon className="h-3 w-3" />
-                            {t('matter.accepted')}
-                          </span>
-                        )}
+                        {t('matter.pm.view')}
                       </button>
-                      <span className="shrink-0 text-xs text-[var(--ink-muted)]">
-                        {teamNameById.get(matter.teamId) ?? matter.teamId}
-                      </span>
-                    </div>
-
-                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                      {matter.deliverables.map((item) => {
-                        const isUnavailable = item.verificationStatus === 'unavailable';
-                        return (
-                          <div
-                            key={`${item.id}-v${item.version}`}
-                            data-deliverable-status={item.verificationStatus}
-                            className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-xs font-medium text-[var(--ink)]">
-                                  {item.label}
-                                </span>
-                                <span className="rounded bg-[var(--paper-inset)] px-1.5 py-0.5 text-xs text-[var(--ink-muted)]">
-                                  v{item.version}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
-                                {isUnavailable
-                                  ? t('matter.deliverableUnavailableBadge')
-                                  : t('matter.deliverableVerified')}
-                              </div>
-                            </div>
-                            {!isUnavailable && (
-                              <button
-                                type="button"
-                                onClick={() => void openMatterDeliverable(item)}
-                                aria-label={t('matter.openDeliverable')}
-                                className="rounded-lg p-1.5 text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]"
-                              >
-                                {item.kind === 'url' || item.kind === 'pr' ? (
-                                  <ExternalIcon className="h-3.5 w-3.5" />
-                                ) : (
-                                  <FolderOpenIcon className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ))
-              )}
-            </div>
-          ) : (
-            /* Overview: Plan 1 (A+C) 4-state layout */
-            <div className="mx-auto max-w-4xl space-y-6">
-              {/* 1. Pinned Needs Me Decision Deck */}
-              {inbox.active.length > 0 && (
-                <section data-matter-section="needs_me" className="space-y-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
-                    <h2 className="text-xs font-semibold text-[var(--ink)]">
-                      {t('matter.inbox')} ({inbox.active.length})
-                    </h2>
-                  </div>
-
-                  <div className="space-y-3">
-                    {inbox.active.map((row) => {
-                      const { key } = row;
-                      const delayButton = <button type="button" className="text-xs text-[var(--ink-muted)] hover:text-[var(--accent)]"
-                        onClick={() => void defer(row)}>{t('matter.snooze')}</button>;
-                      if ('block' in row) {
-                        const { block } = row;
-                        return <article key={key} className="flex items-center gap-3 rounded-2xl border border-[var(--line)] p-4 text-sm">
-                          <button type="button" className="flex-1 text-left" onClick={() => handleJumpToSource(block.sessionId)}>
-                            {t(`matter.${block.kind}`)} · {sessions.find(s => s.id === block.sessionId)?.title || t('matter.jumpToSource')}
-                          </button>
-                          {delayButton}
-                        </article>;
-                      }
-                      const {matter,decision} = row;
-                      const isConfirming = decision?.status === 'confirming';
-                      const customAnswer = decision ? (decisionInputs[decisionKey(matter,decision)] ?? '') : '';
-                      return (
-                        <article
-                          key={key}
-                          data-matter-card={matter.id}
-                          data-decision-status={decision?.status ?? 'none'}
-                          className="rounded-2xl border border-[var(--accent)]/35 bg-[var(--paper-elevated)] p-4 shadow-xs"
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedMatterId(matter.id)}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-sm font-semibold text-[var(--ink)]">
-                                  {matter.title}
-                                </span>
-                                {isConfirming && (
-                                  <span
-                                    data-decision-confirming-badge
-                                    className="rounded-md bg-[var(--warning)]/15 px-2 py-0.5 text-xs font-medium text-[var(--warning)]"
-                                  >
-                                    {t('matter.confirming')}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                                {teamNameById.get(matter.teamId) ?? matter.teamId} ·{' '}
-                                {employeeNameById.get(matter.ownerEmployeeId) ?? matter.ownerEmployeeId}
-                              </p>
-                            </button>
-                            {delayButton}
-                            {!decision && <button type="button" className="text-sm text-[var(--accent)]" disabled={busy}
-                              onClick={() => setSelectedMatterId(matter.id)}>{t('matter.review')}</button>}
-                            {matter.sourceAnchor.sessionId && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleJumpToSource(
-                                    matter.sourceAnchor.sessionId,
-                                    matter.sourceAnchor.messageId,
-                                  )
-                                }
-                                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                              >
-                                <ExternalIcon className="h-3 w-3" />
-                                {t('matter.jumpToSource')}
-                              </button>
-                            )}
-                          </div>
-
-                          {decision && (
-                            <div className="mt-3 space-y-2.5 rounded-xl bg-[var(--paper)] p-3">
-                              <p className="text-sm text-[var(--ink)]">{decision.prompt}</p>
-                              {decision.kind === 'approval' ? (
-                                <button type="button" onClick={() => handleJumpToSource(decision.sourceSessionId)}>
-                                  {t('matter.decisionOpenApproval')}
-                                </button>
-                              ) : isConfirming ? (
-                                <div className="flex gap-2 text-xs text-[var(--warning)]">
-                                  {t('matter.confirmingHint', { answer: decision.answer ?? '' })}
-                                  {decision.answer && (
-                                    <button type="button" disabled={busy}
-                                      onClick={() => void handleDecisionReply(matter, decision, decision.answer!)}>
-                                      {t('matter.retryDelivery')}
-                                    </button>
-                                  )}
-                                </div>
-                              ) : (
-                                <>
-                                  {decision.options.length > 0 && (
-                                    <div className="flex flex-wrap gap-2">
-                                      {decision.options.map((opt) => (
-                                        <button
-                                          key={opt}
-                                          type="button"
-                                          disabled={busy}
-                                          onClick={() => void handleDecisionReply(matter, decision, opt)}
-                                          className="rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:bg-[var(--button-primary-bg)] hover:text-[var(--button-primary-text)] disabled:opacity-50"
-                                        >
-                                          {opt}
-                                        </button>
-                                      ))}
-                                    </div>
-                                  )}
-                                  <div className="flex gap-2">
-                                    <input
-                                      type="text"
-                                      value={customAnswer}
-                                      onChange={(e) =>
-                                        setDecisionInputs((prev) => ({
-                                          ...prev,
-                                          [decisionKey(matter,decision)]: e.target.value,
-                                        }))
-                                      }
-                                      placeholder={t('matter.decisionReplyPlaceholder')}
-                                      className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-1.5 text-xs text-[var(--ink)]"
-                                    />
-                                    <button
-                                      type="button"
-                                      disabled={busy || !customAnswer.trim()}
-                                      onClick={() =>
-                                        void handleDecisionReply(matter, decision, customAnswer)
-                                      }
-                                      className="rounded-xl bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--button-primary-text)] hover:opacity-95 disabled:opacity-50"
-                                    >
-                                      {t('matter.decisionSubmit')}
-                                    </button>
-                                  </div>
-                                </>
-                              )}
-                            </div>
-                          )}
-                        </article>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              {inbox.other.length > 0 && <section className="space-y-2">
-                <h2 className="text-xs font-semibold">{t('matter.other')}</h2>
-                {inbox.other.map(({matter,agents,reasons}) => (
-                  <button key={matter.id} type="button" className="block text-left text-sm" onClick={() => setSelectedMatterId(matter.id)}>
-                    {matter.title} · {[agents ? t('matter.agents',{count:agents}) : '', ...reasons].filter(Boolean).join(' · ')}
-                  </button>
+                    ) : <span />}
+                  </li>
                 ))}
-              </section>}
-              {/* 2. In Progress */}
-              <section data-matter-section="in_progress" className="space-y-2.5">
-                <h2 className="text-xs font-semibold text-[var(--ink-secondary)]">
-                  {t('matter.status.in_progress')} ({running})
-                </h2>
-                {Array.from(activeCandidateGroups, ([key, rows]) => {
-                  const first = rows[0]!;
-                  const expanded = expandedOwners.has(`active:${key}`);
+              </ol>
+            </section>
+            {hasResults ? (
+              <section>
+                <h3>{t('matter.pm.results')}</h3>
+                {drawerView.artifacts.map((artifact) => {
+                  const gone = artifact.evidence === 'missing';
                   return (
-                    <div key={key} className="space-y-2">
-                      <h3 className="text-xs font-medium text-[var(--ink-secondary)]">
-                        {teamNameById.get(first.teamId)} · {employeeNameById.get(first.ownerEmployeeId) ?? first.ownerEmployeeId}
-                      </h3>
-                      {(expanded ? rows : rows.slice(0, 5)).map((matter) => (
-                        <div
-                          key={matter.id}
-                          data-matter-candidate={matter.id}
-                          className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-2.5"
-                        >
-                          <span className="rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink)]">
-                            {t('matter.automatic')}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedMatterId(matter.id)}
-                            className="min-w-0 flex-1 text-left"
-                          >
-                            <div className="truncate text-sm font-medium text-[var(--ink)]">
-                              {matter.title}
-                            </div>
-                            <CardSubtitle text={matter.hostBlocked ? t('matter.blockedChat') : candidateSubtitle(matter)} />
-                          </button>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            <button type="button" className="text-xs text-[var(--ink-secondary)]"
-                              onClick={() => handleJumpToSource(matter.sourceAnchor.sessionId)}>
-                              {t('matter.backChat')}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void addCandidate(matter)}
-                              className="rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)] disabled:opacity-50"
-                            >
-                              {t('matter.confirmCandidate')}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleArchive(matter)}
-                              className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
-                            >
-                              {t('matter.ignoreCandidate')}
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                      {rows.length > 5 && (
-                        <button type="button" aria-expanded={expanded} className="text-xs text-[var(--ink-secondary)]"
-                          onClick={() => setExpandedOwners(prev => {
-                            const next = new Set(prev);
-                            const gKey = `active:${key}`;
-                            if (next.has(gKey)) next.delete(gKey);
-                            else next.add(gKey);
-                            return next;
-                          })}>
-                          {expanded ? t('matter.collapseGroup') : t('matter.expandGroup', { count: rows.length - 5 })}
-                        </button>
-                      )}
+                    <div key={artifact.hiddenKey} className="a-row">
+                      <TypeBadge type={artifact.type} />
+                      <span className="nm">
+                        <span className="ell">{artifact.name}</span>
+                        {artifact.version ? <span className="ver">{artifact.version}</span> : null}
+                      </span>
+                      <EvidenceBadge evidence={artifact.evidence} />
+                      <button
+                        type="button"
+                        className="btn gho sm"
+                        onClick={() => openArtifactPreview(artifact)}
+                      >
+                        {gone ? t('matter.pm.relocate') : t('matter.pm.open')}
+                      </button>
                     </div>
                   );
                 })}
-                {planRows.map(p=>chatRow(p.sessionId,p.sessionId,p.name+' · '+p.progress,()=>void addSession(p.session,p.name,p.turnId)))}
-                {running === 0 ? (
-                  <p className="rounded-2xl border border-dashed border-[var(--line)] px-4 py-6 text-center text-xs text-[var(--ink-muted)]">
-                    {t('matter.noInProgress')}
-                  </p>
-                ) : inProgressMatters.length > 0 && (
-                  <div className="divide-y divide-[var(--line)] overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                    {inProgressMatters.map((matter) => (
-                      <div
-                        key={matter.id}
-                        data-matter-card={matter.id}
-                        className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--hover-bg)]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSelectedMatterId(matter.id)}
-                          className="min-w-0 flex-1 text-left"
-                        >
-                          <div className="truncate text-sm font-medium text-[var(--ink)]">
-                            {matter.title}
-                          </div>
-                          <CardSubtitle text={matterSubtitle(matter)} />
-                        </button>
-                        <div className="flex shrink-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
-                          <span>{teamNameById.get(matter.teamId) ?? matter.teamId}</span>
-                          {matter.deliverables.length > 0 && (
-                            <span className="rounded-md bg-[var(--paper-inset)] px-2 py-0.5">
-                              {t('matter.deliverableCount', { count: matter.deliverables.length })}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {drawerView.artifacts.length === 0 && drawerView.conclusion ? (
+                  <p className="goal">{drawerView.conclusion}</p>
+                ) : null}
+                {drawerView.processFiles.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      className="disc"
+                      aria-expanded={procOpen}
+                      onClick={() => setProcOpen((open) => !open)}
+                    >
+                      {t('matter.pm.processFiles', { count: drawerView.processFiles.length })}
+                      <ChevronRightIcon size={14} />
+                    </button>
+                    {procOpen ? (
+                      <ul className="proc">
+                        {drawerView.processFiles.map((file, index) => (
+                          <li key={`${file}-${index}`} className="ell">{file}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </>
+                ) : null}
               </section>
+            ) : null}
+          </div>
+          {footerButtons.length > 0 ? <div className="d-f">{footerButtons}</div> : null}
+        </aside>
+      </>
+    );
+  };
 
-              {/* 3. Recently Delivered */}
-              {deliveredMatters.length > 0 && (
-                <section data-matter-section="delivered" className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold text-[var(--ink-secondary)]">
-                      {t('matter.status.delivered')} ({deliveredMatters.length})
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('deliverables')}
-                      className="text-xs font-medium text-[var(--accent)] hover:underline"
-                    >
-                      {t('matter.openCabinet')}
-                    </button>
-                  </div>
-                  <div className="divide-y divide-[var(--line)] overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                    {deliveredMatters.map((matter) => (
-                      <div
-                        key={matter.id}
-                        data-matter-card={matter.id}
-                        className="flex items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--hover-bg)]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setSelectedMatterId(matter.id)}
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                        >
-                          <span className="truncate text-sm font-medium text-[var(--ink)]">
-                            {matter.title}
-                          </span>
-                          {matter.acceptedAtMs && (
-                            <span
-                              data-matter-accepted-badge
-                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--success)]/12 px-2 py-0.5 text-xs font-medium text-[var(--success)]"
-                            >
-                              <CheckIcon className="h-3 w-3" />
-                              {t('matter.accepted')}
-                            </span>
-                          )}
-                        </button>
-                        <div className="flex shrink-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
-                          <span>{t('matter.deliverableCount', { count: matter.deliverables.length })}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              )}
+  // ----- Dialogs -----
+  const renderDialog = () => {
+    if (!dialog) return null;
+    const closeBtn = (
+      <button
+        type="button"
+        className="ib"
+        aria-label={t('matter.pm.close')}
+        data-autofocus
+        onClick={() => closeDialog(true)}
+      >
+        <CloseIcon size={16} />
+      </button>
+    );
 
-              {/* 2.5 Pending Confirmation Candidates (collapsed by default, with one-click ignore all) */}
-              {pendingReviewCandidates.length > 0 && (
-                <section
-                  data-matter-section="pending_candidates"
-                  className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)]"
-                >
-                  <div className="flex items-center justify-between gap-2 px-4 py-2.5">
-                    <button
-                      type="button"
-                      aria-expanded={pendingCandidatesOpen}
-                      onClick={() => setPendingCandidatesOpen((v) => !v)}
-                      className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-[var(--ink-secondary)]"
-                    >
-                      <span>
-                        {t('matter.pendingCandidates')} ({pendingReviewCandidates.length})
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleIgnoreAllCandidates(pendingReviewCandidates)}
-                      className="shrink-0 rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
-                    >
-                      {t('matter.ignoreAllCandidates')}
-                    </button>
-                  </div>
-                  {pendingCandidatesOpen && (
-                    <div className="space-y-3 border-t border-[var(--line)] px-4 py-3">
-                      {Array.from(pendingCandidateGroups, ([key, rows]) => {
-                        const first = rows[0]!;
-                        const expanded = expandedOwners.has(`pending:${key}`);
-                        return (
-                          <div key={key} className="space-y-2">
-                            <h3 className="text-xs font-medium text-[var(--ink-secondary)]">
-                              {teamNameById.get(first.teamId)} · {employeeNameById.get(first.ownerEmployeeId) ?? first.ownerEmployeeId}
-                            </h3>
-                            {(expanded ? rows : rows.slice(0, 5)).map((matter) => (
-                              <div
-                                key={matter.id}
-                                data-matter-candidate={matter.id}
-                                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2"
-                              >
-                                <span className="rounded-md bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink)]">
-                                  {t('matter.automatic')}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedMatterId(matter.id)}
-                                  className="min-w-0 flex-1 text-left"
-                                >
-                                  <div className="truncate text-sm font-medium text-[var(--ink)]">
-                                    {matter.title}
-                                  </div>
-                                  <CardSubtitle text={matter.hostBlocked ? t('matter.blockedChat') : candidateSubtitle(matter)} />
-                                </button>
-                                <div className="flex shrink-0 items-center gap-1.5">
-                                  <button type="button" className="text-xs text-[var(--ink-secondary)]"
-                                    onClick={() => handleJumpToSource(matter.sourceAnchor.sessionId)}>
-                                    {t('matter.backChat')}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => void addCandidate(matter)}
-                                    className="rounded-lg bg-[var(--button-primary-bg)] px-2.5 py-1 text-xs font-medium text-[var(--button-primary-text)] disabled:opacity-50"
-                                  >
-                                    {t('matter.confirmCandidate')}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => void handleArchive(matter)}
-                                    className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
-                                  >
-                                    {t('matter.ignoreCandidate')}
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
-                            {rows.length > 5 && (
-                              <button type="button" aria-expanded={expanded} className="text-xs text-[var(--ink-secondary)]"
-                                onClick={() => setExpandedOwners(prev => {
-                                  const next = new Set(prev);
-                                  const gKey = `pending:${key}`;
-                                  if (next.has(gKey)) next.delete(gKey);
-                                  else next.add(gKey);
-                                  return next;
-                                })}>
-                                {expanded ? t('matter.collapseGroup') : t('matter.expandGroup', { count: rows.length - 5 })}
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {/* 4. Archived (collapsed by default) */}
-              {archivedMatters.length > 0 && (
-                <section data-matter-section="archived" className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)]">
+    if (dialog.kind === 'preview') {
+      const artifact = artifacts.find((a) => a.hiddenKey === dialog.artifactId)
+        ?? views.flatMap((v) => v.artifacts).find((a) => a.hiddenKey === dialog.artifactId);
+      if (!artifact) return null;
+      const evidence = evidenceOf(artifact.evidence);
+      const sourceView = views.find((v) => v.id === artifact.matterId);
+      const isMissing = artifact.evidence === 'missing';
+      const isDoc = artifact.type === 'MD' && !isMissing;
+      const docTitle = artifact.name.replace(/\.(?:md|mdx|txt)$/i, '');
+      const openExternalLabel = artifact.type === 'PR' || artifact.type === '发布'
+        ? t('matter.pm.openLink')
+        : t('matter.pm.locateFile');
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="pvw" role="dialog" aria-modal="true" aria-label={artifact.name}>
+            <header>
+              <TypeBadge type={artifact.type} />
+              <span className="ell">{artifact.name}</span>
+              {artifact.version ? <span className="ver">{artifact.version}</span> : null}
+              <span className={evidence.className}>{evidence.icon}{t(`matter.pm.${evidence.key}`)}</span>
+              <span className="sp" />
+              {closeBtn}
+            </header>
+            <div className="bd">
+              {isMissing ? (
+                <div className="void" style={{ minHeight: 0 }}>
+                  <span>{t('matter.pm.previewMissing')}</span>
                   <button
                     type="button"
-                    onClick={() => setArchivedOpen((v) => !v)}
-                    className="flex w-full items-center justify-between px-4 py-3 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]"
+                    className="btn pri"
+                    onClick={() => { void relocateArtifact(artifact.deliverable); }}
                   >
-                    <span className="inline-flex items-center gap-1.5">
-                      <ArchiveIcon className="h-3.5 w-3.5" />
-                      {t('matter.status.archived')} ({archivedMatters.length})
-                    </span>
-                    {archivedOpen ? (
-                      <ChevronDownIcon className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRightIcon className="h-3.5 w-3.5" />
-                    )}
+                    {t('matter.pm.relocate')}
                   </button>
-                  {archivedOpen && (
-                    <div className="divide-y divide-[var(--line)] border-t border-[var(--line)]">
-                      {archivedMatters.map((matter) => (
-                        <button
-                          key={matter.id}
-                          type="button"
-                          onClick={() => setSelectedMatterId(matter.id)}
-                          className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]"
-                        >
-                          <span className="truncate font-medium text-[var(--ink-secondary)]">
-                            {matter.title}
-                          </span>
-                          <span>{teamNameById.get(matter.teamId) ?? matter.teamId}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </section>
+                </div>
+              ) : isDoc ? (
+                <>
+                  <h1>{docTitle}</h1>
+                  <h2>{t('matter.pm.previewGoal')}</h2>
+                  <p>{sourceView?.goal || artifact.matterGoal}</p>
+                  {sourceView?.conclusion ? (
+                    <>
+                      <h2>{t('matter.pm.previewConclusion')}</h2>
+                      <p>{sourceView.conclusion}</p>
+                    </>
+                  ) : sourceView?.activity ? (
+                    <>
+                      <h2>{t('matter.pm.previewProgress')}</h2>
+                      <p>{sourceView.activity}</p>
+                    </>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <h1>{artifact.name}</h1>
+                  <dl>
+                    <dt>{t('matter.pm.previewStatus')}</dt>
+                    <dd>{t(`matter.pm.${evidence.key}`)}</dd>
+                    <dt>{t('matter.pm.previewSource')}</dt>
+                    <dd>{sourceView?.title ?? artifact.matterTitle}</dd>
+                    <dt>{t('matter.pm.previewVersion')}</dt>
+                    <dd>{artifact.version || 'v1'}</dd>
+                    <dt>{t('matter.pm.previewTime')}</dt>
+                    <dd>{formatFullTime(artifact.atMs)}</dd>
+                  </dl>
+                  <div className="actions">
+                    <button
+                      type="button"
+                      className="btn pri"
+                      onClick={() => { void relocateArtifact(artifact.deliverable); }}
+                    >
+                      {openExternalLabel}
+                    </button>
+                  </div>
+                </>
               )}
-
-              {/* Legacy manual project items (reversible migration, done without deliverables stays "historical done") */}
-              {legacyManualItems.length > 0 && (
-                <section data-matter-section="legacy" className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)]">
-                  <button
-                    type="button"
-                    onClick={() => setLegacyOpen((v) => !v)}
-                    className="flex w-full items-center justify-between px-4 py-3 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]"
-                  >
-                    <span>
-                      {t('matter.legacyManualTitle')} ({legacyManualItems.length})
-                    </span>
-                    {legacyOpen ? (
-                      <ChevronDownIcon className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRightIcon className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  {legacyOpen && (
-                    <div className="divide-y divide-[var(--line)] border-t border-[var(--line)]">
-                      {legacyManualItems.map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <span className="font-medium text-[var(--ink-secondary)]">{item.title}</span>
-                            {item.status === 'done' && (
-                              <span className="ml-2 rounded bg-[var(--paper-inset)] px-1.5 py-0.5 text-xs text-[var(--ink-muted)]">
-                                {t('matter.legacyHistoricalDone')}
-                              </span>
-                            )}
-                          </div>
-                          {item.status !== 'done' && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleMigrateLegacyItem(item)}
-                              className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs font-medium text-[var(--accent)] hover:bg-[var(--hover-bg)]"
-                            >
-                              {t('matter.legacyMigrateBtn')}
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              )}
-              {inbox.later.length > 0 && <details className="space-y-2 text-sm">
-                <summary className="cursor-pointer">{t('matter.later')} ({inbox.later.length})</summary>
-                {inbox.later.map(row => <div key={row.key} className="flex items-center gap-3">
-                  <button type="button" className="flex-1 text-left" onClick={() => 'block' in row
-                    ? handleJumpToSource(row.block.sessionId) : setSelectedMatterId(row.matter.id)}>
-                    {'block' in row ? t(`matter.${row.block.kind}`) : row.decision?.prompt ?? row.matter.title}
-                  </button>
-                  <button type="button" onClick={() => void defer(row,true)}>{t('matter.restore')}</button>
-                </div>)}
-              </details>}
             </div>
-          )}
+          </div>
+        </div>
+      );
+    }
+
+    if (dialog.kind === 'conclusion') {
+      const viewItem = views.find((v) => v.id === dialog.matterId);
+      if (!viewItem) return null;
+      const evidence = evidenceOf('attached');
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="pvw" role="dialog" aria-modal="true" aria-label={viewItem.title}>
+            <header>
+              <span className="ell">{viewItem.title}</span>
+              <span className={evidence.className}>{evidence.icon}{t('matter.pm.previewOnlyConclusion')}</span>
+              <span className="sp" />
+              {closeBtn}
+            </header>
+            <div className="bd">
+              <p>{viewItem.conclusion}</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (dialog.kind === 'end') {
+      const viewItem = views.find((v) => v.id === dialog.matterId);
+      if (!viewItem) return null;
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="dlg" role="dialog" aria-modal="true" aria-label={t('matter.pm.endTitle', { title: viewItem.title })}>
+            <h2>{t('matter.pm.endTitle', { title: viewItem.title })}</h2>
+            <p className="hint">{t('matter.pm.endHint')}</p>
+            <div className="acts">
+              <button type="button" className="btn gho" onClick={() => closeDialog(true)}>
+                {t('matter.pm.cancel')}
+              </button>
+              <button type="button" className="btn" onClick={confirmEndHide}>
+                {t('matter.pm.endHide')}
+              </button>
+              <button type="button" className="btn dan" onClick={() => { void confirmEndStop(); }}>
+                {t('matter.pm.endStop')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (dialog.kind === 'reopen') {
+      const viewItem = views.find((v) => v.id === dialog.matterId);
+      if (!viewItem) return null;
+      const isRestart = dialog.mode === 'restart';
+      const title = isRestart
+        ? t('matter.pm.restartTitle', { title: viewItem.title })
+        : t('matter.pm.reopenTitle', { title: viewItem.title });
+      const confirmLabel = isRestart ? t('matter.pm.restart') : t('matter.pm.reopen');
+      const disabled = !dialogInput.trim();
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="dlg" role="dialog" aria-modal="true" aria-label={title}>
+            <h2>{title}</h2>
+            <textarea
+              className="inp"
+              aria-label={t('matter.pm.reopenNeed')}
+              placeholder={t('matter.pm.reopenNeed')}
+              value={dialogInput}
+              onChange={(event) => setDialogInput(event.target.value)}
+            />
+            <div className="acts">
+              <button type="button" className="btn gho" onClick={() => closeDialog(true)}>
+                {t('matter.pm.cancel')}
+              </button>
+              <button type="button" className="btn pri" disabled={disabled} onClick={() => { void confirmReopen(); }}>
+                {confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (dialog.kind === 'split') {
+      const viewItem = views.find((v) => v.id === dialog.matterId);
+      if (!viewItem) return null;
+      const nodes = viewItem.timeline.slice(1);
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="dlg" role="dialog" aria-modal="true" aria-label={t('matter.pm.splitTitle')}>
+            <h2>{t('matter.pm.splitTitle')}</h2>
+            <div className="opts">
+              {nodes.map((node, index) => {
+                const key = String(index);
+                const checked = dialogChecked.has(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={checked}
+                    className="opt"
+                    onClick={() => setDialogChecked((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(key)) next.delete(key);
+                      else next.add(key);
+                      return next;
+                    })}
+                  >
+                    <span className="ell">{node.text}</span>
+                    <span className="ck">{checked ? <CheckIcon size={16} /> : null}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="acts">
+              <button type="button" className="btn gho" onClick={() => closeDialog(true)}>
+                {t('matter.pm.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn pri"
+                disabled={dialogChecked.size === 0}
+                onClick={() => { void confirmSplit(); }}
+              >
+                {t('matter.pm.splitConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (dialog.kind === 'merge') {
+      const sourceView = views.find((v) => v.id === dialog.matterId);
+      if (!sourceView) return null;
+      const candidates = views.filter((v) => (
+        v.id !== sourceView.id && (v.state === 'running' || v.state === 'waiting')
+      ));
+      return (
+        <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
+          <div ref={dialogRef} className="dlg" role="dialog" aria-modal="true" aria-label={t('matter.pm.mergeTitle')}>
+            <h2>{t('matter.pm.mergeTitle')}</h2>
+            <div className="opts">
+              {candidates.length === 0 ? (
+                <p className="hint">{t('matter.pm.mergeNoTarget')}</p>
+              ) : candidates.map((candidate) => {
+                const checked = dialogPick === candidate.id;
+                return (
+                  <button
+                    key={candidate.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    className="opt"
+                    onClick={() => setDialogPick(candidate.id)}
+                  >
+                    <span className="ell">{candidate.title}</span>
+                    <span className="ck">{checked ? <CheckIcon size={16} /> : null}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="acts">
+              <button type="button" className="btn gho" onClick={() => closeDialog(true)}>
+                {t('matter.pm.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn pri"
+                disabled={!dialogPick}
+                onClick={() => { void confirmMerge(); }}
+              >
+                {t('matter.pm.mergeConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  const header = (
+    <header className="pm-head">
+      <h1>{t('matter.pm.title')}</h1>
+      <div className="seg" role="tablist" aria-label={t('matter.pm.title')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'matters'}
+          onClick={() => selectView('matters')}
+        >
+          {t('matter.pm.tabMatters')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'artifacts'}
+          aria-label={artifacts.length > 0 ? `${t('matter.pm.tabArtifacts')} ${artifacts.length}` : t('matter.pm.tabArtifacts')}
+          onClick={() => selectView('artifacts')}
+        >
+          {t('matter.pm.tabArtifacts')}
+          {artifacts.length > 0 ? <>{' '}<span className="mut num" aria-hidden="true">{artifacts.length}</span></> : null}
+        </button>
+      </div>
+      <span className="sp" />
+      <button
+        type="button"
+        className="sel"
+        aria-haspopup="menu"
+        aria-expanded={menu?.kind === 'team'}
+        onClick={(event) => openTeamMenu(triggerRefCapture(event) ?? event.currentTarget)}
+      >
+        {activeTeam?.label ?? t('matter.pm.allTeams')}
+        <ChevronDownIcon size={14} />
+      </button>
+      <label className="srch">
+        <SearchIcon size={14} />
+        <input
+          ref={searchRef}
+          type="search"
+          aria-label={view === 'matters' ? t('matter.pm.searchMatters') : t('matter.pm.searchArtifacts')}
+          placeholder={view === 'matters' ? t('matter.pm.searchMatters') : t('matter.pm.searchArtifacts')}
+          value={query}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
+          onChange={(event) => {
+            if (composingRef.current) return;
+            setQuery(event.target.value);
+          }}
+        />
+      </label>
+    </header>
+  );
+
+  const menuTriggerFocus = () => {
+    const trigger = menu?.triggerEl;
+    if (trigger && trigger.isConnected) trigger.focus();
+  };
+
+  const toastUndo = () => {
+    if (!toast?.undo) return;
+    const undo = toast.undo;
+    setToast(null);
+    void Promise.resolve(undo()).catch(() => {
+      showToast(t('matter.pm.toastActionFailed'));
+    });
+  };
+
+  return (
+    <div className="pm-root" ref={rootRef}>
+      <div className="pm-main">
+        {header}
+        <div className="pm-body" ref={bodyRef}>
+          {view === 'matters' ? renderMattersBody() : renderArtifactsBody()}
         </div>
       </div>
-
-      {/* Right detail drawer */}
-      <MatterDetailDrawer
-        onRevision={setSelectedMatterId}
-        matter={selectedMatter}
-        teamNameById={teamNameById}
-        employeeNameById={employeeNameById}
-        watcherTasksById={watcherTasksById}
-        busy={busy}
-        onClose={() => setSelectedMatterId(null)}
-        onJumpToSource={handleJumpToSource}
-        onAddDeliverable={handleAddDeliverable}
-        onMarkDeliverableUnavailable={handleMarkUnavailable}
-        onDeliver={handleDeliver}
-        onAccept={handleAccept}
-        onArchive={handleArchive}
-        onUndo={handleUndo}
-        onNotify={(kind, msg) => {
-          if (kind === 'warning') toast.warning(msg);
-          else if (kind === 'error') toast.error(msg);
-          else toast.info(msg);
-        }}
-      />
-
-      {/* Modals */}
-      <CreateMatterModal
-        key={String(createOpen)}
-        draft={draft}
-        open={createOpen}
-        projects={visibleProjects}
-        employees={employees}
-        busy={busy}
-        onClose={() => setCreateOpen(false)}
-        onSubmit={handleCreateMatter}
-      />
-
-      <RecoverRecentMattersModal
-        open={recoverOpen}
-        candidates={recoverCandidates}
-        busy={busy}
-        onClose={() => { previewGeneration.current++; setRecoverOpen(false); }}
-        onImport={handleImportRecovered}
-      />
+      {renderDrawer()}
+      {menu ? (
+        <MenuPopover
+          rootRef={rootRef}
+          menu={menu}
+          onClose={(restoreFocus) => {
+            if (restoreFocus) menuTriggerFocus();
+            setMenu(null);
+          }}
+        />
+      ) : null}
+      {renderDialog()}
+      {toast ? (
+        <div className="toast" role="status">
+          <span>{toast.message}</span>
+          {toast.undo ? (
+            <button type="button" onClick={toastUndo}>
+              {t('matter.pm.undo')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

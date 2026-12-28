@@ -5424,6 +5424,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       projectmanagement: {
         onOpenSession: handleOpenMeetingTargetSession,
         onOpenWorkspace: (project) => handleOpenWorkspaceFromSidebar(project),
+        onNewChat: handleSidebarNewChat,
       },
     }),
     [
@@ -5432,6 +5433,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       handleOpenMeetingTargetSession,
       handleOpenSettings,
       handleOpenWorkspaceFromSidebar,
+      handleSidebarNewChat,
       launcherBinding,
       recordBinding,
       settingsBinding,

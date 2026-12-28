@@ -1,627 +1,649 @@
 /**
  * @vitest-environment jsdom
  */
-import {usePublishPlan} from './livePlans';
-import {getSessionGoal} from '@/api/sessionGoalClient';
-import {listProjectManagementItems} from '@/api/projectManagement';
-import {getSessionDetails} from '@/api/sessionClient';
-import * as browserMock from '@/utils/browserMock';
-import { invoke } from '@tauri-apps/api/core';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ToastProvider } from '@/components/Toast';
 import { i18n } from '@/i18n';
-import type { MatterRecord } from '../../../shared/types/matter';
-import { MatterDetailDrawer } from './MatterDetailDrawer';
-import ProjectManagementPage from './ProjectManagementPage';
+import type { MatterDecision, MatterDeliverable, MatterRecord } from '../../../shared/types/matter';
+
+const mock = vi.hoisted(() => ({
+  matterList: vi.fn<() => Promise<MatterRecord[]>>(),
+  matterCreate: vi.fn(),
+  matterSnooze: vi.fn(),
+  matterUndo: vi.fn(),
+  matterArchive: vi.fn(),
+  matterDismissDecision: vi.fn(),
+  matterAddDeliverable: vi.fn(),
+  matterMarkUnavailable: vi.fn(),
+  submitMatterDecision: vi.fn(),
+  openMatterDeliverable: vi.fn(),
+  copyPlainText: vi.fn(async () => {}),
+}));
 
 vi.mock('@tauri-apps/api/core', async (original) => ({
   ...await original<typeof import('@tauri-apps/api/core')>(), invoke: vi.fn(),
 }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn() }));
-
-const mockMatterApi = vi.hoisted(() => ({
-  evaluateMatterSessions: vi.fn(async () => [
-    {sessionId:'sess-recent-1', teamId:'team-1', admitted:true},
-    {sessionId:'sess-group-1', teamId:'team-1', admitted:false},
-    {sessionId:'cron', teamId:'team-1', admitted:false},
-  ]),
-  matterStoreAvailable: vi.fn(() => true),
-  matterList: vi.fn<() => Promise<MatterRecord[]>>(),
-  matterCreate: vi.fn(),
-  matterConfirmCandidate: vi.fn(),
-  matterAccept: vi.fn(),
-  matterDeliver: vi.fn(),
-  matterArchive: vi.fn(),
-  matterUndo: vi.fn(),
-  matterAddDeliverable: vi.fn(),
-  matterMarkUnavailable: vi.fn(),
-  openMatterDeliverable: vi.fn(),
-  submitMatterDecision: vi.fn(),
-  subscribeMatterChanged: vi.fn(() => () => {}),
-}));
-
+vi.mock('@/utils/clipboard', () => ({ copyPlainText: mock.copyPlainText }));
 vi.mock('@/api/matterClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/matterClient')>();
   return {
     ...actual,
-    ...mockMatterApi,
+    matterStoreAvailable: () => true,
+    matterList: mock.matterList,
+    matterCreate: mock.matterCreate,
+    matterSnooze: mock.matterSnooze,
+    matterUndo: mock.matterUndo,
+    matterArchive: mock.matterArchive,
+    matterDismissDecision: mock.matterDismissDecision,
+    matterAddDeliverable: mock.matterAddDeliverable,
+    matterMarkUnavailable: mock.matterMarkUnavailable,
+    submitMatterDecision: mock.submitMatterDecision,
+    openMatterDeliverable: mock.openMatterDeliverable,
+    subscribeMatterChanged: () => () => {},
   };
 });
-
-vi.mock('@/api/sessionGoalClient',()=>({getSessionGoal:vi.fn()}));
-vi.mock('@/api/projectManagement', () => ({
-  listProjectManagementItems: vi.fn().mockResolvedValue({ items: [] }),
-}));
-
-vi.mock('@/api/taskCenter', () => ({
-  taskCenterAvailable: () => false,
-  taskList: vi.fn().mockResolvedValue([]),
-}));
-
+vi.mock('./livePlans', () => ({ useLivePlans: () => [] }));
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
     projects: [
       { id: 'ws-1', agentId: 'team-1', name: '核心研发', displayName: '核心研发', path: 'C:/work/team1' },
+      { id: 'ws-2', agentId: 'team-2', name: '增长团队', displayName: '增长团队', path: 'C:/work/team2' },
     ],
     config: {},
   }),
 }));
-
 vi.mock('@/hooks/useEmployees', () => ({
   useEmployees: () => [
     { id: 'emp-1', name: '研发一号', teamAgentId: 'team-1' },
+    { id: 'emp-2', name: '研发二号', teamAgentId: 'team-1' },
   ],
 }));
 
-vi.mock('@/api/sessionClient', () => ({
-  getSessionDetails: vi.fn(async (id: string) => ({
-    id, agentDir: 'C:/work/team1', messages: [{ id: 'u1', turnId: 't1', role: 'user', content: '真实原话' }],
-  })),
-}));
+import ProjectManagementPage from './ProjectManagementPage';
 
-vi.mock('@/hooks/useTaskCenterData', () => ({
-  usePassiveWorkspaceSessions: () => ({
-    sessions: [
-      {
-        id: 'sess-recent-1', cronTaskId:'old', source:'wechat_private', origin: {kind:'desktop', surface:'agent_card'},
-        title: '整理季度发版复盘',
-        agentDir: 'C:/work/team1',
-        lastActiveAt: new Date().toISOString(),
-      },
-      {
-        id:'cron', title:'自动任务', agentDir:'C:/work/team1', lastActiveAt:new Date().toISOString(), origin:{kind:'automation'},
-      }, {
-        id: 'sess-group-1',
-        title: '群聊闲聊',
-        agentDir: 'C:/work/team1',
-        origin:{kind:'desktop', surface:'agent_card'},
-        lastActiveAt: new Date().toISOString(),
-      },
-    ],
-  }),
-}));
+const NOW = Date.now();
+const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
 
-function makeRecord(overrides: Partial<MatterRecord>): MatterRecord {
+function dec(overrides: Partial<MatterDecision>): MatterDecision {
   return {
-    id: 'm-default',
+    decisionId: 'd-1',
+    kind: 'business_choice',
+    prompt: '选哪个？',
+    options: ['选项一', '选项二'],
+    sourceSessionId: 'sess-1',
+    sourceGeneration: 1,
+    sourceTurnId: 'turn-1',
+    requestId: 'req-1',
+    status: 'pending',
+    claimedActionId: null,
+    claimedRevision: null,
+    answer: null,
+    resolvedAtMs: null,
+    ...overrides,
+  };
+}
+
+function del(overrides: Partial<MatterDeliverable>): MatterDeliverable {
+  return {
+    id: 'del-1', kind: 'local_file', label: '文件', pathOrUrl: 'C:/work/file.md', required: true,
+    version: 1, verificationStatus: 'attached', verifiedAtMs: null, verifiedSizeBytes: null,
+    ...overrides,
+  };
+}
+
+let seq = 0;
+function rec(overrides: Partial<MatterRecord>): MatterRecord {
+  seq += 1;
+  return {
+    id: `m-${seq}`,
     revision: 1,
-    createdAtMs: 1000,
-    updatedAtMs: 2000,
+    createdAtMs: NOW - 40 * MIN,
+    updatedAtMs: NOW - 5 * MIN,
     status: 'in_progress',
-    title: '默认事项',
-    progressSummary: '正在处理',
+    title: `事项 ${seq}`,
+    progressSummary: '',
     teamId: 'team-1',
     workspaceId: 'ws-1',
     ownerEmployeeId: 'emp-1',
     participantEmployeeIds: [],
     initiativeId: null,
     requireHumanAcceptance: false,
-    acceptedAtMs: null,
     sourceAnchor: {
-      sessionId: 'sess-1',
-      messageId: 'msg-1',
-      turnId: 'turn-1',
-      quote: '请推进这个需求',
-      channelKind: 'desktop',
+      sourceKind: 'chat', sessionId: 'sess-1', messageId: 'msg-1', turnId: 'turn-1',
+      quote: '帮我处理这件事', channelKind: 'desktop',
     },
     lockedFields: [],
     decisions: [],
     deliverables: [],
+    acceptedAtMs: null,
     linkedWatcherTaskIds: [],
     confidenceTier: 'confirmed',
     expiresAtMs: null,
-    undoHistory: [{ revision: 1, fields: [] }],
+    undoHistory: [],
     ...overrides,
   };
 }
 
-describe('ProjectManagementPage (Plan 1 · A+C MatterStore)', () => {
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockMatterApi.matterStoreAvailable.mockReturnValue(true);
-    await i18n.changeLanguage('zh-CN');
+function makeFixture(): MatterRecord[] {
+  seq = 0;
+  const waitChoice = rec({
+    id: 'm-choice', revision: 2, status: 'needs_me', section: 'needs_me',
+    title: '分阶段发版清单', progressSummary: '等你确认发布窗口',
+    createdAtMs: NOW - 40 * MIN, updatedAtMs: NOW - 12 * MIN,
+    decisions: [dec({ decisionId: 'd-choice', prompt: '选哪个发布窗口？', options: ['周五晚', '周六早'] })],
   });
-
-  it('keeps other turns of a tracked session eligible without opening transcripts on mount', async () => {
-    mockMatterApi.matterList.mockResolvedValue([makeRecord({
-      sourceAnchor: { ...makeRecord({}).sourceAnchor, sessionId: 'sess-recent-1', turnId: 'old' },
-    })]);
-    render(<ToastProvider><ProjectManagementPage /></ToastProvider>);
-    expect(await screen.findByText('整理季度发版复盘')).toBeInTheDocument();
-    expect(screen.queryByText('群聊闲聊')).toBeNull();
-    expect(screen.queryByText('自动任务')).toBeNull();
-    expect(getSessionDetails).not.toHaveBeenCalled();
-    await userEvent.click(screen.getAllByRole('button', { name: '找回近期成果' })[0]!);
-    expect(await screen.findByRole('checkbox')).toBeVisible();
-    expect(getSessionDetails).toHaveBeenCalledTimes(1);
+  const waitFail = rec({
+    id: 'm-fail', revision: 3, status: 'needs_me', section: 'needs_me',
+    title: '夜间回归构建', updatedAtMs: NOW - 8 * MIN,
+    decisions: [dec({ decisionId: 'd-fail', kind: 'external_action', prompt: '构建连续失败，继续还是结束？', options: [], sourceSessionId: 'sess-fail' })],
   });
-
-  it('rechecks private bindings before reading history', async () => {
-    mockMatterApi.matterList.mockResolvedValue([]);
-    render(<ToastProvider><ProjectManagementPage /></ToastProvider>);
-    await screen.findByText('整理季度发版复盘');
-    mockMatterApi.evaluateMatterSessions.mockResolvedValueOnce([]);
-    await userEvent.click(screen.getAllByRole('button', { name: '找回近期成果' })[0]!);
-    expect(getSessionDetails).not.toHaveBeenCalled();
-    expect(screen.queryByRole('checkbox')).toBeNull();
+  const waitPerm = rec({
+    id: 'm-perm', revision: 1, status: 'needs_me', section: 'needs_me',
+    title: '生产发布审批', updatedAtMs: NOW - 3 * MIN,
+    sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-perm', messageId: 'msg-perm', turnId: 'turn-1', quote: '发布生产', channelKind: 'desktop' },
+    decisions: [dec({ decisionId: 'd-perm', kind: 'approval', prompt: '需要你在对话中审批发布单', options: [], sourceSessionId: 'sess-perm' })],
   });
-
-  it('groups automatic items by owner and confirms or ignores the exact revision', async () => {
-    mockMatterApi.matterList.mockResolvedValue(Array.from({length:7}, (_,i) => makeRecord({
-      id:'auto'+i, title:'任务'+i, confidenceTier:'candidate', ownerEmployeeId:i===6?'emp-2':'emp-1',
-      hostBlocked:i===1, pendingDelegations:1, candidateActive:true, updatedAtMs:2000-i,
-    })));
-    render(<ToastProvider><ProjectManagementPage /></ToastProvider>);
-    const section = within((await screen.findByText('任务0')).closest('section')!);
-    expect(section.getAllByText('自动')).toHaveLength(6);
-    expect(section.queryByText('任务5')).toBeNull();
-    await userEvent.click(section.getByText('展开剩余 1 条'));
-    expect(section.getByText('任务5')).toBeVisible();
-    await userEvent.click(section.getByText('收起'));
-    expect(section.queryByText('任务5')).toBeNull();
-    const card = within(section.getByText('任务0').closest<HTMLElement>('[data-matter-candidate]')!);
-    await userEvent.click(card.getByText('确认纳入'));
-    expect(mockMatterApi.matterConfirmCandidate).toHaveBeenCalledWith({id:'auto0',expectedRevision:1});
-    await userEvent.click(card.getByText('忽略'));
-    expect(mockMatterApi.matterArchive).toHaveBeenCalledWith({id:'auto0',expectedRevision:1});
+  const running = Array.from({ length: 9 }, (_, i) => rec({
+    id: `m-run-${i + 1}`,
+    title: `推进事项 0${i + 1}`,
+    progressSummary: i === 8 || i === 0 ? '等待合并' : '正在整理材料',
+    updatedAtMs: NOW - (i + 1) * MIN,
+    deliverables: i === 8 ? [del({ id: 'run-pr', kind: 'pr', label: 'PR #130 草稿', pathOrUrl: 'https://github.com/o/r/pull/130' })] : [],
+  }));
+  const done = Array.from({ length: 7 }, (_, i) => rec({
+    id: `m-done-${i + 1}`,
+    status: 'delivered',
+    section: 'completed_today',
+    title: `今日交付 0${i + 1}`,
+    updatedAtMs: NOW - (i + 1) * HOUR,
+    deliverables: i === 0 ? [
+      del({ id: 'sum-1', kind: 'summary_anchor', label: '结论：全部通过', pathOrUrl: '' }),
+      del({ id: 'notes', label: '发版说明.md', pathOrUrl: 'C:/work/release-notes.md', verificationStatus: 'attached' }),
+    ] : [],
+    progressSummary: i === 0 ? '已完成发版说明' : '',
+  }));
+  const dormant = rec({
+    id: 'm-dormant', status: 'dormant', section: 'earlier', title: '休眠事项',
+    updatedAtMs: NOW - DAY - HOUR,
+    deliverables: [del({ id: 'pr-124', kind: 'pr', label: 'PR #124 回归修复', pathOrUrl: 'https://github.com/o/r/pull/124', verificationStatus: 'verified' })],
   });
-
-  it('separates finished candidates out of in_progress into pending_candidates with ignore-all', async () => {
-    mockMatterApi.matterList.mockResolvedValue([
-      makeRecord({ id: 'conf-1', title: '正式事项', confidenceTier: 'confirmed', status: 'in_progress' }),
-      makeRecord({ id: 'cand-active', title: '活跃候选', confidenceTier: 'candidate', pendingDelegations: 1, candidateActive: true }),
-      makeRecord({ id: 'cand-stale-1', title: '已结束候选一', confidenceTier: 'candidate', pendingDelegations: 0, hostGoalActive: false, candidateActive: false, revision: 2 }),
-      makeRecord({ id: 'cand-stale-2', title: '已结束候选二', confidenceTier: 'candidate', pendingDelegations: 0, hostGoalActive: false, candidateActive: false, revision: 3 }),
-    ]);
-    render(<ToastProvider><ProjectManagementPage /></ToastProvider>);
-    await screen.findByText('正式事项');
-    const inProgress = document.querySelector<HTMLElement>('[data-matter-section="in_progress"]')!;
-    expect(within(inProgress).getByText('推进中 (2)')).toBeVisible();
-    expect(within(inProgress).getByText('活跃候选')).toBeVisible();
-    expect(within(inProgress).queryByText('已结束候选一')).toBeNull();
-
-    const pendingSection = document.querySelector<HTMLElement>('[data-matter-section="pending_candidates"]')!;
-    expect(pendingSection).not.toBeNull();
-    expect(within(pendingSection).getByText('待确认候选 (2)')).toBeVisible();
-    await userEvent.click(within(pendingSection).getByRole('button', { name: '全部忽略' }));
-    expect(mockMatterApi.matterArchive).toHaveBeenCalledWith({ id: 'cand-stale-1', expectedRevision: 2 });
-    expect(mockMatterApi.matterArchive).toHaveBeenCalledWith({ id: 'cand-stale-2', expectedRevision: 3 });
-
-    // Partial failure on first item must still archive subsequent candidates and report once.
-    mockMatterApi.matterArchive.mockReset();
-    mockMatterApi.matterArchive
-      .mockRejectedValueOnce(new Error('revision conflict'))
-      .mockResolvedValueOnce({} as MatterRecord);
-    await userEvent.click(within(pendingSection).getByRole('button', { name: '全部忽略' }));
-    expect(mockMatterApi.matterArchive).toHaveBeenCalledTimes(2);
-    expect(mockMatterApi.matterArchive).toHaveBeenNthCalledWith(2, { id: 'cand-stale-2', expectedRevision: 3 });
-    expect(await screen.findByText('revision conflict')).toBeVisible();
+  const legacy = rec({
+    id: 'm-legacy', status: 'ended', section: 'earlier', legacyHistory: true, title: '旧历史事项',
+    updatedAtMs: NOW - 3 * DAY,
+    deliverables: [del({ id: 'html-1', label: '预览页.html', pathOrUrl: 'C:/work/preview.html', verificationStatus: 'unavailable' })],
   });
-
-  it('never repeats the title as the subtitle on in-progress and candidate cards', async () => {
-    const title = '你们是一支评测小队，请评测当前的 AgenTeam';
-    const anchor = (quote: string) => ({ ...makeRecord({}).sourceAnchor, quote });
-    mockMatterApi.matterList.mockResolvedValue([
-      makeRecord({ id: 'same-summary', title, progressSummary: ` ${title.replace(' ', '  ')}。`, sourceAnchor: anchor(title) }),
-      makeRecord({ id: 'no-summary', title, progressSummary: '', sourceAnchor: anchor(title) }),
-      makeRecord({ id: 'quote-fallback', title, progressSummary: title, sourceAnchor: anchor('原话补充信息') }),
-      makeRecord({ id: 'real-summary', title, progressSummary: '已完成单元测试' }),
-      makeRecord({ id: 'cand-same', title, confidenceTier: 'candidate', candidateActive: true, sourceAnchor: anchor(`${title}。其余内容`) }),
-      makeRecord({ id: 'cand-blocked', title, confidenceTier: 'candidate', candidateActive: true, hostBlocked: true, sourceAnchor: anchor(title) }),
-      makeRecord({ id: 'cand-stale', title, confidenceTier: 'candidate', candidateActive: false, sourceAnchor: anchor(title) }),
-    ]);
-    render(<ToastProvider><ProjectManagementPage /></ToastProvider>);
-    await screen.findByText('已完成单元测试');
-    await userEvent.click(screen.getByRole('button', { name: /待确认候选/ }));
-    const lines = (attr: string, id: string) => Array.from(
-      document.querySelector(`[${attr}="${id}"] button.min-w-0`)!.children, el => el.textContent?.trim());
-    expect(lines('data-matter-card', 'same-summary')).toEqual([title]);
-    expect(lines('data-matter-card', 'no-summary')).toEqual([title]);
-    expect(lines('data-matter-card', 'quote-fallback')).toEqual([title, '原话补充信息']);
-    expect(lines('data-matter-card', 'real-summary')).toEqual([title, '已完成单元测试']);
-    expect(lines('data-matter-candidate', 'cand-same')).toEqual([title]);
-    expect(lines('data-matter-candidate', 'cand-blocked')).toEqual([title, i18n.t('task:matter.blockedChat')]);
-    expect(lines('data-matter-candidate', 'cand-stale')).toEqual([title]);
+  const archived = rec({
+    id: 'm-archived', status: 'archived', section: 'earlier', title: '归档结论',
+    updatedAtMs: NOW - 4 * DAY,
+    progressSummary: '结论：保持现有方案',
   });
+  return [waitChoice, waitFail, waitPerm, ...running, ...done, dormant, legacy, archived];
+}
 
-  it('shows anchored history, reads a diff and submits an annotation and gate choice', async () => {
-    const user = userEvent.setup();
-    const sha256 = 'abcdef0123456789'.repeat(4);
-    const file = { id: 'd', kind: 'local_file' as const, pathOrUrl: 'C:/report.md', label: 'report',
-      required: true, version: 2, verifiedAtMs: 1, verifiedSizeBytes: 7, verificationStatus: 'verified' as const,
-      sha256, versions: [1, 2].map(version => ({ version, sha256, bytes: 7, hasText: true })) };
-    const row = makeRecord({ deliverables: [file] });
-    vi.mocked(invoke).mockImplementation(async (_, args) => {
-      const op = (args as {input?: {artifact?: {op?: string}}})?.input?.artifact?.op;
-      return op === 'diff' ? { diff: '-two\n+six' } : row;
+function renderPage(overrides: Partial<{
+  onOpenSession: (sessionId: string, messageId?: string) => void;
+  onNewChat: () => void;
+}> = {}) {
+  const onOpenSession = overrides.onOpenSession ?? vi.fn();
+  const onNewChat = overrides.onNewChat ?? vi.fn();
+  const utils = render(
+    <ProjectManagementPage
+      isActive
+      onOpenSession={onOpenSession}
+      onOpenWorkspace={vi.fn()}
+      onNewChat={onNewChat}
+    />,
+  );
+  return { ...utils, onOpenSession, onNewChat };
+}
+
+let records: MatterRecord[];
+
+beforeEach(async () => {
+  await i18n.changeLanguage('zh-CN');
+  records = makeFixture();
+  vi.clearAllMocks();
+  mock.matterList.mockImplementation(async () => records.map((r) => ({ ...r })));
+  mock.copyPlainText.mockResolvedValue(undefined);
+  mock.openMatterDeliverable.mockResolvedValue({ ok: true, action: 'revealed' });
+  mock.matterDismissDecision.mockImplementation(async ({ id }: { id: string }) => {
+    const target = records.find((r) => r.id === id)!;
+    const updated = { ...target, revision: target.revision + 1, decisions: target.decisions.map((d) => ({ ...d, status: 'dismissed' as const })) };
+    records = records.map((r) => (r.id === id ? updated : r));
+    return updated;
+  });
+  mock.matterArchive.mockImplementation(async ({ id }: { id: string }) => {
+    const target = records.find((r) => r.id === id)!;
+    const updated = { ...target, status: 'archived' as const, section: 'earlier' as const, revision: target.revision + 1 };
+    records = records.map((r) => (r.id === id ? updated : r));
+    return updated;
+  });
+  mock.matterSnooze.mockImplementation(async ({ id, snoozedUntilMs }: { id: string; snoozedUntilMs: number | null }) => {
+    const target = records.find((r) => r.id === id)!;
+    const updated = { ...target, snoozedUntilMs, revision: target.revision + 1 };
+    records = records.map((r) => (r.id === id ? updated : r));
+    return updated;
+  });
+  mock.matterCreate.mockImplementation(async (input: Record<string, unknown>) => {
+    const created = rec({
+      id: 'm-created', revision: 1,
+      title: String(input.title),
+      progressSummary: String(input.progressSummary ?? ''),
+      status: 'in_progress',
+      sourceAnchor: input.sourceAnchor as MatterRecord['sourceAnchor'],
     });
-    const noop = vi.fn();
-    const drawer = (matter: MatterRecord) => <MatterDetailDrawer matter={matter} teamNameById={new Map()} employeeNameById={new Map()}
-      watcherTasksById={new Map()} busy={false} onClose={noop} onJumpToSource={noop} onAddDeliverable={noop}
-      onMarkDeliverableUnavailable={noop} onDeliver={noop} onAccept={noop} onArchive={noop} onUndo={noop} onNotify={noop} />;
-    const { rerender } = render(drawer(row));
-    expect(screen.getByText(/v2 · abcdef01/)).toBeVisible();
-    await user.click(screen.getByRole('button', { name: '比较版本' }));
-    expect(await screen.findByText(/-two/)).toBeVisible();
-    await user.type(screen.getByPlaceholderText('引用片段'), 'six');
-    await user.type(screen.getByPlaceholderText('批注意见'), 'edit');
-    await user.click(screen.getByRole('button', { name: '添加批注' }));
-    await user.click(screen.getByRole('checkbox', { name: '交付前独立复核' }));
-    for (const artifact of [{ op: 'comment', version: 2, sha256, excerpt: 'six', body: 'edit' }, { op: 'gate', enabled: true }]) {
-      expect(invoke).toHaveBeenCalledWith('cmd_matter_update', { input: expect.objectContaining({ artifact: expect.objectContaining(artifact) }) });
-    }
-    rerender(drawer({ ...row, reviewGate: { enabled: true } }));
-    expect(screen.getByText('待复核')).toBeVisible();
-    vi.mocked(invoke).mockReset();
+    records = [created, ...records];
+    return created;
   });
-
-  it('keeps the artifact labels bilingual', async () => {
-    const zh = await import('@/i18n/locales/zh-CN/task.json');
-    const en = await import('@/i18n/locales/en-US/task.json');
-    expect(Object.keys(zh.default.matter.artifact).sort()).toEqual(Object.keys(en.default.matter.artifact).sort());
+  mock.matterUndo.mockResolvedValue({ removed: 'm-created' });
+  mock.matterAddDeliverable.mockImplementation(async ({ id, deliverable }: { id: string; deliverable: MatterDeliverable }) => {
+    const target = records.find((r) => r.id === id)!;
+    const updated = { ...target, revision: target.revision + 1, deliverables: [...target.deliverables, deliverable] };
+    records = records.map((r) => (r.id === id ? updated : r));
+    return updated;
   });
+});
 
-  it('routes all four live blockers to chat and restores a deferred request without answering', async () => {
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('ProjectManagementPage Wave 1B', () => {
+  it('renders header, four sections with limits, activity state and collapsed history', async () => {
     const user = userEvent.setup();
-    const jump = vi.fn();
-    const tauri = vi.spyOn(browserMock, 'isTauriEnvironment').mockReturnValue(true);
-    mockMatterApi.matterList.mockResolvedValue([]);
-    const kinds = ['permission', 'ask-user-question', 'enter-plan-mode', 'exit-plan-mode'];
-    vi.mocked(invoke).mockResolvedValue(kinds.map((kind,i) => ({
-      kind, sessionId:'live-'+i, generation:3, turnId:'t', requestId:'q',
-    })));
-    try {
-      render(<ToastProvider><ProjectManagementPage isActive onOpenSession={jump} /></ToastProvider>);
-      for (const [i,label] of ['权限审批','回答问题','进入计划模式','审核计划'].entries()) {
-        await user.click(await screen.findByRole('button',{name:new RegExp(label)}));
-        expect(jump).toHaveBeenLastCalledWith('live-'+i,undefined);
-      }
-      expect(mockMatterApi.submitMatterDecision).not.toHaveBeenCalled();
-      await user.click(screen.getAllByText('稍后提醒 · 1 小时')[0]);
-      await user.click(await screen.findByText('已延后 (1)'));
-      await user.click(screen.getByRole('button',{name:'恢复'}));
-      expect(screen.queryByText('已延后 (1)')).toBeNull();
-      expect(screen.getAllByText('稍后提醒 · 1 小时')).toHaveLength(4);
-    } finally { tauri.mockRestore(); }
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+
+    expect(screen.getByRole('heading', { level: 1, name: '项目管理' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '事项' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: /成果 4/ })).toBeTruthy();
+
+    // 等我: all 3 cards expanded, with elapsed and actions; permission card omits 去对话.
+    const cards = container.querySelectorAll('.pm-root .card');
+    expect(cards).toHaveLength(3);
+    expect(screen.getByText('已等 12 分钟')).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: '去对话' })).toHaveLength(2);
+    expect(screen.getByRole('button', { name: '去对话审批' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '周五晚' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '其他' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '继续' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '结束' })).toBeTruthy();
+
+    // 推进中: 8 of 9, no executor name as title, hold dot is hollow.
+    expect(container.querySelectorAll('.pm-root .row.r-run')).toHaveLength(8);
+    expect(container.querySelector('.pm-root .row.r-run .dot.hold')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '再显示 1 条' })).toBeTruthy();
+
+    // 今天完成: 5 of 7 + primary artifact tag.
+    expect(container.querySelectorAll('.pm-root .row.r-done')).toHaveLength(5);
+    expect(screen.getByRole('button', { name: '再显示 2 条' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '发版说明.md' })).toBeTruthy();
+
+    // 更早 collapsed; expands with filter chips incl 已结束.
+    expect(screen.queryByText('旧历史事项')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /更早/ }));
+    expect(await screen.findByText('旧历史事项')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(3);
+    const legacyRow = screen.getByText('旧历史事项').closest('.row')!;
+    expect(within(legacyRow as HTMLElement).getByText('已结束')).toBeTruthy();
+    expect(within(legacyRow as HTMLElement).queryByText('已完成')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '已休眠' }));
+    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(1);
+    expect(screen.getByText('休眠事项')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '已停止' }));
+    expect(screen.getByText('没有已停止的事项')).toBeTruthy();
   });
 
-  it('renders 4-state layout with pinned needs_me deck, automatic rows, zero hidden-automation banners, and zero Gantt', async () => {
+  it('expands truncated running and completed lists', async () => {
     const user = userEvent.setup();
-    const onOpenSession = vi.fn();
-
-    mockMatterApi.matterList.mockResolvedValue([
-      makeRecord({
-        id: 'm-need',
-        status: 'needs_me',
-        title: '拍板数据库索引方案',
-        decisions: [
-          {
-            decisionId: 'dec-1',
-            kind: 'business_choice',
-            prompt: '是否启用联合索引？',
-            options: ['启用联合索引', '保持单列'],
-            sourceSessionId: 'sess-origin-1',
-            sourceGeneration: 1,
-            sourceTurnId: 'turn-1',
-            requestId: 'req-1',
-            expiresAtMs: null,
-            status: 'pending',
-            claimedActionId: null,
-            claimedRevision: null,
-            answer: null,
-            resolvedAtMs: null,
-          },
-          {
-            decisionId: 'dec-2',
-            kind: 'approval',
-            prompt: '第二项审批',
-            options: ['启用联合索引', '保持单列'],
-            sourceSessionId: 'sess-origin-1',
-            sourceGeneration: 1,
-            sourceTurnId: 'turn-1',
-            requestId: 'req-2',
-            expiresAtMs: null,
-            status: 'pending',
-            claimedActionId: null,
-            claimedRevision: null,
-            answer: null,
-            resolvedAtMs: null,
-          },
-        ],
-      }),
-      makeRecord({
-        id: 'm-prog',
-        status: 'in_progress',
-        title: '重构同步模块',
-        waitingOn: [{kind:'agent',ref:'r',reason:'reply',targetSessionId:'child'}],
-        progressSummary: '已完成单元测试',
-      }),
-      makeRecord({
-        id: 'm-cand',
-        status: 'in_progress',
-        confidenceTier: 'candidate',
-        title: '中置信候选事项',
-      }),
-      makeRecord({
-        id: 'm-deliv',
-        status: 'delivered',
-        title: '发布 v0.8.26 报告',
-        acceptedAtMs: 3000,
-        deliverables: [
-          {
-            id: 'd-1',
-            kind: 'local_file',
-            label: 'release-report.md',
-            pathOrUrl: 'C:/work/release-report.md',
-            required: true,
-            version: 1,
-            verificationStatus: 'unavailable',
-            verifiedAtMs: 2500,
-            verifiedSizeBytes: 2048,
-          },
-        ],
-      }),
-      makeRecord({
-        id: 'm-arch',
-        status: 'archived',
-        title: '历史归档项目',
-      }),
-    ]);
-
-    render(
-      <ToastProvider>
-        <ProjectManagementPage isActive onOpenSession={onOpenSession} />
-      </ToastProvider>,
-    );
-
-    expect(await screen.findAllByText('拍板数据库索引方案')).toHaveLength(2);
-
-    // No legacy hidden automation prompt, no toggle, no Gantt chart
-    expect(screen.queryByText(/已隐藏.*后台自动化/)).toBeNull();
-    expect(screen.queryByText(/显示后台自动化/)).toBeNull();
-    expect(screen.queryByText(/甘特图/)).toBeNull();
-
-    // Pinned needs_me section renders decision prompt and options
-    const needsSection = document.querySelector('[data-matter-section="needs_me"]') as HTMLElement;
-    expect(needsSection).not.toBeNull();
-    expect(within(needsSection).getByText('是否启用联合索引？')).toBeVisible();
-
-    expect(within(needsSection).getByText('第二项审批')).toBeVisible();
-    expect(screen.getByText('等别的')).toBeVisible();
-    expect(screen.getByText(/等 1 个子任务/)).toBeVisible();
-    // Finished candidates are separated into pending_candidates (collapsed by default).
-    const candSection = document.querySelector('[data-matter-section="pending_candidates"]') as HTMLElement;
-    expect(screen.queryByText(/不计入红点/)).toBeNull();
-    expect(candSection).not.toBeNull();
-    await user.click(within(candSection).getByRole('button', { name: /待确认候选/ }));
-    expect(within(candSection).getByText('中置信候选事项')).toBeVisible();
-
-    // Archived is collapsed by default
-    expect(screen.queryByText('历史归档项目')).toBeNull();
-    await user.click(screen.getByRole('button', { name: /已归档/ }));
-    expect(screen.getByText('历史归档项目')).toBeVisible();
-
-    // Switch to Deliverables cabinet: grouped by matter, shows "已验收" badge and unavailable status without reverting
-    await user.click(screen.getByRole('button', { name: /成果柜/ }));
-    const cabinet = document.querySelector('[data-matter-deliverables-cabinet]') as HTMLElement;
-    expect(cabinet).not.toBeNull();
-    expect(within(cabinet).getByText('发布 v0.8.26 报告')).toBeVisible();
-    expect(within(cabinet).getByText('已验收')).toBeVisible();
-    expect(within(cabinet).getByText('暂不可用 / 证据已失效')).toBeVisible();
-
-    // Clicking matter opens right detail drawer with source deep-link
-    await user.click(within(cabinet).getByText('发布 v0.8.26 报告'));
-    const drawer = document.querySelector('[data-matter-detail-drawer]') as HTMLElement;
-    expect(drawer).not.toBeNull();
-    await user.click(within(drawer).getByRole('button', { name: /定位原话/ }));
-    expect(onOpenSession).toHaveBeenCalledWith('sess-1', 'msg-1');
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: '再显示 1 条' }));
+    expect(container.querySelectorAll('.pm-root .row.r-run')).toHaveLength(9);
+    await user.click(screen.getByRole('button', { name: '再显示 2 条' }));
+    expect(container.querySelectorAll('.pm-root .row.r-done')).toHaveLength(7);
   });
 
-  it('keeps legacy items reachable on an empty store', async () => {
-    mockMatterApi.matterList.mockResolvedValue([]);
-    vi.mocked(listProjectManagementItems).mockResolvedValueOnce({
-      items: [{ id: 'old', source: 'manual', title: '旧项', teamId: 'team-1' }],
-    } as never);
-    render(
-      <ToastProvider>
-        <ProjectManagementPage />
-      </ToastProvider>,
-    );
-    await waitFor(() => expect(document.querySelector('[data-matter-section="legacy"]')).not.toBeNull());
-    const legacy = within(document.querySelector<HTMLElement>('[data-matter-section="legacy"]')!);
-    await userEvent.click(legacy.getByRole('button'));
-    await userEvent.click(legacy.getAllByRole('button')[1]!);
-    await userEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '创建' }));
-    expect(mockMatterApi.matterCreate.mock.calls[0]?.[0].sourceAnchor).toMatchObject({
-      sourceKind: 'legacy_migration',
-      legacyId: 'old',
-      quote: '',
-      messageId: '',
+  it('submits a choice answer with busy state, then moves the matter into running', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    let resolveSubmit: (value: unknown) => void = () => {};
+    mock.submitMatterDecision.mockImplementationOnce(() => new Promise((resolve) => { resolveSubmit = resolve; }));
+
+    await user.click(screen.getByRole('button', { name: '周五晚' }));
+    const busy = screen.getByRole('button', { name: /提交中/ });
+    expect((busy as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '周六早' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mock.submitMatterDecision).toHaveBeenCalledWith(expect.objectContaining({
+      answer: '周五晚',
+      decision: expect.objectContaining({ decisionId: 'd-choice' }),
+      matter: expect.objectContaining({ id: 'm-choice' }),
+    }));
+
+    const updated = { ...records[0], revision: 3, status: 'in_progress' as const, updatedAtMs: Date.now(), decisions: [{ ...records[0].decisions[0], status: 'resolved' as const, answer: '周五晚' }] };
+    await act(async () => {
+      resolveSubmit({ status: 'resolved', matter: updated, actionId: 'a1' });
     });
-  });
-
-  it('joins a verified goal without fabricating a chat quote and confirms its existing root', async () => {
-    const goal = makeRecord({
-      confidenceTier: 'candidate',
-      hostGoalActive: true,
-      hostAutoTitle: true,
-      sourceAnchor: { ...makeRecord({}).sourceAnchor, goalId: 'g' },
-    });
-    mockMatterApi.matterList.mockResolvedValue([goal]);
-    mockMatterApi.matterCreate.mockResolvedValue(goal);
-    vi.mocked(getSessionGoal).mockResolvedValue({
-      id: 'g',
-      sessionId: 'sess-1',
-      objective: '整理季度目标',
-    } as never);
-    const jump = vi.fn();
-    render(
-      <ToastProvider>
-        <ProjectManagementPage onOpenSession={jump} />
-      </ToastProvider>,
-    );
-    const section = within((await screen.findByText(/默认事项/)).closest('section')!);
-    await userEvent.click(section.getByText('回到对话'));
-    expect(jump).toHaveBeenCalledWith('sess-1', undefined);
-    expect(mockMatterApi.matterCreate).not.toHaveBeenCalled();
-    await userEvent.click(section.getByText('确认纳入'));
-    expect(mockMatterApi.matterCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: '整理季度目标',
-        sourceAnchor: expect.objectContaining({
-          sourceKind: 'goal',
-          goalId: 'g',
-          quote: '',
-          turnId: '',
-          messageId: '',
-        }),
-      }),
-    );
-    expect(mockMatterApi.matterConfirmCandidate).toHaveBeenCalledWith({ id: goal.id, expectedRevision: 1 });
-  });
-
-  it('displays only a running verified plan and removes it when execution stops', async () => {
-    const steps = [{ status: 'in_progress' }, { status: 'pending' }];
-    function Tab({ running }: { running: boolean }) {
-      usePublishPlan('sess-recent-1', running, steps, '请帮我整理周报');
-      return null;
-    }
-    mockMatterApi.matterList.mockResolvedValue([]);
-    vi.mocked(invoke).mockImplementation(async (cmd) =>
-      cmd === 'cmd_matter_plan_source' ? { turnId: 't', teamId: 'team-1' } : [],
-    );
-    const tab = render(<Tab running />);
-    render(
-      <ToastProvider>
-        <ProjectManagementPage />
-      </ToastProvider>,
-    );
-    expect(await screen.findByText('整理周报 · 1/2')).toBeVisible();
-    tab.rerender(<Tab running={false} />);
-    await waitFor(() => expect(screen.queryByText('整理周报 · 1/2')).toBeNull());
-    expect(getSessionDetails).not.toHaveBeenCalled();
-    expect(mockMatterApi.matterCreate).not.toHaveBeenCalled();
-    vi.mocked(invoke).mockReset();
-  });
-
-  it('shows minimal cold-start empty state and unchecked-by-default recent recovery preview (excluding group chats)', async () => {
-    const user = userEvent.setup();
-    mockMatterApi.matterList.mockResolvedValue([]);
-    mockMatterApi.matterCreate.mockResolvedValue(
-      makeRecord({ id: 'm-new', title: '整理季度发版复盘', revision: 1 }),
-    );
-
-    render(
-      <ToastProvider>
-        <ProjectManagementPage isActive />
-      </ToastProvider>,
-    );
-
-    await screen.findByText('暂无项目事项');
-    expect(await screen.findByText('整理季度发版复盘')).toBeVisible();
-    expect(getSessionDetails).not.toHaveBeenCalled();
-    expect(mockMatterApi.matterCreate).not.toHaveBeenCalled();
-    await user.click(screen.getAllByRole('button', { name: '找回近期成果' })[0]!);
-
-    const dialog = await screen.findByRole('dialog', { name: /找回近期成果/ });
-    // Group chat session is excluded
-    expect(within(dialog).queryByText('群聊闲聊')).toBeNull();
-    // Desktop session is shown and UNCHECKED by default
-    const checkbox = await within(dialog).findByRole('checkbox');
-    expect(checkbox).not.toBeChecked();
-
-    await user.click(checkbox);
-    await user.click(within(dialog).getByRole('button', { name: '导入所选' }));
-
+    expect(await screen.findByText('已处理')).toBeTruthy();
     await waitFor(() => {
-      expect(mockMatterApi.matterCreate).toHaveBeenCalledTimes(1);
-      expect(mockMatterApi.matterCreate).toHaveBeenCalledWith(expect.objectContaining({
-        sourceAnchor: { sessionId: 'sess-recent-1', messageId: 'u1', turnId: 't1', quote: '真实原话', channelKind: 'desktop' },
-      }));
-    });
+      expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+      expect(container.querySelector('.pm-root .row.r-run .tt')?.textContent).toContain('分阶段发版清单');
+    }, { timeout: 3000 });
   });
 
-  it('shows confirming badge when decision stays confirming and supports Soft Undo after creation', async () => {
+  it('keeps the card on failure with an alert and restores buttons', async () => {
     const user = userEvent.setup();
-    mockMatterApi.matterList.mockResolvedValue([
-      makeRecord({
-        id: 'm-confirm',
-        status: 'needs_me',
-        title: '等待回执事项',
-        decisions: [
-          {
-            decisionId: 'dec-c',
-            kind: 'business_choice',
-            prompt: '确认上线窗口？',
-            options: ['今晚 22:00'],
-            sourceSessionId: 'sess-1',
-            sourceGeneration: 1,
-            sourceTurnId: 'turn-1',
-            requestId: 'req-c',
-            expiresAtMs: null,
-            status: 'confirming',
-            claimedActionId: 'act-1',
-            claimedRevision: 2,
-            answer: '今晚 22:00',
-            resolvedAtMs: null,
-          },
-        ],
-      }),
-    ]);
-    mockMatterApi.matterCreate.mockResolvedValue(
-      makeRecord({ id: 'm-created', title: '临时新建事项', revision: 1 }),
-    );
-    mockMatterApi.matterUndo.mockResolvedValue({ removed: 'm-created' });
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    mock.submitMatterDecision.mockRejectedValueOnce(new Error('network'));
 
-    render(
-      <ToastProvider>
-        <ProjectManagementPage isActive />
-      </ToastProvider>,
-    );
+    await user.click(screen.getByRole('button', { name: '周五晚' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText('提交失败，请重试')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect((screen.getByRole('button', { name: '周五晚' }) as HTMLButtonElement).disabled).toBe(false);
+  });
 
-    await screen.findByText('等待回执事项');
-    expect(document.querySelector('[data-decision-confirming-badge]')).not.toBeNull();
+  it('shows 已在微信处理 when the matter was answered elsewhere', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    mock.submitMatterDecision.mockRejectedValueOnce(new Error('410'));
+    records = records.map((r) => (r.id === 'm-choice'
+      ? { ...r, revision: r.revision + 1, status: 'in_progress' as const, decisions: r.decisions.map((d) => ({ ...d, status: 'resolved' as const })) }
+      : r));
 
-    // Create new matter -> Soft Undo banner appears -> clicking Undo calls matterUndo
-    await user.click(screen.getByRole('button', { name: '新建事项' }));
-    const dialog = await screen.findByRole('dialog', { name: '新建项目事项' });
-    await user.type(within(dialog).getByPlaceholderText('简述目标与交付结果'), '临时新建事项');
-    await user.click(within(dialog).getByRole('button', { name: '创建' }));
+    await user.click(screen.getByRole('button', { name: '周五晚' }));
+    expect(await screen.findByText('已在微信处理')).toBeTruthy();
+    await waitFor(() => {
+      expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    }, { timeout: 3000 });
+  });
 
-    expect(mockMatterApi.matterCreate.mock.calls[0]?.[0].sourceAnchor).toMatchObject({sourceKind:'manual',quote:'',turnId:'',messageId:''});
-    const undoBanner = await waitFor(() => {
-      const el = document.querySelector('[data-matter-undo-banner]');
-      expect(el).not.toBeNull();
-      return el as HTMLElement;
+  it('free reply sends the typed text and supports cancel', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: '其他' }));
+    const input = screen.getByLabelText('回复');
+    await user.type(input, '周三一起发');
+    await user.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.queryByLabelText('回复')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '其他' }));
+    await user.type(screen.getByLabelText('回复'), '周三一起发');
+    mock.submitMatterDecision.mockResolvedValueOnce({
+      status: 'resolved',
+      matter: { ...records[0], revision: 3, status: 'in_progress', decisions: [{ ...records[0].decisions[0], status: 'resolved' }] },
+      actionId: 'a2',
     });
-    mockMatterApi.matterList.mockResolvedValue([
-      makeRecord({ id: 'm-created', title: '临时新建事项', revision: 1 }),
-    ]);
-    // Re-trigger click on Undo button
-    await user.click(within(undoBanner).getByRole('button', { name: '撤销' }));
-    expect(mockMatterApi.matterUndo).toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '发送' }));
+    expect(mock.submitMatterDecision).toHaveBeenCalledWith(expect.objectContaining({ answer: '周三一起发' }));
+  });
+
+  it('permission card opens the chat directly and never submits an approval', async () => {
+    const user = userEvent.setup();
+    const { onOpenSession } = renderPage();
+    await screen.findByText('生产发布审批');
+    await user.click(screen.getByRole('button', { name: '去对话审批' }));
+    expect(onOpenSession).toHaveBeenCalledWith('sess-perm', 'msg-perm');
+    expect(mock.submitMatterDecision).not.toHaveBeenCalled();
+  });
+
+  it('snoozes a card into a single line and undoes the snooze', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    const card = screen.getByText('分阶段发版清单').closest('.card') as HTMLElement;
+    await user.click(within(card).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '稍后' }));
+    expect(mock.matterSnooze).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm-choice', snoozedUntilMs: expect.any(Number),
+    }));
+    await waitFor(() => expect(container.querySelector('.pm-root .card.later')).toBeTruthy());
+    expect(screen.getByRole('button', { name: '现在处理' })).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toContain('已稍后处理');
+    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(mock.matterSnooze).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: 'm-choice', snoozedUntilMs: null,
+    })));
+    await waitFor(() => expect(container.querySelector('.pm-root .card.later')).toBeNull());
+  });
+
+  it('confirms ending with truthful boundary, hides only locally with undo, and stops via dismiss+archive', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('夜间回归构建');
+    await user.click(screen.getByRole('button', { name: '结束' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('结束「夜间回归构建」？')).toBeTruthy();
+    expect(dialog.textContent).toContain('不会中断');
+    expect(within(dialog).getByRole('button', { name: '取消' })).toBeTruthy();
+
+    await user.click(within(dialog).getByRole('button', { name: '仅移出页面' }));
+    await waitFor(() => expect(screen.queryByText('夜间回归构建')).toBeNull());
+    expect(mock.matterArchive).not.toHaveBeenCalled();
+    expect(screen.getByRole('status').textContent).toContain('已移出');
+    await user.click(screen.getByRole('button', { name: '撤销' }));
+    expect(await screen.findByText('夜间回归构建')).toBeTruthy();
+
+    const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
+    await user.click(within(failCard).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '移除' }));
+    await waitFor(() => {
+      expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
+      expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
+    });
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+  });
+
+  it('opens the drawer in fixed order, jumps to chat, toggles full progress, previews artifacts and restores focus on Esc', async () => {
+    const user = userEvent.setup();
+    const { container, onOpenSession } = renderPage();
+    await screen.findByText('今日交付 01');
+    const trigger = screen.getByRole('button', { name: '今日交付 01' });
+    await user.click(trigger);
+    const drawer = await screen.findByRole('complementary');
+    expect(within(drawer).getByRole('heading', { name: '今日交付 01' })).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(within(drawer).getByRole('button', { name: '关闭' })));
+
+    const text = drawer.textContent ?? '';
+    expect(text.indexOf('目标')).toBeLessThan(text.indexOf('进展'));
+    expect(text.indexOf('进展')).toBeLessThan(text.indexOf('成果'));
+    expect(within(drawer).getByText('发版说明.md')).toBeTruthy();
+    expect(within(drawer).getByText('已附上')).toBeTruthy();
+
+    const jump = within(drawer).getByRole('button', { name: /回到对话/ });
+    await user.click(jump);
+    expect(onOpenSession).toHaveBeenCalledWith('sess-1', 'msg-1');
+
+    await user.click(within(drawer).getByRole('button', { name: '完整过程' }));
+    expect(within(drawer).getByRole('button', { name: '收起过程' })).toBeTruthy();
+    expect(drawer.querySelectorAll('.tl.full li').length).toBeGreaterThanOrEqual(drawer.querySelectorAll('.tl li').length);
+
+    await user.click(within(drawer).getByRole('button', { name: '打开' }));
+    const pvw = await screen.findByRole('dialog');
+    expect(within(pvw).getByText('发版说明.md')).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByRole('complementary')).toBeTruthy();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+    expect(container.querySelector('.pm-root .row.on')).toBeNull();
+  });
+
+  it('opens a waiting matter drawer with its question card first and no footer', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: '分阶段发版清单' }));
+    const drawer = await screen.findByRole('complementary');
+    const firstQuestion = within(drawer).getByText('选哪个发布窗口？');
+    const goal = within(drawer).getByText('目标');
+    expect(firstQuestion.compareDocumentPosition(goal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Question card variants work inside the drawer too.
+    expect(within(drawer).getByRole('button', { name: '周五晚' })).toBeTruthy();
+    expect(drawer.querySelector('.d-f')).toBeNull();
+    // More menu exposes snooze/merge/split/remove for a waiting matter.
+    await user.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    expect(screen.getByRole('menuitem', { name: '稍后' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '合并到…' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '拆出…' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '移除' })).toBeTruthy();
+  });
+
+  it('lists grouped artifacts with filters, evidence labels, copy link, hide with undo and missing-file menu', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('tab', { name: /成果 4/ }));
+    expect(await screen.findByRole('heading', { name: '项目管理' })).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(4);
+    expect(screen.getByRole('tab', { name: /成果 4/ }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('今天')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全部类型' })).toBeTruthy();
+
+    // Evidence badges carry icon + text.
+    expect(screen.getAllByText('已附上').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('已验证')).toBeTruthy();
+    expect(screen.getAllByText('文件已移动').length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByRole('button', { name: 'PR' }));
+    expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(2);
+    expect(screen.getByText('PR #124 回归修复')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '全部类型' }));
+
+    // Normal artifact menu: open / locate / copy / move out.
+    const notesRow = screen.getByText('发版说明.md').closest('.row')!;
+    await user.click(within(notesRow as HTMLElement).getByRole('button', { name: '更多' }));
+    expect(screen.getByRole('menuitem', { name: '打开' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '定位文件' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: '复制链接' })).toBeTruthy();
+    await user.click(screen.getByRole('menuitem', { name: '复制链接' }));
+    expect(mock.copyPlainText).toHaveBeenCalledWith('C:/work/release-notes.md');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('已复制'));
+
+    await user.click(within(notesRow as HTMLElement).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '移出成果' }));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(3));
+    expect(screen.getByRole('tab', { name: /成果 3/ })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(4));
+
+    // Missing artifact only offers relocate + hide.
+    const missingRow = screen.getByText('预览页.html').closest('.row')!;
+    await user.click(within(missingRow as HTMLElement).getByRole('button', { name: '更多' }));
+    expect(screen.getByRole('menuitem', { name: '重新定位' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: '复制链接' })).toBeNull();
+    await user.click(screen.getByRole('menuitem', { name: '重新定位' }));
+    await waitFor(() => expect(mock.openMatterDeliverable).toHaveBeenCalled());
+    expect(screen.getByRole('status').textContent).toContain('已重新定位');
+  });
+
+  it('splits a matter into a new manual matter with undo, and reopens with required instructions', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('推进事项 01');
+    await user.click(screen.getByRole('button', { name: '推进事项 01' }));
+    const drawer = await screen.findByRole('complementary');
+    await user.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '拆出…' }));
+    const splitDialog = await screen.findByRole('dialog');
+    const confirmSplit = within(splitDialog).getByRole('button', { name: '拆出' }) as HTMLButtonElement;
+    expect(confirmSplit.disabled).toBe(true);
+    const option = within(splitDialog).getAllByRole('checkbox')[0];
+    await user.click(option);
+    expect(confirmSplit.disabled).toBe(false);
+    await user.click(confirmSplit);
+    await waitFor(() => expect(mock.matterCreate).toHaveBeenCalledWith(expect.objectContaining({
+      title: '推进事项 01（拆出）',
+      ownerEmployeeId: 'emp-1',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      expectedRevision: 0,
+      sourceAnchor: expect.objectContaining({ sourceKind: 'manual', quote: expect.any(String) }),
+    })));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('已拆出'));
+    await user.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(mock.matterUndo).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm-created', targetRevision: 1,
+    })));
+
+    // Reopen from completed drawer requires non-empty instructions.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
+    await user.click(screen.getByRole('button', { name: '今日交付 01' }));
+    const doneDrawer = await screen.findByRole('complementary');
+    await user.click(within(doneDrawer).getByRole('button', { name: '退回重开' }));
+    const reopen = await screen.findByRole('dialog');
+    const confirmReopen = within(reopen).getByRole('button', { name: '退回重开' }) as HTMLButtonElement;
+    expect(confirmReopen.disabled).toBe(true);
+    expect(reopen.textContent).toContain('「今日交付 01」？');
+    await user.type(within(reopen).getByLabelText('需要改什么'), '补充验收数据');
+    expect(confirmReopen.disabled).toBe(false);
+    await user.click(confirmReopen);
+    await waitFor(() => expect(mock.matterCreate).toHaveBeenCalledWith(expect.objectContaining({
+      title: '今日交付 01', progressSummary: '补充验收数据',
+    })));
+  });
+
+  it('renders loading skeleton, error with retry, empty states and search clearing', async () => {
+    let resolveList: (v: MatterRecord[]) => void = () => {};
+    mock.matterList.mockImplementationOnce(() => new Promise((resolve) => { resolveList = resolve; }));
+    const user = userEvent.setup();
+    const { container, onNewChat } = renderPage();
+    const busy = await screen.findByLabelText('加载中');
+    expect(busy.getAttribute('aria-busy')).toBe('true');
+    expect(container.querySelectorAll('.pm-root .sk')).toHaveLength(6);
+    await act(async () => { resolveList(records.map((r) => ({ ...r }))); });
+    await screen.findByText('分阶段发版清单');
+
+    // Search with no result.
+    const search = screen.getByLabelText('搜索事项');
+    await user.type(search, '绝对不存在的事项');
+    expect(await screen.findByText('没有匹配的事项')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(await screen.findByText('分阶段发版清单')).toBeTruthy();
+    expect((search as HTMLInputElement).value).toBe('');
+
+    // Artifacts empty search.
+    await user.click(screen.getByRole('tab', { name: /成果 4/ }));
+    const artSearch = await screen.findByLabelText('搜索成果');
+    await user.type(artSearch, '不存在');
+    expect(await screen.findByText('没有匹配的成果')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(screen.getByText('发版说明.md')).toBeTruthy();
+
+    cleanup();
+
+    // Zero waiting hides the whole section.
+    const zeroWait = records.filter((r) => r.status !== 'needs_me');
+    mock.matterList.mockResolvedValueOnce(zeroWait);
+    renderPage();
+    await screen.findByText('推进事项 01');
+    expect(screen.queryByRole('heading', { name: /等我/ })).toBeNull();
+
+    cleanup();
+
+    // Error then retry to empty state.
+    mock.matterList.mockRejectedValueOnce(new Error('boom'));
+    mock.matterList.mockResolvedValueOnce([]);
+    renderPage({ onNewChat });
+    expect(await screen.findByText('事项加载失败')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('暂无事项')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '新建对话' }));
+    expect(onNewChat).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('tab', { name: '成果' }));
+    expect(await screen.findByText('暂无成果')).toBeTruthy();
   });
 });

@@ -1,4 +1,3 @@
-import { useWaitingInbox } from './waitingInbox';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -13,6 +12,7 @@ import { i18n } from '@/i18n';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import type { MatterRecord } from '../../../shared/types/matter';
+import { countNeedsMeMatters } from './matterViewModel';
 
 const REMINDER_POLL_INTERVAL_MS = 60_000;
 const LOCAL_DEDUP_COOLDOWN_MS = 30 * 60 * 1000;
@@ -89,16 +89,20 @@ export interface UseProjectManagementRemindersOptions {
   projectManagementTabId: string | null;
 }
 
+export type ProjectManagementLoadState = 'loading' | 'ready' | 'error' | 'unavailable';
+
 export function useProjectManagementReminders({
   osNotificationsEnabled,
   projectManagementTabId,
 }: UseProjectManagementRemindersOptions): {
   matters: MatterRecord[];
   alertCount: number;
+  loadState: ProjectManagementLoadState;
   refresh: () => Promise<void>;
 } {
   const { projects } = useConfig();
   const [matters, setMatters] = useState<MatterRecord[]>([]);
+  const [loadState, setLoadState] = useState<ProjectManagementLoadState>('loading');
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
@@ -128,7 +132,13 @@ export function useProjectManagementReminders({
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!matterStoreAvailable()) return;
+    if (!matterStoreAvailable()) {
+      if (mountedRef.current) {
+        setMatters([]);
+        setLoadState('unavailable');
+      }
+      return;
+    }
     if (inFlightRef.current) {
       pendingRefreshRef.current = true;
       return;
@@ -138,9 +148,13 @@ export function useProjectManagementReminders({
       const list = await matterList(false);
       if (mountedRef.current) {
         setMatters(list);
+        setLoadState('ready');
       }
     } catch {
-      // Ignore early boot transient errors; next tick or event will resync.
+      // Never show a stale or unverified badge: the next tick or event resyncs without a red dot.
+      if (mountedRef.current) {
+        setLoadState('error');
+      }
     } finally {
       inFlightRef.current = false;
       if (pendingRefreshRef.current && mountedRef.current) {
@@ -179,7 +193,7 @@ export function useProjectManagementReminders({
   }, [refresh]);
 
   useEffect(() => {
-    if (matters.length === 0) return;
+    if (loadState !== 'ready' || matters.length === 0) return;
     void dispatchMatterReminders({
       matters,
       workspacePathById,
@@ -187,9 +201,12 @@ export function useProjectManagementReminders({
       activeProjectManagementTabId: tabIdRef.current,
       inMemoryLastFired: lastFiredRef.current,
     });
-  }, [matters, workspacePathById]);
+  }, [matters, workspacePathById, loadState]);
 
-  const { alertCount } = useWaitingInbox(matters);
+  const alertCount = useMemo(
+    () => (loadState === 'ready' ? countNeedsMeMatters(matters) : 0),
+    [loadState, matters],
+  );
 
-  return { matters, alertCount, refresh };
+  return { matters, alertCount, loadState, refresh };
 }

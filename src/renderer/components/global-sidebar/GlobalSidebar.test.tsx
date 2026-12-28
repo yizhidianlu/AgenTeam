@@ -1011,6 +1011,7 @@ describe('GlobalSidebar rail flyout', () => {
       onOpenTaskCenter,
       onOpenKnowledge,
       onOpenProjectManagement,
+      projectManagementAlertCount: 2,
     }));
     expect(within(primaryNav).getByRole('button', { name: String(i18n.t('app:globalSidebar.knowledge')) }))
       .toHaveAttribute('aria-current', 'page');
@@ -1029,12 +1030,25 @@ describe('GlobalSidebar rail flyout', () => {
     ]);
     expect(railButtons[4]).toHaveClass('h-10', 'w-10');
     expect(railButtons[4].querySelector('svg.app-icon-memory-brain')).toHaveClass('h-4', 'w-4');
+    // Rail mode only renders the 6px dot for real waiting items and hides it at zero.
+    expect(railButtons[2].querySelector('[data-global-sidebar-rail-dot]')).not.toBeNull();
+    expect(railButtons[1].querySelector('[data-global-sidebar-rail-dot]')).toBeNull();
     fireEvent.click(railButtons[2]);
     expect(onOpenProjectManagement).toHaveBeenCalledTimes(2);
     fireEvent.click(railButtons[3]);
     expect(onOpenTaskCenter).toHaveBeenCalledTimes(2);
     fireEvent.click(railButtons[4]);
     expect(onOpenKnowledge).toHaveBeenCalledTimes(2);
+
+    rerender(sidebar({
+      activeTab: launcherTab,
+      onOpenMeeting,
+      onOpenTaskCenter,
+      onOpenKnowledge,
+      onOpenProjectManagement,
+      projectManagementAlertCount: 0,
+    }));
+    expect(primaryNav.querySelector('[data-global-sidebar-rail-dot]')).toBeNull();
   });
 
   it('uses instant portaled tooltips for workspace header and row actions', () => {

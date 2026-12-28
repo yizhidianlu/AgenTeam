@@ -13,6 +13,8 @@ export interface ProjectManagementBinding {
   onOpenSession: (sessionId: string, messageId?: string) => void;
   /** Fallback: open a team workspace when no active leader session exists yet. */
   onOpenWorkspace: (project: Project) => void;
+  /** Empty-state call to action: start a new conversation from the sidebar entry point. */
+  onNewChat?: () => void;
 }
 
 const Renderer = memo(function ProjectManagementTabRenderer({
