@@ -3,7 +3,7 @@
  *
  * For remote sources we reuse skills/tarball-fetcher.ts (GitHub or raw zip,
  * SSRF-guarded, size-capped, manual-redirect-validated). For local sources
- * we walk the directory and produce the same `ExtractedTree` shape so the
+ * we walk the directory or extract a ZIP and produce the same `ExtractedTree` shape so the
  * downstream installer can stay source-agnostic.
  *
  * Local-directory limits mirror the tarball limits (50MB / 2000 files / 5MB
@@ -12,12 +12,16 @@
 
 import { existsSync, lstatSync, statSync } from 'fs';
 
+import { extname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 import {
+  extractZipInMemory,
   fetchSkillZip,
   TarballFetchError,
   type ExtractedTree,
 } from '../skills/tarball-fetcher';
-import { LocalTreeReadError, readLocalDirectoryTree } from '../skills/local-tree-reader';
+import { LocalTreeReadError, readLocalDirectoryTree, readLocalRegularFile } from '../skills/local-tree-reader';
 import type { ResolvedPluginSource } from './url-resolver';
 
 export class PluginFetchError extends Error {
@@ -41,10 +45,42 @@ export async function fetchPluginTree(src: ResolvedPluginSource): Promise<Extrac
       throw err;
     }
   }
+  let sourceStat;
   try {
-    return readLocalDirectoryTree(src.absolutePath, { symlinkPolicy: 'skip' });
+    sourceStat = lstatSync(src.absolutePath);
+  } catch {
+    throw new PluginFetchError(`本地路径不存在：${src.absolutePath}`, 404);
+  }
+
+  if (sourceStat.isSymbolicLink()) {
+    throw new PluginFetchError('拒绝从 symlink/junction 导入：请使用其指向的真实路径', 400);
+  }
+
+  try {
+    if (sourceStat.isDirectory()) {
+      return readLocalDirectoryTree(src.absolutePath, { symlinkPolicy: 'skip' });
+    }
+
+    if (!sourceStat.isFile()) {
+      throw new PluginFetchError(`本地路径不是目录或普通文件：${src.absolutePath}`, 400);
+    }
+
+    const extension = extname(src.absolutePath).toLocaleLowerCase('en-US');
+    if (extension !== '.zip') {
+      throw new PluginFetchError(
+        `不支持的本地文件类型“${extension || '(无扩展名)'}”；请提供本地文件夹或 .zip 压缩包`,
+        400,
+      );
+    }
+
+    const localFile = readLocalRegularFile(src.absolutePath);
+    return {
+      files: extractZipInMemory(localFile.buffer),
+      sourceUrl: pathToFileURL(localFile.path).href,
+    };
   } catch (error) {
-    if (error instanceof LocalTreeReadError) {
+    if (error instanceof PluginFetchError) throw error;
+    if (error instanceof LocalTreeReadError || error instanceof TarballFetchError) {
       throw new PluginFetchError(error.message, error.statusCode);
     }
     throw error;

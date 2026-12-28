@@ -382,11 +382,11 @@ export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
   // Detect single wrapper root (GitHub uses `<repo>-<ref-or-sha>/`)
   const topLevel = new Set<string>();
   for (const entry of entries) {
-    const head = entry.entryName.split('/')[0];
+    const head = entry.entryName.replace(/\\/g, '/').split('/')[0];
     if (head && head !== '__MACOSX') topLevel.add(head);
   }
   const stripRoot = topLevel.size === 1 ? Array.from(topLevel)[0] : null;
-  const prefixToStrip = stripRoot ? `${stripRoot}/` : '';
+  const prefixToStrip = stripRoot && stripRoot !== '.claude-plugin' ? `${stripRoot}/` : '';
 
   const files = new Map<string, Buffer>();
   let totalBytes = 0;

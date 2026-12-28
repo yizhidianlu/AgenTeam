@@ -2115,7 +2115,7 @@
         "fromLocal": "Import local folder or archive",
         "customService": "Custom service (Advanced)"
       },
-      "localSourcePlaceholder": "/Users/me/my-plugin · C:\\dev\\my-plugin · plugin.zip",
+      "localSourcePlaceholder": "/Users/me/my-plugin · C:\\dev\\my-plugin · /Users/me/plugin.zip",
       "systemBadge": "System",
       "coreName": "AgenTeam Core",
       "coreShortStatus": "Speech · Vision · Knowledge",
@@ -2299,11 +2299,11 @@
         "supportsGithub": "Supports GitHub repositories (",
         "githubSeparator": ", ",
         "orFullUrl": " or full URL), direct ",
-        "localPathPrefix": " links, and local folder absolute paths such as ",
+        "localPathPrefix": " links, and local folder or .zip archive absolute paths such as ",
         "or": " or ",
         "localPathSuffix": ".",
         "sourceLabel": "Source address",
-        "sourcePlaceholder": "anthropics/example-plugin · github.com/... · /Users/me/plugin · C:\\dev\\plugin",
+        "sourcePlaceholder": "anthropics/example-plugin · github.com/... · /Users/me/plugin · C:\\dev\\plugin.zip",
         "trustWarning": "Plugins run arbitrary code, start MCP processes, and trigger hook scripts with your user permissions. Install only trusted sources.",
         "cancel": "Cancel",
         "start": "Start Install"

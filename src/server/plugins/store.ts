@@ -290,7 +290,8 @@ export async function installPlugin(
   const sameDirInstall =
     source.kind === 'local' &&
     (rootPath === '' || rootPath === '.') &&
-    pathsEqual(source.absolutePath, installPath);
+    pathsEqual(source.absolutePath, installPath) &&
+    lstatSync(source.absolutePath, { throwIfNoEntry: false })?.isDirectory() === true;
 
   // 5 — write to STAGING (not final path) so concurrent same-name installs
   // can't overwrite each other's bytes between conflict-check and config
