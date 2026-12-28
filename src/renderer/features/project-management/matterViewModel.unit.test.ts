@@ -4,6 +4,7 @@ import type { MatterDecision, MatterDeliverable, MatterRecord } from '../../../s
 import {
   buildArtifactList,
   buildMatterViews,
+  buildTraceTree,
   countNeedsMeMatters,
   defaultPmLabels,
   formatDurationLabel,
@@ -568,5 +569,132 @@ describe('matterViewModel', () => {
     const [unmappedView] = buildMatterViews([detail], ctx);
     expect(unmappedView.timeline[2].text).toContain('跨团队派单');
     expect(unmappedView.timeline[2].text).not.toContain('team-2');
+  });
+});
+
+describe('interrupted matters (hostBlocked)', () => {
+  const V2_LIST = { hasConclusion: false, awaitingMerge: false, artifactCount: 0 } as const;
+
+  it('maps a blocked V1 matter without an open decision to interrupted', () => {
+    const [view] = buildMatterViews([matter({ decisions: [], hostBlocked: true })], ctx);
+    expect(view.state).toBe('interrupted');
+    expect(view.section).toBe('running');
+  });
+
+  it('maps a blocked matter whose decisions are already resolved to interrupted', () => {
+    const [view] = buildMatterViews([
+      matter({ decisions: [decision({ status: 'resolved', answer: '方案 A' })], hostBlocked: true }),
+    ], ctx);
+    expect(view.state).toBe('interrupted');
+  });
+
+  it('maps a blocked V2 matter to interrupted with or without a decisions array', () => {
+    const views = buildMatterViews([
+      matter({ id: 'v2-bare', ...V2_LIST, decisions: undefined, hostBlocked: true }),
+      matter({ id: 'v2-detail', ...V2_LIST, decisions: [], hostBlocked: true }),
+    ], ctx);
+    expect(views.map((v) => v.state)).toEqual(['interrupted', 'interrupted']);
+  });
+
+  it('keeps waiting when a blocked matter still has an open decision', () => {
+    const views = buildMatterViews([
+      matter({ id: 'v1', hostBlocked: true }),
+      matter({ id: 'v2', ...V2_LIST, hostBlocked: true }),
+      matter({ id: 'confirming', decisions: [decision({ status: 'confirming' })], hostBlocked: true }),
+    ], ctx);
+    expect(views.map((v) => v.state)).toEqual(['waiting', 'waiting', 'waiting']);
+  });
+
+  it('keeps existing states when there is no interrupt evidence or the matter is no longer needs_me', () => {
+    const views = buildMatterViews([
+      matter({ id: 'v1-bare', decisions: [], hostBlocked: false }),
+      matter({ id: 'v2-bare', ...V2_LIST, decisions: undefined }),
+      matter({ id: 'restarted', status: 'in_progress', decisions: [], hostBlocked: true }),
+      matter({ id: 'finished', status: 'delivered', decisions: [], hostBlocked: true }),
+      matter({ id: 'muted', section: 'earlier', decisions: [], hostBlocked: true }),
+    ], ctx);
+    expect(views.map((v) => v.state)).toEqual(['running', 'waiting', 'running', 'completed', 'ended']);
+  });
+
+  it('never counts interrupted matters in the red dot', () => {
+    expect(countNeedsMeMatters([
+      matter({ id: 'waiting', hostBlocked: true }),
+      matter({ id: 'v1', decisions: [], hostBlocked: true }),
+      matter({ id: 'v2', ...V2_LIST, decisions: undefined, hostBlocked: true }),
+    ])).toBe(1);
+  });
+
+  it('measures the stop time from the last update and marks the last step as failed', () => {
+    const [view] = buildMatterViews([
+      matter({ decisions: [], hostBlocked: true, createdAtMs: NOW - 90 * 60_000, updatedAtMs: NOW - 12 * 60_000 }),
+    ], ctx);
+    expect(view.elapsedLabel).toBe('12 分钟');
+    expect(view.timeline.at(-1)?.state).toBe('err');
+  });
+});
+
+describe('progress summary on cards', () => {
+  const LONG = '正在对齐间距，三种主题都要过一遍；完成后截图对照并交给复核员工逐项检查';
+
+  it('keeps the whole sentence so the card can clamp it to two lines', () => {
+    const [view] = buildMatterViews([matter({ status: 'in_progress', decisions: [], progressSummary: LONG })], ctx);
+    expect(view.activity).toBe(LONG);
+  });
+
+  it('does not repeat a summary that only restates the title', () => {
+    const [view] = buildMatterViews([matter({ status: 'in_progress', decisions: [], title: LONG, progressSummary: LONG })], ctx);
+    expect(view.activity).toBe('');
+  });
+
+  it.each(['C:\\work\\out\\report.md', '密码: hunter2'])('never falls back to raw text for %s', (progressSummary) => {
+    const [view] = buildMatterViews([matter({ status: 'in_progress', decisions: [], progressSummary })], ctx);
+    expect(view.activity).toBe('');
+  });
+});
+
+describe('segmented progress and execution tree', () => {
+  it('exposes step counts only when there are steps', () => {
+    const [withSteps, zero, none] = buildMatterViews([
+      matter({ id: 'a', status: 'in_progress', steps: { completed: 2, total: 4 } }),
+      matter({ id: 'b', status: 'in_progress', steps: { completed: 0, total: 0 } }),
+      matter({ id: 'c', status: 'in_progress' }),
+    ], ctx);
+    expect(withSteps.stepCount).toEqual({ completed: 2, total: 4 });
+    expect(zero.stepCount).toBeNull();
+    expect(none.stepCount).toBeNull();
+  });
+
+  it('nests spans by parent beyond two levels', () => {
+    const span = (requestId: string, parentSpanId: string, startedAtMs: number, failed = false) => ({
+      requestId, parentSpanId, startedAtMs, endedAtMs: startedAtMs + 60_000, failed,
+      targetTeamId: null, targetSessionId: `sess-${requestId}`, kind: 'dispatch' as const,
+    });
+    const [view] = buildMatterViews([matter({
+      status: 'completed',
+      hasConclusion: true,
+      traceTimeline: [
+        span('r1', 'turn-1', NOW - 9 * 60_000),
+        span('r2', 'r1', NOW - 8 * 60_000),
+        span('r3', 'r2', NOW - 7 * 60_000, true),
+        span('r4', 'turn-1', NOW - 6 * 60_000),
+      ],
+    })], ctx);
+    const [root, ...others] = buildTraceTree(view.fullTimeline);
+    expect(others).toEqual([]);
+    expect(root.children.map((n) => n.node.anchorSessionId)).toEqual(['sess-r1', 'sess-r4']);
+    expect(root.children[0].children[0].children[0].node.anchorSessionId).toBe('sess-r3');
+    expect(root.descendants).toBe(4);
+    // A failure anywhere below keeps the branch open; finished branches start closed.
+    expect(root.defaultOpen).toBe(true);
+    expect(root.children[0].children[0].defaultOpen).toBe(true);
+    expect(root.children[1].defaultOpen).toBe(false);
+  });
+
+  it('nests legacy depth-only nodes under the preceding shallower node', () => {
+    const node = (text: string, depth: 0 | 1 | 2) => ({ time: '10:00', state: 'ok' as const, text, depth });
+    const tree = buildTraceTree([node('a', 0), node('b', 1), node('c', 2), node('d', 1), node('e', 0)]);
+    expect(tree.map((n) => n.node.text)).toEqual(['a', 'e']);
+    expect(tree[0].children.map((n) => n.node.text)).toEqual(['b', 'd']);
+    expect(tree[0].children[0].children.map((n) => n.node.text)).toEqual(['c']);
   });
 });

@@ -37,19 +37,25 @@ import {
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
+  DocumentIcon,
   ExternalIcon,
   FolderOpenIcon,
+  GanttIcon,
   GitBranchIcon,
+  GlobeIcon,
+  GridIcon,
   LayersIcon,
   LinkIcon,
   LoaderIcon,
   LocateIcon,
   MoreIcon,
+  PackageIcon,
   RefreshIcon,
   ScissorsIcon,
   SearchIcon,
   SquarePenIcon,
 } from '@/components/icons';
+import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import type { Project } from '@/config/types';
 import { useConfig } from '@/hooks/useConfig';
 import { useEmployees } from '@/hooks/useEmployees';
@@ -75,6 +81,7 @@ import {
 import {
   buildArtifactList,
   buildMatterViews,
+  buildTraceTree,
   defaultPmLabels,
   getOpenDecision,
   mapMatter,
@@ -88,6 +95,7 @@ import {
   type PmMatterView,
   type PmState,
   type PmTimelineNode,
+  type PmTraceTreeNode,
 } from './matterViewModel';
 import './projectManagement.css';
 
@@ -182,35 +190,30 @@ function formatFullTime(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function typeBadgeLabel(type: PmArtifactType): string {
-  switch (type) {
-    case 'PR': return 'PR';
-    case 'MD': return 'MD';
-    case 'HTML': return 'HTML';
-    case 'XLS': return 'XLS';
-    default: return '发布';
-  }
-}
+const TYPE_META: Record<PmArtifactType, { className: string; labelKey: string; isFile: boolean; Icon: typeof GlobeIcon }> = {
+  PR: { className: 'pr', labelKey: 'typePr', isFile: false, Icon: GitBranchIcon },
+  MD: { className: 'doc', labelKey: 'typeDoc', isFile: true, Icon: DocumentIcon },
+  HTML: { className: 'html', labelKey: 'typeHtml', isFile: true, Icon: GlobeIcon },
+  XLS: { className: 'xls', labelKey: 'typeSheet', isFile: true, Icon: GridIcon },
+  发布: { className: 'release', labelKey: 'typeRelease', isFile: false, Icon: PackageIcon },
+};
 
-function typeClass(type: PmArtifactType): string {
-  switch (type) {
-    case 'PR': return 'pr';
-    case 'MD': return 'doc';
-    case 'HTML': return 'html';
-    case 'XLS': return 'xls';
-    default: return 'release';
-  }
-}
+const DECISION_LABEL_KEYS: Record<PmDecisionKind, string> = {
+  choice: 'kindChoice',
+  fail: 'kindFail',
+  perm: 'kindPerm',
+};
 
-function statusOfState(state: PmState): { dot: string; labelKey: string } {
+function statusOfState(state: PmState): { tone: string; labelKey: string } {
   switch (state) {
-    case 'waiting': return { dot: 'w', labelKey: 'statusWaiting' };
-    case 'running': return { dot: '', labelKey: 'statusRunning' };
-    case 'completed': return { dot: 'ok', labelKey: 'statusCompleted' };
-    case 'dormant': return { dot: 'z', labelKey: 'statusDormant' };
-    case 'stopped': return { dot: 'z', labelKey: 'statusStopped' };
-    case 'ended': return { dot: 'z', labelKey: 'statusEnded' };
-    default: return { dot: 'z', labelKey: 'statusArchived' };
+    case 'waiting': return { tone: 'w', labelKey: 'statusWaiting' };
+    case 'running': return { tone: 'run', labelKey: 'statusRunning' };
+    case 'interrupted': return { tone: 'int', labelKey: 'statusInterrupted' };
+    case 'completed': return { tone: 'ok', labelKey: 'statusCompleted' };
+    case 'dormant': return { tone: '', labelKey: 'statusDormant' };
+    case 'stopped': return { tone: '', labelKey: 'statusStopped' };
+    case 'ended': return { tone: '', labelKey: 'statusEnded' };
+    default: return { tone: '', labelKey: 'statusArchived' };
   }
 }
 
@@ -385,8 +388,14 @@ function EvidenceBadge({ evidence }: { evidence: PmEvidence }) {
   );
 }
 
-function TypeBadge({ type }: { type: PmArtifactType }) {
-  return <span className={`ty ${typeClass(type)}`}>{typeBadgeLabel(type)}</span>;
+function TypeBadge({ type, small = false }: { type: PmArtifactType; small?: boolean }) {
+  const { t } = useTranslation('task');
+  const { className, labelKey, Icon } = TYPE_META[type];
+  return (
+    <span className={`ty ${className}${small ? ' s' : ''}`} role="img" aria-label={t(`matter.pm.${labelKey}`)}>
+      <Icon size={small ? 16 : 18} />
+    </span>
+  );
 }
 
 export default function ProjectManagementPage(props: ProjectManagementPageProps) {
@@ -434,7 +443,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const [doneAll, setDoneAll] = useState(false);
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [drawerId, setDrawerId] = useState<string | null>(null);
-  const [treeOpen, setTreeOpen] = useState(false);
+  const [foldMap, setFoldMap] = useState<Record<string, boolean>>({});
   const [procOpen, setProcOpen] = useState(false);
   const [freeFor, setFreeFor] = useState<string | null>(null);
   const [freeText, setFreeText] = useState('');
@@ -495,6 +504,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       archived: tx('matter.pm.labelArchived'),
       dormant: tx('matter.pm.labelDormant'),
       stopped: tx('matter.pm.labelStopped'),
+      interrupted: tx('matter.pm.labelInterrupted'),
       inProgress: tx('matter.pm.labelInProgress'),
       youAnswered: (answer) => tx('matter.pm.labelYouAnswered', { answer }),
       justNow: tx('matter.pm.labelJustNow'),
@@ -619,7 +629,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     const unsubscribeFocus = subscribeMatterFocus((matterId) => {
       setView('matters');
       setDrawerId(matterId);
-      setTreeOpen(false);
+      setFoldMap({});
       setProcOpen(false);
     });
     return () => {
@@ -892,7 +902,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const closeDrawer = useCallback(() => {
     setDrawerId(null);
-    setTreeOpen(false);
+    setFoldMap({});
     setProcOpen(false);
     const trigger = drawerTriggerRef.current;
     drawerTriggerRef.current = null;
@@ -903,7 +913,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const openDrawer = useCallback((id: string, triggerEl?: HTMLElement | null) => {
     if (drawerId === id) return;
-    setTreeOpen(false);
+    setFoldMap({});
     setProcOpen(false);
     setDrawerId(id);
     drawerTriggerRef.current = triggerEl ?? null;
@@ -1454,7 +1464,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       const record = matters.find((m) => m.id === drawerId);
       if (record && !ids.has(record.teamId)) {
         setDrawerId(null);
-        setTreeOpen(false);
+        setFoldMap({});
         setProcOpen(false);
       }
     }
@@ -1570,7 +1580,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     };
     if (drawerId === sourceFresh.id) {
       setDrawerId(targetFresh.id);
-      setTreeOpen(false);
+      setFoldMap({});
       setProcOpen(false);
     }
     scheduleDeferred(
@@ -1604,7 +1614,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     setFreeFor(null);
     setFreeText('');
     setDrawerId(null);
-    setTreeOpen(false);
+    setFoldMap({});
     setProcOpen(false);
     setRunAll(false);
     setDoneAll(false);
@@ -1640,7 +1650,12 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     [teamViews],
   );
   const runningAll = useMemo(
-    () => teamViews.filter((v) => v.state === 'running').sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    () => {
+      const rank = (v: PmMatterView) => (v.state === 'interrupted' ? 0 : v.hold ? 2 : 1);
+      return teamViews
+        .filter((v) => v.state === 'running' || v.state === 'interrupted')
+        .sort((a, b) => rank(a) - rank(b) || b.updatedAtMs - a.updatedAtMs);
+    },
     [teamViews],
   );
   const doneTodayAll = useMemo(
@@ -1732,7 +1747,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       return (
         <button
           type="button"
-          className="tag"
+          className="tag ell"
           title={artifact.name}
           onClick={(event) => openArtifactPreview(artifact, triggerRefCapture(event))}
         >
@@ -1762,145 +1777,129 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         </button>
       );
     }
-    return <span />;
+    return null;
   };
 
-  const renderTraceNodeIcon = (state: PmTimelineNode['state']) => {
-    if (state === 'ok') {
-      return <CheckIcon size={14} style={{ color: 'var(--success)' }} />;
+  const teamIcon = (teamId: string): string | undefined =>
+    teams.find((team) => team.ids.has(teamId))?.project.icon;
+
+  const renderOwner = (viewItem: PmMatterView) => (
+    viewItem.execName ? (
+      <span className="ag">
+        <WorkspaceIcon icon={teamIcon(viewItem.teamId)} size={16} />
+        <span className="ell">{viewItem.execName}</span>
+      </span>
+    ) : null
+  );
+
+  const renderStatusChip = (viewItem: PmMatterView) => {
+    const status = statusOfState(viewItem.state);
+    if (viewItem.state === 'waiting' && viewItem.later) {
+      return <span className="chp"><span className="dot" />{t('matter.pm.later')}</span>;
     }
-    if (state === 'err') {
-      return <AlertIcon size={14} style={{ color: 'var(--error)' }} />;
-    }
-    if (state === 'wait') {
-      return <span className="dot w" style={{ margin: '6.5px auto 0' }} />;
-    }
-    return <span className="dot" style={{ margin: '6.5px auto 0' }} />;
+    const hold = viewItem.state === 'running' && viewItem.hold;
+    let icon: ReactNode = <span className={`dot ${hold ? 'hold' : status.tone}`} />;
+    if (viewItem.state === 'completed') icon = <CheckIcon size={14} />;
+    else if (viewItem.state === 'interrupted') icon = <AlertIcon size={14} />;
+    let labelKey = status.labelKey;
+    if (hold) labelKey = 'awaitingMerge';
+    else if (viewItem.state === 'waiting' && viewItem.decision) labelKey = DECISION_LABEL_KEYS[viewItem.decision.kind];
+    return <span className={`chp ${status.tone}`}>{icon}{t(`matter.pm.${labelKey}`)}</span>;
   };
 
-  const renderDecisionCard = (viewItem: PmMatterView, inDrawer: boolean) => {
+  const renderConfirmingTag = (viewItem: PmMatterView) => (
+    viewItem.confirmingResult ? <span className="tag calm">{t('matter.pm.confirmingResultTag')}</span> : null
+  );
+
+  const renderSteps = (viewItem: PmMatterView) => {
+    const steps = viewItem.stepCount;
+    if (!steps) return null;
+    return (
+      <div className="stp num" role="img" aria-label={t('matter.pm.stepsProgress', { completed: steps.completed, total: steps.total })}>
+        <span>
+          {Array.from({ length: steps.total }, (_, index) => (
+            <i key={index} className={index < steps.completed ? 'y' : undefined} />
+          ))}
+        </span>
+        {steps.completed}/{steps.total}
+      </div>
+    );
+  };
+
+  const renderTitle = (viewItem: PmMatterView) => (
+    <button
+      type="button"
+      className="tt ell"
+      title={viewItem.title}
+      onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
+    >
+      {viewItem.title}
+    </button>
+  );
+
+  const cardFlags = (viewItem: PmMatterView): string =>
+    `${drawerId === viewItem.id ? ' on' : ''}${newIds.has(viewItem.id) ? ' new' : ''}`;
+
+  const elapsedText = (viewItem: PmMatterView): string => {
+    if (viewItem.state === 'waiting') return t('matter.pm.elapsedWaiting', { elapsed: viewItem.elapsedLabel });
+    if (viewItem.state === 'interrupted') return t('matter.pm.elapsedStopped', { elapsed: viewItem.elapsedLabel });
+    return viewItem.elapsedLabel;
+  };
+
+  // The host has no resume call for an interrupted turn, so 继续 returns to the source conversation.
+  const continueInterrupted = (viewItem: PmMatterView) => openChat(viewItem);
+
+  const renderEmptyCard = (icon: ReactNode, text: string, action: ReactNode = null) => (
+    <div className="void-in">
+      <div className="card void">
+        {icon}
+        <span>{text}</span>
+        {action}
+      </div>
+    </div>
+  );
+
+  const renderDecisionActions = (viewItem: PmMatterView, inDrawer: boolean): ReactNode => {
+    if (viewItem.later && !inDrawer) {
+      return (
+        <button type="button" className="btn" onClick={() => { void snoozeMatter(viewItem, null, false); }}>
+          {t('matter.pm.nowHandle')}
+        </button>
+      );
+    }
     const decision = viewItem.decision;
     if (!decision) {
-      if (inDrawer) return null;
       return (
-        <article key={viewItem.id} className="card" data-card={viewItem.id}>
-          <div className="info">
-            <div className="top">
-              <button
-                type="button"
-                className="tt ell"
-                onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-              >
-                {viewItem.title}
-              </button>
-              <span className="wt num">{t('matter.pm.elapsedWaiting', { elapsed: viewItem.elapsedLabel })}</span>
-            </div>
-            <p className="q">{viewItem.activity || viewItem.goal}</p>
-          </div>
-          <div className="acts">
-            <button
-              type="button"
-              className="btn pri"
-              onClick={() => openDecisionChat(viewItem)}
-            >
-              {t('matter.pm.goChat')}
-            </button>
-          </div>
-          <div className="cx">
-            <button
-              type="button"
-              className="ib"
-              aria-label={t('matter.pm.more')}
-              aria-haspopup="menu"
-              aria-expanded={false}
-              onClick={(event) => openCardMenu(viewItem, triggerRefCapture(event) ?? event.currentTarget)}
-            >
-              <MoreIcon size={16} />
-            </button>
-          </div>
-        </article>
+        <button type="button" className="btn pri" onClick={() => openDecisionChat(viewItem)}>
+          {t('matter.pm.goChat')}
+        </button>
       );
     }
     const ui = decisionUi[viewItem.id] ?? { phase: 'idle' as const };
     const busy = ui.phase === 'busy';
-    const confirming = ui.phase === 'confirming';
-    const locked = busy || confirming;
-    const showingResult = ui.phase === 'ok' || ui.phase === 'else';
-    const leaving = leavingIds.has(viewItem.id);
-    const freeOpen = freeFor === decision.decision.decisionId;
-
+    const locked = busy || ui.phase === 'confirming';
     const submit = (answer: string) => { void answerDecision(viewItem, decision, answer); };
-    const submitFree = (event?: FormEvent) => {
-      event?.preventDefault();
-      const text = freeText.trim();
-      if (!text || locked) return;
-      submit(text);
-    };
-    const openFree = (event: ReactMouseEvent<HTMLButtonElement>) => {
-      if (locked) return;
-      freeCardRef.current = event.currentTarget.closest<HTMLElement>('.card');
-      freeRestoreFocusRef.current = false;
-      setFreeFor(decision.decision.decisionId);
-      setFreeText('');
-    };
-    const closeFree = () => {
-      if (locked) return;
-      freeRestoreFocusRef.current = true;
-      setFreeFor(null);
-      setFreeText('');
-    };
-
-    if (viewItem.later && !inDrawer) {
+    if (ui.phase === 'confirming' || ui.phase === 'ok' || ui.phase === 'else') {
+      const key = ui.phase === 'confirming'
+        ? 'submittedConfirming'
+        : ui.phase === 'ok' ? 'doneProcessed' : 'doneElsewhere';
       return (
-        <article key={viewItem.id} className="card later" data-card={viewItem.id}>
-          <div className="top">
-            <button
-              type="button"
-              className="tt ell"
-              onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-            >
-              {viewItem.title}
-            </button>
-            <button
-              type="button"
-              className="btn sm now"
-              onClick={() => { void snoozeMatter(viewItem, null, false); }}
-            >
-              {t('matter.pm.nowHandle')}
-            </button>
-          </div>
-        </article>
+        <span className="ok-line" role="status">
+          <CheckIcon size={16} />
+          {t(`matter.pm.${key}`)}
+        </span>
       );
     }
-
-    let acts: ReactNode = null;
-    if (confirming) {
-      acts = (
-        <span className="ok-line" role="status">
-          <CheckIcon size={16} />
-          {t('matter.pm.submittedConfirming')}
-        </span>
-      );
-    } else if (showingResult) {
-      acts = (
-        <span className="ok-line" role="status">
-          <CheckIcon size={16} />
-          {ui.phase === 'ok' ? t('matter.pm.doneProcessed') : t('matter.pm.doneElsewhere')}
-        </span>
-      );
-    } else if (decision.kind === 'perm') {
-      acts = (
-        <button
-          type="button"
-          className="btn pri"
-          onClick={() => openDecisionChat(viewItem)}
-        >
+    if (decision.kind === 'perm') {
+      return (
+        <button type="button" className="btn pri" onClick={() => openDecisionChat(viewItem)}>
           {t('matter.pm.approveInChat')}
         </button>
       );
-    } else if (decision.kind === 'fail') {
+    }
+    if (decision.kind === 'fail') {
       const continueBusy = busy && ui.busyValue === t('matter.pm.continueAction');
-      acts = (
+      return (
         <>
           <button
             type="button"
@@ -1921,9 +1920,21 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           </button>
         </>
       );
-    } else if (freeOpen) {
-      const sendBusy = busy && ui.busyValue !== undefined && !decision.options.includes(ui.busyValue);
-      acts = (
+    }
+    const extraBusy = busy && ui.busyValue !== undefined && !decision.options.includes(ui.busyValue);
+    if (freeFor === decision.decision.decisionId) {
+      const submitFree = (event: FormEvent) => {
+        event.preventDefault();
+        const text = freeText.trim();
+        if (text && !locked) submit(text);
+      };
+      const closeFree = () => {
+        if (locked) return;
+        freeRestoreFocusRef.current = true;
+        setFreeFor(null);
+        setFreeText('');
+      };
+      return (
         <form className="reply" onSubmit={submitFree}>
           <input
             className="inp"
@@ -1935,82 +1946,94 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           />
           <button
             type="submit"
-            className={`btn pri${sendBusy ? ' busy' : ''}`}
+            className={`btn pri${extraBusy ? ' busy' : ''}`}
             disabled={locked || !freeText.trim()}
           >
-            {sendBusy ? <LoaderIcon size={14} className="spin" /> : null}
-            {sendBusy ? t('matter.pm.busySubmitting') : t('matter.pm.send')}
+            {extraBusy ? <LoaderIcon size={14} className="spin" /> : null}
+            {extraBusy ? t('matter.pm.busySubmitting') : t('matter.pm.send')}
           </button>
           <button type="button" className="btn gho" disabled={locked} onClick={closeFree}>
             {t('matter.pm.cancel')}
           </button>
         </form>
       );
-    } else {
-      const extraBusy = busy && ui.busyValue !== undefined && !decision.options.includes(ui.busyValue);
-      acts = (
-        <>
-          {decision.options.map((option) => {
-            const optionBusy = busy && ui.busyValue === option;
-            return (
-              <button
-                key={option}
-                type="button"
-                className={`btn${optionBusy ? ' busy' : ''}`}
-                disabled={locked}
-                onClick={() => submit(option)}
-              >
-                {optionBusy ? <LoaderIcon size={14} className="spin" /> : null}
-                {optionBusy ? t('matter.pm.busySubmitting') : option}
-              </button>
-            );
-          })}
-          {extraBusy ? (
-            <button type="button" className="btn busy" disabled>
-              <LoaderIcon size={14} className="spin" />
-              {t('matter.pm.busySubmitting')}
+    }
+    const openFree = (event: ReactMouseEvent<HTMLButtonElement>) => {
+      if (locked) return;
+      freeCardRef.current = event.currentTarget.closest<HTMLElement>('.card');
+      freeRestoreFocusRef.current = false;
+      setFreeFor(decision.decision.decisionId);
+      setFreeText('');
+    };
+    return (
+      <>
+        {decision.options.map((option) => {
+          const optionBusy = busy && ui.busyValue === option;
+          return (
+            <button
+              key={option}
+              type="button"
+              className={`btn${optionBusy ? ' busy' : ''}`}
+              disabled={locked}
+              onClick={() => submit(option)}
+            >
+              {optionBusy ? <LoaderIcon size={14} className="spin" /> : null}
+              {optionBusy ? t('matter.pm.busySubmitting') : option}
             </button>
-          ) : null}
-          <button type="button" className="btn" disabled={locked} onClick={openFree}>
-            {t('matter.pm.other')}
+          );
+        })}
+        {extraBusy ? (
+          <button type="button" className="btn busy" disabled>
+            <LoaderIcon size={14} className="spin" />
+            {t('matter.pm.busySubmitting')}
           </button>
-        </>
+        ) : null}
+        <button type="button" className="btn" disabled={locked} onClick={openFree}>
+          {t('matter.pm.other')}
+        </button>
+      </>
+    );
+  };
+
+  const renderDecisionCard = (viewItem: PmMatterView, inDrawer: boolean) => {
+    const decision = viewItem.decision;
+    const failed = decisionUi[viewItem.id]?.phase === 'fail';
+    const errorLine = failed ? (
+      <div className="err-line" role="alert">
+        <AlertIcon size={14} />
+        {t('matter.pm.submitFailed')}
+      </div>
+    ) : null;
+    const actions = <div className="acts">{renderDecisionActions(viewItem, inDrawer)}</div>;
+    const leaving = leavingIds.has(viewItem.id) ? ' leave' : '';
+
+    // The drawer header already carries the title, badge and owner.
+    if (inDrawer) {
+      if (!decision) return null;
+      return (
+        <article className={`card c-wait${leaving}`} data-card={viewItem.id}>
+          <p className="q">{decision.prompt}</p>
+          {actions}
+          {errorLine}
+        </article>
       );
     }
 
+    const showChatLink = decision ? decision.kind !== 'perm' : viewItem.later;
     return (
       <article
         key={viewItem.id}
-        className={`card${leaving ? ' leave' : ''}`}
+        className={`card hv c-wait${viewItem.later ? ' later' : ''}${leaving}${cardFlags(viewItem)}`}
         data-card={viewItem.id}
+        data-matter-id={viewItem.id}
       >
-        <div className="info">
-          <div className="top">
-            <button
-              type="button"
-              className="tt ell"
-              onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-            >
-              {viewItem.title}
-            </button>
-            <span className="wt num">{t('matter.pm.elapsedWaiting', { elapsed: viewItem.elapsedLabel })}</span>
-          </div>
-          <p className="q">{decision.prompt}</p>
-        </div>
-        <div className="acts">{acts}</div>
-        <div className="cx">
-          {decision.kind !== 'perm' ? (
-            <button
-              type="button"
-              className="btn gho"
-              onClick={() => openDecisionChat(viewItem)}
-            >
-              {t('matter.pm.goChat')}
-            </button>
-          ) : null}
+        <div className="c-top">
+          {renderStatusChip(viewItem)}
+          <span className="sp" />
+          <span className="el num">{elapsedText(viewItem)}</span>
           <button
             type="button"
-            className="ib"
+            className="ib s"
             aria-label={t('matter.pm.more')}
             aria-haspopup="menu"
             aria-expanded={false}
@@ -2019,34 +2042,157 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
             <MoreIcon size={16} />
           </button>
         </div>
-        {ui.phase === 'fail' ? (
-          <div className="err-line" role="alert">
-            <AlertIcon size={14} />
-            {t('matter.pm.submitFailed')}
-          </div>
-        ) : null}
+        <h3>{renderTitle(viewItem)}</h3>
+        <p className="q cl2">{decision ? decision.prompt : (viewItem.activity || viewItem.goal)}</p>
+        <div className="c-foot">
+          {renderOwner(viewItem)}
+          <span className="sp" />
+          {showChatLink ? (
+            <button type="button" className="lnk" onClick={() => openDecisionChat(viewItem)}>
+              {t('matter.pm.goChat')}
+              <ArrowRightIcon size={14} />
+            </button>
+          ) : null}
+        </div>
+        {actions}
+        {errorLine}
       </article>
     );
   };
 
+  const renderRunningCard = (viewItem: PmMatterView) => {
+    const interrupted = viewItem.state === 'interrupted';
+    return (
+      <article
+        key={viewItem.id}
+        className={`card hv c-run${interrupted ? ' int' : ''}${cardFlags(viewItem)}`}
+        data-matter-id={viewItem.id}
+      >
+        <div className="c-top">
+          {renderStatusChip(viewItem)}
+          {renderConfirmingTag(viewItem)}
+          <span className="sp" />
+          <span className="el num">{elapsedText(viewItem)}</span>
+        </div>
+        <h3>{renderTitle(viewItem)}</h3>
+        <p className="pv cl2">{viewItem.activity || viewItem.goal}</p>
+        {renderSteps(viewItem)}
+        <div className="c-foot">
+          {renderOwner(viewItem)}
+          <span className="sp" />
+          {interrupted && viewItem.chat?.sessionId ? (
+            <button type="button" className="btn sm" onClick={() => continueInterrupted(viewItem)}>
+              {t('matter.pm.continueAction')}
+            </button>
+          ) : null}
+        </div>
+      </article>
+    );
+  };
+
+  const renderCompactCard = (viewItem: PmMatterView) => {
+    const completed = viewItem.state === 'completed';
+    const status = statusOfState(viewItem.state);
+    return (
+      <article
+        key={viewItem.id}
+        className={`card hv c-min${cardFlags(viewItem)}`}
+        data-matter-id={viewItem.id}
+      >
+        <div className="l1">
+          {completed ? (
+            <span className="okc" role="img" aria-label={t('matter.pm.statusCompleted')}>
+              <CheckIcon size={16} />
+            </span>
+          ) : <span className="dot" />}
+          {renderTitle(viewItem)}
+          <span className="el num">{viewItem.timeLabel}</span>
+        </div>
+        <div className="l2">
+          <span className="ell">
+            {completed
+              ? viewItem.execName
+              : [t(`matter.pm.${status.labelKey}`), viewItem.execName].filter(Boolean).join(' · ')}
+          </span>
+          <span className="sp" />
+          {viewItem.state === 'dormant' ? (
+            <button type="button" className="btn sm" onClick={() => { void resumeDormant(viewItem); }}>
+              {t('matter.pm.resume')}
+            </button>
+          ) : renderArtifactTag(viewItem)}
+        </div>
+      </article>
+    );
+  };
+
+  const renderTraceNodeIcon = (state: PmTimelineNode['state']) => {
+    if (state === 'ok') return <span className="ic ok"><CheckIcon size={14} /></span>;
+    if (state === 'err') return <span className="ic err"><AlertIcon size={14} /></span>;
+    const tone = state === 'wait' ? ' w' : state === 'run' ? ' run' : '';
+    return <span className="ic"><span className={`dot${tone}`} /></span>;
+  };
+
+  const isFoldOpen = (entry: PmTraceTreeNode): boolean => foldMap[entry.key] ?? entry.defaultOpen;
+
+  const renderTraceTree = (entries: readonly PmTraceTreeNode[]): ReactNode => (
+    <ol className="tr">
+      {entries.map((entry) => {
+        const { node } = entry;
+        const open = entry.children.length > 0 && isFoldOpen(entry);
+        return (
+          <li key={entry.key}>
+            <div className={`nd ${node.state}`}>
+              {renderTraceNodeIcon(node.state)}
+              <span className="a">
+                <span>{node.text}</span>
+                {entry.children.length > 0 ? (
+                  <button
+                    type="button"
+                    className="fold num"
+                    aria-expanded={open}
+                    aria-label={t(open ? 'matter.pm.foldNode' : 'matter.pm.unfoldNode', { n: entry.descendants })}
+                    onClick={() => setFoldMap((map) => ({ ...map, [entry.key]: !open }))}
+                  >
+                    <ChevronRightIcon size={12} />
+                    {entry.descendants}
+                  </button>
+                ) : null}
+              </span>
+              <span className="t num">{node.time}</span>
+              {node.anchorSessionId ? (
+                <button
+                  type="button"
+                  className="lnk"
+                  onClick={() => props.onOpenSession?.(node.anchorSessionId!, node.anchorMessageId)}
+                >
+                  {t('matter.pm.view')}
+                </button>
+              ) : null}
+            </div>
+            {open ? renderTraceTree(entry.children) : null}
+          </li>
+        );
+      })}
+    </ol>
+  );
+
   const renderSkeleton = () => (
     <div className="wrap" aria-busy="true" aria-label={t('matter.pm.loading')}>
-      <section>
+      <div className="grid">
         {Array.from({ length: 6 }, (_, index) => (
-          <div key={index} className="sk"><i /><i /><i /></div>
+          <div key={index} className="card sk"><i /><i /><i /><i /></div>
         ))}
-      </section>
+      </div>
     </div>
   );
 
-  const renderError = () => (
-    <div className="void">
-      <span>{view === 'matters' ? t('matter.pm.loadMattersFailed') : t('matter.pm.loadArtifactsFailed')}</span>
-      <button type="button" className="btn" onClick={() => { void load('retry'); }}>
-        <RefreshIcon size={16} />
-        {t('matter.pm.retry')}
-      </button>
-    </div>
+  const renderError = () => renderEmptyCard(
+    <AlertIcon size={24} />,
+    view === 'matters' ? t('matter.pm.loadMattersFailed') : t('matter.pm.loadArtifactsFailed'),
+    <button type="button" className="btn" onClick={() => { void load('retry'); }}>
+      <RefreshIcon size={16} />
+      {t('matter.pm.retry')}
+    </button>,
   );
 
   const startNewChat = () => {
@@ -2062,34 +2208,32 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (loadState === 'loading') return renderSkeleton();
     if (loadState === 'error') return renderError();
     if (!hasAnyMatterForTeam) {
-      return (
-        <div className="void">
-          <span>{t('matter.pm.emptyMatters')}</span>
-          <button type="button" className="btn pri" onClick={startNewChat}>
-            <SquarePenIcon size={16} />
-            {t('matter.pm.newChat')}
-          </button>
-        </div>
+      return renderEmptyCard(
+        <GanttIcon size={24} />,
+        t('matter.pm.emptyMatters'),
+        <button type="button" className="btn pri" onClick={startNewChat}>
+          <SquarePenIcon size={16} />
+          {t('matter.pm.newChat')}
+        </button>,
       );
     }
     if (searchActive && !hasAnyMatterMatch) {
-      return (
-        <div className="void">
-          <span>{t('matter.pm.noMatchMatters')}</span>
-          <button type="button" className="btn" onClick={clearSearch}>
-            {t('matter.pm.clearSearch')}
-          </button>
-        </div>
+      return renderEmptyCard(
+        <SearchIcon size={24} />,
+        t('matter.pm.noMatchMatters'),
+        <button type="button" className="btn" onClick={clearSearch}>
+          {t('matter.pm.clearSearch')}
+        </button>,
       );
     }
 
-    const runCut = searchActive || runAll ? runningVisible : runningVisible.slice(0, 8);
-    const doneCut = searchActive || doneAll ? doneVisible : doneVisible.slice(0, 5);
+    const runCut = searchActive || runAll ? runningVisible : runningVisible.slice(0, 9);
+    const doneCut = searchActive || doneAll ? doneVisible : doneVisible.slice(0, 6);
     const runRemaining = runningVisible.length - runCut.length;
     const doneRemaining = doneVisible.length - doneCut.length;
 
     const earlyExpanded = earlyOpen || searchActive;
-    const earlierRows = earlyFilter === 'all'
+    const earlierCards = earlyFilter === 'all'
       ? earlierVisible
       : earlierVisible.filter((item) => item.state === earlyFilter);
 
@@ -2103,55 +2247,12 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     ];
     const activeEarlyLabel = earlyFilterDefs.find((item) => item.key === earlyFilter)?.label ?? '';
 
-    const renderOldRow = (viewItem: PmMatterView) => {
-      const status = statusOfState(viewItem.state);
-      let icon: ReactNode;
-      if (viewItem.state === 'completed') {
-        icon = (
-          <span role="img" aria-label={t('matter.pm.statusCompleted')} style={{ color: 'var(--success)', display: 'inline-flex' }}>
-            <CheckIcon size={16} />
-          </span>
-        );
-      } else if (viewItem.state === 'ended') {
-        icon = (
-          <span role="img" aria-label={t('matter.pm.statusEnded')} style={{ color: 'var(--ink-muted)', display: 'inline-flex' }}>
-            <CheckIcon size={16} />
-          </span>
-        );
-      } else {
-        icon = <span className={`dot ${status.dot}`} />;
-      }
-      return (
-        <div
-          key={viewItem.id}
-          className={`row r-old${drawerId === viewItem.id ? ' on' : ''}${newIds.has(viewItem.id) ? ' new' : ''}`}
-          data-matter-id={viewItem.id}
-        >
-          {icon}
-          <button
-            type="button"
-            className="tt ell"
-            onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-          >
-            {viewItem.title}
-          </button>
-          {viewItem.state === 'dormant' ? (
-            <button type="button" className="btn sm" onClick={() => { void resumeDormant(viewItem); }}>
-              {t('matter.pm.resume')}
-            </button>
-          ) : renderArtifactTag(viewItem)}
-          <span className="m r">{t(`matter.pm.${status.labelKey}`)}</span>
-          <span className="m r num">{viewItem.timeLabel}</span>
-        </div>
-      );
-    };
-
     return (
       <div className="wrap">
         {waitingVisible.length > 0 ? (
           <section className="sec" data-sec="waiting">
             <h2>{t('matter.pm.sectionWaiting')} <i>{waitingVisible.length}</i></h2>
-            <div className="cards">
+            <div className="grid g-wait">
               {waitingVisible.map((viewItem) => renderDecisionCard(viewItem, false))}
             </div>
           </section>
@@ -2160,102 +2261,57 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         {runningVisible.length > 0 ? (
           <section className="sec" data-sec="running">
             <h2>{t('matter.pm.sectionRunning')} <i>{runningVisible.length}</i></h2>
-            <div className="rows">
-              {runCut.map((viewItem) => (
-                <div
-                  key={viewItem.id}
-                  className={`row r-run${drawerId === viewItem.id ? ' on' : ''}${newIds.has(viewItem.id) ? ' new' : ''}`}
-                  data-matter-id={viewItem.id}
-                >
-                  <span className={`dot${viewItem.hold ? ' hold' : ''}`} />
-                  <button
-                    type="button"
-                    className="tt ell"
-                    onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-                  >
-                    {viewItem.title}
-                  </button>
-                  <span className="run-meta m">
-                    {viewItem.confirmingResult ? (
-                      <span className="tag calm">{t('matter.pm.confirmingResultTag')}</span>
-                    ) : null}
-                    <span className="ell">
-                      {viewItem.hold
-                        ? (viewItem.activity || t('matter.pm.awaitingMerge'))
-                        : `${viewItem.execName}${viewItem.activity ? ` · ${viewItem.activity}` : ''}`}
-                    </span>
-                  </span>
-                  <span className="m r num">{viewItem.steps}</span>
-                  <span className="m r num">{viewItem.elapsedLabel}</span>
-                </div>
-              ))}
-              {runRemaining > 0 ? renderMoreButton('more-run', runRemaining, () => setRunAll(true)) : null}
-            </div>
+            <div className="grid">{runCut.map(renderRunningCard)}</div>
+            {runRemaining > 0 ? renderMoreButton('more-run', runRemaining, () => setRunAll(true)) : null}
           </section>
         ) : null}
 
         {doneVisible.length > 0 ? (
           <section className="sec" data-sec="done">
             <h2>{t('matter.pm.sectionDone')} <i>{doneVisible.length}</i></h2>
-            <div className="rows">
-              {doneCut.map((viewItem) => (
-                <div
-                  key={viewItem.id}
-                  className={`row r-done${drawerId === viewItem.id ? ' on' : ''}`}
-                  data-matter-id={viewItem.id}
-                >
-                  <span role="img" aria-label={t('matter.pm.statusCompleted')} style={{ color: 'var(--success)', display: 'inline-flex' }}>
-                    <CheckIcon size={16} />
-                  </span>
-                  <button
-                    type="button"
-                    className="tt ell"
-                    onClick={(event) => openDrawer(viewItem.id, triggerRefCapture(event))}
-                  >
-                    {viewItem.title}
-                  </button>
-                  {renderArtifactTag(viewItem)}
-                  <span className="m r num">{viewItem.timeLabel}</span>
-                </div>
-              ))}
-              {doneRemaining > 0 ? renderMoreButton('more-done', doneRemaining, () => setDoneAll(true)) : null}
-            </div>
+            <div className="grid">{doneCut.map(renderCompactCard)}</div>
+            {doneRemaining > 0 ? renderMoreButton('more-done', doneRemaining, () => setDoneAll(true)) : null}
           </section>
         ) : null}
 
-        {earlierAll.length > 0 ? (
+        {earlierVisible.length > 0 ? (
           <section className="sec" data-sec="old">
-            <button
-              type="button"
-              className="disc"
-              aria-expanded={earlyExpanded}
-              onClick={() => setEarlyOpen((open) => !open)}
-            >
-              {t('matter.pm.sectionEarlier')} <i>{earlyExpanded ? earlierRows.length : earlierAll.length}</i>
-              <ChevronRightIcon size={14} />
-            </button>
+            <div className="card fold-card">
+              <button
+                type="button"
+                className="disc"
+                aria-expanded={earlyExpanded}
+                onClick={() => setEarlyOpen((open) => !open)}
+              >
+                <ChevronRightIcon size={14} />
+                {t('matter.pm.sectionEarlier')} <i>{earlierVisible.length}</i>
+              </button>
+              {earlyExpanded ? (
+                <>
+                  <span className="sp" />
+                  <div className="chips" role="group" aria-label={t('matter.pm.sectionEarlier')}>
+                    {earlyFilterDefs.map((def) => (
+                      <button
+                        key={def.key}
+                        type="button"
+                        className="chip"
+                        aria-pressed={earlyFilter === def.key}
+                        onClick={() => setEarlyFilter(def.key)}
+                      >
+                        {def.label}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : null}
+            </div>
             {earlyExpanded ? (
-              <div style={{ marginTop: 8 }}>
-                <div className="chips" role="group" aria-label={t('matter.pm.sectionEarlier')}>
-                  {earlyFilterDefs.map((def) => (
-                    <button
-                      key={def.key}
-                      type="button"
-                      className="chip"
-                      aria-pressed={earlyFilter === def.key}
-                      onClick={() => setEarlyFilter(def.key)}
-                    >
-                      {def.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="rows">
-                  {earlierRows.length > 0 ? earlierRows.map(renderOldRow) : (
-                    <div className="row" style={{ display: 'flex' }}>
-                      <span className="m">{t('matter.pm.noFiltered', { label: activeEarlyLabel })}</span>
-                    </div>
-                  )}
-                </div>
+              <div className="grid">
+                {earlierCards.length > 0 ? earlierCards.map(renderCompactCard) : (
+                  <div className="card c-min">
+                    <span className="el">{t('matter.pm.noFiltered', { label: activeEarlyLabel })}</span>
+                  </div>
+                )}
               </div>
             ) : null}
           </section>
@@ -2264,48 +2320,84 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     );
   };
 
-  const renderArtifactRow = (artifact: PmArtifact) => {
+  const renderArtifactCard = (artifact: PmArtifact) => {
     const gone = artifact.evidence === 'missing';
     const sourceView = views.find((v) => v.id === artifact.matterId);
+    const sourceTitle = sourceView?.title ?? artifact.matterTitle;
     return (
-      <div
+      <article
         key={artifact.hiddenKey}
-        className={`row r-art${gone ? ' gone' : ''}${drawerId === artifact.matterId ? ' on' : ''}`}
+        className={`card hv c-art${gone ? ' gone' : ''}`}
         data-artifact-id={artifact.id}
       >
-        <TypeBadge type={artifact.type} />
-        <span className="nm">
+        <div className="c-top">
+          <TypeBadge type={artifact.type} />
+          <span className="kd">
+            {t(`matter.pm.${TYPE_META[artifact.type].labelKey}`)}{artifact.version ? ` · ${artifact.version}` : ''}
+          </span>
+          <span className="sp" />
+          <EvidenceBadge evidence={artifact.evidence} />
+        </div>
+        <h3>
           <button
             type="button"
             className="tt ell"
+            title={artifact.name}
             onClick={(event) => openArtifactPreview(artifact, triggerRefCapture(event))}
           >
             {artifact.name}
           </button>
-          {artifact.version ? <span className="ver">{artifact.version}</span> : null}
-        </span>
-        <EvidenceBadge evidence={artifact.evidence} />
-        <button
-          type="button"
-          className="lnk ell src-title"
-          onClick={(event) => {
-            if (sourceView) openDrawer(sourceView.id, triggerRefCapture(event));
-          }}
-        >
-          {sourceView?.title ?? artifact.matterTitle}
-        </button>
-        <span className="m r num">{artifact.timeLabel}</span>
-        <button
-          type="button"
-          className="ib s"
-          aria-label={t('matter.pm.more')}
-          aria-haspopup="menu"
-          aria-expanded={false}
-          onClick={(event) => openArtifactMenu(artifact, triggerRefCapture(event) ?? event.currentTarget)}
-        >
-          <MoreIcon size={16} />
-        </button>
-      </div>
+        </h3>
+        {sourceTitle ? (
+          <div className="src">
+            <GanttIcon size={14} />
+            {sourceView ? (
+              <button
+                type="button"
+                className="lnk ell"
+                onClick={(event) => openDrawer(sourceView.id, triggerRefCapture(event))}
+              >
+                {sourceTitle}
+              </button>
+            ) : <span className="ell">{sourceTitle}</span>}
+          </div>
+        ) : null}
+        <div className="c-foot">
+          <span className="num">{artifact.timeLabel}</span>
+          <span className="sp" />
+          <button
+            type="button"
+            className="btn gho sm"
+            onClick={(event) => {
+              if (gone) void relocateArtifact(artifact.deliverable);
+              else openArtifactPreview(artifact, triggerRefCapture(event));
+            }}
+          >
+            {gone ? t('matter.pm.relocate') : t('matter.pm.open')}
+          </button>
+          {!gone && TYPE_META[artifact.type].isFile ? (
+            <button
+              type="button"
+              className="ib s"
+              aria-label={t('matter.pm.locateFile')}
+              title={t('matter.pm.locateFile')}
+              onClick={() => { void relocateArtifact(artifact.deliverable); }}
+            >
+              <FolderOpenIcon size={16} />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="ib s"
+            aria-label={t('matter.pm.more')}
+            aria-haspopup="menu"
+            aria-expanded={false}
+            onClick={(event) => openArtifactMenu(artifact, triggerRefCapture(event) ?? event.currentTarget)}
+          >
+            <MoreIcon size={16} />
+          </button>
+        </div>
+      </article>
     );
   };
 
@@ -2313,14 +2405,10 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (loadState === 'loading') return renderSkeleton();
     if (loadState === 'error') return renderError();
     if (teamArtifacts.length === 0) {
-      return (
-        <div className="void">
-          <span>{t('matter.pm.emptyArtifacts')}</span>
-        </div>
-      );
+      return renderEmptyCard(<PackageIcon size={24} />, t('matter.pm.emptyArtifacts'));
     }
     const typeDefs: { key: TypeFilter; label: string }[] = [
-      { key: 'all', label: t('matter.pm.allTypes') },
+      { key: 'all', label: t('matter.pm.filterAll') },
       { key: 'PR', label: t('matter.pm.typePr') },
       { key: 'MD', label: t('matter.pm.typeDoc') },
       { key: 'HTML', label: t('matter.pm.typeHtml') },
@@ -2329,36 +2417,33 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     ];
     return (
       <div className="wrap artifacts">
-        <section className="sec">
-          <div className="chips" role="group" aria-label={t('matter.pm.allTypes')} style={{ marginTop: 0 }}>
-            {typeDefs.map((def) => (
-              <button
-                key={def.key}
-                type="button"
-                className="chip"
-                aria-pressed={typeFilter === def.key}
-                onClick={() => setTypeFilter(def.key)}
-              >
-                {def.label}
-              </button>
-            ))}
-          </div>
-          {filteredArtifacts.length === 0 ? (
-            <div className="void">
-              <span>{t('matter.pm.noMatchArtifacts')}</span>
-              <button type="button" className="btn" onClick={clearSearch}>
-                {t('matter.pm.clearSearch')}
-              </button>
-            </div>
-          ) : artifactGroups.map(({ group, items }) => (
-            <div key={group} data-group={group} className="agroup">
-              <div className="group-h">{groupLabel(group)}</div>
-              <div className="rows">
-                {items.map(renderArtifactRow)}
-              </div>
-            </div>
+        <div className="chips" role="group" aria-label={t('matter.pm.allTypes')}>
+          {typeDefs.map((def) => (
+            <button
+              key={def.key}
+              type="button"
+              className="chip"
+              aria-pressed={typeFilter === def.key}
+              onClick={() => setTypeFilter(def.key)}
+            >
+              {def.label}
+            </button>
           ))}
-        </section>
+        </div>
+        {filteredArtifacts.length === 0 ? renderEmptyCard(
+          <SearchIcon size={24} />,
+          t('matter.pm.noMatchArtifacts'),
+          searchActive ? (
+            <button type="button" className="btn" onClick={clearSearch}>
+              {t('matter.pm.clearSearch')}
+            </button>
+          ) : null,
+        ) : artifactGroups.map(({ group, items }) => (
+          <section key={group} data-group={group} className="sec">
+            <h2>{groupLabel(group)} <i>{items.length}</i></h2>
+            <div className="grid">{items.map(renderArtifactCard)}</div>
+          </section>
+        ))}
       </div>
     );
   };
@@ -2366,24 +2451,39 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   // ----- Drawer -----
   const renderDrawer = () => {
     if (!drawerView) return null;
-    const status = statusOfState(drawerView.state);
-    const metaElapsed = drawerView.state === 'waiting'
-      ? t('matter.pm.elapsedWaiting', { elapsed: drawerView.elapsedLabel })
-      : drawerView.state === 'running'
-        ? (drawerView.elapsedLabel === labels.justNow
-          ? drawerView.elapsedLabel
-          : t('matter.pm.elapsedUsed', { elapsed: drawerView.elapsedLabel }))
-        : '';
-    const traceNodes = treeOpen ? drawerView.fullTimeline : drawerView.timeline;
+    const metaElapsed = drawerView.state === 'running'
+      ? (drawerView.elapsedLabel === labels.justNow
+        ? drawerView.elapsedLabel
+        : t('matter.pm.elapsedUsed', { elapsed: drawerView.elapsedLabel }))
+      : drawerView.state === 'waiting' || drawerView.state === 'interrupted'
+        ? elapsedText(drawerView)
+        : drawerView.timeLabel;
+    const traceTree = buildTraceTree(drawerView.fullTimeline);
+    const foldable: PmTraceTreeNode[] = [];
+    const collectFoldable = (entries: readonly PmTraceTreeNode[]) => {
+      for (const entry of entries) {
+        if (entry.children.length === 0) continue;
+        foldable.push(entry);
+        collectFoldable(entry.children);
+      }
+    };
+    collectFoldable(traceTree);
+    const allUnfolded = foldable.every(isFoldOpen);
     const showWaitCard = drawerView.state === 'waiting' && drawerView.decision !== null;
     const hasResults = drawerView.artifacts.length > 0 || drawerView.processFiles.length > 0 || Boolean(drawerView.conclusion);
 
     const footerButtons: ReactNode[] = [];
-    if (drawerView.state === 'running') {
+    if (drawerView.state === 'running' || drawerView.state === 'waiting' || drawerView.state === 'interrupted') {
       if (drawerView.chat?.sessionId) {
+        const interrupted = drawerView.state === 'interrupted';
         footerButtons.push(
-          <button key="chat" type="button" className="btn pri" onClick={() => openChat(drawerView)}>
-            {t('matter.pm.backToChat')}
+          <button
+            key="chat"
+            type="button"
+            className={`btn${drawerView.state === 'waiting' ? '' : ' pri'}`}
+            onClick={() => (interrupted ? continueInterrupted(drawerView) : openChat(drawerView))}
+          >
+            {interrupted ? t('matter.pm.continueAction') : t('matter.pm.backToChat')}
           </button>,
         );
       }
@@ -2468,112 +2568,85 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       <>
         <div className="scrim" onClick={closeDrawer} />
         <aside className="drawer in" aria-labelledby="dt" data-id={drawerView.id}>
-          <div className="d-h">
-            <div className="top">
-              <span className="st">
-                <span className={`dot ${status.dot}${drawerView.state === 'running' && drawerView.hold ? ' hold' : ''}`} />
-                {t(`matter.pm.${status.labelKey}`)}
-                {drawerView.confirmingResult ? (
-                  <span className="tag calm">{t('matter.pm.confirmingResultTag')}</span>
-                ) : null}
-              </span>
-              <span className="sp" />
-              <button
-                type="button"
-                className="ib"
-                aria-label={t('matter.pm.more')}
-                aria-haspopup="menu"
-                aria-expanded={false}
-                onClick={(event) => openDrawerMenu(drawerView, triggerRefCapture(event) ?? event.currentTarget)}
-              >
-                <MoreIcon size={16} />
-              </button>
-              <button
-                ref={closeBtnRef}
-                type="button"
-                className="ib"
-                aria-label={t('matter.pm.close')}
-                onClick={closeDrawer}
-              >
-                <CloseIcon size={16} />
-              </button>
-            </div>
-            <h2 id="dt">{drawerView.title}</h2>
-            <div className="d-meta">
-              <span className="ell">
-                {drawerView.execName}{drawerView.activity ? ` · ${drawerView.activity}` : ''}
-              </span>
-              {metaElapsed ? <span className="num" style={{ whiteSpace: 'nowrap' }}>{metaElapsed}</span> : null}
-              {drawerView.chat?.sessionId ? (
+          <header className="d-h">
+            <div className="card">
+              <div className="c-top">
+                {renderStatusChip(drawerView)}
+                {renderConfirmingTag(drawerView)}
+                <span className="sp" />
                 <button
                   type="button"
-                  className="lnk"
-                  title={t('matter.pm.locateHandoff', { time: drawerView.clockLabel })}
-                  onClick={() => openChat(drawerView)}
+                  className="ib"
+                  aria-label={t('matter.pm.more')}
+                  aria-haspopup="menu"
+                  aria-expanded={false}
+                  onClick={(event) => openDrawerMenu(drawerView, triggerRefCapture(event) ?? event.currentTarget)}
                 >
-                  {t('matter.pm.backToChat')} <span className="mut num">{drawerView.clockLabel}</span>
-                  <ArrowRightIcon size={14} />
+                  <MoreIcon size={16} />
                 </button>
+                <button
+                  ref={closeBtnRef}
+                  type="button"
+                  className="ib"
+                  aria-label={t('matter.pm.close')}
+                  onClick={closeDrawer}
+                >
+                  <CloseIcon size={16} />
+                </button>
+              </div>
+              <h2 id="dt">{drawerView.title}</h2>
+              <div className="d-meta">
+                {renderOwner(drawerView)}
+                <span className="num el">{metaElapsed}</span>
+                {drawerView.chat?.sessionId ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    title={t('matter.pm.locateHandoff', { time: drawerView.clockLabel })}
+                    onClick={() => openChat(drawerView)}
+                  >
+                    {t('matter.pm.backToChat')}
+                    <ArrowRightIcon size={14} />
+                  </button>
+                ) : null}
+              </div>
+              {drawerView.state === 'running' || drawerView.state === 'interrupted' ? (
+                <div className={drawerView.state === 'interrupted' ? 'int' : undefined}>{renderSteps(drawerView)}</div>
               ) : null}
             </div>
-          </div>
+          </header>
           <div className="d-b">
             {showWaitCard ? renderDecisionCard(drawerView, true) : null}
-            <section>
-              <h3>{t('matter.pm.goal')}</h3>
+            <section className="card">
+              <h3 className="h">{t('matter.pm.goal')}</h3>
               <p className="goal">{drawerView.goal}</p>
             </section>
-            <section>
-              <h3>
-                <span className="prog-h">
-                  {t('matter.pm.progress')}
-                  {(drawerView.stepsDetail || drawerView.steps) ? (
-                    <span className="num" style={{ fontWeight: 400 }}>{drawerView.stepsDetail || drawerView.steps}</span>
-                  ) : null}
-                </span>
-                {drawerView.fullTimeline.length > drawerView.timeline.length ? (
+            <section className="card">
+              <h3 className="h">
+                {t('matter.pm.progress')}
+                <span className="sp" />
+                {foldable.length > 0 ? (
                   <button
                     type="button"
                     className="lnk"
-                    aria-expanded={treeOpen}
-                    onClick={() => setTreeOpen((open) => !open)}
+                    onClick={() => setFoldMap(Object.fromEntries(foldable.map((entry) => [entry.key, !allUnfolded])))}
                   >
-                    {treeOpen ? t('matter.pm.collapseProgress') : t('matter.pm.fullProgress')}
+                    {allUnfolded ? t('matter.pm.collapseAll') : t('matter.pm.expandAll')}
                   </button>
                 ) : null}
               </h3>
-              <ol className={`tl${treeOpen ? ' full' : ''}`}>
-                {traceNodes.map((node, index) => (
-                  <li
-                    key={`${index}-${node.time}-${node.text}`}
-                    className={`d${node.depth ?? 0}${node.state === 'todo' ? ' todo' : ''}`}
-                  >
-                    {renderTraceNodeIcon(node.state)}
-                    <span className="t num">{node.time}</span>
-                    <span className="x">{node.text}</span>
-                    {node.anchorSessionId ? (
-                      <button
-                        type="button"
-                        className="lnk"
-                        onClick={() => props.onOpenSession?.(node.anchorSessionId!, node.anchorMessageId)}
-                      >
-                        {t('matter.pm.view')}
-                      </button>
-                    ) : <span />}
-                  </li>
-                ))}
-              </ol>
+              {renderTraceTree(traceTree)}
             </section>
             {hasResults ? (
-              <section>
-                <h3>{t('matter.pm.results')}</h3>
+              <section className="card">
+                <h3 className="h">{t('matter.pm.results')}</h3>
                 {drawerView.artifacts.map((artifact) => {
                   const gone = artifact.evidence === 'missing';
                   return (
                     <div key={artifact.hiddenKey} className="a-row">
-                      <TypeBadge type={artifact.type} />
+                      <TypeBadge type={artifact.type} small />
                       <span className="nm">
-                        <span className="ell">{artifact.name}</span>
+                        <span className="ell" title={artifact.name}>{artifact.name}</span>
                         {artifact.version ? <span className="ver">{artifact.version}</span> : null}
                       </span>
                       <EvidenceBadge evidence={artifact.evidence} />
@@ -2604,26 +2677,31 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                       aria-expanded={procOpen}
                       onClick={() => setProcOpen((open) => !open)}
                     >
-                      {t('matter.pm.processFiles', { count: drawerView.processFiles.length })}
                       <ChevronRightIcon size={14} />
+                      {t('matter.pm.processFiles', { count: drawerView.processFiles.length })}
                     </button>
                     {procOpen ? (
                       <ul className="proc">
                         {drawerView.processFiles.map((file, index) => {
                           const gone = file.evidence === 'missing';
+                          const isFile = TYPE_META[file.type].isFile;
                           const actionLabel = gone
                             ? t('matter.pm.relocate')
-                            : (file.type === 'PR' || file.type === '发布' ? t('matter.pm.openLink') : t('matter.pm.locateFile'));
+                            : t(isFile ? 'matter.pm.locateFile' : 'matter.pm.openLink');
+                          const ActionIcon = gone ? LocateIcon : isFile ? FolderOpenIcon : ExternalIcon;
                           return (
                             <li key={`${file.id}-${index}`}>
-                              <span className="ell" title={file.pathOrUrl}>{file.name}</span>
+                              <DocumentIcon size={14} />
+                              <span className="ell">{file.name}</span>
                               {file.pathOrUrl ? (
                                 <button
                                   type="button"
-                                  className="btn gho sm"
+                                  className="ib s"
+                                  aria-label={actionLabel}
+                                  title={actionLabel}
                                   onClick={() => { void relocateArtifact(file.deliverable); }}
                                 >
-                                  {actionLabel}
+                                  <ActionIcon size={16} />
                                 </button>
                               ) : null}
                             </li>
@@ -2636,7 +2714,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               </section>
             ) : null}
           </div>
-          {footerButtons.length > 0 ? <div className="d-f">{footerButtons}</div> : null}
+          {footerButtons.length > 0 ? <footer className="d-f">{footerButtons}</footer> : null}
         </aside>
       </>
     );
@@ -2673,7 +2751,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         <div className="ov" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDialog(true); }}>
           <div ref={dialogRef} className="pvw" role="dialog" aria-modal="true" aria-label={artifact.name}>
             <header>
-              <TypeBadge type={artifact.type} />
+              <TypeBadge type={artifact.type} small />
               <span className="ell">{artifact.name}</span>
               {artifact.version ? <span className="ver">{artifact.version}</span> : null}
               <span className={evidence.className}>{evidence.icon}{t(`matter.pm.${evidence.key}`)}</span>
