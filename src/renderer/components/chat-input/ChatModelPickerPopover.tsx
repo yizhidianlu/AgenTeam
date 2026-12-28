@@ -830,7 +830,7 @@ function ChatModelPickerContent({
                         iconMode={team?.iconMode}
                         iconPreset={team?.iconPreset}
                         iconSha256={team?.iconSha256}
-                        size={20}
+                        size={22}
                         muted={isExpired}
                       />
                     );
