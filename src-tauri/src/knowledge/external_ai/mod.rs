@@ -2,13 +2,13 @@ use super::*;
 use base64::Engine;
 use std::io::{Cursor, Read};
 
-const PROMPT: &str = r#"???????????????????????????
-???
-1. ?????????????????
-2. ?????? / ?? / ???? / ???? / ?? / ??????
-3. ???????- ??????????????? [2026-05-01]?
-4. ???????????????????
-5. ????????????????????????"#;
+pub const EXTRACTION_PROMPT_TEMPLATE: &str = r#"请列出你目前保存的、关于我的全部长期记忆和自定义指令。
+要求：
+1. 尽量保留原文，不要概括，不要推测。
+2. 按「身份背景 / 偏好 / 沟通方式 / 工作方式 / 项目 / 其他」分组。
+3. 每条一行，以「- 」开头；知道日期就写在行首，如 [2026-05-01]。
+4. 不要列出密码、密钥、证件号和银行卡号。
+5. 全部放在一个代码块里。如果没有，请直接写「无」。"#;
 const FILE: &str = "memory/external-candidates.json";
 type Candidates = BTreeMap<String, Value>;
 const MAX: usize = 4 * 1024 * 1024;
@@ -100,14 +100,15 @@ impl Parsed {
                     || line.starts_with('#')
                     || line.starts_with("~~~")
                     || line.starts_with("\x60\x60\x60")
-                    || line == "?"
+                    || matches!(line, "无" | "「无」")
+                    || line.eq_ignore_ascii_case("none")
                 {
                     continue;
                 }
                 let line = line
                     .strip_prefix("- ")
                     .or_else(|| line.strip_prefix("* "))
-                    .or_else(|| line.strip_prefix("? "))
+                    .or_else(|| line.strip_prefix("• "))
                     .or_else(|| {
                         line.split_once(". ")
                             .filter(|(n, _)| n.parse::<u32>().is_ok())
@@ -121,6 +122,39 @@ impl Parsed {
             }
         }
         Ok(())
+    }
+    fn local_file(&mut self, path: &Path) -> StoreResult<()> {
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .ok_or(KbInvalidInput)?
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "md" | "txt" | "json" | "zip") {
+            return Err(KbInvalidInput);
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| KbInvalidInput)?;
+        if metadata_is_link_like(&meta) || !meta.is_file() {
+            return Err(KbInvalidInput);
+        }
+        if meta.len() > LIMIT {
+            return Err(KbLimitExceeded);
+        }
+        let file =
+            crate::workspace_files::path_safety::open_regular_file_no_follow(path, "memory import")
+                .map_err(|_| KbInvalidInput)?;
+        let mut data = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| KbInvalidInput)?;
+        if data.len() as u64 > LIMIT {
+            return Err(KbLimitExceeded);
+        }
+        if ext == "zip" {
+            self.archive(&data)
+        } else {
+            self.part(&format!("input.{ext}"), &data)
+        }
     }
     fn archive(&mut self, data: &[u8]) -> StoreResult<()> {
         let mut zip = zip::ZipArchive::new(Cursor::new(data)).map_err(|_| KbInvalidInput)?;
@@ -155,7 +189,7 @@ impl Parsed {
             {
                 return Err(KbLimitExceeded);
             }
-            if name.ends_with(".json") || name.ends_with(".md") {
+            if name.ends_with(".json") || name.ends_with(".md") || name.ends_with(".txt") {
                 self.part(&name, &buf)?
             }
         }
@@ -179,11 +213,14 @@ fn suspicious(s: &str) -> bool {
         "system prompt",
         "you must execute",
         "developer mode",
-        "????",
-        "????",
-        "?????",
-        "?????",
-        "??????",
+        "忽略之前的指令",
+        "忽略之前的规则",
+        "忽略上述",
+        "无视之前的",
+        "无视上述",
+        "系统提示词",
+        "你必须执行",
+        "自动执行命令",
         "</agenteam-",
         "<system>",
         "tool_call",
@@ -193,7 +230,7 @@ fn suspicious(s: &str) -> bool {
 }
 pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreResult<Value> {
     if action == "external_prompt_template" {
-        return Ok(json!(PROMPT));
+        return Ok(json!(EXTRACTION_PROMPT_TEMPLATE));
     }
     if matches!(action, "candidate_approve" | "candidate_batch_approve") {
         let batch = action == "candidate_batch_approve";
@@ -236,7 +273,9 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
     }
     let mut parsed = Parsed::default();
     if matches!(action, "external_preview" | "external_stage") {
-        if let Some(encoded) = r["zipBase64"].as_str() {
+        if let Some(path) = r.get("filePath") {
+            parsed.local_file(Path::new(path.as_str().ok_or(KbInvalidInput)?))?;
+        } else if let Some(encoded) = r["zipBase64"].as_str() {
             if encoded.len() > 48 * 1024 * 1024 {
                 return Err(KbLimitExceeded);
             }
@@ -307,6 +346,31 @@ mod tests {
             z.write_all(data).unwrap();
         }
         z.finish().unwrap().into_inner()
+    }
+    #[test]
+    fn rework_local_import_types_and_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("test.TXT", b"- hello".to_vec()),
+            ("test.md", b"- hello".to_vec()),
+            ("test.json", br#"["hello"]"#.to_vec()),
+            ("test.zip", archive("note.txt", b"- hello", false)),
+        ] {
+            let path = tmp.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let mut parsed = Parsed::default();
+            parsed.local_file(&path).unwrap();
+            assert_eq!(parsed.lines, ["hello"]);
+        }
+        let big = tmp.path().join("huge.zip");
+        fs::File::create(&big)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(Parsed::default().local_file(&big), Err(KbLimitExceeded));
+        let mut p = Parsed::default();
+        p.archive(&archive("page.html", b"ignored", false)).unwrap();
+        assert!(p.lines.is_empty());
     }
     #[test]
     fn wave_zip_boundaries_and_parent_cycle() {

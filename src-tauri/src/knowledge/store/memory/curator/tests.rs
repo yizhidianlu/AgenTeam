@@ -103,7 +103,17 @@ fn wave_forget_keeps_locked_fact() {
         .unwrap();
     let id = &round.changes[0].id;
     store.edit_derived(id, "manual").unwrap();
-    store.dismiss_pool_source(&a).unwrap();
+    let preview = store
+        .center(json!({"action":"forget_impact","id":a}))
+        .unwrap();
+    assert_eq!(
+        preview,
+        json!({"invalidatedCount":1,"lockedRetainedCount":1})
+    );
+    assert_eq!(
+        store.center(json!({"action":"forget","id":a})).unwrap(),
+        json!({"ok":true,"invalidatedCount":1,"lockedRetainedCount":1,"affected":1,"preservedLocked":1})
+    );
     store
         .locked(|f, _| {
             let c = f.snapshot()?;

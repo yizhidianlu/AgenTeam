@@ -358,7 +358,13 @@ fn ai(f: &StoreFiles, t: &Team, g: &Grants) -> StoreResult<Value> {
             json!({"id":id,"name":kb.name,"readySourceCount":ready,"includedFeeds":kb.scope.feeds}),
         );
     }
-    let searchable = json!({"topics":files.iter().filter(|v|v["category"]=="topic").collect::<Vec<_>>(),"journals":files.iter().filter(|v|v["category"]=="journal").collect::<Vec<_>>(),"catalog":catalog,"boundKnowledgeBases":bound,"externalSources":g.iter().filter(|(_,v)|v.team_ids.contains(&t.id)).map(|(k,_)|k).collect::<Vec<_>>()});
+    let external=["plaud","record"].map(|source|{
+        let authorized=g.get(source).is_some_and(|grant|grant.team_ids.contains(&t.id));
+        let readable=if authorized{catalog.iter().filter(|v|v["feed"]==source).count()}else{0};
+        let via:Vec<_>=bound.iter().filter(|kb|kb["includedFeeds"].as_array().is_some_and(|feeds|feeds.iter().any(|v|v==source))).map(|kb|json!({"id":kb["id"],"name":kb["name"]})).collect();
+        json!({"sourceId":source,"authorized":authorized,"readableCount":readable,"viaKnowledgeBases":via})
+    });
+    let searchable = json!({"topics":files.iter().filter(|v|v["category"]=="topic").collect::<Vec<_>>(),"journals":files.iter().filter(|v|v["category"]=="journal").collect::<Vec<_>>(),"catalog":catalog,"boundKnowledgeBases":bound,"externalSources":external});
     Ok(
         json!({"startupRead":{"startupBlocks":blocks,"assembledInstructions":assembled},"startupBlocks":blocks,"assembledInstructions":assembled,"searchable":searchable}),
     )

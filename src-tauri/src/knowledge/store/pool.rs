@@ -511,15 +511,18 @@ impl KnowledgeStore {
     /// The user removes a pool item. Its owner stays untouched and is never
     /// projected again.
     pub fn dismiss_pool_source(&self, source_id: &str) -> StoreResult<()> {
+        self.dismiss_counted(source_id).map(|_|())
+    }
+    pub(super) fn dismiss_counted(&self,source_id:&str)->StoreResult<(usize,usize)>{
         let pool = self.require_pool()?;
-        self.locked_kb(&pool, Some(source_id), |files, _| {
+        let counts=self.locked_kb(&pool, Some(source_id), |files, _| {
             let source = files.require_source(&pool, source_id)?;
             let provenance = source.provenance.ok_or(KbInvalidInput)?;
             let owner = provenance.owner.ok_or(KbInvalidInput)?;
             let aliases = files.aliases(&pool, &provenance.feed, &owner)?;
             let mut catalog = files.snapshot()?;
             catalog.entries.entry(source_id.into()).or_insert_with(|| memory::Entry::legacy(&pool, vec![]));
-            catalog.forget(source_id, &aliases);
+            let counts=catalog.forget_counted(source_id, &aliases);
             files.commit_memory(&catalog, memory::Projection {
                 kb: pool.clone(), id: source_id.into(), value: None,
             })?;
@@ -527,9 +530,10 @@ impl KnowledgeStore {
                 kb_id: pool.clone(), source_id: source_id.into(),
             });
             self.emit_ui("source-removed", &pool, Some(source_id));
-            Ok(())
+            Ok(counts)
         })?;
-        self.unpin_everywhere(source_id)
+        self.unpin_everywhere(source_id)?;
+        Ok(counts)
     }
 
     pub(super) fn require_user_kb(files: &StoreFiles, kb_id: &str) -> StoreResult<KnowledgeBase> {

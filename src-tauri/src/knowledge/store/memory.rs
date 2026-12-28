@@ -171,12 +171,15 @@ impl Catalog {
     }
 
     pub(super) fn forget(&mut self, id: &str, aliases: &[String]) {
+        self.forget_counted(id,aliases);
+    }
+    pub(super) fn forget_counted(&mut self,id:&str,aliases:&[String])->(usize,usize){
         self.denied.extend(aliases.iter().cloned());
         if let Some(old) = self.entries.remove(id) {
             self.denied.extend(old.aliases);
             self.forgotten.insert((old.home, id.into()));
         }
-        self.remove(id);
+        self.remove_counted(id)
     }
 
     pub(super) fn upsert_projection(&mut self, id: &str, home: &str, aliases: &[String]) {
@@ -187,6 +190,12 @@ impl Catalog {
     }
 
     pub(super) fn remove(&mut self, id: &str) {
+        self.remove_counted(id);
+    }
+
+    pub(super) fn remove_counted(&mut self,id:&str)->(usize,usize){
+        let mut invalidated=BTreeSet::new();
+        let mut retained=BTreeSet::new();
         self.entries.remove(id);
         self.derived.remove(id);
         self.archives.remove(id);
@@ -198,16 +207,19 @@ impl Catalog {
             for (key, item) in &mut self.entries {
                 if item.evidence.contains(&parent) {
                     if let Some(d)=self.derived.get_mut(key).filter(|d|d.user_locked){
+                        if item.live(){retained.insert(key.clone());}
                         d.refs.remove(&parent);
                         item.evidence.remove(&parent);
                         d.evidence_removed=true;
                         continue;
                     }
+                    if item.live() && self.derived.contains_key(key){invalidated.insert(key.clone());}
                     item.state = State::Archived;
                     queue.push(key.clone());
                 }
             }
         }
+        (invalidated.len(),retained.len())
     }
 }
 
@@ -260,6 +272,12 @@ impl StoreFiles {
     }
 
     pub(super) fn snapshot(&self) -> StoreResult<Catalog> {
+        let c=self.read_catalog()?;
+        if !c.entries.is_empty(){self.team_audit(&c)?;}
+        Ok(c)
+    }
+
+    fn read_catalog(&self)->StoreResult<Catalog>{
         let mut c = Catalog::default();
         let Some(root) = self.manifest()? else { return Ok(c) };
         for part in root.parts {
@@ -277,7 +295,6 @@ impl StoreFiles {
                 }
             }
         }
-        self.team_audit(&c)?;
         Ok(c)
     }
 

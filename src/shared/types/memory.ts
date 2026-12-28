@@ -41,6 +41,24 @@ export interface MemoryStartup {
   assembledInstructions: string
   startupBlocks: { path: string, content: string, description: string }[]
 }
+export interface MemoryForgetImpact {
+  invalidatedCount: number
+  lockedRetainedCount: number
+}
+
+export interface MemoryForgetResult extends MemoryForgetImpact {
+  ok: true
+  affected: number
+  preservedLocked: number
+}
+
+export interface MemoryExternalSource<T extends MemoryFeed = MemoryFeed> {
+  sourceId: T
+  authorized: boolean
+  readableCount: number
+  viaKnowledgeBases: { id: string, name: string }[]
+}
+
 export interface MemoryAiView extends MemoryStartup {
   startupRead: MemoryStartup
   searchable: {
@@ -48,10 +66,11 @@ export interface MemoryAiView extends MemoryStartup {
     journals: MemoryView[]
     catalog: { id: string, kind: string, feed: string }[]
     boundKnowledgeBases: { id: string, name: string, readySourceCount: number, includedFeeds: string[] }[]
-    externalSources: string[]
+    externalSources: [MemoryExternalSource<'plaud'>, MemoryExternalSource<'record'>]
   }
 }
 export type MemoryRequest =
+  | { action: 'forget_impact', id: string }
   | { action: 'resolve_conflict', identity: string, version: number, expected: string, resolution: 'keep_locked' | 'accept_external' | 'merge', text?: string }
   | { action: 'file_lock_receipts' }
   | { action: 'copy_to_team', id: string, targetWorkspaceId: string, revision: string }
@@ -60,7 +79,7 @@ export type MemoryRequest =
   | { action: 'ai_view', workspaceId: string }
   | { action: 'external_prompt_template' | 'candidates_list' | 'source_grants' }
   | { action: 'set_source_grant', sourceId: MemoryFeed, teamIds: string[] }
-  | ({ action: 'external_preview' | 'external_stage' } & ({ text: string, format?: 'json' | 'md' } | { zipBase64: string }))
+  | ({ action: 'external_preview' | 'external_stage' } & ({ text: string, format?: 'json' | 'md' } | { zipBase64: string } | { filePath: string }))
   | { action: 'candidate_approve' | 'approve', id: string, owner: MemoryOwner, confirmSuspicious?: boolean }
   | { action: 'candidate_batch_approve', ids: string[], owner: MemoryOwner }
   | { action: 'candidate_dismiss' | 'dismiss' | 'forget', id: string, revision?: string }
