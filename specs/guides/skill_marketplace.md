@@ -86,9 +86,10 @@ agenteam skill sync
 
 | 限制 | 值 | 原因 |
 |------|-----|------|
-| 下载包 / 来源树总大小 | 50 MB | 防止超大来源阻塞服务 |
-| 单文件大小 | 5 MB | skill 资源文件一般远小于此 |
-| 文件总数 | 2000 | 防止 zip bomb |
+| 下载包 / 来源树总大小 | 100 MB | 防止超大来源阻塞服务 |
+| 单文件大小 | 10 MB | skill / plugin 资源文件一般远小于此 |
+| 有效文件总数 | 10,000 | 本地与 zip 统一过滤 `__pycache__`、`node_modules`、`.git`、`__MACOSX`、`.DS_Store` 及其他隐藏项（保留 `.claude-plugin` / `.mcp.json` / `.lsp.json`）后计数 |
+| 压缩包原始条目总数 | 30,000 | 过滤与解压前的原始 zip 条目硬上限，防止恶意 zip bomb |
 | 下载超时 | 每个候选 ZIP 10 分钟 | 兼顾代理网络并有界中断 |
 | Zip-Slip / archive symlink | 拒绝 | 压缩包不能越界或注入链接 |
 | 本地 symlink / junction | source root 与树内条目均拒绝 | 安装实体副本，不跟随边界外路径 |
