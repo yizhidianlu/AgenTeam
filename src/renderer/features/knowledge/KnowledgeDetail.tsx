@@ -20,12 +20,7 @@ import KnowledgeSettingsTab from './KnowledgeSettingsTab';
 import KnowledgeSourcesTab from './KnowledgeSourcesTab';
 import KnowledgeWikiTab from './KnowledgeWikiTab';
 import SourceDetailDrawer from './SourceDetailDrawer';
-import type {
-  KnowledgeBaseRecord,
-  KnowledgeChangeEvent,
-  KnowledgeSourceView,
-  OrganizePlan,
-} from './types';
+import type { KnowledgeBaseRecord, KnowledgeChangeEvent, KnowledgeSourceView, OrganizePlan } from './types';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 export type KnowledgeDetailTab = 'sources' | 'search' | 'wiki' | 'organize' | 'settings';
@@ -37,6 +32,8 @@ interface DrawerState {
 }
 
 interface KnowledgeDetailProps {
+  embedded?: boolean;
+  bindings?: React.ReactNode;
   kbId: string;
   initialBase?: KnowledgeBaseRecord;
   isActive: boolean;
@@ -47,6 +44,8 @@ interface KnowledgeDetailProps {
 export default function KnowledgeDetail({
   kbId,
   initialBase,
+  embedded = false,
+  bindings,
   isActive,
   onBack,
   onDeleted,
@@ -82,14 +81,16 @@ export default function KnowledgeDetail({
     };
   }, []);
 
+  const [hasWiki, setHasWiki] = useState(false);
   const reload = useCallback(async () => {
     const seq = ++loadSeq.current;
     try {
-      const [bases, sourceList, categoryList, planList] = await Promise.all([
+      const [bases, sourceList, categoryList, planList, wikiPages] = await Promise.all([
         knowledgeClient.list(),
         knowledgeClient.listSourceViews(kbId),
         knowledgeClient.listCategories(kbId),
         knowledgeClient.listOrganizePlans(kbId).catch(() => [] as OrganizePlan[]),
+        embedded ? knowledgeClient.listWikiPages(kbId).catch(() => []) : [],
       ]);
       if (!mounted.current || loadSeq.current !== seq) return;
       const found = bases.find((item) => item.id === kbId) ?? null;
@@ -97,6 +98,7 @@ export default function KnowledgeDetail({
         onBackRef.current();
         return;
       }
+      setHasWiki(!!wikiPages?.length);
       setKb(found);
       setSources(sourceList);
       setCategories(categoryList);
@@ -109,7 +111,7 @@ export default function KnowledgeDetail({
         setLoading(false);
       }
     }
-  }, [kbId]);
+  }, [kbId, embedded]);
 
   useEffect(() => {
     void reload();
@@ -186,7 +188,7 @@ export default function KnowledgeDetail({
   }, [handleImportPaths, t]);
 
   const drawerSource = useMemo(
-    () => (drawer ? sources.find((s) => s.id === drawer.sourceId) ?? null : null),
+    () => (drawer ? (sources.find((s) => s.id === drawer.sourceId) ?? null) : null),
     [drawer, sources],
   );
 
@@ -195,13 +197,74 @@ export default function KnowledgeDetail({
     [organizePlans],
   );
 
+  const [menu, setMenu] = useState<'add' | 'options' | 'url' | null>(null);
+  const [working, setWorking] = useState(false);
+  const tools = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!menu) return;
+    function dismiss() {
+      setMenu(null);
+      trigger.current?.focus();
+    }
+    function key(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        dismiss();
+      }
+    }
+    function outside(e: PointerEvent) {
+      if (!tools.current?.contains(e.target as Node)) dismiss();
+    }
+    document.addEventListener('keydown', key, true);
+    document.addEventListener('pointerdown', outside);
+    return () => {
+      document.removeEventListener('keydown', key, true);
+      document.removeEventListener('pointerdown', outside);
+    };
+  }, [menu]);
+  async function perform(fn: () => Promise<void>) {
+    setMenu(null);
+    trigger.current?.focus();
+    setWorking(true);
+    try {
+      await fn();
+      await reload();
+    } catch (error) {
+      toastRef.current.error(
+        t('knowledge.errors.' + knowledgeErrorCode(error), { defaultValue: t('knowledge.errors.unknown') }),
+      );
+    } finally {
+      setWorking(false);
+    }
+  }
+  async function attach() {
+    const path = await openFileDialog({
+      directory: true,
+      multiple: false,
+      title: t('knowledge.settings.linkedFoldersAddDialog'),
+    });
+    if (typeof path === 'string') await knowledgeClient.addLinkedFolder(kbId, path);
+  }
+  async function scan() {
+    const folders = kb?.linkedFolders ?? [];
+    if (!folders.length) {
+      toastRef.current.info(t('knowledge.settings.linkedFoldersEmpty'));
+      return;
+    }
+    for (const folder of folders) await knowledgeClient.scanLinkedFolder(kbId, folder.path);
+  }
   const tabs: Array<{
     id: KnowledgeDetailTab;
     label: string;
     icon: React.ReactNode;
     badge?: number;
   }> = [
-    { id: 'sources', label: t('knowledge.detail.tabs.sources'), icon: <FolderIcon className="h-3.5 w-3.5" /> },
+    {
+      id: 'sources',
+      label: t('knowledge.detail.tabs.sources'),
+      icon: <FolderIcon className="h-3.5 w-3.5" />,
+    },
     { id: 'search', label: t('knowledge.detail.tabs.search'), icon: <SearchIcon className="h-3.5 w-3.5" /> },
     {
       id: 'wiki',
@@ -215,7 +278,11 @@ export default function KnowledgeDetail({
       icon: <ListChecksIcon className="h-3.5 w-3.5" />,
       badge: pendingOrganizeCount || undefined,
     },
-    { id: 'settings', label: t('knowledge.detail.tabs.settings'), icon: <SettingsIcon className="h-3.5 w-3.5" /> },
+    {
+      id: 'settings',
+      label: t('knowledge.detail.tabs.settings'),
+      icon: <SettingsIcon className="h-3.5 w-3.5" />,
+    },
   ];
 
   return (
@@ -226,42 +293,128 @@ export default function KnowledgeDetail({
       {/* Top header */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
         <div className="flex min-w-0 flex-1 items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-          >
-            <ArrowLeftIcon className="h-4 w-4" />
-            <span>{t('knowledge.detail.back')}</span>
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+            >
+              <ArrowLeftIcon className="h-4 w-4" />
+              <span>{t('knowledge.detail.back')}</span>
+            </button>
+          )}
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-lg font-semibold text-[var(--ink)]">
-              {kb?.name ?? kbId}
-            </h1>
-            {kb?.description && (
+            <h1 className="truncate text-base font-semibold text-[var(--ink)]">{kb?.name ?? kbId}</h1>
+            {!embedded && kb?.description && (
               <p className="truncate text-xs text-[var(--ink-muted)]">{kb.description}</p>
             )}
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={importing}
-          onClick={() => void handlePickFiles()}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
-        >
-          <UploadIcon className="h-4 w-4" />
-          {importing ? t('knowledge.detail.importing') : t('knowledge.detail.importFiles')}
-        </button>
+        {embedded ? (
+          <div ref={tools} className="relative flex gap-1">
+            {(['add', 'options'] as const).map((id) => (
+              <button
+                key={id}
+                disabled={working || importing}
+                aria-expanded={menu === id}
+                aria-label={t('memory.ui.' + id)}
+                onClick={(e) => {
+                  trigger.current = e.currentTarget;
+                  setMenu(menu === id ? null : id);
+                }}
+              >
+                {id === 'add' ? (
+                  <>
+                    <span>{t('memory.ui.add')}</span> ▾
+                  </>
+                ) : (
+                  '⋯'
+                )}
+              </button>
+            ))}
+            {menu && (
+              <div className="mem-menu max-h-64">
+                {menu === 'add' ? (
+                  <>
+                    <button
+                      onClick={() => {
+                        setMenu(null);
+                        void handlePickFiles();
+                      }}
+                    >
+                      {t('memory.ui.files')}
+                    </button>
+                    <button onClick={() => void perform(attach)}>{t('memory.ui.folder')}</button>
+                    <button onClick={() => setMenu('url')}>{t('memory.ui.url')}</button>
+                  </>
+                ) : menu === 'url' ? (
+                  <form
+                    className="w-52 p-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const url = String(new FormData(e.currentTarget).get('url')).trim();
+                      void perform(async () => {
+                        const result = await knowledgeClient.importUrl(kbId, url);
+                        if (result.outcome === 'rejected') throw result.error;
+                        setTab('sources');
+                      });
+                    }}
+                  >
+                    <input
+                      className="w-full text-sm"
+                      aria-label={t('memory.ui.url')}
+                      name="url"
+                      type="url"
+                      required
+                      autoFocus
+                      placeholder={t('memory.ui.url')}
+                    />
+                    <button>{t('memory.ui.add')}</button>
+                  </form>
+                ) : (
+                  <>
+                    <button onClick={() => void perform(scan)}>{t('memory.ui.scan')}</button>
+                    {tabs
+                      .slice(2)
+                      .filter((item) => item.id !== 'wiki' || hasWiki)
+                      .map((item) => (
+                        <button
+                          key={item.id}
+                          onClick={() => {
+                            setTab(item.id);
+                            setMenu(null);
+                            trigger.current?.focus();
+                          }}
+                        >
+                          {item.id === 'organize' ? t('memory.ui.plans') : item.label}
+                        </button>
+                      ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => void handlePickFiles()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
+          >
+            <UploadIcon className="h-4 w-4" />
+            {importing ? t('knowledge.detail.importing') : t('knowledge.detail.importFiles')}
+          </button>
+        )}
       </div>
 
-      {/* In-page 4 tabs */}
+      {bindings}
       <div
         role="tablist"
         aria-label={t('knowledge.detail.tabsLabel')}
         className="mt-3 flex shrink-0 flex-wrap items-center gap-1"
       >
-        {tabs.map((item) => {
+        {(embedded ? tabs.slice(0, 2) : tabs).map((item) => {
           const selected = item.id === tab;
           return (
             <button
@@ -291,7 +444,10 @@ export default function KnowledgeDetail({
       {/* Tab content */}
       <div className="mt-4 flex min-h-0 flex-1 flex-col overflow-hidden">
         {loadFailed ? (
-          <div role="alert" className="rounded-xl border border-[var(--line)] p-6 text-center text-sm text-[var(--ink-muted)]">
+          <div
+            role="alert"
+            className="rounded-xl border border-[var(--line)] p-6 text-center text-sm text-[var(--ink-muted)]"
+          >
             <p>{t('knowledge.loadFailed')}</p>
             <button
               type="button"
@@ -314,9 +470,7 @@ export default function KnowledgeDetail({
             loading={loading}
             onImportPaths={handleImportPaths}
             onPickFiles={handlePickFiles}
-            onSelectSource={(source) =>
-              setDrawer({ sourceId: source.id, initialTab: 'metadata' })
-            }
+            onSelectSource={(source) => setDrawer({ sourceId: source.id, initialTab: 'metadata' })}
             onMutated={reload}
           />
         ) : tab === 'search' ? (
@@ -330,12 +484,7 @@ export default function KnowledgeDetail({
         ) : tab === 'wiki' ? (
           <KnowledgeWikiTab kb={kb} onMutated={reload} />
         ) : tab === 'organize' ? (
-          <KnowledgeOrganizeTab
-            kb={kb}
-            plans={organizePlans}
-            loading={loading}
-            onReload={reload}
-          />
+          <KnowledgeOrganizeTab kb={kb} plans={organizePlans} loading={loading} onReload={reload} />
         ) : (
           <KnowledgeSettingsTab kb={kb} onMutated={reload} onDeleted={onDeleted} />
         )}

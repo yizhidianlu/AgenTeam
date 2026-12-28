@@ -367,11 +367,12 @@ export default function KnowledgeOrganizeTab({
 
   return (
     <div
-      className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden lg:grid-cols-[240px_1fr]"
+      className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden"
       data-testid="knowledge-organize-tab"
     >
-      {/* Left rail: history & pending plans */}
-      <aside className="flex min-h-0 flex-col rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-3">
+      {/* History and pending plans */}
+      <details className="max-h-48 shrink-0 overflow-auto border-b border-[var(--line)] pb-2">
+          <summary className="cursor-pointer text-sm">{t('knowledge.detail.tabs.organize')}</summary>
         <div className="mb-2 flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--ink-muted)]">
             {t('knowledge.organize.historyTitle')}
@@ -420,7 +421,7 @@ export default function KnowledgeOrganizeTab({
             );
           })}
         </ul>
-      </aside>
+      </details>
 
       {/* Main review pane */}
       {activePlan && (

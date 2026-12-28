@@ -26,7 +26,14 @@ interface KnowledgeHomeProps {
  * Knowledge landing (the knowledge stream) & in-page detail host. The Rust Store is the only authority:
  * every mutation or `knowledge:changed` event refetches instead of patching a local copy.
  */
-export default function KnowledgeHome({ isActive = true, embedded, selected, onSelect, sheet, closeSheet }: KnowledgeHomeProps) {
+export default function KnowledgeHome({
+  isActive = true,
+  embedded,
+  selected,
+  onSelect,
+  sheet,
+  closeSheet,
+}: KnowledgeHomeProps) {
   const { t, i18n } = useTranslation('launcher');
   const { config, projects, refreshConfig } = useConfig();
   const toast = useToast();
@@ -91,9 +98,7 @@ export default function KnowledgeHome({ isActive = true, embedded, selected, onS
       };
       try {
         await knowledgeClient.create(
-          defaultCuratorAgentId
-            ? { ...baseInput, curatorAgentId: defaultCuratorAgentId }
-            : baseInput,
+          defaultCuratorAgentId ? { ...baseInput, curatorAgentId: defaultCuratorAgentId } : baseInput,
         );
       } catch (error) {
         // Default curator binding must never block library creation; fall back to unbound Manual.
@@ -119,11 +124,14 @@ export default function KnowledgeHome({ isActive = true, embedded, selected, onS
     }
   };
 
-  function detail(id: string) {
+  function detail(id: string, bindings?: React.ReactNode) {
     const initialBase = bases?.find((base) => base.id === id);
     return (
       <KnowledgeDetail
-        key={id} kbId={id}
+        key={id}
+        kbId={id}
+        embedded={embedded}
+        bindings={bindings}
         initialBase={initialBase}
         isActive={isActive}
         onBack={() => {
@@ -189,43 +197,82 @@ export default function KnowledgeHome({ isActive = true, embedded, selected, onS
   ) : undefined;
 
   if (embedded) {
-    const current = bases?.find(b => b.id === selectedKbId) ?? bases?.[0];
+    const current = bases?.find((b) => b.id === selectedKbId) ?? bases?.[0];
     const agents = config.agents ?? [];
     const available = curatorAgentOptions(projects, agents, '');
-    return <>
-      <aside className={sheet ? 'is-open' : ''}>
-        <h3>用户知识库</h3>
-        {bases?.map(base => (
-          <button key={base.id} aria-pressed={!creating && current?.id === base.id}
-            onClick={() => { setCreating(false); setSelectedKbId(base.id); closeSheet?.(); }}>
-            <span className="truncate">{base.name}</span>
+    return (
+      <>
+        <aside className={sheet ? 'is-open' : ''}>
+          <h3>{t('memory.ui.bases')}</h3>
+          {bases?.map((base) => (
+            <button
+              key={base.id}
+              aria-pressed={!creating && current?.id === base.id}
+              onClick={() => {
+                setCreating(false);
+                setSelectedKbId(base.id);
+                closeSheet?.();
+              }}
+            >
+              <span className="truncate">{base.name}</span>
+            </button>
+          ))}
+          <button
+            onClick={() => {
+              setCreating(true);
+              closeSheet?.();
+            }}
+          >
+            ＋ {t('knowledge.create')}
           </button>
-        ))}
-        <button onClick={() => { setCreating(true); closeSheet?.(); }}>＋ {t('knowledge.create')}</button>
-      </aside>
-      <main className="flex min-w-0 flex-1 flex-col">
-        {creating ? <div className="mem-reader w-full">{createForm}</div> : loadFailed ?
-          <button onClick={() => void reload()}>{t('knowledge.retry')}</button> : current ? <>
-          <div className="flex flex-wrap items-center gap-2 px-6 pt-3">
-            使用团队
-            {available.map(team => {
-              const ids = agents.find(agent => agent.id === team.id)?.knowledgeBaseIds ?? [];
-              const bound = ids.includes(current.id);
-              return <button key={team.id} aria-pressed={bound} disabled={busy} onClick={async () => {
-                setBusy(true);
-                try {
-                  await patchAgentConfig(team.id, { knowledgeBaseIds: bound ? ids.filter(id => id !== current.id) : [...ids, current.id] });
-                  await refreshConfig();
-                } catch { toast.error(t('knowledge.errors.unknown')); }
-                finally { setBusy(false); }
-              }}>{team.name}</button>;
-            })}
-            <small>新会话生效</small>
-          </div>
-          <div className="min-h-0 flex-1">{detail(current.id)}</div>
-        </> : bases && <button onClick={() => setCreating(true)}>{t('knowledge.create')}</button>}
-      </main>
-    </>;
+        </aside>
+        <main className="flex min-w-0 flex-1 flex-col">
+          {creating ? (
+            <div className="mem-reader w-full">{createForm}</div>
+          ) : loadFailed ? (
+            <button onClick={() => void reload()}>{t('knowledge.retry')}</button>
+          ) : current ? (
+            detail(
+              current.id,
+              <div className="mem-bindings flex max-h-24 shrink-0 flex-wrap items-center gap-2 overflow-auto py-1 text-xs">
+                {t('memory.ui.useTeams')}
+                {available.map((team) => {
+                  const ids = agents.find((agent) => agent.id === team.id)?.knowledgeBaseIds ?? [];
+                  const bound = ids.includes(current.id);
+                  return (
+                    <button
+                      key={team.id}
+                      aria-pressed={bound}
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await patchAgentConfig(team.id, {
+                            knowledgeBaseIds: bound
+                              ? ids.filter((id) => id !== current.id)
+                              : [...ids, current.id],
+                          });
+                          await refreshConfig();
+                        } catch {
+                          toast.error(t('knowledge.errors.unknown'));
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      {team.name}
+                    </button>
+                  );
+                })}
+                <small>{t('memory.ui.next')}</small>
+              </div>,
+            )
+          ) : (
+            bases && <button onClick={() => setCreating(true)}>{t('knowledge.create')}</button>
+          )}
+        </main>
+      </>
+    );
   }
 
   return (

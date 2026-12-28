@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
@@ -15,7 +16,7 @@ import {
   type Run,
   type Team,
 } from './memoryModel';
-import { plugins } from './memoryNavigation';
+import { plugins, openMailGrants } from './memoryNavigation';
 import { knowledgeClient } from './knowledgeClient';
 export function Avatar({ id }: { id?: string }) {
   const config = useConfigDataOptional();
@@ -38,25 +39,26 @@ export function Me({
   editing: string;
   run: Run;
 }) {
+  const { t } = useTranslation('launcher');
   const p = data.profiles.find((x) => x.global);
   return (
     <>
-      <h2>我</h2>
+      <h2>{t('memory.ui.me')}</h2>
       {p &&
         Object.entries(sections).map(([k, title]) => {
           const locked = p.lockedSections?.includes(k) ?? false;
           return (
             <article className="group" key={k}>
               <div className="flex items-center justify-between">
-                <strong>{title}</strong>
+                <strong>{t('memory.ui.' + title)}</strong>
                 {!p.conflict && !p.rolledBack && (
                   <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
                       onClick={() => void run(() => profile(p, 'lock', { section: k, locked: !locked }))}
                     >
-                      {locked ? '解锁' : '锁定'}
+                      {locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
                     </button>
-                    <button onClick={() => edit(k)}>编辑</button>
+                    <button onClick={() => edit(k)}>{t('memory.ui.edit')}</button>
                   </div>
                 )}
               </div>
@@ -65,13 +67,13 @@ export function Me({
                   onSubmit={(e) => {
                     e.preventDefault();
                     const text = new FormData(e.currentTarget).get('text');
-                    void run(() => profile(p, 'edit', { section: k, text, locked: true }));
+                    void run(() => profile(p, 'edit', { section: k, text, locked }));
                   }}
                 >
                   <textarea autoFocus name="text" defaultValue={p.sections[k]} />
-                  <button>保存</button>
+                  <button>{t('memory.ui.save')}</button>
                   <button type="button" onClick={() => edit('')}>
-                    取消
+                    {t('memory.ui.cancel')}
                   </button>
                 </form>
               ) : (
@@ -80,14 +82,17 @@ export function Me({
             </article>
           );
         })}
-      <h2>各团队画像副本</h2>
+      <h2>{t('memory.ui.copies')}</h2>
       {data.profiles
         .filter((x) => !x.global)
         .map((x) => (
           <details key={x.identity}>
-            <summary>
+            <summary className="mem-copy">
+              <span aria-hidden="true">▸</span>
               <Avatar id={x.workspaceIds?.[0]} />
-              {x.teamName} · 03-USER.md · 只读副本
+              <span className="truncate">{x.teamName}</span>
+              <code>03-USER.md</code>
+              <small>{t('memory.ui.copy')}</small>
             </summary>
             <p>{x.body}</p>
           </details>
@@ -96,6 +101,7 @@ export function Me({
   );
 }
 export function AiView({ id }: { id: string }) {
+  const { t } = useTranslation('launcher');
   const [ai, set] = useState<AI>();
   const [error, fail] = useState(false);
   useEffect(() => {
@@ -115,10 +121,10 @@ export function AiView({ id }: { id: string }) {
   const s = ai?.searchable;
   return (
     <>
-      <h2>AI 视角</h2>
-      <small>修改后新会话生效</small>
-      {error && <p role="alert">读取失败</p>}
-      <h2>开工即读</h2>
+      <h2>{t('memory.ui.ai')}</h2>
+      <small>{t('memory.ui.effective')}</small>
+      {error && <p role="alert">{t('memory.ui.loadError')}</p>}
+      <h2>{t('memory.ui.startup')}</h2>
       {ai?.startupBlocks.map((b) => (
         <article key={b.path}>
           <small>{b.path}</small>
@@ -127,11 +133,17 @@ export function AiView({ id }: { id: string }) {
       ))}
       {s && (
         <>
-          <h2>按需可搜</h2>
+          <h2>{t('memory.ui.onDemand')}</h2>
           <p>
-            专题 {s.topics.length} · 日志 {s.journals.length} · 本团队编目 {s.catalog.length}
+            {t('memory.ui.summary', {
+              topics: s.topics.length,
+              journals: s.journals.length,
+              catalog: s.catalog.length,
+            })}
           </p>
-          <p>绑定知识库 {s.boundKnowledgeBases.length}</p>
+          <p>
+            {t('memory.ui.bound')} {s.boundKnowledgeBases.length}
+          </p>
           {s.boundKnowledgeBases.map((b, i) => (
             <p key={i}>
               {b.name} · {b.readySourceCount}
@@ -139,10 +151,13 @@ export function AiView({ id }: { id: string }) {
           ))}
           {s.externalSources.map((f) => (
             <article key={f.sourceId}>
-              {sources[f.sourceId]} · {f.authorized ? '已授权' : '未授权'} ·{' '}
+              {t('memory.ui.' + sources[f.sourceId])} ·{' '}
+              {f.authorized ? t('memory.ui.authorized') : t('memory.ui.denied')} ·{' '}
               {f.authorized ? f.readableCount : 0}
               {f.viaKnowledgeBases?.map((k) => (
-                <p key={k.name}>通过知识库 · {k.name}</p>
+                <p key={k.name}>
+                  {t('memory.ui.via')} · {k.name}
+                </p>
               ))}
             </article>
           ))}
@@ -162,6 +177,7 @@ export function EditEntry({
   teams: Team[];
   canChangeScope: boolean;
 }) {
+  const { t } = useTranslation('launcher');
   const [text, set] = useState(item.text);
   const [locked, lock] = useState(true);
   const [scope, change] = useState('');
@@ -169,15 +185,19 @@ export function EditEntry({
   const file = item.origin === 'team_file';
   return (
     <>
-      <h2>编辑</h2>
+      <h2>{t('memory.ui.edit')}</h2>
       <p>
-        归属 · {item.teamName || teams.find((t) => t.value === item.owner)?.label || item.owner || '资料库'}
+        {t('memory.ui.owner')} ·{' '}
+        {item.teamName ||
+          teams.find((t) => t.value === item.owner)?.label ||
+          item.owner ||
+          t('memory.ui.library')}
       </p>
       {file ? (
         <>
           <CustomSelect
             value={target}
-            placeholder="选择其他团队"
+            placeholder={t('memory.ui.chooseTeam')}
             options={teams.filter((t) => t.value !== item.owner)}
             onChange={copy}
           />
@@ -193,7 +213,7 @@ export function EditEntry({
               )
             }
           >
-            复制到其他团队…
+            {t('memory.ui.copyTeam')}
           </button>
         </>
       ) : (
@@ -201,11 +221,11 @@ export function EditEntry({
           <CustomSelect
             value={scope}
             onChange={change}
-            placeholder="保留当前范围"
+            placeholder={t('memory.ui.keepScope')}
             options={[
-              { value: 'user', label: '用户级' },
-              { value: 'private', label: '仅自己' },
-              { value: 'library', label: '原资料库权限' },
+              { value: 'user', label: t('memory.ui.user') },
+              { value: 'private', label: t('memory.ui.private') },
+              { value: 'library', label: t('memory.ui.originalScope') },
             ]}
           />
         )
@@ -213,7 +233,7 @@ export function EditEntry({
       <textarea value={text} onChange={(e) => set(e.target.value)} />
       <label>
         <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
-        锁定
+        {t('memory.ui.lock')}
       </label>
       <button
         className="mem-primary"
@@ -230,7 +250,7 @@ export function EditEntry({
           })
         }
       >
-        保存
+        {t('memory.ui.save')}
       </button>
     </>
   );
@@ -246,12 +266,13 @@ export function FeedHeader({
   settings: () => void;
   run: Run;
 }) {
+  const { t } = useTranslation('launcher');
   const f = data.feeds.find((x) => x.id === source);
   const allowed = data.access.grants[source]?.teamIds ?? [];
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
-        <h2>{sources[source]}</h2>
+        <h2>{t('memory.ui.' + sources[source])}</h2>
         {f && (
           <>
             <span className="text-xs">
@@ -261,37 +282,46 @@ export function FeedHeader({
                   background: f.enabled ? 'var(--success)' : 'var(--ink-subtle)',
                 }}
               />
-              {f.enabled ? '流入中' : '已暂停'}
+              {f.enabled ? t('memory.ui.flow') : t('memory.ui.paused')}
             </span>
             <button onClick={() => void run(() => knowledgeClient.setFeedEnabled(f.id, !f.enabled))}>
-              {f.enabled ? '暂停' : '恢复'}
+              {f.enabled ? t('memory.ui.pause') : t('memory.ui.resume')}
             </button>
-            <button onClick={settings}>来源设置</button>
+            <button onClick={settings}>
+              <span aria-hidden="true">⚙ </span>
+              {t('memory.ui.settings')}
+            </button>
           </>
         )}
       </div>
       {f && (
         <small>
-          可查询 ·{' '}
-          {data.teams
-            .filter((t) => allowed.includes(t.value.slice(5)))
-            .map((t) => t.label)
-            .join('、') || '暂无团队'}
+          {t('memory.ui.canSearch')} ·{' '}
+          {allowed.length
+            ? data.teams
+                .filter((t) => allowed.includes(t.value.slice(5)))
+                .map((t) => (
+                  <span className="mem-pill" key={t.value}>
+                    {t.label}
+                  </span>
+                ))
+            : t('memory.ui.noTeams')}
         </small>
       )}
     </>
   );
 }
 export function Grants({ data, source, run }: { data: Data; source: string; run: Run }) {
+  const { t } = useTranslation('launcher');
   const allowed = data.access.grants[source]?.teamIds ?? [];
   return (
     <>
-      <h2>来源设置</h2>
+      <h2>{t('memory.ui.settings')}</h2>
       {data.teams.map((team) => {
         const id = team.value.slice(5),
           checked = allowed.includes(id);
         return (
-          <article key={id} className="flex justify-between">
+          <article key={id} className="mem-grant">
             {team.label}
             <button
               className="settings-switch"
@@ -306,18 +336,18 @@ export function Grants({ data, source, run }: { data: Data; source: string; run:
                   }),
                 )
               }
-            />
+            >
+              <span />
+            </button>
           </article>
         );
       })}
       {data.access.knowledgeBases
         ?.filter((b) => b.includedFeeds.includes(source))
         .map((b) => (
-          <p key={b.name}>
-            知识库授权 · {b.name} · {b.teamIds.length} 个团队
-          </p>
+          <p key={b.name}>{t('memory.ui.granted', { name: b.name, teams: b.teamIds.length })}</p>
         ))}
-      <button onClick={plugins}>连接与账号 → 插件中心 ↗</button>
+      <button onClick={plugins}>{t('memory.ui.connection')}</button>
     </>
   );
 }
@@ -332,6 +362,7 @@ export function SearchResults({
   tab: number;
   inspect: (r: Row) => void;
 }) {
+  const { t } = useTranslation('launcher');
   const [all, toggle] = useState(false);
   const [hits, set] = useState<Awaited<ReturnType<typeof knowledgeClient.search>>['hits']>([]);
   const [failed, fail] = useState(false);
@@ -362,17 +393,17 @@ export function SearchResults({
   return (
     <>
       <button aria-pressed={!all} onClick={() => toggle(false)}>
-        当前分区 ({groups[tab].length})
+        {t('memory.ui.current')} ({groups[tab].length})
       </button>
       <button aria-pressed={all} onClick={() => toggle(true)}>
-        全部 ({groups.reduce((n, g) => n + g.length, 0)})
+        {t('memory.ui.all')} ({groups.reduce((n, g) => n + g.length, 0)})
       </button>
       {groups.map(
         (group, i) =>
           (all || tab === i) && (
             <section key={i}>
-              <h2>{['智能体记忆', '用户知识库', '外部插件'][i]}</h2>
-              {failed && i === 1 && '检索失败'}
+              <h2>{[t('memory.ui.agent'), t('memory.ui.bases'), t('memory.ui.plugins')][i]}</h2>
+              {failed && i === 1 && t('memory.ui.searchError')}
               {group.map((r, j) => (
                 <article key={j}>
                   {'snippet' in r ? (
@@ -394,6 +425,7 @@ export function SearchResults({
 }
 
 export function MailView({ source }: { source: string }) {
+  const { t } = useTranslation('launcher');
   const [state, set] = useState<MailSettingsState>();
   const [failed, fail] = useState(false);
   useEffect(() => {
@@ -410,31 +442,49 @@ export function MailView({ source }: { source: string }) {
       active = false;
     };
   }, []);
-  const account = state?.accounts?.find((a) => a.name === sources[source]);
+  const [mapping, map] = useState<Record<string, string>>({});
+  const accounts = state?.accounts ?? [];
+  const account = accounts.find((a) => a.name === mapping[source]);
+
   return (
     <>
-      <p>服务器实时直查 · 未存本地</p>
+      <p>{t('memory.ui.direct')}</p>
+      {accounts.length > 0 && (
+        <CustomSelect
+          ariaLabel={t('memory.ui.account')}
+          placeholder={t('memory.ui.account')}
+          options={accounts.map((a) => ({ value: a.name, label: a.name }))}
+          value={account?.name ?? ''}
+          onChange={(name) => map({ ...mapping, [source]: name })}
+        />
+      )}
       <small>
         {failed
-          ? '连接状态不可用'
+          ? t('memory.ui.unavailable')
           : !state
-            ? '读取中…'
-            : account?.reauthorizationRequired
-              ? '需重新授权'
-              : account?.enabled
-                ? '已启用'
-                : '未启用'}
+            ? t('memory.ui.loading')
+            : !account && accounts.length
+              ? null
+              : account?.reauthorizationRequired
+                ? t('memory.ui.reauth')
+                : account?.enabled
+                  ? t('memory.ui.enabled')
+                  : t('memory.ui.disabled')}
       </small>
-      <button onClick={plugins}>插件中心 ↗</button>
+      <button onClick={plugins}>{t('memory.ui.pluginCenter')}</button>
       {state?.accessPolicy && (
-        <p>同团队委派读取 · {state.accessPolicy.allowSameTeamDelegation ? '已允许' : '已关闭'}</p>
+        <p>
+          {t('memory.ui.delegation')} ·{' '}
+          {state.accessPolicy.allowSameTeamDelegation ? t('memory.ui.allowed') : t('memory.ui.off')}
+        </p>
       )}
-      <h2>已收录</h2>
-      <small>暂无可显示的手动收录记录</small>
+      <button onClick={openMailGrants}>{t('memory.ui.grants')}</button>
+      <h2>{t('memory.ui.saved')} 0</h2>
     </>
   );
 }
 export function FeedActions({ row, run }: { row: Row; run: Run }) {
+  const { t } = useTranslation('launcher');
   const [bases, set] = useState<Team[]>([]);
   const [failed, fail] = useState(false);
   useEffect(() => {
@@ -453,16 +503,13 @@ export function FeedActions({ row, run }: { row: Row; run: Run }) {
   }, []);
   return (
     <>
-      <button onClick={() => void run(() => center('scope', { id: row.id, scope: 'private' }))}>
-        仅自己
-      </button>
       {failed ? (
-        '知识库读取失败'
+        t('memory.ui.kbError')
       ) : (
         <CustomSelect
           value=""
           options={bases}
-          placeholder="存入知识库"
+          placeholder={t('memory.ui.pin')}
           onChange={(v) => void run(() => knowledgeClient.pinSource(v, row.id))}
         />
       )}
@@ -470,12 +517,15 @@ export function FeedActions({ row, run }: { row: Row; run: Run }) {
   );
 }
 export function NewEntry({ run, team }: { run: Run; team?: Team }) {
+  const { t } = useTranslation('launcher');
   const [text, set] = useState('');
   const [message, report] = useState('');
   return (
     <>
-      <h2>新建记忆 · {team?.label}</h2>
-      <textarea aria-label="新建记忆" value={text} onChange={(e) => set(e.target.value)} />
+      <h2>
+        {t('memory.ui.new')} · {team?.label}
+      </h2>
+      <textarea aria-label={t('memory.ui.new')} value={text} onChange={(e) => set(e.target.value)} />
       <button
         disabled={!text.trim() || !team}
         onClick={async () => {
@@ -491,7 +541,7 @@ export function NewEntry({ run, team }: { run: Run; team?: Team }) {
             preview.filteredSensitiveCount ||
             preview.failures.length
           ) {
-            report('请填写一条未重复且不含敏感信息的记忆');
+            report(t('memory.ui.invalid'));
             return;
           }
           await run(async () => {
@@ -503,7 +553,7 @@ export function NewEntry({ run, team }: { run: Run; team?: Team }) {
           });
         }}
       >
-        保存到本团队
+        {t('memory.ui.saveTeam')}
       </button>
       <p role="status">{message}</p>
     </>
@@ -511,6 +561,7 @@ export function NewEntry({ run, team }: { run: Run; team?: Team }) {
 }
 
 export function Original({ kb, id, revision }: { kb: string; id: string; revision: string }) {
+  const { t } = useTranslation('launcher');
   const [raw, set] = useState<string>();
   const [failed, fail] = useState(false);
   return (
@@ -526,9 +577,9 @@ export function Original({ kb, id, revision }: { kb: string; id: string; revisio
           }
         }}
       >
-        查看原文
+        {t('memory.ui.original')}
       </button>
-      {failed && <small>原文不可用</small>}
+      {failed && <small>{t('memory.ui.noRaw')}</small>}
       {raw && <p>{raw}</p>}
     </>
   );

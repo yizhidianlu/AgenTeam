@@ -97,6 +97,7 @@ export function Panel({
   policy?: boolean;
   onUpdated: () => void;
 }) {
+  const { t } = useTranslation('launcher');
   const l = useLabels();
   const [history, setHistory] = useState<History>();
   const [privacy, setPrivacy] = useState<Privacy>();
@@ -165,7 +166,7 @@ export function Panel({
   function action(key: string, fn: () => Promise<unknown>) {
     return (
       <button type="button" className={button} disabled={busy} onClick={() => void change(fn)}>
-        {key === 'undoRound' ? '整轮撤销' : l(key)}
+        {key === 'undoRound' ? t('memory.ui.undo') : l(key)}
       </button>
     );
   }
@@ -292,7 +293,7 @@ export function Panel({
             </div>
           ) : (
             <>
-              {receipt && <p>已撤销 · 保留 {receipt.skippedUserLocked.length} 条锁定项</p>}
+              {receipt && <p>{t('memory.ui.receipt', { locked: receipt.skippedUserLocked.length })}</p>}
               {receipt && (
                 <div role="status">
                   {(['skippedUserLocked', 'missing', 'conflicts'] as const).map(
@@ -365,10 +366,10 @@ export function Panel({
                 </label>
                 <fieldset className="flex w-full flex-wrap gap-3">
                   <legend className="py-2 text-xs text-[var(--ink-muted)]">{l('redact')}</legend>
-                  {['phone', 'email', 'address', 'name'].map((field) => {
+                  {['phone', 'email', 'address'].map((field) => {
                     const fields = privacy.fields[f.id] ?? [];
                     return (
-                      <label key={field}>
+                      <label key={field} className="mem-privacy-pill">
                         <input
                           type="checkbox"
                           disabled={busy}

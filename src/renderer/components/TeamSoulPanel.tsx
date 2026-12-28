@@ -78,6 +78,7 @@ export function resolveTeamSoulPath(docKey: TeamSoulDocKey, checked: PathCheckMa
 const TeamSoulPanel = forwardRef<TeamSoulPanelRef, TeamSoulPanelProps>(
   function TeamSoulPanel({ agentDir, initialDoc = 'team', project: projectProp }, ref) {
     const { t, i18n } = useTranslation('settings');
+    const { t: launcherText } = useTranslation('launcher');
     const toast = useToast();
     const toastRef = useRef(toast);
     useEffect(() => { toastRef.current = toast; }, [toast]);
@@ -432,7 +433,7 @@ const TeamSoulPanel = forwardRef<TeamSoulPanelRef, TeamSoulPanelProps>(
               openTeamMemory(project?.id);
             }}
           >
-            记忆管理
+            {launcherText('memory.title')}
           </button>
         ) : ownerProfileOpen ? (
           <div className="flex min-h-0 flex-1 flex-col">

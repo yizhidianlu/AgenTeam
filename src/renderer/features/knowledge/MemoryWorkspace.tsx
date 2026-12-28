@@ -34,8 +34,8 @@ import {
 import { ImportWizard, Merge, Review, conflicts, queue } from './MemoryReview';
 import './memory.css';
 
-const tabs = ['智能体记忆', '用户知识库', '外部插件'];
-const menus = ['最近变更', '保险箱', '自动整理', '导出'];
+const tabs = ['agent', 'bases', 'plugins'];
+const menus = ['recent', 'vault', 'auto', 'export'];
 function exportRows(data: Data, format: string) {
   const rows = data.rows
     .filter(
@@ -60,8 +60,8 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   const [tab, setTab] = useState(0);
   const [owner, select] = useState('pending');
   const [source, choose] = useState('all');
-  const [filter, setFilter] = useState('全部');
-  const [category, setCategory] = useState('全部');
+  const [filter, setFilter] = useState('all');
+  const [category, setCategory] = useState('all');
   const [snapshot, set] = useState<Data>();
   const config = useConfigDataOptional();
   const data = snapshot && { ...snapshot, teams: [...snapshot.teams] };
@@ -95,6 +95,18 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   const root = useRef<HTMLDivElement>(null);
   const targets = useRef(new Map<string, HTMLElement>());
   const query = queries[tab];
+  const more = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    const outside = (event: PointerEvent) => {
+      if (!more.current?.contains(event.target as Node)) {
+        toggle(false);
+        more.current?.querySelector('button')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [menu]);
   function remember(key: string) {
     if (document.activeElement instanceof HTMLElement) targets.current.set(key, document.activeElement);
   }
@@ -186,7 +198,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       else if (drawer) restore('drawer');
       if (modal === 'import') {
         select('pending');
-        setFilter('外部 AI');
+        setFilter('external');
       }
       reset();
       await refresh();
@@ -230,7 +242,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       .filter((r) => isFeed(r) && (source === 'all' || r.feed === source))
       .sort((a, b) => (dates.get(b.id) ?? 0) - (dates.get(a.id) ?? 0))) {
       const date = dates.get(r.id);
-      const key = date ? new Date(date).toLocaleDateString() : '其他';
+      const key = date ? new Date(date).toLocaleDateString() : t('memory.ui.other');
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)?.push(r);
     }
@@ -246,9 +258,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     return (
       <button className="mem-entry" key={r.id} onClick={() => inspect(r)}>
         <strong>{r.title}</strong>
-        {r.locked && <span aria-label="已锁定">🔒</span>}
+        {r.locked && <span aria-label={t('memory.ui.locked')}>🔒</span>}
         <p className="line-clamp-2">{r.text}</p>
-        <small>{r.path || sources[r.feed ?? ''] || '编目'}</small>
+        <small>
+          {r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'))}
+        </small>
       </button>
     );
   }
@@ -323,27 +337,27 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 }
               }}
             >
-              {label}
+              {t('memory.ui.' + label)}
             </button>
           ))}
         </div>
         <div className="flex-1" />
         {data?.privacy.locked && (
-          <button className="mem-lock" onClick={() => dialog('保险箱')}>
-            保险箱已锁定
+          <button className="mem-lock" onClick={() => dialog('vault')}>
+            {t('memory.ui.vaultLocked')}
           </button>
         )}
         <input
           type="search"
-          aria-label="搜索"
-          placeholder="搜索"
+          aria-label={t('memory.ui.search')}
+          placeholder={t('memory.ui.search')}
           value={query}
           onChange={(e) => {
             reset();
             update(e.target.value);
           }}
         />
-        <div className="mem-more relative">
+        <div ref={more} className="mem-more relative">
           <button
             aria-expanded={menu}
             onClick={() => {
@@ -365,7 +379,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     if (target) targets.current.set('modal', target);
                   }}
                 >
-                  {m}
+                  {t('memory.ui.' + m)}
                 </button>
               ))}
             </div>
@@ -390,9 +404,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 <aside className={sheet ? 'is-open' : ''}>
                   {tab === 0 ? (
                     <>
-                      {rail('pending', '待确认', pending)}
-                      {rail('user', '我')}
-                      <h3>团队</h3>
+                      {rail('pending', t('memory.ui.pending'), pending)}
+                      {rail('user', t('memory.ui.me'))}
+                      <h3>{t('memory.ui.teams')}</h3>
                       {data.teams.map((x) =>
                         rail(
                           x.value,
@@ -400,12 +414,12 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           data.rows.filter((r) => r.owner === x.value && r.origin !== 'profile').length,
                         ),
                       )}
-                      <h3>其他 AI</h3>
-                      {rail('archive', '导入记录', data.candidates.length)}
-                      <button onClick={() => dialog('import')}>＋ 导入</button>
+                      <h3>{t('memory.ui.others')}</h3>
+                      {rail('archive', t('memory.ui.imports'), data.candidates.length)}
+                      <button onClick={() => dialog('import')}>{t('memory.ui.import')}</button>
                     </>
                   ) : (
-                    Object.entries(sources).map(([id, label]) => rail(id, label))
+                    Object.entries(sources).map(([id, label]) => rail(id, t('memory.ui.' + label)))
                   )}
                 </aside>
               )}
@@ -444,14 +458,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         />
                       ) : owner === 'archive' ? (
                         <>
-                          <h2>其他 AI</h2>
+                          <h2>{t('memory.ui.others')}</h2>
                           {data.privacy.locked && (
-                            <button onClick={() => dialog('保险箱')}>解锁保险箱后搜索原文</button>
+                            <button onClick={() => dialog('vault')}>{t('memory.ui.unlockSearch')}</button>
                           )}
                           <input
                             type="search"
                             disabled={data.privacy.locked}
-                            placeholder="搜索原文"
+                            placeholder={t('memory.ui.searchRaw')}
                             value={archiveQuery}
                             onChange={(e) => filterArchive(e.target.value)}
                           />
@@ -464,38 +478,42 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       ) : (
                         <>
                           <div className="flex flex-wrap items-center gap-3">
-                            <h2>
+                            <h2 className="mem-team-heading">
                               <Avatar id={owner.slice(5)} />
                               {team?.label}
                             </h2>
-                            <button onClick={() => side('ai')}>AI 视角</button>
-                            <button onClick={() => dialog('new')}>新建记忆</button>
+                            <button className="mem-secondary" onClick={() => side('ai')}>
+                              {t('memory.ui.ai')}
+                            </button>
+                            <button className="mem-primary" onClick={() => dialog('new')}>
+                              {t('memory.ui.new')}
+                            </button>
                           </div>
                           <div className="mem-pills">
-                            {['全部', '长期', '专题', '项目结论'].map((c) => (
+                            {['all', 'long', 'topics', 'conclusions'].map((c) => (
                               <button key={c} aria-pressed={category === c} onClick={() => setCategory(c)}>
-                                {c}
+                                {t('memory.ui.' + c)}
                               </button>
                             ))}
                           </div>
                         </>
                       )}
                       {owner !== 'archive' &&
-                        ['长期', '专题', '项目结论'].map((c) => {
+                        ['long', 'topics', 'conclusions'].map((c) => {
                           const items = rows.filter(
                             (r) =>
                               r.category !== 'journal' &&
                               (r.category === 'long_term'
-                                ? '长期'
+                                ? 'long'
                                 : r.category === 'topic'
-                                  ? '专题'
-                                  : '项目结论') === c,
+                                  ? 'topics'
+                                  : 'conclusions') === c,
                           );
                           return (
                             items.length > 0 &&
-                            (owner === 'user' || category === '全部' || category === c) && (
+                            (owner === 'user' || category === 'all' || category === c) && (
                               <section key={c}>
-                                <h2>{c === '长期' ? '长期记忆' : c}</h2>
+                                <h2>{c === 'long' ? t('memory.ui.longTitle') : t('memory.ui.' + c)}</h2>
                                 {items.map(entry)}
                               </section>
                             )
@@ -503,7 +521,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         })}
                       {!!journals.length && (
                         <details>
-                          <summary>日志 · 只读</summary>
+                          <summary>{t('memory.ui.journals')}</summary>
                           {journals.map(entry)}
                         </details>
                       )}
@@ -513,11 +531,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
               </main>
               {drawer && (
                 <>
-                  <button aria-label="关闭遮罩" className="scrim" onClick={escape} />
+                  <button aria-label={t('memory.ui.scrim')} className="scrim" onClick={escape} />
                   <div className="drawer">
                     <button
                       className="float-right"
-                      aria-label="关闭"
+                      aria-label={t('memory.ui.close')}
                       onClick={() => {
                         show('');
                         restore('drawer');
@@ -539,7 +557,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         <>
                           <h2>{detail.title}</h2>
                           <small>
-                            {detail.path} · {detail.teamName || detail.owner}
+                            {[
+                              detail.path,
+                              detail.teamName ||
+                                data.teams.find((t) => t.value === detail.owner)?.label ||
+                                (detail.owner === 'user' ? t('memory.ui.me') : undefined),
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </small>
                           <p>{detail.text}</p>
                           {meta?.kb && meta.revision && !data.privacy.locked && (
@@ -551,33 +576,35 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                             />
                           )}
                           {detail.state === 'conflict' ? (
-                            <button onClick={() => merge(detail)}>对照合并</button>
+                            <button onClick={() => merge(detail)}>{t('memory.ui.compare')}</button>
                           ) : detail.category === 'journal' ||
                             detail.origin === 'profile' ||
                             detail.state === 'pending' ? (
-                            <small>只读</small>
+                            <small>{t('memory.ui.readonly')}</small>
                           ) : (
                             <>
-                              {detail.locked && <small>已锁定 · 整轮撤销时保留</small>}
+                              {detail.locked && <small>{t('memory.ui.retain')}</small>}
                               {isFeed(detail) ? (
                                 <FeedActions row={detail} run={run} />
                               ) : (
-                                <>
-                                  <button onClick={() => dialog('edit')}>编辑</button>
-                                  <button
-                                    onClick={() =>
-                                      void run(() =>
-                                        center('lock', {
-                                          id: detail.id,
-                                          revision: detail.revision,
-                                          locked: !detail.locked,
-                                        }),
-                                      )
-                                    }
-                                  >
-                                    {detail.locked ? '解锁' : '锁定'}
-                                  </button>
-                                </>
+                                (detail.origin === 'team_file' || meta?.editable) && (
+                                  <>
+                                    <button onClick={() => dialog('edit')}>{t('memory.ui.edit')}</button>
+                                    <button
+                                      onClick={() =>
+                                        void run(() =>
+                                          center('lock', {
+                                            id: detail.id,
+                                            revision: meta?.revision ?? detail.revision,
+                                            locked: !detail.locked,
+                                          }),
+                                        )
+                                      }
+                                    >
+                                      {detail.locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
+                                    </button>
+                                  </>
+                                )
                               )}
                               {(detail.origin === 'team_file' || meta?.removable) && (
                                 <details>
@@ -604,7 +631,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                       }
                                     }}
                                   >
-                                    忘掉
+                                    {t('memory.ui.forget')}
                                   </button>
                                 </details>
                               )}
@@ -623,7 +650,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       {modal && (
         <div className="mem-overlay">
           <div role="dialog" aria-modal="true" className="mem-dialog">
-            <button autoFocus className="float-right" aria-label="关闭" onClick={escape}>
+            <button autoFocus className="float-right" aria-label={t('memory.ui.close')} onClick={escape}>
               ×
             </button>
             {alert}
@@ -637,51 +664,55 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
               ) : modal === 'edit' && detail ? (
                 <EditEntry
                   canChangeScope={!!meta?.editable}
-                  item={detail}
+                  item={{ ...detail, revision: meta?.revision ?? detail.revision }}
                   run={run}
                   teams={data?.teams ?? []}
                 />
               ) : modal === 'forget' && detail && impact ? (
                 <>
                   <p>
-                    {impact.invalidatedCount} 条依据此内容的记忆会一并失效，保留 {impact.lockedRetainedCount}{' '}
-                    条锁定项
+                    {t('memory.ui.impact', {
+                      affected: impact.invalidatedCount,
+                      locked: impact.lockedRetainedCount,
+                    })}
                   </p>
                   <button
                     onClick={() =>
                       void run(() =>
                         center('forget', {
                           id: detail.id,
-                          revision: detail.revision,
+                          revision: meta?.revision ?? detail.revision,
                         }),
                       )
                     }
                   >
-                    确认忘掉
+                    {t('memory.ui.confirmForget')}
                   </button>
                 </>
               ) : (
                 <>
-                  <h2>{modal}</h2>
-                  {modal === '最近变更' &&
+                  <h2>{t('memory.ui.' + modal)}</h2>
+                  {modal === 'recent' &&
                     data?.catalog
                       .filter((c) => c.state === 'archived' && c.restorable)
                       .map((c) => (
                         <article key={c.id}>
                           {c.title}
-                          <button onClick={() => void run(() => memoryCurator.restore(c.id))}>恢复</button>
+                          <button onClick={() => void run(() => memoryCurator.restore(c.id))}>
+                            {t('memory.ui.restore')}
+                          </button>
                         </article>
                       ))}
-                  {modal === '导出' ? (
-                    ['Markdown', '提示词块', 'JSON'].map((f) => (
+                  {modal === 'export' ? (
+                    ['Markdown', 'prompt', 'JSON'].map((f) => (
                       <button key={f} onClick={() => data && exportRows(data, f)}>
-                        {f}
+                        {f === 'prompt' ? t('memory.ui.prompt') : f}
                       </button>
                     ))
                   ) : (
                     <Panel
-                      policy={modal === '自动整理'}
-                      tab={modal === '保险箱' ? 'privacy' : 'activity'}
+                      policy={modal === 'auto'}
+                      tab={modal === 'vault' ? 'privacy' : 'activity'}
                       onUpdated={refresh}
                     />
                   )}

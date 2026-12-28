@@ -17,6 +17,20 @@ beforeEach(async () => {
   let locked = true;
   let fileLocked = false;
   invoke.mockReset().mockImplementation(async (cmd, { request } = {}) => {
+    if (cmd === 'cmd_kb_list') return [{ id: 'k', name: '库一' }];
+    if (cmd === 'cmd_mail_settings')
+      return {
+        accounts: [
+          {
+            name: 'Custom',
+            address: 'name@example.org',
+            provider: 'gmail',
+            enabled: true,
+            reauthorizationRequired: false,
+          },
+        ],
+      };
+    if (request?.action === 'scope' && request.id === 'feed') throw Error('KbAccessDenied');
     if (cmd === 'memory_profiles')
       return {
         profiles: [
@@ -80,7 +94,23 @@ beforeEach(async () => {
             text: '待收录录音',
             origin: 'catalog',
           },
-          { id: 'feed', title: '录音', feed: 'plaud', text: '会议', state: 'active', origin: 'catalog' },
+          {
+            id: 'blocked',
+            title: '不可编辑',
+            owner: 'team:A',
+            text: '只读正文',
+            origin: 'catalog',
+            state: 'active',
+          },
+          {
+            id: 'feed',
+            owner: 'team:A',
+            title: '录音',
+            feed: 'plaud',
+            text: '会议',
+            state: 'active',
+            origin: 'catalog',
+          },
           {
             id: 'tf:A:a',
             locked: fileLocked,
@@ -361,4 +391,93 @@ it('uses the vault password only in the vault command', async () => {
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: 'phrase' }));
   await click('锁定');
   await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: null }));
+});
+
+it('renders English memory controls without Chinese fallbacks', async () => {
+  await i18n.changeLanguage('en-US');
+  render(<MemoryCenter />);
+  for (const name of ['Agent memory', 'Knowledge bases', 'External plugins'])
+    expect(screen.getByRole('tab', { name })).toBeTruthy();
+  await click('External plugins');
+  expect(document.querySelector('.mem-head')?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+  expect(await screen.findByText('Work email')).toBeTruthy();
+});
+it('keeps unlocked profile sections unlocked', async () => {
+  render(<MemoryCenter />);
+  await click('我');
+  fireEvent.click(screen.getAllByText('编辑')[0]);
+  await click('保存');
+  await action('edit');
+  expect(invoke).toHaveBeenCalledWith('memory_profiles', {
+    request: expect.objectContaining({ action: 'edit', locked: false }),
+  });
+});
+it('does not offer impossible team feed scope changes', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('录音');
+  await screen.findByText('存入知识库');
+  expect(screen.queryByText('仅自己')).toBeNull();
+  expect(invoke.mock.calls.some(([, a]) => a?.request?.action === 'scope')).toBe(false);
+});
+it('keeps catalog rows without editable metadata read-only', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('不可编辑');
+  expect(screen.queryByText('编辑')).toBeNull();
+  expect(screen.queryByText('锁定')).toBeNull();
+});
+it('renders a visible thumb and three privacy pills', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('来源设置');
+  const el = await screen.findByRole('switch');
+  expect(el.querySelector('span')).toBeTruthy();
+  expect(el.closest('article')).toHaveClass('mem-grant');
+  await waitFor(() => expect(document.querySelectorAll('.mem-privacy-pill')).toHaveLength(3));
+});
+it('uses inline team headings and profile copies', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  expect(document.querySelector('.mem-team-heading')).toBeTruthy();
+  await click('我');
+  expect(document.querySelector('.mem-copy')).toHaveTextContent('03-USER.md');
+});
+it('matches a custom mailbox through explicit selection', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('工作邮箱');
+  await click('选择账号');
+  await click('Custom');
+  expect(await screen.findByText('已启用')).toBeTruthy();
+});
+it('returns focus after outside dismissal of the header menu', async () => {
+  render(<MemoryCenter />);
+  const trigger = screen.getByText('⋯');
+  trigger.focus();
+  fireEvent.click(trigger);
+  fireEvent.pointerDown(document.body);
+  await waitFor(() => expect(screen.queryByText('最近变更')).toBeNull());
+  expect(document.activeElement).toBe(trigger);
+});
+
+it('shows the empty mail count and opens official mail grants', async () => {
+  const listener = vi.fn();
+  window.addEventListener('open-settings', listener);
+  try {
+    render(<MemoryCenter />);
+    await click('外部插件');
+    await click('个人邮箱');
+    expect(await screen.findByText('已收录 0')).toBeTruthy();
+    await click('团队授权 ↗');
+    expect(listener.mock.calls[0][0].detail).toMatchObject({ section: 'plugins', officialToolId: 'mail' });
+  } finally {
+    window.removeEventListener('open-settings', listener);
+  }
+});
+it('has matching bilingual memory dictionaries', () => {
+  const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();
+  expect(keys('en-US')).toEqual(keys('zh-CN'));
 });

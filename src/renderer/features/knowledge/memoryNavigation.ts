@@ -21,3 +21,9 @@ export function plugins() {
     }),
   );
 }
+
+export function openMailGrants() {
+  window.dispatchEvent(
+    new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, { detail: { section: 'plugins', officialToolId: 'mail' } }),
+  );
+}

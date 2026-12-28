@@ -245,8 +245,9 @@ export default function KnowledgeWikiTab({ kb, onMutated }: KnowledgeWikiTabProp
             {t('knowledge.wiki.emptyPages')}
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden md:flex-row">
-            <aside className="shrink-0 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-2 md:w-56 md:overflow-y-auto">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+            <details className="max-h-48 shrink-0 overflow-auto border-b border-[var(--line)] pb-2">
+          <summary className="cursor-pointer text-sm">{t('knowledge.detail.tabs.wiki')}</summary>
               <ul className="space-y-0.5">
                 {pages.map((entry) => (
                   <li key={entry.path}>
@@ -264,7 +265,7 @@ export default function KnowledgeWikiTab({ kb, onMutated }: KnowledgeWikiTabProp
                   </li>
                 ))}
               </ul>
-            </aside>
+            </details>
 
             <div className="min-h-0 min-w-0 flex-1 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
               {!selectedPage ? (

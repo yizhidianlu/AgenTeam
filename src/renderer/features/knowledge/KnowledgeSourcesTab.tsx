@@ -330,7 +330,7 @@ export default function KnowledgeSourcesTab({
   return (
     <div
       ref={dropZoneRef}
-      className="relative flex min-h-0 flex-1 flex-col gap-4 overflow-hidden md:flex-row"
+      className="relative flex min-h-0 flex-1 flex-col gap-4 overflow-hidden"
       data-testid="knowledge-sources-tab"
     >
       {showDropOverlay && (
@@ -345,13 +345,10 @@ export default function KnowledgeSourcesTab({
         </div>
       )}
 
-      {/* Left: Virtual folder tree */}
-      <aside className="flex shrink-0 flex-col rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-3 md:w-60 md:overflow-y-auto">
-        <div className="mb-2 flex items-center justify-between px-2">
-          <span className="text-xs font-medium text-[var(--ink-muted)]">
-            {t('knowledge.sources.foldersTitle')}
-          </span>
-        </div>
+      {/* Virtual folder filter */}
+      <details className="max-h-48 shrink-0 overflow-auto border-b border-[var(--line)] pb-2">
+          <summary className="cursor-pointer text-sm">{t('knowledge.sources.foldersTitle')}</summary>
+
         <ul className="space-y-0.5">
           <li>
             <button
@@ -403,7 +400,7 @@ export default function KnowledgeSourcesTab({
           </li>
           {tree.roots.map((node) => renderFolderNode(node, 0))}
         </ul>
-      </aside>
+      </details>
 
       {/* Right: Source list */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">

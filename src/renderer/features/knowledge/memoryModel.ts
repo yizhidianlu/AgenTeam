@@ -136,21 +136,21 @@ export async function loadMemory() {
 }
 export type Data = Awaited<ReturnType<typeof loadMemory>>;
 export const sources: Record<string, string> = {
-  all: '全部',
-  plaud: 'Plaud',
-  record: '记录',
-  work: '工作邮箱',
-  personal: '个人邮箱',
+  all: 'all',
+  plaud: 'plaud',
+  record: 'record',
+  work: 'work',
+  personal: 'personal',
 };
 export const sections: Record<string, string> = {
-  basic: '基本信息',
-  background: '背景',
-  communication: '沟通风格',
-  working_style: '工作方式',
-  preferences: '偏好',
-  writing_style: '写作风格',
-  observations: '近期观察',
-  sources: '来源概况',
+  basic: 'basic',
+  background: 'background',
+  communication: 'communication',
+  working_style: 'workingStyle',
+  preferences: 'preferences',
+  writing_style: 'writingStyle',
+  observations: 'observations',
+  sources: 'sources',
 };
 export function isFeed(row: Row) {
   return row.feed === 'plaud' || row.feed === 'record';
