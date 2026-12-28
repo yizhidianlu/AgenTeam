@@ -1,60 +1,69 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { ChevronDownIcon, ChevronRightIcon, LoaderIcon } from '@/components/icons';
+import CustomSelect, { type SelectOption } from '@/components/CustomSelect';
 import { useToast } from '@/components/Toast';
 import { fetchLiteratureConfig, saveLiteratureConfig } from '@/api/literatureConfig';
-import { isTauriEnvironment } from '@/utils/browserMock';
+import {
+  clearInstitutionSession,
+  fetchInstitutionSession,
+  fetchZoteroStatus,
+  openInstitutionLogin,
+  resolveInstitutionAccess,
+} from '@/api/literatureV3';
 import {
   DEFAULT_LITERATURE_CONFIG,
   normalizeLiteratureConfig,
   recognizeLiteratureLibraryDomain,
+  type LiteratureBrowserEngineId,
   type LiteratureConfig,
   type LiteratureConfigUpdatePayload,
+  type LiteratureEzproxyMode,
   type LiteratureInstitutionConfig,
+  type LiteratureInstitutionFederationId,
   type LiteratureRedactedSecrets,
   type LiteratureSecretFieldName,
+  type LiteratureSecretSummary,
 } from '../../../shared/literatureConfig';
+import type {
+  LiteratureBrowserEngineKind,
+  LiteratureInstitutionSessionStatus,
+  LiteratureSessionPersistenceMode,
+  LiteratureZoteroStatus,
+} from '../../../shared/literatureV3';
 
 type SchoolVisualState = 'unset' | 'logged' | 'relogin_needed';
 
-const PRESET_SCHOOLS = ['北京大学', '清华大学', '复旦大学', '浙江大学'] as const;
+const QUICK_FILL_SCHOOLS = ['北京大学', '清华大学', '复旦大学', '浙江大学'] as const;
+
+const FEDERATION_OPTIONS: readonly {
+  id: '' | LiteratureInstitutionFederationId;
+  label: string;
+}[] = [
+  { id: '', label: '' },
+  { id: 'carsi', label: 'CARSI' },
+  { id: 'cstcloud', label: 'CSTCloud' },
+  { id: 'hkaf', label: 'HKAF' },
+  { id: 'edugain', label: 'eduGAIN' },
+  { id: 'openathens', label: 'OpenAthens' },
+  { id: 'seamlessaccess', label: 'SeamlessAccess' },
+  { id: 'custom', label: 'custom' },
+];
 
 const PUBLISHER_SECRET_ROWS: readonly {
   field: LiteratureSecretFieldName;
   label: string;
-  placeholder: string;
   inTdm: boolean;
 }[] = [
-  {
-    field: 'elsevierApiKey',
-    label: 'Elsevier',
-    placeholder: '粘贴 Elsevier 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'wileyTdmToken',
-    label: 'Wiley',
-    placeholder: '粘贴 Wiley 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'springerApiKey',
-    label: 'Springer Nature',
-    placeholder: '粘贴 Springer Nature 接口密钥',
-    inTdm: true,
-  },
-  {
-    field: 'ncbiApiKey',
-    label: 'NCBI',
-    placeholder: '粘贴 NCBI 接口密钥',
-    inTdm: false,
-  },
-  {
-    field: 'openAlexApiKey',
-    label: 'OpenAlex',
-    placeholder: '粘贴 OpenAlex 免费密钥',
-    inTdm: false,
-  },
+  { field: 'elsevierApiKey', label: 'Elsevier', inTdm: true },
+  { field: 'wileyTdmToken', label: 'Wiley', inTdm: true },
+  { field: 'springerApiKey', label: 'Springer Nature', inTdm: true },
+  { field: 'ieeeApiKey', label: 'IEEE Xplore', inTdm: true },
+  { field: 'ncbiApiKey', label: 'NCBI', inTdm: false },
+  { field: 'openAlexApiKey', label: 'OpenAlex', inTdm: false },
+  { field: 'coreApiKey', label: 'CORE', inTdm: false },
+  { field: 'semanticScholarApiKey', label: 'Semantic Scholar', inTdm: false },
 ];
 
 const EMPTY_SECRETS: LiteratureRedactedSecrets = {
@@ -63,6 +72,9 @@ const EMPTY_SECRETS: LiteratureRedactedSecrets = {
   elsevierApiKey: { configured: false },
   wileyTdmToken: { configured: false },
   springerApiKey: { configured: false },
+  ieeeApiKey: { configured: false },
+  coreApiKey: { configured: false },
+  semanticScholarApiKey: { configured: false },
 };
 
 const INPUT_CLASS =
@@ -95,32 +107,121 @@ export function resolveInstitutionLoginUrl(
   institution: LiteratureInstitutionConfig | undefined,
 ): string | null {
   const rawTarget =
+    institution?.webvpnUrl?.trim() ||
+    institution?.portalUrl?.trim() ||
     institution?.ezproxyPrefix?.trim() ||
     institution?.libraryUrl?.trim() ||
     institution?.openUrlResolver?.trim() ||
     '';
-  const normalized = normalizeHttpUrl(rawTarget || 'https://scholar.google.com');
-  if (!normalized) return null;
-  return normalized.endsWith('url=')
-    ? `${normalized}${encodeURIComponent('https://scholar.google.com')}`
-    : normalized;
+  if (rawTarget) {
+    const normalized = normalizeHttpUrl(rawTarget);
+    if (!normalized) return null;
+    return normalized.endsWith('url=')
+      ? `${normalized}${encodeURIComponent('https://scholar.google.com')}`
+      : normalized;
+  }
+  const rawHostPattern = institution?.ezproxyHostPattern?.trim();
+  if (rawHostPattern) {
+    const hostMatch = rawHostPattern.match(/^https?:\/\/\{host_dashed\}\.([^/{}\s]+)/i);
+    if (hostMatch?.[1]) {
+      return `https://${hostMatch[1].replace(/\/+$/, '')}`;
+    }
+  }
+  return null;
+}
+
+const DEFAULT_PROBE_DOI = '10.1038/s41586-020-2649-2';
+
+/**
+ * Translate internal backend EZProxy host-rewrite template
+ * (`https://{host_dashed}.ezproxy.school.edu{path_and_query}`) into a
+ * human-readable subdomain pattern (`*.ezproxy.school.edu`) so raw template
+ * tokens never appear in visible inputs or placeholders.
+ */
+function formatEzproxyPatternForDisplay(pattern: string | undefined): string {
+  const trimmed = pattern?.trim() ?? '';
+  if (!trimmed) return '';
+  const matched = trimmed.match(/^https?:\/\/\{host_dashed\}\.([^/{}\s]+)/i);
+  if (matched?.[1]) {
+    return `*.${matched[1].replace(/\/+$/, '')}`;
+  }
+  return trimmed
+    .replace(/\{host_dashed\}/gi, '*')
+    .replace(/\{path_and_query\}/gi, '')
+    .trim();
+}
+
+/**
+ * Serialize a human-readable subdomain input (`*.ezproxy.school.edu` or
+ * `ezproxy.school.edu`) back into the backend `ezproxyHostPattern` template.
+ */
+function serializeEzproxyPatternForBackend(displayValue: string): string | undefined {
+  const trimmed = displayValue.trim();
+  if (!trimmed) return undefined;
+  if (/^https?:\/\/\{host_dashed\}\.[^/{}\s]+/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/\{host_dashed\}/i.test(trimmed)) {
+    return undefined;
+  }
+  const cleanedHost = trimmed
+    .replace(/^https?:\/\//i, '')
+    .replace(/^\*\.+/, '')
+    .replace(/^\.+/, '')
+    .split('/')[0]
+    ?.trim();
+  if (!cleanedHost || !cleanedHost.includes('.')) return undefined;
+  return `https://{host_dashed}.${cleanedHost}{path_and_query}`;
 }
 
 function buildTransportSafeConfig(config: LiteratureConfig): LiteratureConfig {
   return {
     ...(config.email?.trim() ? { email: config.email.trim() } : {}),
     defaultDiscipline: config.defaultDiscipline ?? 'all',
+    ...(config.preferredBrowserEngine
+      ? { preferredBrowserEngine: config.preferredBrowserEngine }
+      : {}),
     ...(config.institution ? { institution: { ...config.institution } } : {}),
   };
 }
 
+function hasAnyInstitutionFields(inst: LiteratureInstitutionConfig | undefined): boolean {
+  if (!inst) return false;
+  return Boolean(
+    inst.schoolId ||
+      inst.schoolName ||
+      inst.federation ||
+      inst.entityId ||
+      inst.libraryUrl ||
+      inst.webvpnUrl ||
+      inst.portalUrl ||
+      inst.ezproxyPrefix ||
+      inst.ezproxyMode ||
+      inst.ezproxyHostPattern ||
+      inst.openUrlResolver ||
+      inst.campusProxyUrl ||
+      inst.sessionPersistence,
+  );
+}
+
 export function LiteraturePluginConfigSection() {
+  const { t } = useTranslation('settings', { keyPrefix: 'literaturePlugin' });
   const toast = useToast();
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedHint, setSavedHint] = useState('');
   const [browserSessionReady, setBrowserSessionReady] = useState(false);
+  const [sessionStatus, setSessionStatus] = useState<LiteratureInstitutionSessionStatus | null>(
+    null,
+  );
+  const [zoteroStatus, setZoteroStatus] = useState<LiteratureZoteroStatus | null>(null);
+  const [zoteroChecking, setZoteroChecking] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [resolvingAccess, setResolvingAccess] = useState(false);
+  const [resolveProbeDraft, setResolveProbeDraft] = useState('');
+  const [accessPlanChannels, setAccessPlanChannels] = useState<string[] | null>(null);
+  const [accessPlanError, setAccessPlanError] = useState('');
 
   const [config, setConfig] = useState<LiteratureConfig>(DEFAULT_LITERATURE_CONFIG);
   const [secrets, setSecrets] = useState<LiteratureRedactedSecrets>(EMPTY_SECRETS);
@@ -130,30 +231,99 @@ export function LiteraturePluginConfigSection() {
   const [advOpen, setAdvOpen] = useState(false);
 
   const [emailDraft, setEmailDraft] = useState('');
+  const [schoolIdDraft, setSchoolIdDraft] = useState('');
+  const [entityIdDraft, setEntityIdDraft] = useState('');
   const [libraryUrlDraft, setLibraryUrlDraft] = useState('');
+  const [webvpnUrlDraft, setWebvpnUrlDraft] = useState('');
+  const [portalUrlDraft, setPortalUrlDraft] = useState('');
+  const [ezproxyPrefixDraft, setEzproxyPrefixDraft] = useState('');
+  const [ezproxyHostPatternDraft, setEzproxyHostPatternDraft] = useState('');
+  const [openUrlDraft, setOpenUrlDraft] = useState('');
+  const [campusProxyDraft, setCampusProxyDraft] = useState('');
+
   const [editingSecretField, setEditingSecretField] = useState<LiteratureSecretFieldName | null>(
     null,
   );
   const [secretDraftValue, setSecretDraftValue] = useState('');
 
+  const refreshInstitutionSession = useCallback(async (schoolId?: string) => {
+    try {
+      const resp = await fetchInstitutionSession(schoolId);
+      if (resp.success && resp.session) {
+        setSessionStatus(resp.session);
+        setBrowserSessionReady(Boolean(resp.session.sessionReady));
+      }
+    } catch {
+      /* Ignore offline / unsupported session probe */
+    }
+  }, []);
+
+  const refreshZoteroStatus = useCallback(async () => {
+    setZoteroChecking(true);
+    try {
+      const resp = await fetchZoteroStatus();
+      if (resp.success) {
+        setZoteroStatus({
+          running: Boolean(resp.running),
+          connectorAvailable: Boolean(resp.connectorAvailable),
+          localApiEnabled: Boolean(resp.localApiEnabled),
+          ...(resp.version ? { version: resp.version } : {}),
+        });
+      }
+    } catch {
+      setZoteroStatus({
+        running: false,
+        connectorAvailable: false,
+        localApiEnabled: false,
+      });
+    } finally {
+      setZoteroChecking(false);
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
-    void fetchLiteratureConfig()
-      .then((resp) => {
+    void Promise.all([
+      fetchLiteratureConfig().catch(() => null),
+      fetchInstitutionSession().catch(() => null),
+      fetchZoteroStatus().catch(() => null),
+    ])
+      .then(([cfgResp, sessResp, zotResp]) => {
         if (!active) return;
-        if (resp.success && resp.config) {
-          const normalized = normalizeLiteratureConfig(resp.config);
+        if (cfgResp?.success && cfgResp.config) {
+          const normalized = normalizeLiteratureConfig(cfgResp.config);
           setConfig(buildTransportSafeConfig(normalized));
-          setSecrets(resp.secrets ?? EMPTY_SECRETS);
-          setBrowserSessionReady(Boolean(resp.browserSessionReady));
+          setSecrets({ ...EMPTY_SECRETS, ...(cfgResp.secrets ?? {}) });
+          setBrowserSessionReady(Boolean(cfgResp.browserSessionReady));
           setEmailDraft(normalized.email ?? '');
+          setSchoolIdDraft(normalized.institution?.schoolId ?? '');
+          setEntityIdDraft(normalized.institution?.entityId ?? '');
           setLibraryUrlDraft(
             normalized.institution?.libraryUrl ?? normalized.institution?.ezproxyPrefix ?? '',
           );
+          setWebvpnUrlDraft(normalized.institution?.webvpnUrl ?? '');
+          setPortalUrlDraft(normalized.institution?.portalUrl ?? '');
+          setEzproxyPrefixDraft(normalized.institution?.ezproxyPrefix ?? '');
+          setEzproxyHostPatternDraft(
+            formatEzproxyPatternForDisplay(normalized.institution?.ezproxyHostPattern),
+          );
+          setOpenUrlDraft(normalized.institution?.openUrlResolver ?? '');
+          setCampusProxyDraft(normalized.institution?.campusProxyUrl ?? '');
         }
-      })
-      .catch(() => {
-        /* Keep default zero-config state when offline */
+        if (sessResp?.success && sessResp.session) {
+          setSessionStatus(sessResp.session);
+          if (sessResp.session.sessionReady) {
+            setBrowserSessionReady(true);
+          }
+        }
+        if (zotResp?.success) {
+          setZoteroStatus({
+            running: Boolean(zotResp.running),
+            connectorAvailable: Boolean(zotResp.connectorAvailable),
+            localApiEnabled: Boolean(zotResp.localApiEnabled),
+            ...(zotResp.version ? { version: zotResp.version } : {}),
+          });
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -164,14 +334,24 @@ export function LiteraturePluginConfigSection() {
   }, []);
 
   const schoolName = config.institution?.schoolName?.trim() || '';
+  const currentSchoolId =
+    config.institution?.schoolId?.trim() || schoolName || sessionStatus?.schoolId || undefined;
+
   const hasSchoolConfigured = Boolean(
     schoolName ||
+      config.institution?.schoolId ||
+      config.institution?.federation ||
       config.institution?.ezproxyPrefix ||
+      config.institution?.ezproxyHostPattern ||
       config.institution?.libraryUrl ||
+      config.institution?.webvpnUrl ||
+      config.institution?.portalUrl ||
       config.institution?.openUrlResolver,
   );
 
-  const schoolVisualState: SchoolVisualState = browserSessionReady
+  const effectiveSessionReady = Boolean(browserSessionReady || sessionStatus?.sessionReady);
+
+  const schoolVisualState: SchoolVisualState = effectiveSessionReady
     ? 'logged'
     : hasSchoolConfigured
       ? 'relogin_needed'
@@ -183,85 +363,152 @@ export function LiteraturePluginConfigSection() {
   );
 
   const persistUpdate = useCallback(
-    async (payload: LiteratureConfigUpdatePayload, hintLabel = '已保存') => {
+    async (payload: LiteratureConfigUpdatePayload, hintLabel = t('saved')) => {
       setSaving(true);
       try {
         const resp = await saveLiteratureConfig(payload);
         if (!resp.success) {
-          toast.error(resp.error || '保存失败，请稍后重试');
+          toast.error(resp.error || t('saveFailed'));
           return false;
         }
         const normalized = normalizeLiteratureConfig(resp.config);
         setConfig(buildTransportSafeConfig(normalized));
         if (resp.secrets) {
-          setSecrets(resp.secrets);
+          setSecrets({ ...EMPTY_SECRETS, ...resp.secrets });
         }
         setBrowserSessionReady(Boolean(resp.browserSessionReady));
         setSavedHint(hintLabel);
         return true;
       } catch {
-        toast.error('保存失败，请稍后重试');
+        toast.error(t('saveFailed'));
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [toast],
+    [t, toast],
+  );
+
+  const updateInstitution = useCallback(
+    async (patch: Partial<LiteratureInstitutionConfig>, hintLabel = t('saved')) => {
+      const merged: LiteratureInstitutionConfig = {
+        ...config.institution,
+        ...patch,
+      };
+      const cleaned: LiteratureInstitutionConfig = {};
+      for (const [key, val] of Object.entries(merged)) {
+        if (typeof val === 'string') {
+          const trimmed = val.trim();
+          if (trimmed) {
+            (cleaned as Record<string, string>)[key] = trimmed;
+          }
+        }
+      }
+      const nextInstitution = hasAnyInstitutionFields(cleaned) ? cleaned : undefined;
+      return persistUpdate(
+        {
+          ...buildTransportSafeConfig(config),
+          institution: nextInstitution,
+        },
+        hintLabel,
+      );
+    },
+    [config, persistUpdate, t],
   );
 
   const handlePickSchool = useCallback(
     async (nextSchool: string) => {
       const cleaned = nextSchool.trim();
-      const nextInstitution: LiteratureInstitutionConfig | undefined = cleaned
-        ? {
-            ...config.institution,
-            schoolName: cleaned,
-          }
-        : config.institution?.ezproxyPrefix ||
-            config.institution?.libraryUrl ||
-            config.institution?.openUrlResolver
-          ? {
-              ...(config.institution?.libraryUrl
-                ? { libraryUrl: config.institution.libraryUrl }
-                : {}),
-              ...(config.institution?.ezproxyPrefix
-                ? { ezproxyPrefix: config.institution.ezproxyPrefix }
-                : {}),
-              ...(config.institution?.openUrlResolver
-                ? { openUrlResolver: config.institution.openUrlResolver }
-                : {}),
-            }
-          : undefined;
-
-      const nextConfig: LiteratureConfig = {
-        ...buildTransportSafeConfig(config),
-        ...(nextInstitution ? { institution: nextInstitution } : { institution: undefined }),
-      };
       setSchoolPickerOpen(false);
       setCustomSchoolDraft('');
-      await persistUpdate(nextConfig, '已保存');
+      await updateInstitution({ schoolName: cleaned || undefined }, t('saved'));
+      void refreshInstitutionSession(config.institution?.schoolId || cleaned || undefined);
     },
-    [config, persistUpdate],
+    [config.institution?.schoolId, refreshInstitutionSession, t, updateInstitution],
   );
 
   const handleOpenSchoolLogin = useCallback(async () => {
+    setLoginError('');
     const targetUrl = resolveInstitutionLoginUrl(config.institution);
     if (!targetUrl) {
-      toast.error('学校链接格式无效，请检查以 https:// 开头的完整网址');
+      toast.error(t('invalidSchoolUrl'));
       return;
     }
+
     try {
-      if (isTauriEnvironment()) {
-        const { open } = await import('@tauri-apps/plugin-shell');
-        await open(targetUrl);
-      } else {
-        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      const resp = await openInstitutionLogin({
+        schoolId: currentSchoolId,
+        persistence: config.institution?.sessionPersistence ?? 'shared',
+        loginUrl: targetUrl,
+      });
+      if (resp.success) {
+        setSavedHint(t('loginWindowOpened'));
+        void refreshInstitutionSession(currentSchoolId);
+        return;
       }
+      if (resp.code === 'BROWSER_KERNEL_UNAVAILABLE' || resp.status === 503) {
+        const msg = t('kernelUnavailable');
+        setLoginError(msg);
+        toast.error(msg);
+        return;
+      }
+      const msg = resp.error || t('openLoginFailed');
+      setLoginError(msg);
+      toast.error(msg);
     } catch (error) {
-      console.error('[LiteraturePluginConfigSection] Failed to open school login URL:', error);
-      toast.error('无法打开学校登录窗口，请稍后重试');
+      const msg = error instanceof Error && error.message ? error.message : t('openLoginFailed');
+      setLoginError(msg);
+      toast.error(msg);
     }
-  }, [config.institution, toast]);
+  }, [config.institution, currentSchoolId, refreshInstitutionSession, t, toast]);
+
+  const handleResolveAccessPlan = useCallback(async () => {
+    setResolvingAccess(true);
+    setAccessPlanError('');
+    try {
+      const rawProbe = resolveProbeDraft.trim();
+      let payload: { doi?: string; landingUrl?: string };
+      if (!rawProbe) {
+        payload = { doi: DEFAULT_PROBE_DOI };
+      } else if (/^https?:\/\/(?:dx\.)?doi\.org\//i.test(rawProbe)) {
+        const cleanedDoi = rawProbe.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').trim();
+        payload = cleanedDoi ? { doi: cleanedDoi } : { doi: DEFAULT_PROBE_DOI };
+      } else if (/^https?:\/\//i.test(rawProbe)) {
+        const validUrl = normalizeHttpUrl(rawProbe);
+        if (!validUrl) {
+          setAccessPlanChannels(null);
+          setAccessPlanError(t('resolveAccessFailed'));
+          return;
+        }
+        payload = { landingUrl: validUrl };
+      } else {
+        const cleanedDoi = rawProbe.replace(/^doi:\s*/i, '').trim();
+        payload = cleanedDoi ? { doi: cleanedDoi } : { doi: DEFAULT_PROBE_DOI };
+      }
+      const resp = await resolveInstitutionAccess(payload);
+      if (!resp.success) {
+        setAccessPlanChannels(null);
+        setAccessPlanError(resp.error || t('resolveAccessFailed'));
+        return;
+      }
+      const rawCandidates = Array.isArray(resp.candidates)
+        ? (resp.candidates as Array<{ channel?: string }>)
+        : [];
+      const labels = rawCandidates
+        .map((c) => {
+          const ch = typeof c.channel === 'string' ? c.channel : '';
+          if (!ch) return '';
+          return t(`accessChannels.${ch}`, { defaultValue: ch });
+        })
+        .filter(Boolean);
+      setAccessPlanChannels(labels);
+    } catch {
+      setAccessPlanChannels(null);
+      setAccessPlanError(t('resolveAccessFailed'));
+    } finally {
+      setResolvingAccess(false);
+    }
+  }, [resolveProbeDraft, t]);
 
   const handleCommitEmail = useCallback(async () => {
     const trimmed = emailDraft.trim();
@@ -271,9 +518,9 @@ export function LiteraturePluginConfigSection() {
         ...buildTransportSafeConfig(config),
         email: trimmed || undefined,
       },
-      '已保存',
+      t('saved'),
     );
-  }, [config, emailDraft, persistUpdate]);
+  }, [config, emailDraft, persistUpdate, t]);
 
   const handleCommitLibraryUrl = useCallback(async () => {
     const trimmed = libraryUrlDraft.trim();
@@ -281,37 +528,64 @@ export function LiteraturePluginConfigSection() {
     if (trimmed === prevRaw) return;
 
     if (!trimmed) {
-      const nextInst = config.institution?.schoolName
-        ? { schoolName: config.institution.schoolName }
-        : undefined;
-      await persistUpdate(
-        {
-          ...buildTransportSafeConfig(config),
-          institution: nextInst,
-        },
-        '已保存',
-      );
+      await updateInstitution({ libraryUrl: undefined }, t('saved'));
       return;
     }
 
     const parsed = recognizeLiteratureLibraryDomain(trimmed);
     if (!parsed) {
-      toast.error('请输入以 https:// 开头的图书馆论文网址');
+      toast.error(t('invalidSchoolUrl'));
       return;
     }
 
-    await persistUpdate(
-      {
-        ...buildTransportSafeConfig(config),
-        institution: {
-          ...config.institution,
-          libraryUrl: trimmed,
-          ...(parsed.ezproxyPrefix ? { ezproxyPrefix: parsed.ezproxyPrefix } : {}),
+    const patch: Partial<LiteratureInstitutionConfig> = {
+      libraryUrl: trimmed,
+    };
+    if (parsed.mode === 'host_rewrite') {
+      patch.ezproxyMode = 'host_rewrite';
+      if (parsed.ezproxyHostPattern) {
+        patch.ezproxyHostPattern = parsed.ezproxyHostPattern;
+        setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(parsed.ezproxyHostPattern));
+      }
+      if (parsed.ezproxyPrefix) {
+        patch.ezproxyPrefix = parsed.ezproxyPrefix;
+        setEzproxyPrefixDraft(parsed.ezproxyPrefix);
+      }
+    } else if (parsed.mode === 'prefix' && parsed.ezproxyPrefix) {
+      patch.ezproxyMode = 'prefix';
+      patch.ezproxyPrefix = parsed.ezproxyPrefix;
+      setEzproxyPrefixDraft(parsed.ezproxyPrefix);
+    } else if (parsed.mode === 'webvpn' && parsed.sanitizedPortalUrl) {
+      patch.webvpnUrl = parsed.sanitizedPortalUrl;
+      setWebvpnUrlDraft(parsed.sanitizedPortalUrl);
+    } else if (parsed.mode === 'portal' && parsed.sanitizedPortalUrl) {
+      patch.portalUrl = parsed.sanitizedPortalUrl;
+      setPortalUrlDraft(parsed.sanitizedPortalUrl);
+    }
+
+    await updateInstitution(patch, t('saved'));
+  }, [config.institution?.ezproxyPrefix, config.institution?.libraryUrl, libraryUrlDraft, t, toast, updateInstitution]);
+
+  const handleEngineChange = useCallback(
+    async (nextEngine: LiteratureBrowserEngineId) => {
+      await persistUpdate(
+        {
+          ...buildTransportSafeConfig(config),
+          preferredBrowserEngine: nextEngine,
         },
-      },
-      '已保存',
-    );
-  }, [config, libraryUrlDraft, persistUpdate, toast]);
+        t('saved'),
+      );
+      void refreshInstitutionSession(currentSchoolId);
+    },
+    [config, currentSchoolId, persistUpdate, refreshInstitutionSession, t],
+  );
+
+  const handlePersistenceChange = useCallback(
+    async (nextMode: LiteratureSessionPersistenceMode) => {
+      await updateInstitution({ sessionPersistence: nextMode }, t('saved'));
+    },
+    [t, updateInstitution],
+  );
 
   const handleSaveSecret = useCallback(
     async (field: LiteratureSecretFieldName, inTdm: boolean) => {
@@ -324,18 +598,16 @@ export function LiteraturePluginConfigSection() {
 
       const payload: LiteratureConfigUpdatePayload = {
         ...buildTransportSafeConfig(config),
-        ...(inTdm
-          ? { tdm: { [field]: value } }
-          : { [field]: value }),
+        ...(inTdm ? { tdm: { [field]: value } } : { [field]: value }),
       };
 
-      const ok = await persistUpdate(payload, '密钥已更新');
+      const ok = await persistUpdate(payload, t('keyUpdated'));
       if (ok) {
         setEditingSecretField(null);
         setSecretDraftValue('');
       }
     },
-    [config, persistUpdate, secretDraftValue],
+    [config, persistUpdate, secretDraftValue, t],
   );
 
   const handleRemoveSecret = useCallback(
@@ -345,25 +617,61 @@ export function LiteraturePluginConfigSection() {
           ...buildTransportSafeConfig(config),
           clearSecrets: [field],
         },
-        '密钥已移除',
+        t('keyRemoved'),
       );
       if (editingSecretField === field) {
         setEditingSecretField(null);
         setSecretDraftValue('');
       }
     },
-    [config, editingSecretField, persistUpdate],
+    [config, editingSecretField, persistUpdate, t],
   );
 
   const handleClearLogin = useCallback(async () => {
+    try {
+      await clearInstitutionSession(currentSchoolId);
+    } catch {
+      /* Continue with config-level session clear */
+    }
     await persistUpdate(
       {
         ...buildTransportSafeConfig(config),
         clearInstitutionSession: true,
       },
-      '已清除登录状态',
+      t('clearedLogin'),
     );
-  }, [config, persistUpdate]);
+    setSessionStatus((prev) =>
+      prev ? { ...prev, sessionReady: false, activeContextOpen: false } : prev,
+    );
+    setBrowserSessionReady(false);
+  }, [config, currentSchoolId, persistUpdate, t]);
+
+  const formatEngineName = (engine: LiteratureBrowserEngineKind): string => {
+    switch (engine) {
+      case 'system_chrome':
+        return t('engineSystemChrome');
+      case 'system_edge':
+        return t('engineSystemEdge');
+      case 'managed_chromium':
+        return t('engineManagedChromium');
+    }
+  };
+
+  const formatSecretStorageLabel = (summary: LiteratureSecretSummary | undefined): string => {
+    if (!summary?.configured) return t('storageUnconfigured');
+    switch (summary.storage) {
+      case 'keychain':
+        return t('storageKeychain');
+      case 'owner_only_file':
+        return t('storageOwnerFile');
+      case 'memory':
+        return t('storageMemory');
+      case 'none':
+        return t('storageUnconfigured');
+      default:
+        return t('storageConfigured');
+    }
+  };
 
   if (loading) {
     return (
@@ -372,7 +680,7 @@ export function LiteraturePluginConfigSection() {
         data-literature-config-section
       >
         <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
-        <span>加载设置中…</span>
+        <span>{t('loading')}</span>
       </div>
     );
   }
@@ -386,29 +694,60 @@ export function LiteraturePluginConfigSection() {
 
   const statusLabel =
     schoolVisualState === 'logged'
-      ? '已登录'
+      ? t('statusLogged')
       : schoolVisualState === 'relogin_needed'
-        ? '需要重新登录'
-        : '未设置';
+        ? t('statusRelogin')
+        : t('statusUnset');
 
   const pickerButtonLabel = schoolPickerOpen
-    ? '收起'
+    ? t('collapse')
     : schoolVisualState === 'logged'
-      ? '更换学校'
+      ? t('changeSchool')
       : hasSchoolConfigured
-        ? '换学校'
-        : '选择学校';
+        ? t('switchSchool')
+        : t('selectSchool');
+
+  const ezproxyMode: LiteratureEzproxyMode = config.institution?.ezproxyMode ?? 'prefix';
+
+  const federationSelectOptions: SelectOption[] = FEDERATION_OPTIONS.map((opt) => ({
+    value: opt.id,
+    label:
+      opt.id === ''
+        ? t('federationNone')
+        : opt.id === 'custom'
+          ? t('federationCustom')
+          : opt.label,
+  }));
+
+  const ezproxyModeOptions: SelectOption[] = [
+    { value: 'prefix', label: t('ezproxyModePrefix') },
+    { value: 'host_rewrite', label: t('ezproxyModeHostRewrite') },
+  ];
+
+  const persistenceOptions: SelectOption[] = [
+    { value: 'shared', label: t('sessionPersistenceShared') },
+    { value: 'ephemeral', label: t('sessionPersistenceEphemeral') },
+  ];
+
+  const engineOptions: SelectOption[] = [
+    { value: 'auto', label: t('engineAuto') },
+    { value: 'system_chrome', label: t('engineSystemChrome') },
+    { value: 'system_edge', label: t('engineSystemEdge') },
+    { value: 'managed_chromium', label: t('engineManagedChromium') },
+  ];
 
   return (
     <div className="space-y-3" data-literature-config-section>
       {/* First screen: single School row */}
       <section
-        aria-label="学校设置"
+        aria-label={t('schoolSectionAria')}
         className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4"
       >
         <div className="flex min-h-8 items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="shrink-0 text-sm font-semibold text-[var(--ink)]">学校</span>
+            <span className="shrink-0 text-sm font-semibold text-[var(--ink)]">
+              {t('schoolLabel')}
+            </span>
             {schoolName && (
               <span className="truncate text-sm font-medium text-[var(--ink)]">{schoolName}</span>
             )}
@@ -433,7 +772,7 @@ export function LiteraturePluginConfigSection() {
                 onClick={() => void handleOpenSchoolLogin()}
                 className="inline-flex h-7 items-center rounded-lg bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)] disabled:opacity-50"
               >
-                登录学校
+                {t('loginSchool')}
               </button>
             )}
             <button
@@ -448,13 +787,9 @@ export function LiteraturePluginConfigSection() {
         </div>
 
         <div className="mt-2.5 flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-          <span>
-            {hasSchoolConfigured
-              ? '遇到学校订阅论文时将通过该校入口获取全文。'
-              : '开放获取论文无需设置，遇到付费论文时再登录学校即可。'}
-          </span>
+          <span>{hasSchoolConfigured ? t('configuredHint') : t('unconfiguredHint')}</span>
           {saving ? (
-            <span className="shrink-0 text-[var(--ink-muted)]">保存中…</span>
+            <span className="shrink-0 text-[var(--ink-muted)]">{t('saving')}</span>
           ) : savedHint ? (
             <span className="shrink-0 text-[var(--success)]" data-testid="literature-saved-hint">
               {savedHint}
@@ -462,10 +797,20 @@ export function LiteraturePluginConfigSection() {
           ) : null}
         </div>
 
+        {loginError && (
+          <div
+            data-testid="literature-config-login-error"
+            className="mt-2.5 rounded-lg border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3 py-2 text-xs text-[var(--ink)]"
+          >
+            {loginError}
+          </div>
+        )}
+
         {schoolPickerOpen && (
           <div className="mt-3 space-y-2.5 border-t border-[var(--line-subtle)] pt-3">
+            <div className="text-xs text-[var(--ink-muted)]">{t('quickFillHint')}</div>
             <div className="flex flex-wrap items-center gap-2">
-              {PRESET_SCHOOLS.map((name) => {
+              {QUICK_FILL_SCHOOLS.map((name) => {
                 const selected = schoolName === name;
                 return (
                   <button
@@ -491,7 +836,7 @@ export function LiteraturePluginConfigSection() {
                     : 'border-transparent bg-[var(--paper-inset)] text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                 }`}
               >
-                留空（不设学校）
+                {t('leaveBlank')}
               </button>
             </div>
             <div className="flex items-center gap-2">
@@ -504,8 +849,8 @@ export function LiteraturePluginConfigSection() {
                     void handlePickSchool(customSchoolDraft);
                   }
                 }}
-                placeholder="或输入其他学校名称"
-                aria-label="输入其他学校名称"
+                placeholder={t('customSchoolPlaceholder')}
+                aria-label={t('customSchoolAria')}
                 className={INPUT_CLASS}
               />
               <button
@@ -514,7 +859,7 @@ export function LiteraturePluginConfigSection() {
                 onClick={() => void handlePickSchool(customSchoolDraft)}
                 className="inline-flex h-8 shrink-0 items-center rounded-lg bg-[var(--button-primary-bg)] px-3 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-45"
               >
-                确定
+                {t('confirm')}
               </button>
             </div>
           </div>
@@ -523,7 +868,7 @@ export function LiteraturePluginConfigSection() {
 
       {/* Collapsed Advanced section */}
       <section
-        aria-label="高级设置"
+        aria-label={t('advancedAria')}
         className="overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--paper)]"
       >
         <button
@@ -532,7 +877,7 @@ export function LiteraturePluginConfigSection() {
           onClick={() => setAdvOpen((prev) => !prev)}
           className="flex h-11 w-full items-center justify-between px-4 text-sm font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
         >
-          <span>高级</span>
+          <span>{t('advanced')}</span>
           {advOpen ? (
             <ChevronDownIcon className="h-3.5 w-3.5" />
           ) : (
@@ -541,17 +886,503 @@ export function LiteraturePluginConfigSection() {
         </button>
 
         {advOpen && (
-          <div className="space-y-4 border-t border-[var(--line-subtle)] px-4 pb-4 pt-3">
-            {/* 1. Contact email */}
+          <div className="space-y-5 border-t border-[var(--line-subtle)] px-4 pb-4 pt-3">
+            {/* 1. Institution & Access Wizard (3A) */}
+            <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--paper-inset)] p-3">
+              <div>
+                <div className="text-xs font-semibold text-[var(--ink)]">
+                  {t('institutionWizardTitle')}
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                  {t('institutionIsolationHint')}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--ink-secondary)]">
+                    {t('federationLabel')}
+                  </span>
+                  <div data-testid="literature-federation-select">
+                    <CustomSelect
+                      ariaLabel={t('federationLabel')}
+                      value={config.institution?.federation ?? ''}
+                      options={federationSelectOptions}
+                      onChange={(val) => {
+                        const fed = val as '' | LiteratureInstitutionFederationId;
+                        void updateInstitution({ federation: fed || undefined });
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="literature-adv-school-id"
+                    className="block text-xs font-medium text-[var(--ink-secondary)]"
+                  >
+                    {t('schoolIdLabel')}
+                  </label>
+                  <input
+                    id="literature-adv-school-id"
+                    data-testid="literature-school-id-input"
+                    type="text"
+                    value={schoolIdDraft}
+                    onChange={(e) => setSchoolIdDraft(e.target.value)}
+                    onBlur={() => {
+                      if (schoolIdDraft.trim() !== (config.institution?.schoolId ?? '')) {
+                        void updateInstitution({ schoolId: schoolIdDraft || undefined });
+                      }
+                    }}
+                    placeholder={t('schoolIdPlaceholder')}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="literature-adv-entity-id"
+                  className="block text-xs font-medium text-[var(--ink-secondary)]"
+                >
+                  {t('entityIdLabel')}
+                </label>
+                <input
+                  id="literature-adv-entity-id"
+                  data-testid="literature-entity-id-input"
+                  type="text"
+                  value={entityIdDraft}
+                  onChange={(e) => setEntityIdDraft(e.target.value)}
+                  onBlur={() => {
+                    if (entityIdDraft.trim() !== (config.institution?.entityId ?? '')) {
+                      void updateInstitution({ entityId: entityIdDraft || undefined });
+                    }
+                  }}
+                  placeholder={t('entityIdPlaceholder')}
+                  className={`${INPUT_CLASS} font-mono`}
+                />
+              </div>
+
+              {/* Single Library Link input with automatic EZProxy/WebVPN domain recognition */}
+              <div className="space-y-1">
+                <label
+                  htmlFor="literature-adv-lib-url"
+                  className="block text-xs font-medium text-[var(--ink-secondary)]"
+                >
+                  {t('libraryUrlLabel')}
+                </label>
+                <input
+                  id="literature-adv-lib-url"
+                  type="text"
+                  value={libraryUrlDraft}
+                  onChange={(e) => setLibraryUrlDraft(e.target.value)}
+                  onBlur={() => void handleCommitLibraryUrl()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCommitLibraryUrl();
+                  }}
+                  placeholder={t('libraryUrlPlaceholder')}
+                  className={`${INPUT_CLASS} font-mono`}
+                />
+                {recognizedLibrary && (
+                  <div
+                    data-testid="literature-recognized-domain"
+                    className="text-xs text-[var(--ink-muted)]"
+                  >
+                    {t('recognizedDomain')}
+                    <span className="font-mono text-[var(--ink)]">{recognizedLibrary.domain}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="literature-adv-webvpn"
+                    className="block text-xs font-medium text-[var(--ink-secondary)]"
+                  >
+                    {t('webvpnUrlLabel')}
+                  </label>
+                  <input
+                    id="literature-adv-webvpn"
+                    data-testid="literature-webvpn-input"
+                    type="text"
+                    value={webvpnUrlDraft}
+                    onChange={(e) => setWebvpnUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      if (webvpnUrlDraft.trim() !== (config.institution?.webvpnUrl ?? '')) {
+                        void updateInstitution({ webvpnUrl: webvpnUrlDraft || undefined });
+                      }
+                    }}
+                    placeholder={t('webvpnUrlPlaceholder')}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="literature-adv-portal"
+                    className="block text-xs font-medium text-[var(--ink-secondary)]"
+                  >
+                    {t('portalUrlLabel')}
+                  </label>
+                  <input
+                    id="literature-adv-portal"
+                    data-testid="literature-portal-input"
+                    type="text"
+                    value={portalUrlDraft}
+                    onChange={(e) => setPortalUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      if (portalUrlDraft.trim() !== (config.institution?.portalUrl ?? '')) {
+                        void updateInstitution({ portalUrl: portalUrlDraft || undefined });
+                      }
+                    }}
+                    placeholder={t('portalUrlPlaceholder')}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+              </div>
+
+              {/* Dual-mode EZProxy */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--ink-secondary)]">
+                    {t('ezproxyModeLabel')}
+                  </span>
+                  <div data-testid="literature-ezproxy-mode-select">
+                    <CustomSelect
+                      ariaLabel={t('ezproxyModeLabel')}
+                      value={ezproxyMode}
+                      options={ezproxyModeOptions}
+                      onChange={(val) =>
+                        void updateInstitution({
+                          ezproxyMode: val as LiteratureEzproxyMode,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+
+                {ezproxyMode === 'prefix' ? (
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="literature-adv-ezproxy-prefix"
+                      className="block text-xs font-medium text-[var(--ink-secondary)]"
+                    >
+                      {t('ezproxyPrefixLabel')}
+                    </label>
+                    <input
+                      id="literature-adv-ezproxy-prefix"
+                      data-testid="literature-ezproxy-prefix-input"
+                      type="text"
+                      value={ezproxyPrefixDraft}
+                      onChange={(e) => setEzproxyPrefixDraft(e.target.value)}
+                      onBlur={() => {
+                        if (
+                          ezproxyPrefixDraft.trim() !== (config.institution?.ezproxyPrefix ?? '')
+                        ) {
+                          void updateInstitution({
+                            ezproxyPrefix: ezproxyPrefixDraft || undefined,
+                          });
+                        }
+                      }}
+                      placeholder={t('ezproxyPrefixPlaceholder')}
+                      className={`${INPUT_CLASS} font-mono`}
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <label
+                      htmlFor="literature-adv-ezproxy-pattern"
+                      className="block text-xs font-medium text-[var(--ink-secondary)]"
+                    >
+                      {t('ezproxyHostPatternLabel')}
+                    </label>
+                    <input
+                      id="literature-adv-ezproxy-pattern"
+                      data-testid="literature-ezproxy-host-pattern-input"
+                      type="text"
+                      value={ezproxyHostPatternDraft}
+                      onChange={(e) => setEzproxyHostPatternDraft(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = ezproxyHostPatternDraft.trim();
+                        const existing = config.institution?.ezproxyHostPattern ?? undefined;
+                        if (!trimmed) {
+                          if (existing) {
+                            void updateInstitution({ ezproxyHostPattern: undefined });
+                          }
+                          return;
+                        }
+                        const serialized = serializeEzproxyPatternForBackend(trimmed);
+                        if (!serialized) {
+                          toast.error(t('invalidHostPattern'));
+                          setEzproxyHostPatternDraft(formatEzproxyPatternForDisplay(existing));
+                          return;
+                        }
+                        const normalizedDisplay = formatEzproxyPatternForDisplay(serialized);
+                        if (normalizedDisplay !== ezproxyHostPatternDraft) {
+                          setEzproxyHostPatternDraft(normalizedDisplay);
+                        }
+                        if (serialized !== existing) {
+                          void updateInstitution({
+                            ezproxyHostPattern: serialized,
+                          });
+                        }
+                      }}
+                      placeholder={t('ezproxyHostPatternPlaceholder')}
+                      className={`${INPUT_CLASS} font-mono`}
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="literature-adv-openurl"
+                    className="block text-xs font-medium text-[var(--ink-secondary)]"
+                  >
+                    {t('openUrlLabel')}
+                  </label>
+                  <input
+                    id="literature-adv-openurl"
+                    data-testid="literature-openurl-input"
+                    type="text"
+                    value={openUrlDraft}
+                    onChange={(e) => setOpenUrlDraft(e.target.value)}
+                    onBlur={() => {
+                      if (openUrlDraft.trim() !== (config.institution?.openUrlResolver ?? '')) {
+                        void updateInstitution({ openUrlResolver: openUrlDraft || undefined });
+                      }
+                    }}
+                    placeholder={t('openUrlPlaceholder')}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="literature-adv-campus-proxy"
+                    className="block text-xs font-medium text-[var(--ink-secondary)]"
+                  >
+                    {t('campusProxyLabel')}
+                  </label>
+                  <input
+                    id="literature-adv-campus-proxy"
+                    data-testid="literature-campus-proxy-input"
+                    type="text"
+                    value={campusProxyDraft}
+                    onChange={(e) => setCampusProxyDraft(e.target.value)}
+                    onBlur={() => {
+                      if (campusProxyDraft.trim() !== (config.institution?.campusProxyUrl ?? '')) {
+                        void updateInstitution({ campusProxyUrl: campusProxyDraft || undefined });
+                      }
+                    }}
+                    placeholder={t('campusProxyPlaceholder')}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
+              </div>
+
+              {/* P1-8 & P2-9: Resolve institution access plan preview */}
+              <div className="space-y-2 border-t border-[var(--line-subtle)] pt-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="literature-resolve-probe-input"
+                    value={resolveProbeDraft}
+                    onChange={(e) => setResolveProbeDraft(e.target.value)}
+                    placeholder={t('resolveProbePlaceholder')}
+                    aria-label={t('resolveProbePlaceholder')}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="literature-resolve-access-btn"
+                    disabled={resolvingAccess}
+                    onClick={() => void handleResolveAccessPlan()}
+                    className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
+                  >
+                    {resolvingAccess ? t('resolveAccessChecking') : t('resolveAccessButton')}
+                  </button>
+                </div>
+                {accessPlanError && (
+                  <div
+                    data-testid="literature-access-plan-result"
+                    className="text-xs text-[var(--ink-secondary)]"
+                  >
+                    {accessPlanError}
+                  </div>
+                )}
+                {!accessPlanError && accessPlanChannels !== null && (
+                  <div
+                    data-testid="literature-access-plan-result"
+                    className="text-xs text-[var(--ink-secondary)]"
+                  >
+                    {accessPlanChannels.length > 0
+                      ? accessPlanChannels.join(' → ')
+                      : t('resolveAccessEmpty')}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 2. Cross-workspace School Login Session Management (2B) */}
+            <div className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--paper-inset)] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-[var(--ink)]">
+                    {t('sessionSectionTitle')}
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                    {t('sessionSharedHint')}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="literature-open-login-window-btn"
+                    disabled={saving}
+                    onClick={() => void handleOpenSchoolLogin()}
+                    className="inline-flex h-7 items-center rounded-lg bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)] disabled:opacity-45"
+                  >
+                    {t('openLoginWindow')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="literature-clear-login-btn"
+                    disabled={
+                      (!effectiveSessionReady && !sessionStatus?.legacyProfileDetected) || saving
+                    }
+                    onClick={() => void handleClearLogin()}
+                    className="inline-flex h-7 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
+                  >
+                    {t('clearLogin')}
+                  </button>
+                </div>
+              </div>
+
+              <div
+                data-testid="literature-session-summary"
+                className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]"
+              >
+                <span>
+                  {effectiveSessionReady ? t('sessionReady') : t('sessionNotReady')}
+                </span>
+                {sessionStatus?.schoolId && (
+                  <span className="rounded bg-[var(--paper-elevated)] px-1.5 py-0.5 font-mono text-[var(--ink-muted)]">
+                    {t('sessionCurrentSchool', { schoolId: sessionStatus.schoolId })}
+                  </span>
+                )}
+                {sessionStatus?.activeEngine && (
+                  <span className="rounded bg-[var(--paper-elevated)] px-1.5 py-0.5 text-[var(--ink-muted)]">
+                    {formatEngineName(sessionStatus.activeEngine)}
+                  </span>
+                )}
+                {sessionStatus?.activeContextOpen && (
+                  <span className="rounded bg-[var(--paper-elevated)] px-1.5 py-0.5 text-[var(--success)]">
+                    {t('sessionActiveWindow')}
+                  </span>
+                )}
+                {typeof sessionStatus?.authEpoch === 'number' && sessionStatus.authEpoch > 0 && (
+                  <span className="font-mono text-[var(--ink-muted)]">
+                    {t('sessionAuthEpoch', { epoch: sessionStatus.authEpoch })}
+                  </span>
+                )}
+              </div>
+
+              {loginError && (
+                <div
+                  data-testid="literature-config-login-error-2b"
+                  className="rounded-lg border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {loginError}
+                </div>
+              )}
+
+              {sessionStatus?.legacyProfileDetected && (
+                <div
+                  data-testid="literature-legacy-session-hint"
+                  className="rounded-lg border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-2.5 py-1.5 text-xs text-[var(--ink-secondary)]"
+                >
+                  {t('legacyProfileHint')}
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--ink-secondary)]">
+                  {t('sessionPersistenceLabel')}
+                </span>
+                <div data-testid="literature-persistence-select">
+                  <CustomSelect
+                    ariaLabel={t('sessionPersistenceLabel')}
+                    value={config.institution?.sessionPersistence ?? 'shared'}
+                    options={persistenceOptions}
+                    onChange={(val) =>
+                      void handlePersistenceChange(val as LiteratureSessionPersistenceMode)
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* 3. Browser Engine Preference (1B) */}
+            <div className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--paper-inset)] p-3">
+              <div>
+                <div className="text-xs font-semibold text-[var(--ink)]">
+                  {t('engineSectionTitle')}
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{t('engineHint')}</p>
+              </div>
+
+              <div data-testid="literature-engine-select">
+                <CustomSelect
+                  ariaLabel={t('engineSectionTitle')}
+                  value={config.preferredBrowserEngine ?? 'auto'}
+                  options={engineOptions}
+                  onChange={(val) =>
+                    void handleEngineChange(val as LiteratureBrowserEngineId)
+                  }
+                />
+              </div>
+
+              {sessionStatus?.availableEngines && sessionStatus.availableEngines.length > 0 && (
+                <div
+                  data-testid="literature-engine-probes"
+                  className="divide-y divide-[var(--line-subtle)] overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)]"
+                >
+                  {sessionStatus.availableEngines.map((probe) => (
+                    <div
+                      key={probe.engine}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs"
+                    >
+                      <span className="font-medium text-[var(--ink)]">
+                        {formatEngineName(probe.engine)}
+                      </span>
+                      <span
+                        className={
+                          probe.available ? 'text-[var(--success)]' : 'text-[var(--ink-muted)]'
+                        }
+                      >
+                        {probe.available
+                          ? t('engineAvailable')
+                          : probe.reason || t('engineUnavailable')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 4. Contact email */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="literature-adv-email"
                   className="text-xs font-semibold text-[var(--ink-secondary)]"
                 >
-                  联系邮箱（选填）
+                  {t('emailLabel')}
                 </label>
-                <span className="text-xs text-[var(--ink-muted)]">补充开放获取全文查询来源</span>
+                <span className="text-xs text-[var(--ink-muted)]">{t('emailHint')}</span>
               </div>
               <input
                 id="literature-adv-email"
@@ -567,30 +1398,41 @@ export function LiteraturePluginConfigSection() {
               />
             </div>
 
-            {/* 2. Publisher API keys (redacted last4 only — never pre-fills plaintext) */}
+            {/* 5. Publisher API keys (redacted last4 + storage status only) */}
             <div className="space-y-1.5">
-              <span className="block text-xs font-semibold text-[var(--ink-secondary)]">
-                出版商密钥（选填）
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-xs font-semibold text-[var(--ink-secondary)]">
+                  {t('secretsTitle')}
+                </span>
+                <span className="text-xs text-[var(--ink-muted)]">{t('secretsHint')}</span>
+              </div>
               <div className="overflow-hidden rounded-lg border border-[var(--line)]">
                 {PUBLISHER_SECRET_ROWS.map((row, idx) => {
                   const summary = secrets[row.field];
                   const isEditing = editingSecretField === row.field;
                   const maskedTail = summary?.configured
                     ? `••••${summary.last4 || '****'}`
-                    : '未配置';
+                    : t('storageUnconfigured');
                   return (
                     <div
                       key={row.field}
                       className={idx > 0 ? 'border-t border-[var(--line-subtle)]' : undefined}
                     >
-                      <div className="flex min-h-9 items-center justify-between gap-2 bg-[var(--paper-elevated)] px-3 py-1 text-xs">
+                      <div className="flex min-h-9 flex-wrap items-center justify-between gap-2 bg-[var(--paper-elevated)] px-3 py-1.5 text-xs">
                         <span className="w-28 shrink-0 font-medium text-[var(--ink)]">
                           {row.label}
                         </span>
-                        <span className="min-w-0 flex-1 font-mono text-[var(--ink-muted)]">
-                          {maskedTail}
-                        </span>
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                          <span className="font-mono text-[var(--ink-muted)]">{maskedTail}</span>
+                          {summary?.configured && (
+                            <span
+                              data-testid={`literature-key-storage-${row.field}`}
+                              className="text-xs text-[var(--ink-muted)]"
+                            >
+                              {formatSecretStorageLabel(summary)}
+                            </span>
+                          )}
+                        </div>
                         <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
@@ -601,7 +1443,7 @@ export function LiteraturePluginConfigSection() {
                             }}
                             className="h-7 rounded-md px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                           >
-                            {summary?.configured ? '更换' : '填写'}
+                            {summary?.configured ? t('keyEdit') : t('keyFill')}
                           </button>
                           {summary?.configured && (
                             <button
@@ -611,7 +1453,7 @@ export function LiteraturePluginConfigSection() {
                               onClick={() => void handleRemoveSecret(row.field)}
                               className="h-7 rounded-md px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:opacity-50"
                             >
-                              移除
+                              {t('keyRemove')}
                             </button>
                           )}
                         </div>
@@ -633,8 +1475,8 @@ export function LiteraturePluginConfigSection() {
                                 setSecretDraftValue('');
                               }
                             }}
-                            placeholder={row.placeholder}
-                            aria-label={row.placeholder}
+                            placeholder={t(`secretPlaceholders.${row.field}`)}
+                            aria-label={t(`secretPlaceholders.${row.field}`)}
                             className={`${INPUT_CLASS} font-mono`}
                           />
                           <button
@@ -643,7 +1485,7 @@ export function LiteraturePluginConfigSection() {
                             onClick={() => void handleSaveSecret(row.field, row.inTdm)}
                             className="inline-flex h-8 shrink-0 items-center rounded-lg bg-[var(--button-primary-bg)] px-2.5 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-45"
                           >
-                            保存
+                            {t('keySave')}
                           </button>
                           <button
                             type="button"
@@ -653,7 +1495,7 @@ export function LiteraturePluginConfigSection() {
                             }}
                             className="inline-flex h-8 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
                           >
-                            取消
+                            {t('keyCancel')}
                           </button>
                         </div>
                       )}
@@ -663,58 +1505,52 @@ export function LiteraturePluginConfigSection() {
               </div>
             </div>
 
-            {/* 3. Single Library Link input with automatic EZProxy domain recognition */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="literature-adv-lib-url"
-                className="block text-xs font-semibold text-[var(--ink-secondary)]"
-              >
-                图书馆链接（选填）
-              </label>
-              <input
-                id="literature-adv-lib-url"
-                type="text"
-                value={libraryUrlDraft}
-                onChange={(e) => setLibraryUrlDraft(e.target.value)}
-                onBlur={() => void handleCommitLibraryUrl()}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleCommitLibraryUrl();
-                }}
-                placeholder="粘贴一条从学校图书馆打开的论文网址"
-                className={`${INPUT_CLASS} font-mono`}
-              />
-              {recognizedLibrary && (
-                <div
-                  data-testid="literature-recognized-domain"
-                  className="text-xs text-[var(--ink-muted)]"
-                >
-                  已识别图书馆域名：
-                  <span className="font-mono text-[var(--ink)]">{recognizedLibrary.domain}</span>
-                </div>
-              )}
-            </div>
-
-            {/* 4. Clear institutional login */}
-            <div className="space-y-1.5 border-t border-[var(--line-subtle)] pt-3">
+            {/* 6. Local Zotero Integration Status (127.0.0.1:23119) */}
+            <div
+              data-testid="literature-zotero-status"
+              className="space-y-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-inset)] p-3"
+            >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--ink-secondary)]">
-                  下载目录与登录状态
-                </span>
-                <span className="font-mono text-xs text-[var(--ink-muted)]">工作区 / papers/</span>
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-xs text-[var(--ink-muted)]">
-                  {browserSessionReady ? '当前保留学校登录状态' : '当前无已保存的登录状态'}
+                <span className="text-xs font-semibold text-[var(--ink)]">
+                  {t('zoteroSectionTitle')}
                 </span>
                 <button
                   type="button"
-                  disabled={!browserSessionReady || saving}
-                  onClick={() => void handleClearLogin()}
-                  className="inline-flex h-7 shrink-0 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
+                  disabled={zoteroChecking}
+                  onClick={() => void refreshZoteroStatus()}
+                  className="inline-flex h-7 items-center rounded-lg border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)] disabled:opacity-45"
                 >
-                  清除登录
+                  {zoteroChecking ? t('zoteroChecking') : t('zoteroRefresh')}
                 </button>
               </div>
+              <div className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                <span
+                  aria-hidden="true"
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    zoteroStatus?.connectorAvailable || zoteroStatus?.running
+                      ? 'bg-[var(--success)]'
+                      : 'bg-[var(--ink-faint)]'
+                  }`}
+                />
+                <span>
+                  {zoteroStatus?.connectorAvailable || zoteroStatus?.running
+                    ? t('zoteroConnected', {
+                        version: zoteroStatus.version ? ` (v${zoteroStatus.version})` : '',
+                      })
+                    : t('zoteroOffline')}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--ink-muted)]">{t('zoteroHint')}</p>
+            </div>
+
+            {/* 7. Download folder footer */}
+            <div className="flex items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3">
+              <span className="text-xs font-semibold text-[var(--ink-secondary)]">
+                {t('downloadDirTitle')}
+              </span>
+              <span className="font-mono text-xs text-[var(--ink-muted)]">
+                {t('downloadDirValue')}
+              </span>
             </div>
           </div>
         )}

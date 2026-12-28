@@ -3,6 +3,8 @@ import { expect, it, vi } from 'vitest';
 import { LiteratureHost, LiteratureCards, LiteraturePane, LiteraturePill } from './LiteratureHost';
 import { DirectoryPanelTabs } from '@/components/directory-panel/DirectoryPanelTabs';
 import * as api from '@/api/literatureV2';
+import * as v3Api from '@/api/literatureV3';
+import * as configApi from '@/api/literatureConfig';
 import type { Message } from '@/types/chat';
 
 const services = vi.hoisted(() => ({
@@ -10,12 +12,51 @@ const services = vi.hoisted(() => ({
   downloadFileBytes: vi.fn(async () => new ArrayBuffer(42)),
   readFileAsBlobUrl: vi.fn(async () => ({ blobUrl: 'blob:unsupported', revoke: vi.fn() })),
   invoke: vi.fn(async () => ({})),
+  openExternal: vi.fn(async (_url: string) => {}),
 }));
 vi.mock('@/hooks/useWorkspaceFileService', () => ({ useWorkspaceFileService: () => services }));
+vi.mock('@/utils/openExternal', () => ({
+  openExternal: (url: string) => services.openExternal(url),
+}));
 vi.mock('@/components/richdoc/PdfViewer', () => ({
   default: ({ bytes }: { bytes: ArrayBuffer }) => <div>PDF bytes {bytes.byteLength}</div>,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: services.invoke }));
+vi.mock('@/api/literatureConfig', () => ({
+  fetchLiteratureConfig: vi.fn(async () => ({
+    success: true,
+    config: {
+      defaultDiscipline: 'all',
+      institution: {
+        schoolId: 'pku',
+        schoolName: '北京大学',
+        webvpnUrl: 'https://webvpn.pku.edu.cn',
+        sessionPersistence: 'shared',
+      },
+    },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  })),
+}));
+vi.mock('@/api/literatureV3', () => ({
+  openInstitutionLogin: vi.fn(async () => ({ success: true, schoolId: 'pku', engine: 'system_chrome' })),
+  openInstitutionExternal: vi.fn(async (url: string) => ({ success: true, url, opened: false })),
+  claimLiteratureJobFile: vi.fn(async () => ({ success: true, status: 200 })),
+  resumeLiteratureJob: vi.fn(async () => ({ success: true })),
+  fetchZoteroStatus: vi.fn(async () => ({
+    success: true,
+    running: true,
+    connectorAvailable: true,
+    localApiEnabled: true,
+    version: '7.0.10',
+  })),
+  saveLiteratureToZotero: vi.fn(async () => ({ success: true, ok: true, savedCount: 2, status: 201 })),
+  prepareLiteratureKb: vi.fn(async () => ({
+    success: true,
+    items: [{ bibKey: 'ok1', title: 'P1', filePath: 'C:/project/papers/ok1.pdf', alreadyIngested: false }],
+    skipped: [{ bibKey: 'abs1', reason: 'abstractOnly' }],
+  })),
+}));
 vi.mock('@/api/literatureV2', () => ({
   skipLiteratureJobLogin: vi.fn(async () => ({ success: true })),
   resumeLiteratureJobLogin: vi.fn(async () => ({ success: true })),
@@ -243,7 +284,8 @@ it('loads PDF-only papers through the canvas viewer without framing blob URLs', 
   expect(services.downloadFileBytes).toHaveBeenCalledWith({ path: 'papers/p.pdf' });
   expect(container.querySelector('iframe')).toBeNull();
 });
-it('skips and rechecks via distinct routes and opens the native login window', async () => {
+it('skips and rechecks via distinct routes and opens v3 institution login with school config (never article URL)', async () => {
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
   jobs({});
   render(
     <LiteratureHost {...props}>
@@ -252,10 +294,17 @@ it('skips and rechecks via distinct routes and opens the native login window', a
   );
   fireEvent.click(await screen.findByText('登录学校'));
   await waitFor(() =>
-    expect(services.invoke).toHaveBeenCalledWith('cmd_literature_open_login_window', {
-      url: 'https://publisher.example/p',
-      targetDir: 'C:/project/papers',
-    }),
+    expect(v3Api.openInstitutionLogin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        schoolId: 'pku',
+        persistence: 'shared',
+        loginUrl: 'https://webvpn.pku.edu.cn',
+      }),
+    ),
+  );
+  expect(services.invoke).not.toHaveBeenCalledWith(
+    'cmd_literature_open_login_window',
+    expect.anything(),
   );
   for (const label of ['跳过这 1 篇', '重新检查']) {
     fireEvent.click(screen.getByRole('button', { name: '更多选项' }));
@@ -390,9 +439,200 @@ it('only starts collecting after explicit consent and stops on return', async ()
   expect(screen.getByTestId('literature-downloads-watching')).toHaveTextContent('已自动认领 1 / 1 篇');
   fireEvent.click(screen.getByText('返回登录选项'));
   await waitFor(() => expect(services.invoke).toHaveBeenCalledWith('cmd_literature_claim_stop_wait'));
-  expect(open).toHaveBeenCalledWith('https://publisher.example/p', '_blank', 'noopener,noreferrer');
+  expect(services.openExternal).toHaveBeenCalledWith('https://publisher.example/p');
   expect(services.invoke).toHaveBeenCalledWith('cmd_literature_claim_set_consent', {consented: false});
   services.invoke.mockResolvedValue({});
   open.mockRestore();
   Reflect.deleteProperty(navigator, 'locks');
+});
+
+it('P1-5: blocks openExternal when open-external returns 400 validation failure, and falls back only when success:true & opened:false', async () => {
+  services.openExternal.mockClear();
+  vi.mocked(v3Api.openInstitutionExternal)
+    .mockResolvedValueOnce({ success: false, status: 400, error: 'Blocked private IP' })
+    .mockResolvedValueOnce({ success: true, url: 'https://cnki.example/1', opened: false });
+
+  jobs({
+    status: 'completed',
+    items: [
+      {
+        itemId: 'cf1',
+        rawQuery: 'q',
+        title: 'Challenge Paper',
+        status: 'failed',
+        accessState: 'CHALLENGE_REQUIRED',
+        landingUrl: 'http://127.0.0.1/internal',
+      },
+    ],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  const btn = await screen.findByRole('button', { name: '用系统浏览器打开' });
+  fireEvent.click(btn);
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('Blocked private IP');
+  });
+  expect(services.openExternal).not.toHaveBeenCalled();
+
+  fireEvent.click(btn);
+  await waitFor(() => {
+    expect(services.openExternal).toHaveBeenCalledWith('https://cnki.example/1');
+  });
+});
+
+it('P1-3, P1-4, P2-4, P2-5: wires RATE_LIMITED resume (includeRateLimited:true), KB execute:false feedback, Zotero push feedback, and retryMissing filtering', async () => {
+  vi.mocked(v3Api.resumeLiteratureJob).mockClear();
+  vi.mocked(v3Api.prepareLiteratureKb).mockClear();
+  vi.mocked(v3Api.saveLiteratureToZotero).mockClear();
+  vi.mocked(api.createLiteratureJob).mockClear();
+  vi.mocked(configApi.fetchLiteratureConfig).mockResolvedValueOnce({
+    success: true,
+    config: { defaultDiscipline: 'all' },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  });
+
+  const entry = {
+    bibKey: 'ok1',
+    title: 'Ok Paper',
+    authors: ['A'],
+    doi: '10.1/ok',
+    localPdfPath: 'C:/project/papers/ok1.pdf',
+    localMdPath: '',
+  };
+  vi.mocked(api.fetchLiteratureLedger).mockResolvedValue({
+    success: true,
+    index: { entries: [entry] },
+  } as unknown as api.LiteratureLedgerResponse);
+
+  jobs({
+    status: 'completed',
+    items: [
+      { itemId: 'ok1', rawQuery: '10.1/ok', doi: '10.1/ok', bibKey: 'ok1', title: 'Ok Paper', status: 'completed' },
+      { itemId: 'rl1', rawQuery: '10.1/rl', title: 'Rate Limited Paper', status: 'rate_limited', retryAfterIso: '15:30' },
+      { itemId: 'unsub', rawQuery: '10.1/unsub', title: 'Unsubscribed Paper', status: 'failed', failureCode: 'institution_not_subscribed' },
+      { itemId: 'net', rawQuery: '10.1/net', doi: '10.1/net', title: 'Offline Paper', status: 'failed', failureCode: 'network_offline' },
+    ],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  // P1-3: RATE_LIMITED retry sends includeRateLimited:true
+  fireEvent.click(await screen.findByTestId('literature-resume-rate-limited-rl1'));
+  await waitFor(() => {
+    expect(v3Api.resumeLiteratureJob).toHaveBeenCalledWith('j', {
+      includeLoginNeeded: false,
+      includeRateLimited: true,
+    });
+  });
+
+  // P2-4: Zotero push renders visible feedback
+  const zoteroBtn = await screen.findByTestId('literature-zotero-push-btn');
+  await waitFor(() => expect(zoteroBtn).toBeEnabled());
+  fireEvent.click(zoteroBtn);
+  await waitFor(() => {
+    expect(v3Api.saveLiteratureToZotero).toHaveBeenCalled();
+    expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('已推送 2 篇至 Zotero');
+  });
+
+  // P1-4 & P2-12: KB prepare uses execute:false and renders honest staged-only counts
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: '整理到知识库' }));
+  await waitFor(() => {
+    expect(v3Api.prepareLiteratureKb).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspace: props.workspace,
+        execute: false,
+      }),
+    );
+    expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('已整理 1 篇');
+  });
+
+  // P2-5: retryMissing excludes institution_not_subscribed and only retries network_offline
+  fireEvent.click(screen.getByTestId('literature-retry-missing-btn'));
+  await waitFor(() => {
+    expect(api.createLiteratureJob).toHaveBeenCalledTimes(1);
+    expect(api.createLiteratureJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [expect.objectContaining({ doi: '10.1/net' })],
+      }),
+    );
+  });
+});
+
+it('P2-10 & P2-11: surfaces school-not-configured notice when institution is unset and shows real error message when RATE_LIMITED resume throws', async () => {
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
+  vi.mocked(v3Api.resumeLiteratureJob).mockRejectedValueOnce(new Error('Job not found'));
+  vi.mocked(configApi.fetchLiteratureConfig).mockResolvedValueOnce({
+    success: true,
+    config: { defaultDiscipline: 'all' },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  });
+
+  jobs({
+    status: 'completed',
+    items: [
+      { itemId: 'auth1', rawQuery: 'q1', title: 'Auth Paper', status: 'login_needed' },
+      { itemId: 'rl1', rawQuery: 'q2', title: 'Rate Paper', status: 'rate_limited', retryAfterIso: '15:30' },
+    ],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  // P2-10: clicking open login without institution config shows notice instead of opening empty window
+  fireEvent.click(await screen.findByRole('button', { name: '打开登录窗口' }));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('配置学校');
+  });
+  expect(v3Api.openInstitutionLogin).not.toHaveBeenCalled();
+
+  // P2-11: RATE_LIMITED resume catch surfaces real error message ("Job not found"), not cooldown text
+  fireEvent.click(screen.getByTestId('literature-resume-rate-limited-rl1'));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-action-notice')).toHaveTextContent('Job not found');
+  });
+});
+
+it('P2-20: does not open scholar.google.com when institution only has schoolName without URL fields', async () => {
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
+  vi.mocked(configApi.fetchLiteratureConfig).mockResolvedValueOnce({
+    success: true,
+    config: {
+      defaultDiscipline: 'all',
+      institution: { schoolName: '北京大学' },
+    },
+    configPath: '/tmp/config.json',
+    browserSessionReady: false,
+  });
+
+  jobs({
+    status: 'completed',
+    items: [{ itemId: 'auth1', rawQuery: 'q1', title: 'Auth Paper', status: 'login_needed' }],
+  });
+
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+    </LiteratureHost>,
+  );
+
+  fireEvent.click(await screen.findByRole('button', { name: '打开登录窗口' }));
+  await waitFor(() => {
+    expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('配置学校');
+  });
+  expect(v3Api.openInstitutionLogin).not.toHaveBeenCalled();
 });

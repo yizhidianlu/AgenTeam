@@ -14,11 +14,18 @@ import {
   type ReactNode,
 } from 'react';
 import * as api from '@/api/literatureV2';
+import * as v3Api from '@/api/literatureV3';
+import { fetchLiteratureConfig } from '@/api/literatureConfig';
+import { resolveInstitutionLoginUrl } from '@/features/plugins/LiteraturePluginConfigSection';
 import type { Message } from '@/types/chat';
-import type {
-  LiteratureJobRecord as Job,
-  LiteratureLedgerEntry as Entry,
+import type { LiteratureConfig } from '../../../shared/literatureConfig';
+import {
+  getLiteratureFailureDisplay,
+  type LiteratureJobItem,
+  type LiteratureJobRecord as Job,
+  type LiteratureLedgerEntry as Entry,
 } from '../../../shared/literatureV2';
+import type { LiteratureZoteroStatus } from '../../../shared/literatureV3';
 import {
   literatureResults,
   normalize,
@@ -64,6 +71,7 @@ type View = {
 function useHost(props: Props) {
   const { workspace, session, enabled, refresh, messages } = props;
   const [version, reload] = useState(0);
+  const [config, setConfig] = useState<LiteratureConfig | undefined>();
   const [state, set] = useState<{
     workspace: string;
     entries: Entry[];
@@ -86,6 +94,24 @@ function useHost(props: Props) {
     fail(false);
     reload((v) => v + 1);
   };
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    void fetchLiteratureConfig()
+      .then((res) => {
+        if (active && res?.success && res.config) {
+          setConfig(res.config);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          console.warn('[LiteratureHost] Failed to load literature config:', err);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [enabled, version]);
   useEffect(() => {
     if (!workspace) return;
     let stopped = false,
@@ -167,6 +193,7 @@ function useHost(props: Props) {
   };
   return {
     props,
+    config,
     version,
     available,
     entries,
@@ -334,9 +361,58 @@ export function LiteratureCards() {
     </div>
   );
 }
+function isRetryableFailedItem(item: LiteratureJobItem): boolean {
+  if (item.status !== 'failed') return false;
+  if (
+    item.accessState === 'NOT_ENTITLED' ||
+    item.accessState === 'READ_ONLY' ||
+    item.accessState === 'NEEDS_REVIEW'
+  ) {
+    return false;
+  }
+  const code = item.failureCode ?? 'no_legal_free_fulltext';
+  if (code === 'content_mismatch' || code === 'institution_not_subscribed') return false;
+  return getLiteratureFailureDisplay(code).suggestedActions.includes('retry');
+}
+
 function JobCard({ job }: { job: Job }) {
+  const { t } = useTranslation('chat', { keyPrefix: 'literatureCards' });
   const h = useLiterature()!;
   const { jobId: id, items } = job;
+  const [loginNotice, setLoginNotice] = useState<string>('');
+  const [actionNotice, setActionNotice] = useState<string>('');
+  const [zoteroStatus, setZoteroStatus] = useState<LiteratureZoteroStatus | null>(null);
+  const [retryingMissing, setRetryingMissing] = useState(false);
+  const retryingMissingRef = useRef(false);
+
+  useEffect(() => {
+    if (job.status !== 'completed') return;
+    let active = true;
+    void v3Api
+      .fetchZoteroStatus()
+      .then((res) => {
+        if (!active || !res.success) return;
+        setZoteroStatus({
+          running: Boolean(res.running),
+          connectorAvailable: Boolean(res.connectorAvailable),
+          localApiEnabled: Boolean(res.localApiEnabled),
+          ...(res.version ? { version: res.version } : {}),
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setZoteroStatus({
+            running: false,
+            connectorAvailable: false,
+            localApiEnabled: false,
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [job.status]);
+
   const { generation, ...claim } = useDownloadClaim(
     h.props.workspace,
     h.props.enabled &&
@@ -368,22 +444,222 @@ function JobCard({ job }: { job: Job }) {
       />
     );
   const login = items.find((i) => i.status === 'login_needed' && original(i));
-  const school = (url: string) =>
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) =>
-        invoke('cmd_literature_open_login_window', {
-          url,
-          targetDir: h.props.workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/papers',
-        }),
-      )
-      .catch(() => h.fail(true));
+  const openSchool = (targetItem?: LiteratureJobItem) => {
+    setLoginNotice('');
+    const inst = h.config?.institution;
+    const hasConfiguredUrl = Boolean(
+      inst?.webvpnUrl?.trim() ||
+        inst?.portalUrl?.trim() ||
+        inst?.ezproxyPrefix?.trim() ||
+        inst?.libraryUrl?.trim() ||
+        inst?.openUrlResolver?.trim() ||
+        inst?.ezproxyHostPattern?.trim(),
+    );
+    if (!inst || !hasConfiguredUrl) {
+      setLoginNotice(t('schoolNotConfigured'));
+      return;
+    }
+    const loginUrl = resolveInstitutionLoginUrl(inst);
+    if (!loginUrl) {
+      setLoginNotice(t('invalidSchoolUrl'));
+      return;
+    }
+    const schoolId = inst.schoolId?.trim() || inst.schoolName?.trim() || undefined;
+    const ephemeral = Boolean(targetItem?.ephemeralSession);
+    const persistence = ephemeral ? 'ephemeral' : (inst.sessionPersistence ?? 'shared');
+    void v3Api
+      .openInstitutionLogin({
+        ...(schoolId ? { schoolId } : {}),
+        persistence,
+        ...(ephemeral ? { batchSessionId: id } : {}),
+        loginUrl,
+      })
+      .then((res) => {
+        if (res.success) return;
+        if (res.code === 'BROWSER_KERNEL_UNAVAILABLE' || res.status === 503) {
+          setLoginNotice(t('browserKernelUnavailable'));
+          return;
+        }
+        setLoginNotice(res.error || t('openLoginFailed'));
+      })
+      .catch((err) => {
+        const msg = err instanceof Error && err.message ? err.message : t('openLoginFailed');
+        setLoginNotice(msg);
+      });
+  };
   const launch = (url: string) => void openExternal(url).catch(() => h.fail(true));
+  const openExternalForItem = (item: LiteratureJobItem) => {
+    setActionNotice('');
+    const url = original(item);
+    if (!url) {
+      setActionNotice(t('openExternalBlocked'));
+      return;
+    }
+    void v3Api
+      .openInstitutionExternal(url)
+      .then((res) => {
+        if (res.success === true && res.opened === false) {
+          launch(res.url || url);
+          return;
+        }
+        if (!res.success) {
+          setActionNotice(res.error || t('openExternalBlocked'));
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error && err.message ? err.message : t('openExternalBlocked');
+        setActionNotice(msg);
+      });
+  };
+  const claimLocalFile = async (item: LiteratureJobItem, filePath: string) => {
+    const res = await v3Api.claimLiteratureJobFile(id, item.itemId, filePath);
+    if (res.success) {
+      h.retry();
+    }
+    return res;
+  };
+  const resumeRateLimitedItem = (item: LiteratureJobItem) => {
+    setActionNotice('');
+    void v3Api
+      .resumeLiteratureJob(id, {
+        includeLoginNeeded: false,
+        includeRateLimited: true,
+      })
+      .then((res) => {
+        if (!res.success) {
+          setActionNotice(res.error || t('rateLimitedCooldown', { until: '' }));
+          return;
+        }
+        const updatedItem = res.job?.items.find((it) => it.itemId === item.itemId);
+        if (updatedItem && updatedItem.status === 'rate_limited') {
+          const until = updatedItem.retryAfterIso || item.retryAfterIso;
+          setActionNotice(
+            t('rateLimitedCooldown', { until: until ? ` (${until})` : '' }),
+          );
+          return;
+        }
+        h.retry();
+      })
+      .catch((err) => {
+        const msg =
+          err instanceof Error && err.message ? err.message : t('rateLimitedResumeFailed');
+        setActionNotice(msg);
+      });
+  };
+  const retryableFailedItems = items.filter(isRetryableFailedItem);
+  const retryMissing = () => {
+    if (retryingMissingRef.current) return;
+    retryingMissingRef.current = true;
+    setRetryingMissing(true);
+    const hasLogin = items.some((i) => i.status === 'login_needed');
+    const hasRateLimited = items.some((i) => i.status === 'rate_limited');
+    void (async () => {
+      try {
+        if (hasLogin || hasRateLimited) {
+          const resumed = await v3Api.resumeLiteratureJob(id, {
+            includeLoginNeeded: hasLogin,
+            includeRateLimited: hasRateLimited,
+          });
+          if (!resumed.success) throw Error();
+        }
+        for (const failedItem of retryableFailedItems) {
+          const created = await api.createLiteratureJob({
+            workspaceDir: h.props.workspace,
+            sessionId: h.props.session,
+            kind: 'single',
+            origin: 'user_specified',
+            items: [
+              {
+                rawQuery: failedItem.rawQuery,
+                doi: failedItem.doi,
+                pmid: failedItem.pmid,
+                pmcid: failedItem.pmcid,
+                arxivId: failedItem.arxivId,
+                title: failedItem.title,
+              },
+            ],
+          });
+          if (!created.success) throw Error();
+        }
+        h.retry();
+      } catch {
+        h.fail(true);
+      } finally {
+        retryingMissingRef.current = false;
+        setRetryingMissing(false);
+      }
+    })();
+  };
+  const saveToZotero = () => {
+    setActionNotice('');
+    const identifiers = entries.map((x) => x.bibKey).filter(Boolean);
+    void v3Api
+      .saveLiteratureToZotero({
+        workspace: h.props.workspace,
+        ...(identifiers.length > 0 ? { identifiers } : {}),
+      })
+      .then((res) => {
+        if (res.success) {
+          setActionNotice(t('zoteroPushed', { n: res.savedCount ?? entries.length }));
+        } else {
+          setActionNotice(t('zoteroPushFailed', { error: res.error || '' }));
+        }
+      })
+      .catch((err) => {
+        setActionNotice(
+          t('zoteroPushFailed', {
+            error: err instanceof Error ? err.message : '',
+          }),
+        );
+      });
+  };
+  const addToKnowledgeBase = () => {
+    setActionNotice('');
+    const identifiers = entries.map((x) => x.bibKey).filter(Boolean);
+    void v3Api
+      .prepareLiteratureKb({
+        workspace: h.props.workspace,
+        ...(identifiers.length > 0 ? { identifiers } : {}),
+        execute: false,
+      })
+      .then((res) => {
+        if (res.success) {
+          setActionNotice(
+            t('kbPrepared', {
+              n: res.items?.length ?? 0,
+              skipped: res.skipped?.length ?? 0,
+            }),
+          );
+        } else {
+          setActionNotice(t('kbPrepareFailed', { error: res.error || '' }));
+        }
+      })
+      .catch((err) => {
+        setActionNotice(
+          t('kbPrepareFailed', {
+            error: err instanceof Error ? err.message : '',
+          }),
+        );
+      });
+  };
+  const hasRetryableMissing =
+    items.some((i) => i.status === 'login_needed' || i.status === 'rate_limited') ||
+    retryableFailedItems.length > 0;
   return (
     <LiteratureBatchProgressCard
       key={generation}
       {...claim}
       job={job}
+      ledgerEntries={h.entries}
+      zoteroStatus={zoteroStatus}
+      loginNotice={loginNotice}
+      actionNotice={actionNotice}
+      retryingMissing={retryingMissing}
       onOpenInUserBrowser={h.props.enabled && login ? () => launch(original(login)!) : undefined}
+      onOpenExternalItem={openExternalForItem}
+      onClaimLocalFile={claimLocalFile}
+      onResumeRateLimited={resumeRateLimitedItem}
+      onRetryMissing={hasRetryableMissing ? retryMissing : undefined}
       onResolveDisambiguation={(item, c) =>
         void h.run(() => api.resolveLiteratureDisambiguation(id, item, c))
       }
@@ -391,9 +667,12 @@ function JobCard({ job }: { job: Job }) {
         void h.run(() => api.resumeLiteratureJobLogin(id, { includeRateLimited: false }))
       }
       onSkipLoginItems={() => void h.run(() => api.skipLiteratureJobLogin(id))}
-      onOpenSchoolLogin={login ? () => school(original(login)!) : undefined}
+      onOpenSchoolLogin={h.props.enabled ? () => openSchool(login) : undefined}
+      onOpenSchoolLoginFor={h.props.enabled ? (item) => openSchool(item) : undefined}
       onOpenLibrary={h.available ? () => h.navigate({}) : undefined}
       onWriteReview={h.available ? () => h.navigate({ review: true }) : undefined}
+      onSaveToZotero={entries.length > 0 ? saveToZotero : undefined}
+      onAddToKnowledgeBase={entries.length > 0 ? addToKnowledgeBase : undefined}
       onExportBibtex={
         entries.some((x) => x.bibtex)
           ? () =>
@@ -429,8 +708,8 @@ function JobCard({ job }: { job: Job }) {
               ],
             }),
           );
-        else if (url && action === 'login_institution') school(url);
-        else if (url && action !== 'view_file') launch(url);
+        else if (action === 'login_institution') openSchool(item);
+        else if (url && action !== 'view_file') openExternalForItem(item);
         else h.fail(true);
       }}
     />
