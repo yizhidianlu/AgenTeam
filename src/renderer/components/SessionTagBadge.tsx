@@ -54,16 +54,16 @@ export default function SessionTagBadge({ tag }: { tag: SessionTag }) {
             data-session-tag={tag.type}
             data-session-tag-status={backgroundStatus}
             data-session-tag-warning={isImWarning ? 'true' : undefined}
-            className={`relative inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border bg-[var(--paper-elevated)] shadow-[0_1px_1.5px_rgba(0,0,0,0.05)] ${
+            className={`relative inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border bg-[var(--paper-elevated)] shadow-[0_1px_1.5px_rgba(0,0,0,0.05)] ${
                 isImWarning ? 'border-[var(--warning)]' : 'border-[var(--line)]'
             }`}
         >
             {logo ? (
-                <img src={logo} alt="" draggable={false} className="h-[13px] w-[13px] rounded-[3px] object-contain" />
+                <img src={logo} alt="" draggable={false} className="h-[11px] w-[11px] rounded-[3px] object-contain" />
             ) : tag.type === 'background' ? (
-                <BackgroundProgressIcon size={14} className="animate-spin motion-reduce:animate-none" />
+                <BackgroundProgressIcon size={11} className="animate-spin motion-reduce:animate-none" />
             ) : standardGlyph ? (
-                <standardGlyph.Icon size={13} className={standardGlyph.color} />
+                <standardGlyph.Icon size={11} className={standardGlyph.color} />
             ) : null}
             {isImWarning && (
                 <span

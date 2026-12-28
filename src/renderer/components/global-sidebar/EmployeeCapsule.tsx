@@ -8,9 +8,9 @@ export function SidebarSessionSpinner() {
     <span
       data-session-spinner
       aria-hidden="true"
-      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] shadow-[0_1px_1.5px_rgba(0,0,0,0.05)]"
+      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border border-[var(--line)] bg-[var(--paper-elevated)] shadow-[0_1px_1.5px_rgba(0,0,0,0.05)]"
     >
-      <BackgroundProgressIcon size={13} className="animate-spin motion-reduce:animate-none" />
+      <BackgroundProgressIcon size={11} className="animate-spin motion-reduce:animate-none" />
     </span>
   );
 }

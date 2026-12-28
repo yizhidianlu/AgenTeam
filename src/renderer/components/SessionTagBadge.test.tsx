@@ -18,9 +18,11 @@ describe('SessionTagBadge', () => {
     render(<SessionTagBadge tag={{ type: 'im', platform: '飞书', icon: '/feishu.jpeg' }} />);
     const tile = screen.getByRole('img', { name: '飞书' });
     expect(tile).toHaveAttribute('title', '飞书');
-    expect(tile).toHaveClass('h-5', 'w-5', 'rounded-md', 'border-[var(--line)]');
+    expect(tile).toHaveClass('h-4', 'w-4', 'rounded-[5px]', 'border-[var(--line)]');
     expect(tile).not.toHaveAttribute('data-session-tag-warning');
-    expect(tile.querySelector('img')).toHaveAttribute('src', '/feishu.jpeg');
+    const img = tile.querySelector('img');
+    expect(img).toHaveAttribute('src', '/feishu.jpeg');
+    expect(img).toHaveClass('h-[11px]', 'w-[11px]');
     expect(tile.textContent).toBe('');
   });
 
@@ -31,7 +33,10 @@ describe('SessionTagBadge', () => {
     render(<SessionTagBadge tag={tag} />);
     const tile = screen.getByRole('img', { name });
     expect(tile.querySelector('img')).toBeNull();
-    expect(tile.querySelector(`svg.app-icon-${glyph}`)).not.toBeNull();
+    const svg = tile.querySelector(`svg.app-icon-${glyph}`);
+    expect(svg).not.toBeNull();
+    expect(svg).toHaveAttribute('width', '11');
+    expect(svg).toHaveAttribute('height', '11');
   });
 
   it.each([
@@ -43,13 +48,13 @@ describe('SessionTagBadge', () => {
     expect(tile).toHaveAttribute('title', '后台运行中');
     expect(tile).toHaveAttribute('data-session-tag', 'background');
     expect(tile).toHaveAttribute('data-session-tag-status', 'running');
-    expect(tile).toHaveClass('h-5', 'w-5', 'rounded-md', 'border-[var(--line)]', 'bg-[var(--paper-elevated)]');
+    expect(tile).toHaveClass('h-4', 'w-4', 'rounded-[5px]', 'border-[var(--line)]', 'bg-[var(--paper-elevated)]');
     expect(tile.querySelector('svg.app-icon-layers')).toBeNull();
 
     const svg = tile.querySelector('svg.app-icon-background-progress');
     expect(svg).not.toBeNull();
-    expect(svg).toHaveAttribute('width', '14');
-    expect(svg).toHaveAttribute('height', '14');
+    expect(svg).toHaveAttribute('width', '11');
+    expect(svg).toHaveAttribute('height', '11');
     expect(svg).toHaveClass('animate-spin', 'motion-reduce:animate-none');
 
     const track = svg?.querySelector('circle');
