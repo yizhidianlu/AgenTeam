@@ -12,7 +12,13 @@ import {
   type LiteratureConfig,
   type LiteratureDiscipline,
 } from './literatureConfig';
-import type { LiteratureAccessState, LiteratureSupplementRecord } from './literatureV3';
+import type {
+  LiteratureAccessState,
+  LiteraturePaperMetrics,
+  LiteratureRetractionAlert,
+  LiteratureSupplementRecord,
+  LiteratureVersionKind,
+} from './literatureV3';
 
 export const LITERATURE_EXIT_CODES = {
   OK: 0,
@@ -138,7 +144,9 @@ export interface LiteratureEffectiveSourcesPlan {
     elsevier: boolean;
     wiley: boolean;
     springer: boolean;
+    ieee?: boolean;
   };
+  v3AvailableSources?: readonly string[];
 }
 
 export function resolveLiteratureSourcesPlan(
@@ -153,6 +161,8 @@ export function resolveLiteratureSourcesPlan(
     searchSources.push('arxiv', 'crossref');
   } else if (effectiveDiscipline === 'general') {
     searchSources.push('crossref', 'europepmc', 'pubmed', 'arxiv');
+  } else if (effectiveDiscipline === 'humanities_cn') {
+    searchSources.push('crossref');
   } else {
     searchSources.push(...LITERATURE_DEFAULT_SEARCH_SOURCES);
   }
@@ -161,6 +171,17 @@ export function resolveLiteratureSourcesPlan(
   if (openAlexSearchEnabled && !searchSources.includes('openalex')) {
     searchSources.push('openalex');
   }
+
+  const v3AvailableSources =
+    effectiveDiscipline === 'medicine'
+      ? ['pubmed', 'europepmc', 'crossref', 'biorxiv', 'openalex']
+      : effectiveDiscipline === 'cs'
+        ? ['arxiv', 'semanticscholar', 'openreview', 'dblp', 'aclanthology', 'pmlr', 'crossref']
+        : effectiveDiscipline === 'general'
+          ? ['crossref', 'openalex', 'doaj', 'semanticscholar', 'core']
+          : effectiveDiscipline === 'humanities_cn'
+            ? ['ncpssd', 'crossref', 'openalex', 'doaj']
+            : ['crossref', 'openalex', 'pubmed', 'europepmc', 'arxiv', 'semanticscholar'];
 
   return {
     discipline: effectiveDiscipline,
@@ -173,7 +194,9 @@ export function resolveLiteratureSourcesPlan(
       elsevier: Boolean(config.tdm?.elsevierApiKey?.trim()),
       wiley: Boolean(config.tdm?.wileyTdmToken?.trim()),
       springer: Boolean(config.tdm?.springerApiKey?.trim()),
+      ...(config.tdm?.ieeeApiKey?.trim() ? { ieee: true } : {}),
     },
+    v3AvailableSources,
   };
 }
 
@@ -203,8 +226,13 @@ export interface LiteratureLedgerEntry {
   fulltextOrigin?: 'pmc_jats' | 'pdf_converted' | 'pdf_only';
   abstractOnly?: boolean;
   /** v3 additive fields */
+  abstract?: string;
   reviewRequired?: boolean;
   supplements?: LiteratureSupplementRecord[];
+  kbSourceRef?: string;
+  retractionAlert?: LiteratureRetractionAlert;
+  metrics?: LiteraturePaperMetrics;
+  versionKind?: LiteratureVersionKind;
 }
 
 export interface LiteratureLedgerIndex {
@@ -284,6 +312,8 @@ export interface LiteratureJobItem {
   reviewRequired?: boolean;
   authEpoch?: number;
   ephemeralSession?: boolean;
+  includeSource?: boolean;
+  includeSupplements?: boolean;
   supplementsCount?: number;
   updatedAt: string;
 }

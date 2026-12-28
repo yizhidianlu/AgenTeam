@@ -5,7 +5,7 @@
 
 export const OFFICIAL_LITERATURE_PLUGIN_ID = 'literature';
 
-export type LiteratureDiscipline = 'all' | 'medicine' | 'cs' | 'general';
+export type LiteratureDiscipline = 'all' | 'medicine' | 'cs' | 'general' | 'humanities_cn';
 
 export type LiteratureChannelGroupId =
   | 'general'
@@ -19,14 +19,30 @@ export type LiteratureBrowserEngineId =
   | 'system_edge'
   | 'managed_chromium';
 
+export type LiteratureInstitutionFederationId =
+  | 'carsi'
+  | 'cstcloud'
+  | 'hkaf'
+  | 'edugain'
+  | 'openathens'
+  | 'seamlessaccess'
+  | 'custom';
+
+export type LiteratureEzproxyMode = 'prefix' | 'host_rewrite';
+
 export interface LiteratureInstitutionConfig {
   schoolId?: string;
   schoolName?: string;
+  federation?: LiteratureInstitutionFederationId;
+  entityId?: string;
   libraryUrl?: string;
   webvpnUrl?: string;
   portalUrl?: string;
   ezproxyPrefix?: string;
+  ezproxyMode?: LiteratureEzproxyMode;
+  ezproxyHostPattern?: string;
   openUrlResolver?: string;
+  campusProxyUrl?: string;
   sessionPersistence?: 'shared' | 'ephemeral';
 }
 
@@ -202,7 +218,8 @@ export function isLiteratureDiscipline(value: unknown): value is LiteratureDisci
     value === 'all' ||
     value === 'medicine' ||
     value === 'cs' ||
-    value === 'general'
+    value === 'general' ||
+    value === 'humanities_cn'
   );
 }
 
@@ -246,11 +263,29 @@ export function normalizeLiteratureConfig(raw: unknown): LiteratureConfig {
 
   const schoolId = cleanOptionalString(rawInst.schoolId);
   const schoolName = cleanOptionalString(rawInst.schoolName);
+  const rawFed = cleanOptionalString(rawInst.federation);
+  const federation: LiteratureInstitutionFederationId | undefined =
+    rawFed === 'carsi' ||
+    rawFed === 'cstcloud' ||
+    rawFed === 'hkaf' ||
+    rawFed === 'edugain' ||
+    rawFed === 'openathens' ||
+    rawFed === 'seamlessaccess' ||
+    rawFed === 'custom'
+      ? rawFed
+      : undefined;
+  const entityId = cleanOptionalString(rawInst.entityId);
   const libraryUrl = cleanOptionalString(rawInst.libraryUrl);
   const webvpnUrl = cleanOptionalString(rawInst.webvpnUrl);
   const portalUrl = cleanOptionalString(rawInst.portalUrl);
   const ezproxyPrefix = cleanOptionalString(rawInst.ezproxyPrefix);
+  const ezproxyMode: LiteratureEzproxyMode | undefined =
+    rawInst.ezproxyMode === 'prefix' || rawInst.ezproxyMode === 'host_rewrite'
+      ? rawInst.ezproxyMode
+      : undefined;
+  const ezproxyHostPattern = cleanOptionalString(rawInst.ezproxyHostPattern);
   const openUrlResolver = cleanOptionalString(rawInst.openUrlResolver);
+  const campusProxyUrl = cleanOptionalString(rawInst.campusProxyUrl);
   const sessionPersistence: 'shared' | 'ephemeral' | undefined =
     rawInst.sessionPersistence === 'shared' || rawInst.sessionPersistence === 'ephemeral'
       ? rawInst.sessionPersistence
@@ -258,20 +293,30 @@ export function normalizeLiteratureConfig(raw: unknown): LiteratureConfig {
   const institution: LiteratureInstitutionConfig | undefined =
     schoolId ||
     schoolName ||
+    federation ||
+    entityId ||
     libraryUrl ||
     webvpnUrl ||
     portalUrl ||
     ezproxyPrefix ||
+    ezproxyMode ||
+    ezproxyHostPattern ||
     openUrlResolver ||
+    campusProxyUrl ||
     sessionPersistence
       ? {
           ...(schoolId ? { schoolId } : {}),
           ...(schoolName ? { schoolName } : {}),
+          ...(federation ? { federation } : {}),
+          ...(entityId ? { entityId } : {}),
           ...(libraryUrl ? { libraryUrl } : {}),
           ...(webvpnUrl ? { webvpnUrl } : {}),
           ...(portalUrl ? { portalUrl } : {}),
           ...(ezproxyPrefix ? { ezproxyPrefix } : {}),
+          ...(ezproxyMode ? { ezproxyMode } : {}),
+          ...(ezproxyHostPattern ? { ezproxyHostPattern } : {}),
           ...(openUrlResolver ? { openUrlResolver } : {}),
+          ...(campusProxyUrl ? { campusProxyUrl } : {}),
           ...(sessionPersistence ? { sessionPersistence } : {}),
         }
       : undefined;
@@ -356,20 +401,43 @@ export function redactLiteratureConfigForTransport(config: LiteratureConfig): {
 
 export function hasLiteratureInstitutionAccess(config: LiteratureConfig): boolean {
   return Boolean(
-    config.institution?.ezproxyPrefix || config.institution?.openUrlResolver,
+    config.institution?.ezproxyPrefix ||
+      config.institution?.ezproxyHostPattern ||
+      config.institution?.openUrlResolver ||
+      config.institution?.webvpnUrl ||
+      config.institution?.portalUrl ||
+      config.institution?.federation,
   );
 }
 
 export interface RecognizedLibraryDomain {
   domain: string;
   ezproxyPrefix?: string;
+  mode?: 'prefix' | 'host_rewrite' | 'webvpn' | 'portal';
+  ezproxyHostPattern?: string;
+  logicalHost?: string;
+  sanitizedPortalUrl?: string;
+}
+
+const EPHEMERAL_PORTAL_PARAM_RE = /^(?:ticket|st|token|access_token|id_token|session|sessionid|jsessionid|sid|phpsessid|auth|auth_token|code|nonce|state|wengine_vpn_ticket)$/i;
+
+function stripEphemeralPortalParams(parsed: URL): string {
+  const clean = new URL(parsed.toString());
+  clean.hash = '';
+  for (const key of [...clean.searchParams.keys()]) {
+    if (EPHEMERAL_PORTAL_PARAM_RE.test(key)) {
+      clean.searchParams.delete(key);
+    }
+  }
+  return clean.toString();
 }
 
 /**
  * Parse a single user-pasted university library article URL (e.g.
- * `https://www-nature-com.ezproxy.lib.pku.edu.cn/articles/...` or
- * `https://ezproxy.fudan.edu.cn/login?url=...`) and recognize its
- * EZProxy/library domain plus normalized login prefix.
+ * `https://www-nature-com.ezproxy.lib.pku.edu.cn/articles/...`,
+ * `https://ezproxy.fudan.edu.cn/login?url=...`, or `https://webvpn.school.edu/...`)
+ * and recognize its EZProxy mode (`prefix` vs `host_rewrite`), logical host,
+ * normalized login prefix, or sanitized portal/WebVPN entry URL.
  */
 export function recognizeLiteratureLibraryDomain(
   rawUrl: string | undefined | null,
@@ -396,10 +464,17 @@ export function recognizeLiteratureLibraryDomain(
 
   const ezproxyIdx = host.indexOf('.ezproxy.');
   if (ezproxyIdx > 0) {
+    const dashedPrefix = host.slice(0, ezproxyIdx);
     const domain = host.slice(ezproxyIdx + 1);
+    const logicalHost = dashedPrefix.includes('-')
+      ? dashedPrefix.replace(/-/g, '.')
+      : dashedPrefix;
     return {
       domain,
+      mode: 'host_rewrite',
       ezproxyPrefix: `https://${domain}/login?url=`,
+      ezproxyHostPattern: `https://{host_dashed}.${domain}{path_and_query}`,
+      logicalHost,
     };
   }
   if (host.startsWith('ezproxy.') || host.includes('proxy')) {
@@ -407,13 +482,35 @@ export function recognizeLiteratureLibraryDomain(
       parsed.pathname.includes('/login') && parsed.search.includes('url=')
         ? `${parsed.origin}${parsed.pathname}?url=`
         : `https://${host}/login?url=`;
+    let logicalHost: string | undefined;
+    const embeddedTarget = parsed.searchParams.get('url');
+    if (embeddedTarget) {
+      try {
+        logicalHost = new URL(embeddedTarget).hostname.toLowerCase();
+      } catch {
+        // ignore invalid embedded url
+      }
+    }
     return {
       domain: host,
+      mode: 'prefix',
       ezproxyPrefix: existingLogin,
+      ...(logicalHost ? { logicalHost } : {}),
+    };
+  }
+  const sanitizedPortalUrl = stripEphemeralPortalParams(parsed);
+  if (host.includes('webvpn') || host.includes('vpn.')) {
+    return {
+      domain: host,
+      mode: 'webvpn',
+      ezproxyPrefix: sanitizedPortalUrl,
+      sanitizedPortalUrl,
     };
   }
   return {
     domain: host,
-    ezproxyPrefix: candidate,
+    mode: 'portal',
+    ezproxyPrefix: sanitizedPortalUrl,
+    sanitizedPortalUrl,
   };
 }
