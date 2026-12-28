@@ -338,33 +338,37 @@ export function EditEntry({
 export function FeedHeader({
   data,
   source,
+  mailState,
   settings,
   run,
   onSelectSource,
 }: {
   data: Data;
   source: string;
+  mailState?: MailSettingsState;
   settings: () => void;
   run: Run;
   onSelectSource?: (next: string) => void;
 }) {
   const { t } = useTranslation('launcher');
-  const [mailCount, setMailCount] = useState<number | null>(null);
+  const [fallbackMailCount, setFallbackMailCount] = useState<number | null>(null);
   useEffect(() => {
-    if (source !== 'all') return;
+    if (source !== 'all' || mailState !== undefined) return;
     let active = true;
     void getMailSettings().then(
       (s) => {
-        if (active) setMailCount(s?.accounts?.length ?? 0);
+        if (active) setFallbackMailCount(s?.accounts?.length ?? 0);
       },
       () => {
-        if (active) setMailCount(null);
+        if (active) setFallbackMailCount(null);
       },
     );
     return () => {
       active = false;
     };
-  }, [source]);
+  }, [source, mailState]);
+
+  const mailCount = mailState !== undefined ? mailState.accounts.length : fallbackMailCount;
 
   if (source === 'mail') return null;
 
@@ -624,27 +628,35 @@ export function SearchResults({
  * 2) Connected multi-account cards (or compact empty guide)
  * 3) Saved emails section (compact empty state when 0; no fake server live-search bar)
  */
-export function MailView() {
+export function MailView({
+  mailState,
+  mailFailed = false,
+}: {
+  mailState?: MailSettingsState;
+  mailFailed?: boolean;
+} = {}) {
   const { t } = useTranslation('launcher');
-  const [state, set] = useState<MailSettingsState>();
-  const [failed, fail] = useState(false);
-  const [selectedAccount, setSelectedAccount] = useState<string | null>(null);
+  const [localState, setLocalState] = useState<MailSettingsState>();
+  const [localFailed, setLocalFailed] = useState(false);
 
   useEffect(() => {
+    if (mailState !== undefined || mailFailed) return;
     let active = true;
     void getMailSettings().then(
       (s) => {
-        if (active) set(s);
+        if (active) setLocalState(s);
       },
       () => {
-        if (active) fail(true);
+        if (active) setLocalFailed(true);
       },
     );
     return () => {
       active = false;
     };
-  }, []);
+  }, [mailState, mailFailed]);
 
+  const state = mailState ?? localState;
+  const failed = mailFailed || localFailed;
   const accounts = state?.accounts ?? [];
   const enabledCount = accounts.filter((a) => a.enabled && !a.reauthorizationRequired).length;
   const reauthCount = accounts.filter((a) => a.reauthorizationRequired).length;
@@ -717,27 +729,16 @@ export function MailView() {
         )}
       </section>
 
-      {/* 2. Connected multi-mailbox account cards */}
+      {/* 2. Connected multi-mailbox account cards (read-only until saved-mail query backend lands) */}
       <section className="sec-block">
         <div className="sec-hd">
           <h3>
             {t('memory.ui.mailAccounts')} <span className="cnt">{accounts.length}</span>
           </h3>
-          {selectedAccount && (
-            <button
-              type="button"
-              className="pill"
-              aria-pressed="true"
-              onClick={() => setSelectedAccount(null)}
-            >
-              {t('memory.ui.mailAccountSelected', { name: selectedAccount })} ×
-            </button>
-          )}
         </div>
         {accounts.length > 0 ? (
           <div className="acct-grid">
             {accounts.map((acc) => {
-              const isSelected = selectedAccount === acc.name;
               const statusClass = acc.reauthorizationRequired
                 ? 'warn'
                 : acc.enabled
@@ -749,12 +750,9 @@ export function MailView() {
                   ? t('memory.ui.enabled')
                   : t('memory.ui.disabled');
               return (
-                <button
-                  key={acc.name}
-                  type="button"
-                  aria-pressed={isSelected}
-                  className={`mcard interactive acct-card${acc.reauthorizationRequired ? ' warn-accent' : ''}${isSelected ? ' is-selected' : ''}`}
-                  onClick={() => setSelectedAccount(isSelected ? null : acc.name)}
+                <article
+                  key={`${acc.provider}:${acc.address}:${acc.name}`}
+                  className={`mcard acct-card${acc.reauthorizationRequired ? ' warn-accent' : ''}`}
                 >
                   <div className="acct-top">
                     <span className="acct-logo">
@@ -786,7 +784,7 @@ export function MailView() {
                       </>
                     )}
                   </div>
-                </button>
+                </article>
               );
             })}
           </div>

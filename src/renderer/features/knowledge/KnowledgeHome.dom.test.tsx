@@ -128,6 +128,8 @@ describe('KnowledgeHome', () => {
     expect(cards).toHaveLength(2);
     expect(within(cards[0]).getByText('产品资料')).toBeInTheDocument();
     expect(within(cards[0]).getByText('Alpha')).toBeInTheDocument();
+    expect(cards[0]).toHaveTextContent(/手动|自动|关闭/);
+    expect(cards[0].textContent).not.toContain('curationModes');
     fireEvent.click(within(cards[0]).getByRole('button', { name: tl('knowledge.detail.tabs.search') }));
     expect(onSelect).toHaveBeenCalledWith('kb_one');
   });

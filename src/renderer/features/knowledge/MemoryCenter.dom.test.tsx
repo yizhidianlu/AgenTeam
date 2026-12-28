@@ -452,18 +452,15 @@ it('uses inline team headings and profile copies', async () => {
   await click('我');
   expect(document.querySelector('.mem-copy')).toHaveTextContent('03-USER.md');
 });
-it('renders connected mailbox account cards and supports account filter selection', async () => {
+it('renders connected mailbox account cards as honest read-only cards without fake filter toggle', async () => {
   render(<MemoryCenter />);
   await click('外部插件');
   await click('邮箱');
-  const card = (await screen.findByText('Custom')).closest('button');
+  const card = (await screen.findByText('Custom')).closest('.acct-card');
   expect(card).toBeTruthy();
   expect(screen.getByText('name@example.org')).toBeTruthy();
   expect(screen.getAllByText('已启用').length).toBeGreaterThan(0);
-  fireEvent.click(card!);
-  expect(card).toHaveAttribute('aria-pressed', 'true');
-  fireEvent.click(card!);
-  expect(card).toHaveAttribute('aria-pressed', 'false');
+  expect(card?.tagName).toBe('ARTICLE');
 });
 it('returns focus after outside dismissal of the header menu', async () => {
   render(<MemoryCenter />);
@@ -564,6 +561,45 @@ it('renders multi-account cards with reauth status and policy bar, and card-base
   expect(reauthCard).toHaveClass('warn-accent');
   expect(screen.getByText('需重新授权')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '直查' })).toBeNull();
+});
+
+it('exposes edit, lock, copy, and forget hover actions on memory cards without opening the drawer', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  const card = (await screen.findByText('长期记录')).closest('.mem-card') as HTMLElement;
+  expect(card).toBeTruthy();
+
+  const editBtn = card.querySelector('button[aria-label="编辑 长期记录"]') as HTMLButtonElement | null;
+  const lockBtn = card.querySelector('button[aria-label="锁定 长期记录"]') as HTMLButtonElement | null;
+  const copyBtn = card.querySelector('button[aria-label="复制 长期记录"]') as HTMLButtonElement | null;
+  const forgetBtn = card.querySelector('button[aria-label="忘掉 长期记录"]') as HTMLButtonElement | null;
+  expect(editBtn).toBeTruthy();
+  expect(lockBtn).toBeTruthy();
+  expect(copyBtn).toBeTruthy();
+  expect(forgetBtn).toBeTruthy();
+
+  // Edit opens edit dialog directly without opening detail drawer
+  fireEvent.click(editBtn!);
+  expect(await screen.findByRole('dialog')).toBeTruthy();
+  expect(document.querySelector('.drawer')).toBeNull();
+  fireEvent.click(screen.getByLabelText('关闭'));
+
+  // Lock calls memory_center lock directly without opening drawer
+  fireEvent.click(lockBtn!);
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: { action: 'lock', id: 'tf:A:a', revision: 'rev', locked: true },
+    }),
+  );
+  expect(document.querySelector('.drawer')).toBeNull();
+
+  // Forget triggers forget_impact -> confirm dialog without opening drawer
+  const forgetBtnAfter = ((await screen.findByText('长期记录')).closest('.mem-card') as HTMLElement).querySelector(
+    'button[aria-label="忘掉 长期记录"]',
+  ) as HTMLButtonElement;
+  fireEvent.click(forgetBtnAfter);
+  expect(await screen.findByText(/3 条依据/)).toBeTruthy();
+  expect(document.querySelector('.drawer')).toBeNull();
 });
 it('has matching bilingual memory dictionaries', () => {
   const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();

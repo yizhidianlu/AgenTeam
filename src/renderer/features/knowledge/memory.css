@@ -517,7 +517,6 @@
   flex-direction: column;
   gap: 12px;
   text-align: left;
-  cursor: pointer;
 }
 .mem-root .acct-top {
   display: flex;
@@ -919,6 +918,10 @@
 .mem-root .ib[aria-expanded='true'] {
   background: var(--hover-bg);
   color: var(--ink);
+}
+.mem-root .ib.dan:hover {
+  background: var(--error-subtle, var(--error-bg));
+  color: var(--error);
 }
 
 .mem-root .pills {

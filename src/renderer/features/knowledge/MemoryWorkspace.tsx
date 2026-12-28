@@ -5,7 +5,8 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { KNOWLEDGE_ERROR_CODES } from '../../../shared/knowledge';
 import { copyPlainText } from '@/utils/clipboard';
-import { CopyIcon, LockIcon, SearchIcon } from '@/components/icons';
+import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
+import { CopyIcon, EditIcon, LockIcon, LockOpenIcon, SearchIcon, TrashIcon } from '@/components/icons';
 import { Panel } from './MemoryPanel';
 import KnowledgeHome from './KnowledgeHome';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
@@ -97,6 +98,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     lockedRetainedCount: number;
   }>();
   const [excerpt, view] = useState('');
+  const [mailState, setMailState] = useState<MailSettingsState>();
+  const [mailFailed, setMailFailed] = useState(false);
+  const mailLoadedRef = useRef(false);
   const generation = useRef(0);
   const inFlight = useRef(false);
   const trailing = useRef(false);
@@ -231,6 +235,26 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       window.removeEventListener('open-team-memory', jump);
     };
   }, [refresh, isActive]);
+
+  useEffect(() => {
+    if (tab !== 2 || mailLoadedRef.current) return;
+    let active = true;
+    mailLoadedRef.current = true;
+    void getMailSettings().then(
+      (s) => {
+        if (active) {
+          setMailState(s);
+          setMailFailed(false);
+        }
+      },
+      () => {
+        if (active) setMailFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [tab]);
 
   useKnowledgeChangeSubscription(() => {
     if (!isActive) return;
@@ -381,14 +405,35 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     );
   }
 
+  async function requestForget(targetRow: Row, triggerEl: HTMLElement) {
+    try {
+      const result = await center<{
+        invalidatedCount: number;
+        lockedRetainedCount: number;
+      }>('forget_impact', { id: targetRow.id });
+      if (!root.current?.contains(triggerEl) || triggerEl.dataset.id !== targetRow.id) return;
+      focus(targetRow);
+      counts(result);
+      dialog('forget');
+    } catch {
+      fail(true);
+    }
+  }
+
   function memoryCard(r: Row) {
     const isSelected = drawer === 'detail' && detail?.id === r.id;
+    const rowMeta = data?.catalog.find((c) => c.id === r.id);
+    const isReadonlyRow =
+      r.category === 'journal' || r.origin === 'profile' || r.state === 'pending';
+    const canEdit = !isReadonlyRow && !isFeed(r) && (r.origin === 'team_file' || !!rowMeta?.editable);
+    const canRemove = !isReadonlyRow && (r.origin === 'team_file' || !!rowMeta?.removable);
     const ownerLabel =
       r.teamName ||
       data?.teams.find((x) => x.value === r.owner)?.label ||
       (r.owner === 'user' ? t('memory.ui.me') : undefined);
     const sourceText =
       r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
+    const lockLabel = r.locked ? t('memory.ui.unlock') : t('memory.ui.lock');
     return (
       <article
         className={`mcard interactive mem-card${isSelected ? ' is-selected' : ''}`}
@@ -415,15 +460,72 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         <div className="mem-card-foot">
           <span className="mem-card-src">{sourceText}</span>
           <div className="card-hover-acts">
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  className="ib xs"
+                  aria-label={`${t('memory.ui.edit')} ${r.title}`}
+                  title={t('memory.ui.edit')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    focus(r);
+                    dialog('edit');
+                  }}
+                >
+                  <EditIcon className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  className="ib xs"
+                  aria-label={`${lockLabel} ${r.title}`}
+                  title={lockLabel}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void run(() =>
+                      center('lock', {
+                        id: r.id,
+                        revision: rowMeta?.revision ?? r.revision,
+                        locked: !r.locked,
+                      }),
+                    );
+                  }}
+                >
+                  {r.locked ? (
+                    <LockOpenIcon className="h-3.5 w-3.5" />
+                  ) : (
+                    <LockIcon className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="ib xs"
               aria-label={`${t('memory.ui.copyContent')} ${r.title}`}
               title={t('memory.ui.copyContent')}
-              onClick={() => void copyPlainText(r.text)}
+              onClick={(e) => {
+                e.stopPropagation();
+                void copyPlainText(r.text);
+              }}
             >
               <CopyIcon className="h-3.5 w-3.5" />
             </button>
+            {canRemove && (
+              <button
+                type="button"
+                className="ib xs dan"
+                data-id={r.id}
+                aria-label={`${t('memory.ui.forget')} ${r.title}`}
+                title={t('memory.ui.forget')}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void requestForget(r, e.currentTarget);
+                }}
+              >
+                <TrashIcon className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </article>
@@ -614,6 +716,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       <FeedHeader
                         source={source}
                         data={data}
+                        mailState={mailState}
                         settings={() => side('settings')}
                         run={run}
                         onSelectSource={(next) => {
@@ -621,7 +724,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           choose(next);
                         }}
                       />
-                      {source === 'mail' ? <MailView /> : feedRows(data)}
+                      {source === 'mail' ? (
+                        <MailView mailState={mailState} mailFailed={mailFailed} />
+                      ) : (
+                        feedRows(data)
+                      )}
                     </>
                   ) : owner === 'pending' ? (
                     <Review

@@ -337,6 +337,7 @@ export default function KnowledgeHome({
                               {base.name}
                             </button>
                             <div className="kb-card-stats mt-1">
+                              {/* KnowledgeBaseRecord has no separate readiness field; listed bases are treated as ready. */}
                               <span className="chip-tag ok">{t('memory.ui.kbReady')}</span>
                               {folderCount > 0 && (
                                 <span className="num">
@@ -363,8 +364,10 @@ export default function KnowledgeHome({
                         <div className="kb-card-ft">
                           <span className="mut text-xs">
                             {base.curationMode === 'auto'
-                              ? t('knowledge.settings.curationModes.auto')
-                              : t('knowledge.settings.curationModes.manual')}
+                              ? t('knowledge.curation.auto')
+                              : base.curationMode === 'off'
+                                ? t('knowledge.curation.off')
+                                : t('knowledge.curation.manual')}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
