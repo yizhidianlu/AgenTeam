@@ -264,42 +264,68 @@ export function remarkDisableSetextHeadings(this: Processor) {
 
 const CJK_FULLWIDTH_PUNCT_RE =
   /[\u3000-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u2018-\u201D\u2026\u2014\u2013\u00B7\u30FB]/;
-const CJK_IDEOGRAPH_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]/u;
+const TRAILING_HOST_CJK_RE =
+  /[A-Za-z0-9]([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u{20000}-\u{2FA1F}]+)$/u;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//;
 const WWW_PREFIX_RE = /^www\./i;
+const BARE_AUTOLINK_START_RE = /^(?:https?:\/\/|www\.)/i;
 const TRAILING_BARE_URL_RE = /(?:https?:\/\/|www\.)[^\s<>]+/gi;
-const GFM_TRAILING_PUNCT_RE = /[?!.,:*_~]$/;
+const TRAILING_URL_DISALLOWED_PREV_RE = /[A-Za-z0-9./_\-:]/;
+const GFM_TRAILING_PUNCT_CHAR_RE = /[?!.,:*_~]/;
 
 function trimGfmTrailingAsciiPunct(candidate: string): string {
-  let result = candidate;
-  while (result.length > 0) {
-    if (GFM_TRAILING_PUNCT_RE.test(result)) {
-      result = result.slice(0, -1);
+  let opens = 0;
+  let closes = 0;
+  for (let i = 0; i < candidate.length; i += 1) {
+    const ch = candidate[i];
+    if (ch === '(') opens += 1;
+    else if (ch === ')') closes += 1;
+  }
+
+  let end = candidate.length;
+  while (end > 0) {
+    const last = candidate[end - 1];
+    if (GFM_TRAILING_PUNCT_CHAR_RE.test(last)) {
+      end -= 1;
       continue;
     }
-    if (result.endsWith(')')) {
-      const opens = (result.match(/\(/g) ?? []).length;
-      const closes = (result.match(/\)/g) ?? []).length;
-      if (closes > opens) {
-        result = result.slice(0, -1);
-        continue;
-      }
+    if (last === ')' && closes > opens) {
+      closes -= 1;
+      end -= 1;
+      continue;
     }
     break;
   }
-  return result;
+  return end === candidate.length ? candidate : candidate.slice(0, end);
 }
 
 function hasValidAutolinkHost(candidate: string): boolean {
   const schemeMatch = SCHEME_PREFIX_RE.exec(candidate);
-  const afterPrefix = schemeMatch ? candidate.slice(schemeMatch[0].length) : candidate;
-  const host = afterPrefix.split(/[/?#]/, 1)[0];
-  return host.length > 0 && host.includes('.') && !host.startsWith('.') && !host.endsWith('.');
+  if (schemeMatch) {
+    const afterPrefix = candidate.slice(schemeMatch[0].length);
+    const host = afterPrefix.split(/[/?#]/, 1)[0];
+    return host.length > 0 && !host.startsWith('.') && !host.endsWith('.');
+  }
+  if (WWW_PREFIX_RE.test(candidate)) {
+    const host = candidate.split(/[/?#]/, 1)[0];
+    const domainAfterWww = host.slice(4);
+    return domainAfterWww.length > 0 && !domainAfterWww.startsWith('.') && !domainAfterWww.endsWith('.');
+  }
+  return false;
 }
 
-function splitTrailingBareUrls(trailingText: string, startPoint: Point, endPoint: Point): PhrasingContent[] {
+function splitTrailingBareUrls(
+  trailingText: string,
+  startPoint?: Point,
+  endPoint?: Point,
+): PhrasingContent[] {
+  const hasPositions = Boolean(startPoint && endPoint);
   if (!/https?:\/\/|www\./i.test(trailingText)) {
-    return [{ type: 'text', value: trailingText, position: { start: startPoint, end: endPoint } }];
+    return [
+      hasPositions
+        ? { type: 'text', value: trailingText, position: { start: startPoint!, end: endPoint! } }
+        : { type: 'text', value: trailingText },
+    ];
   }
 
   const nodes: PhrasingContent[] = [];
@@ -310,7 +336,7 @@ function splitTrailingBareUrls(trailingText: string, startPoint: Point, endPoint
 
   while ((match = TRAILING_BARE_URL_RE.exec(trailingText)) !== null) {
     const startIdx = match.index;
-    if (WWW_PREFIX_RE.test(match[0]) && startIdx > 0 && /[A-Za-z0-9./_]/.test(trailingText[startIdx - 1])) {
+    if (startIdx > 0 && TRAILING_URL_DISALLOWED_PREV_RE.test(trailingText[startIdx - 1])) {
       continue;
     }
 
@@ -326,36 +352,50 @@ function splitTrailingBareUrls(trailingText: string, startPoint: Point, endPoint
 
     if (startIdx > cursor) {
       const before = trailingText.slice(cursor, startIdx);
-      const nextPoint = advancePoint(cursorPoint, before);
-      nodes.push({ type: 'text', value: before, position: { start: cursorPoint, end: nextPoint } });
-      cursorPoint = nextPoint;
+      if (hasPositions && cursorPoint) {
+        const nextPoint = advancePoint(cursorPoint, before);
+        nodes.push({ type: 'text', value: before, position: { start: cursorPoint, end: nextPoint } });
+        cursorPoint = nextPoint;
+      } else {
+        nodes.push({ type: 'text', value: before });
+      }
     }
 
-    const linkEndPoint = advancePoint(cursorPoint, candidate);
-    const linkTextNode: Text = {
-      type: 'text',
-      value: candidate,
-      position: { start: cursorPoint, end: linkEndPoint },
-    };
-    const linkNode: Link = {
-      type: 'link',
-      url: WWW_PREFIX_RE.test(candidate) ? `http://${candidate}` : candidate,
-      children: [linkTextNode],
-      position: { start: cursorPoint, end: linkEndPoint },
-    };
-    nodes.push(linkNode);
+    const linkUrl = WWW_PREFIX_RE.test(candidate) ? `http://${candidate}` : candidate;
+    if (hasPositions && cursorPoint) {
+      const linkEndPoint = advancePoint(cursorPoint, candidate);
+      const linkTextNode: Text = {
+        type: 'text',
+        value: candidate,
+        position: { start: cursorPoint, end: linkEndPoint },
+      };
+      const linkNode: Link = {
+        type: 'link',
+        url: linkUrl,
+        children: [linkTextNode],
+        position: { start: cursorPoint, end: linkEndPoint },
+      };
+      nodes.push(linkNode);
+      cursorPoint = linkEndPoint;
+    } else {
+      nodes.push({
+        type: 'link',
+        url: linkUrl,
+        children: [{ type: 'text', value: candidate }],
+      });
+    }
 
     cursor = startIdx + candidate.length;
-    cursorPoint = linkEndPoint;
     TRAILING_BARE_URL_RE.lastIndex = cursor;
   }
 
   if (cursor < trailingText.length) {
-    nodes.push({
-      type: 'text',
-      value: trailingText.slice(cursor),
-      position: { start: cursorPoint, end: endPoint },
-    });
+    const rest = trailingText.slice(cursor);
+    nodes.push(
+      hasPositions && cursorPoint && endPoint
+        ? { type: 'text', value: rest, position: { start: cursorPoint, end: endPoint } }
+        : { type: 'text', value: rest },
+    );
   }
 
   return nodes;
@@ -376,7 +416,7 @@ function findCjkAutolinkCut(rawText: string): number {
     schemePrefixLen = schemeMatch[0].length;
     hostStart = schemePrefixLen;
   } else if (WWW_PREFIX_RE.test(rawText)) {
-    hostStart = 0;
+    hostStart = 4;
   }
 
   if (hostStart >= 0) {
@@ -388,10 +428,11 @@ function findCjkAutolinkCut(rawText: string): number {
     if (queryIdx >= 0 && queryIdx < pathStart) pathStart = queryIdx;
     if (hashIdx >= 0 && hashIdx < pathStart) pathStart = hashIdx;
 
-    const hostSlice = rawText.slice(hostStart, pathStart);
-    const ideographMatch = CJK_IDEOGRAPH_RE.exec(hostSlice);
-    if (ideographMatch && ideographMatch.index > 0) {
-      const hostCut = hostStart + ideographMatch.index;
+    const hostEnd = punctIdx >= 0 && punctIdx < pathStart ? punctIdx : pathStart;
+    const hostSlice = rawText.slice(hostStart, hostEnd);
+    const trailingCjkMatch = TRAILING_HOST_CJK_RE.exec(hostSlice);
+    if (trailingCjkMatch) {
+      const hostCut = hostStart + trailingCjkMatch.index + 1;
       if (cut < 0 || hostCut < cut) {
         cut = hostCut;
       }
@@ -400,6 +441,7 @@ function findCjkAutolinkCut(rawText: string): number {
 
   if (cut <= 0 || cut >= rawText.length) return -1;
   if (schemePrefixLen > 0 && cut <= schemePrefixLen) return -1;
+  if (WWW_PREFIX_RE.test(rawText) && cut <= 4) return -1;
   return cut;
 }
 
@@ -428,7 +470,6 @@ function advancePoint(start: Point, segment: string): Point {
 export function remarkCjkAutolinkBoundaries() {
   return (tree: Root, file: VFile) => {
     const source = typeof file.value === 'string' ? file.value : null;
-    if (!source) return;
 
     const visit = (node: Nodes) => {
       if (
@@ -452,37 +493,53 @@ export function remarkCjkAutolinkBoundaries() {
           continue;
         }
 
-        const start = child.position?.start;
-        const end = child.position?.end;
-        const startOffset = start?.offset;
-        const endOffset = end?.offset;
+        if (child.children.length !== 1 || child.children[0].type !== 'text') {
+          nextChildren.push(child);
+          continue;
+        }
+
+        const rawText = child.children[0].value;
         if (
-          !start ||
-          !end ||
-          typeof startOffset !== 'number' ||
-          typeof endOffset !== 'number' ||
-          startOffset < 0 ||
-          endOffset <= startOffset ||
-          endOffset > source.length ||
-          child.children.length !== 1 ||
-          child.children[0].type !== 'text'
+          rawText.length === 0 ||
+          rawText.startsWith('[') ||
+          rawText.startsWith('<') ||
+          rawText.startsWith('!') ||
+          !child.url.endsWith(rawText)
         ) {
           nextChildren.push(child);
           continue;
         }
 
-        const raw = source.slice(startOffset, endOffset);
-        const rawText = child.children[0].value;
-        if (
-          raw.length === 0 ||
-          raw.startsWith('[') ||
-          raw.startsWith('<') ||
-          raw.startsWith('!') ||
-          raw !== rawText ||
-          !child.url.endsWith(rawText)
-        ) {
-          nextChildren.push(child);
-          continue;
+        const start = child.position?.start;
+        const end = child.position?.end;
+        const hasPosition = Boolean(child.position);
+        if (hasPosition) {
+          const startOffset = start?.offset;
+          const endOffset = end?.offset;
+          if (
+            !source ||
+            !start ||
+            !end ||
+            typeof startOffset !== 'number' ||
+            typeof endOffset !== 'number' ||
+            startOffset < 0 ||
+            endOffset <= startOffset ||
+            endOffset > source.length ||
+            source.slice(startOffset, endOffset) !== rawText
+          ) {
+            nextChildren.push(child);
+            continue;
+          }
+        } else {
+          // Nodes created by mdast-util-gfm-autolink-literal's findAndReplace fallback
+          // (e.g. `www.` after fullwidth punctuation) omit `position`; verify bare URL shape.
+          const isCanonicalBareAutolink =
+            BARE_AUTOLINK_START_RE.test(rawText) &&
+            (child.url === rawText || (WWW_PREFIX_RE.test(rawText) && child.url === `http://${rawText}`));
+          if (!isCanonicalBareAutolink) {
+            nextChildren.push(child);
+            continue;
+          }
         }
 
         const cut = findCjkAutolinkCut(rawText);
@@ -491,24 +548,38 @@ export function remarkCjkAutolinkBoundaries() {
           continue;
         }
 
+        const keptText = trimGfmTrailingAsciiPunct(rawText.slice(0, cut));
+        if (!keptText || !hasValidAutolinkHost(keptText)) {
+          nextChildren.push(child);
+          continue;
+        }
+
         const urlPrefixLen = child.url.length - rawText.length;
-        const keptText = rawText.slice(0, cut);
-        const trailingText = rawText.slice(cut);
-        const cutPoint = advancePoint(start, keptText);
+        const trailingText = rawText.slice(keptText.length);
 
-        const trimmedTextNode: Text = {
-          type: 'text',
-          value: keptText,
-          position: { start, end: cutPoint },
-        };
-        const trimmedLink: Link = {
-          ...child,
-          url: child.url.slice(0, urlPrefixLen) + keptText,
-          children: [trimmedTextNode],
-          position: { start, end: cutPoint },
-        };
+        if (hasPosition && start && end) {
+          const cutPoint = advancePoint(start, keptText);
+          const trimmedTextNode: Text = {
+            type: 'text',
+            value: keptText,
+            position: { start, end: cutPoint },
+          };
+          const trimmedLink: Link = {
+            ...child,
+            url: child.url.slice(0, urlPrefixLen) + keptText,
+            children: [trimmedTextNode],
+            position: { start, end: cutPoint },
+          };
+          nextChildren.push(trimmedLink, ...splitTrailingBareUrls(trailingText, cutPoint, end));
+        } else {
+          const trimmedLink: Link = {
+            ...child,
+            url: child.url.slice(0, urlPrefixLen) + keptText,
+            children: [{ type: 'text', value: keptText }],
+          };
+          nextChildren.push(trimmedLink, ...splitTrailingBareUrls(trailingText));
+        }
 
-        nextChildren.push(trimmedLink, ...splitTrailingBareUrls(trailingText, cutPoint, end));
         changed = true;
       }
 

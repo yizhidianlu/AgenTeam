@@ -206,4 +206,75 @@ describe('markdownPipeline CJK autolink boundaries', () => {
     const tableHtml = renderMarkdown('| 链接 |\n| --- |\n| https://a.com/x；说明 |');
     expect(tableHtml).toContain('<td><a href="https://a.com/x">https://a.com/x</a>；说明</td>');
   });
+
+  it('trims positionless www autolinks preceded by fullwidth punctuation or quotes (P1-1)', () => {
+    expect(renderMarkdown('（www.example.com）')).toBe(
+      '<p>（<a href="http://www.example.com">www.example.com</a>）</p>',
+    );
+    expect(renderMarkdown('（www.example.com看下）')).toBe(
+      '<p>（<a href="http://www.example.com">www.example.com</a>看下）</p>',
+    );
+    expect(renderMarkdown('“www.example.com”。看')).toBe(
+      '<p>“<a href="http://www.example.com">www.example.com</a>”。看</p>',
+    );
+    // Unencoded CJK characters inside the URL path remain part of the link; only trailing fullwidth ')' is split.
+    expect(renderMarkdown('（www.example.com/a看下）')).toBe(
+      '<p>（<a href="http://www.example.com/a%E7%9C%8B%E4%B8%8B">www.example.com/a看下</a>）</p>',
+    );
+    expect(renderMarkdown('（www.a.com）、（www.b.com）')).toBe(
+      '<p>（<a href="http://www.a.com">www.a.com</a>）、（<a href="http://www.b.com">www.b.com</a>）</p>',
+    );
+  });
+
+  it('preserves IDN hosts with ASCII labels while trimming CJK text attached after ASCII TLD (P1-2, P2-4)', () => {
+    expect(renderMarkdown('https://www.中文.com')).toBe(
+      '<p><a href="https://www.%E4%B8%AD%E6%96%87.com">https://www.中文.com</a></p>',
+    );
+    expect(renderMarkdown('https://sub.中文.com/x')).toBe(
+      '<p><a href="https://sub.%E4%B8%AD%E6%96%87.com/x">https://sub.中文.com/x</a></p>',
+    );
+    expect(renderMarkdown('https://en.维基百科.org/wiki/人工智能')).toBe(
+      '<p><a href="https://en.%E7%BB%B4%E5%9F%BA%E7%99%BE%E7%A7%91.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD">https://en.维基百科.org/wiki/人工智能</a></p>',
+    );
+    expect(renderMarkdown('www.中文.com')).toBe(
+      '<p><a href="http://www.%E4%B8%AD%E6%96%87.com">www.中文.com</a></p>',
+    );
+    expect(renderMarkdown('www.中文.com看下')).toBe(
+      '<p><a href="http://www.%E4%B8%AD%E6%96%87.com">www.中文.com</a>看下</p>',
+    );
+    expect(renderMarkdown('https://中文.com看下')).toBe(
+      '<p><a href="https://%E4%B8%AD%E6%96%87.com">https://中文.com</a>看下</p>',
+    );
+    // Residual boundary: pure CJK TLD cannot be reliably distinguished from trailing CJK prose.
+    expect(renderMarkdown('https://例子.测试')).toBe(
+      '<p><a href="https://%E4%BE%8B%E5%AD%90.%E6%B5%8B%E8%AF%95">https://例子.测试</a></p>',
+    );
+  });
+
+  it('enforces protocol boundary checks and allows dotless hosts in recovered trailing URLs (P2-1, P2-2)', () => {
+    expect(renderMarkdown('https://a.com。abcdehttps://b.com')).toBe(
+      '<p><a href="https://a.com">https://a.com</a>。abcdehttps://b.com</p>',
+    );
+    expect(renderMarkdown('https://a.com。见/https://b.com')).toBe(
+      '<p><a href="https://a.com">https://a.com</a>。见/https://b.com</p>',
+    );
+    expect(renderMarkdown('https://a.com。https://b.com/x')).toBe(
+      '<p><a href="https://a.com">https://a.com</a>。<a href="https://b.com/x">https://b.com/x</a></p>',
+    );
+    expect(renderMarkdown('https://a.com。详见（https://b.com/x）')).toBe(
+      '<p><a href="https://a.com">https://a.com</a>。详见（<a href="https://b.com/x">https://b.com/x</a>）</p>',
+    );
+    expect(renderMarkdown('https://a.com。见http://localhost:3000/x')).toBe(
+      '<p><a href="https://a.com">https://a.com</a>。见<a href="http://localhost:3000/x">http://localhost:3000/x</a></p>',
+    );
+  });
+
+  it('rebalances trailing ASCII punctuation after CJK trimming (P2-3)', () => {
+    expect(renderMarkdown('(www.example.com)。看')).toBe(
+      '<p>(<a href="http://www.example.com">www.example.com</a>)。看</p>',
+    );
+    expect(renderMarkdown('(https://example.com)。看')).toBe(
+      '<p>(<a href="https://example.com">https://example.com</a>)。看</p>',
+    );
+  });
 });
