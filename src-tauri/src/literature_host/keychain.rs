@@ -27,6 +27,7 @@ pub const LITERATURE_SECRET_FIELDS: &[&str] = &[
     "elsevierApiKey",
     "wileyTdmToken",
     "springerApiKey",
+    "ieeeApiKey",
     "coreApiKey",
     "semanticScholarApiKey",
 ];
@@ -187,7 +188,10 @@ fn redact_last4(secret: &str) -> Option<String> {
 }
 
 fn is_tdm_nested_field(field: &str) -> bool {
-    matches!(field, "elsevierApiKey" | "wileyTdmToken" | "springerApiKey")
+    matches!(
+        field,
+        "elsevierApiKey" | "wileyTdmToken" | "springerApiKey" | "ieeeApiKey"
+    )
 }
 
 fn extract_plaintext_secret(doc: &serde_json::Value, field: &str) -> Option<String> {
@@ -481,6 +485,53 @@ pub fn delete_secret_with_vault<V: LiteratureSecretVault>(
     })
 }
 
+/// Batch update literature secrets in `vault` (set / delete / optional legacy
+/// migration) for the authenticated internal management API. Any single write
+/// or read-back verification failure returns `Err` rather than silently
+/// dropping credentials.
+pub fn update_secrets_with_vault<V: LiteratureSecretVault>(
+    vault: &V,
+    config_path: Option<&Path>,
+    set: &BTreeMap<String, String>,
+    delete: &[String],
+    migrate_legacy: bool,
+) -> Result<LiteratureSecretsStatus, String> {
+    for (field, value) in set {
+        set_secret_with_vault(vault, config_path, field, value)?;
+    }
+    for field in delete {
+        delete_secret_with_vault(vault, config_path, field)?;
+    }
+    if migrate_legacy {
+        if let Some(path) = config_path {
+            let report = migrate_plaintext_secrets_with_vault(vault, path);
+            if !report.failed_fields.is_empty() {
+                return Err(format!(
+                    "failed to migrate legacy literature secrets: {}",
+                    report.failed_fields.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(read_secrets_status_with_vault(vault, config_path))
+}
+
+/// Host helper for authenticated internal management API.
+pub fn update_secrets_for_sidecar(
+    set: &BTreeMap<String, String>,
+    delete: &[String],
+    migrate_legacy: bool,
+) -> Result<LiteratureSecretsStatus, String> {
+    let cfg = default_config_path();
+    update_secrets_with_vault(
+        &OsKeychainLiteratureVault,
+        cfg.as_deref(),
+        set,
+        delete,
+        migrate_legacy,
+    )
+}
+
 /// Host helper for authenticated internal management API.
 pub fn read_internal_secrets_for_sidecar() -> InternalLiteratureSecrets {
     let cfg = default_config_path();
@@ -657,5 +708,39 @@ mod tests {
         let summary = set_secret_with_vault(&vault, None, "coreApiKey", "short").expect("set");
         assert!(summary.configured);
         assert_eq!(summary.last4, None);
+    }
+
+    #[test]
+    fn batch_update_supports_ieee_and_fails_closed_on_write_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let vault = MemoryVault::default();
+        let mut set_map = BTreeMap::new();
+        set_map.insert("ieeeApiKey".to_string(), "ieee-secret-12345678".to_string());
+        set_map.insert("elsevierApiKey".to_string(), "els-secret-87654321".to_string());
+        let status = update_secrets_with_vault(&vault, Some(&cfg_path), &set_map, &[], false)
+            .expect("batch update");
+        assert!(status.keychain_available);
+        assert_eq!(status.secrets["ieeeApiKey"].last4.as_deref(), Some("5678"));
+        assert_eq!(
+            status.secrets["elsevierApiKey"].last4.as_deref(),
+            Some("4321")
+        );
+
+        let after_delete = update_secrets_with_vault(
+            &vault,
+            Some(&cfg_path),
+            &BTreeMap::new(),
+            &["ieeeApiKey".to_string()],
+            false,
+        )
+        .expect("delete ieee");
+        assert!(!after_delete.secrets["ieeeApiKey"].configured);
+
+        let failing = MemoryVault {
+            fail_save: true,
+            ..Default::default()
+        };
+        assert!(update_secrets_with_vault(&failing, Some(&cfg_path), &set_map, &[], false).is_err());
     }
 }

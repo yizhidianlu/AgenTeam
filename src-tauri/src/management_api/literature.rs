@@ -6,8 +6,21 @@
 //! internal host token) and `egress_restricted_response`.
 
 use axum::{http::StatusCode, response::IntoResponse, Json};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::literature_host::keychain;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LiteratureSecretsUpdateRequest {
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+    #[serde(default)]
+    pub migrate_legacy: bool,
+}
 
 pub(super) async fn literature_internal_secrets_handler() -> impl IntoResponse {
     let data = tokio::task::spawn_blocking(keychain::read_internal_secrets_for_sidecar)
@@ -62,6 +75,45 @@ pub(super) async fn literature_secrets_migrate_handler() -> impl IntoResponse {
             Json(serde_json::json!({
                 "ok": false,
                 "error": "failed to migrate literature secrets",
+            })),
+        ),
+    }
+}
+
+pub(super) async fn literature_secrets_update_handler(
+    Json(payload): Json<LiteratureSecretsUpdateRequest>,
+) -> impl IntoResponse {
+    let result = tokio::task::spawn_blocking(move || {
+        keychain::update_secrets_for_sidecar(&payload.set, &payload.delete, payload.migrate_legacy)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(status)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "keychainAvailable": status.keychain_available,
+                "secrets": status.secrets,
+            })),
+        ),
+        Ok(Err(err)) => {
+            crate::ulog_warn!("[management_api] literature secrets update failed: {}", err);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "code": "KEYCHAIN_UNAVAILABLE",
+                    "error": err,
+                })),
+            )
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "KEYCHAIN_UNAVAILABLE",
+                "error": "failed to execute literature secrets update task",
             })),
         ),
     }

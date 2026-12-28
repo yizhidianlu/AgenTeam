@@ -44,6 +44,14 @@ import {
 } from './literature-rate-limiter';
 import { scrubSecretsFromText } from './literature-security';
 import {
+  getLiteratureSqliteStore,
+  type LiteratureSqliteStore,
+} from './literature-sqlite';
+import {
+  claimLocalDownloadedFile,
+  type ClaimLocalFileResult,
+} from './literature-browser';
+import {
   createProductionLiteratureItemExecutor,
   type LiteratureItemExecutionOutcome,
   type LiteratureItemExecutor,
@@ -129,6 +137,7 @@ function computeJobStatus(
 export class LiteratureJobQueueService {
   private readonly userDir: string;
   private readonly storePath: string;
+  private readonly sqlite: LiteratureSqliteStore;
   private readonly ledger: LiteratureLedgerService;
   private readonly rateLimiter: GlobalLiteratureRateLimiter;
   private readonly executor?: LiteratureItemExecutor;
@@ -140,6 +149,7 @@ export class LiteratureJobQueueService {
   constructor(options?: {
     userDir?: string;
     storePath?: string;
+    sqlite?: LiteratureSqliteStore;
     ledger?: LiteratureLedgerService;
     rateLimiter?: GlobalLiteratureRateLimiter;
     executor?: LiteratureItemExecutor;
@@ -148,7 +158,9 @@ export class LiteratureJobQueueService {
     const userDir = options?.userDir ?? getAgenTeamUserDir();
     this.userDir = userDir;
     this.storePath = options?.storePath ?? path.join(userDir, 'plugins', 'literature', 'jobs.json');
+    this.sqlite = options?.sqlite ?? getLiteratureSqliteStore(userDir);
     this.ledger = options?.ledger ?? getGlobalLiteratureLedger();
+    this.ledger.attachSqliteStore(this.sqlite);
     this.rateLimiter = options?.rateLimiter ?? getGlobalLiteratureRateLimiter();
     this.executor = options?.executor;
     this.onBroadcast = options?.onBroadcast;
@@ -179,53 +191,76 @@ export class LiteratureJobQueueService {
    */
   reloadFromDisk(): { recoveredFromCorrupt: boolean; corruptBackupPath?: string } {
     this.jobs.clear();
-    if (!fs.existsSync(this.storePath)) {
-      return { recoveredFromCorrupt: false };
-    }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.storePath, 'utf8')) as unknown;
-      if (
-        parsed &&
-        typeof parsed === 'object' &&
-        Array.isArray((parsed as { jobs?: unknown }).jobs)
-      ) {
-        const list = (parsed as PersistedJobsStore).jobs;
-        const nowIso = new Date().toISOString();
-        for (const job of list) {
-          if (!job || typeof job.jobId !== 'string' || !Array.isArray(job.items)) continue;
-          const normalizedItems: LiteratureJobItem[] = job.items.map((item) =>
-            item.status === 'downloading'
-              ? { ...item, status: 'queued', updatedAt: nowIso }
-              : { ...item },
-          );
-          const status = computeJobStatus(
-            normalizedItems,
-            job.status === 'cancelled',
-            Boolean(job.requiresConfirmation),
-          );
-          this.jobs.set(job.jobId, {
-            ...job,
-            status,
-            items: normalizedItems,
-          });
-        }
-        return { recoveredFromCorrupt: false };
-      }
-    } catch {
-      // Corrupt jobs store -> back up and reset cleanly.
+
+    // 1. Run SQLite migration + startup crash reconciliation (cleans orphan
+    // .staging-*.part files and reconciles verified on-disk PDFs without re-downloading).
+    const reconcileReport = this.sqlite.reconcileOnStartup({
+      legacyJobsPath: this.storePath,
+      onVerifiedOnDisk: (job, item, pdfPath, sha256) => {
+        this.persistChain = this.persistChain
+          .then(() =>
+            this.ledger.upsertEntry(job.papersDir, {
+              title: item.title || item.rawQuery,
+              year: item.year ?? null,
+              journal: item.journal || '',
+              authors: item.authors ?? [],
+              doi: item.doi || '',
+              pmid: item.pmid || '',
+              pmcid: item.pmcid || '',
+              arxivId: item.arxivId || '',
+              sha256,
+              localPdfPath: pdfPath,
+              localMdPath: item.localMdPath || '',
+              localSourcePath: pdfPath,
+              sourceTier: 'reconciled',
+              sourceName: 'crash-recovery-reconcile',
+              landingUrl: item.landingUrl || '',
+              verificationStatus:
+                item.verificationStatus === 'verified' ? 'verified' : 'unconfirmed',
+              reviewRequired: item.verificationStatus !== 'verified',
+            }),
+          )
+          .then(() => undefined)
+          .catch(() => undefined);
+      },
+    });
+
+    const loadedJobs = this.sqlite.loadAllJobs(MAX_RETAINED_JOBS);
+    for (const job of loadedJobs) {
+      const status = computeJobStatus(
+        job.items,
+        job.status === 'cancelled',
+        Boolean(job.requiresConfirmation),
+      );
+      this.jobs.set(job.jobId, {
+        ...job,
+        status,
+      });
     }
 
-    const backupPath = `${this.storePath}.corrupt.${Date.now()}`;
-    fs.copyFileSync(this.storePath, backupPath);
-    atomicWriteJson(this.storePath, {
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      jobs: [],
-    });
-    return { recoveredFromCorrupt: true, corruptBackupPath: backupPath };
+    if (reconcileReport.corruptLegacyBackupPath) {
+      atomicWriteJson(this.storePath, {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        jobs: [],
+      });
+      return {
+        recoveredFromCorrupt: true,
+        corruptBackupPath: reconcileReport.corruptLegacyBackupPath,
+      };
+    }
+
+    return { recoveredFromCorrupt: false };
   }
 
-  private schedulePersist(): void {
+  private schedulePersist(updatedJob?: LiteratureJobRecord): void {
+    if (updatedJob) {
+      try {
+        this.sqlite.saveJob(updatedJob);
+      } catch (error) {
+        console.warn('[literature-queue] Failed to persist job to SQLite:', error);
+      }
+    }
     const snapshot: PersistedJobsStore = {
       version: 1,
       updatedAt: new Date().toISOString(),
@@ -247,7 +282,7 @@ export class LiteratureJobQueueService {
   }
 
   private emitUpdate(job: LiteratureJobRecord): void {
-    this.schedulePersist();
+    this.schedulePersist(job);
     if (this.onBroadcast) {
       this.onBroadcast('literature:job-updated', {
         job: this.cloneJob(job),
@@ -594,6 +629,122 @@ export class LiteratureJobQueueService {
     }
     this.emitUpdate(job);
     return {
+      job: this.cloneJob(job),
+      counts: summarizeLiteratureJobCounts(job.items),
+    };
+  }
+
+  /**
+   * Claim a locally downloaded PDF/CAJ file (e.g. after Cloudflare system
+   * browser fallback), verify it via tiered verification, copy without deleting
+   * the user's original file, and atomically update both SQLite queue and ledger.
+   */
+  async claimItemFile(
+    jobId: string,
+    itemId: string,
+    sourceFilePath: string,
+  ): Promise<{
+    claim: ClaimLocalFileResult;
+    job?: LiteratureJobRecord;
+    counts?: LiteratureJobCounts;
+  } | null> {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status === 'cancelled') return null;
+    const item = job.items.find((it) => it.itemId === itemId);
+    if (!item) return null;
+
+    const safeStem = [
+      item.year ? String(item.year).replace(/[^0-9]/g, '').slice(0, 4) : '',
+      (item.doi || item.pmcid || item.arxivId || item.pmid || item.itemId)
+        .replace(/[^A-Za-z0-9._-]+/g, '_')
+        .slice(0, 60),
+    ]
+      .filter(Boolean)
+      .join('_');
+
+    const claim = claimLocalDownloadedFile({
+      sourceFilePath,
+      papersDir: job.papersDir,
+      safeStem,
+      expected: {
+        doi: item.doi,
+        title: item.title,
+        pmid: item.pmid,
+        pmcid: item.pmcid,
+        arxivId: item.arxivId,
+        authors: item.authors,
+        year: item.year,
+      },
+    });
+
+    const nowIso = new Date().toISOString();
+    if (!claim.ok || !claim.destPath) {
+      if (claim.verificationState === 'mismatch') {
+        item.verificationStatus = 'mismatch';
+        item.quarantinePath = claim.quarantinePath;
+        item.failureCode = 'content_mismatch';
+        item.failureMessage = getLiteratureFailureDisplay('content_mismatch').message;
+        item.updatedAt = nowIso;
+        job.updatedAt = nowIso;
+        this.emitUpdate(job);
+      }
+      return {
+        claim,
+        job: this.cloneJob(job),
+        counts: summarizeLiteratureJobCounts(job.items),
+      };
+    }
+
+    const upserted = await this.ledger.upsertEntry(job.papersDir, {
+      title: item.title || item.rawQuery,
+      year: item.year ?? null,
+      journal: item.journal || '',
+      authors: item.authors ?? [],
+      doi: item.doi || '',
+      pmid: item.pmid || '',
+      pmcid: item.pmcid || '',
+      arxivId: item.arxivId || '',
+      sha256: claim.sha256 || '',
+      localPdfPath: claim.kind === 'pdf' ? claim.destPath : '',
+      localMdPath: item.localMdPath || '',
+      localSourcePath: claim.destPath,
+      sourceTier: 'manual_claim',
+      sourceName: claim.kind === 'caj' ? 'Local CAJ Claim' : 'Local PDF Claim',
+      landingUrl: item.landingUrl || '',
+      verificationStatus:
+        claim.verificationState === 'verified' ? 'verified' : 'unconfirmed',
+      reviewRequired: claim.reviewRequired ?? claim.verificationState !== 'verified',
+      fulltextOrigin: 'pdf_only',
+      abstractOnly: false,
+    });
+
+    item.status = 'completed';
+    item.localPdfPath = claim.kind === 'pdf' ? claim.destPath : item.localPdfPath;
+    item.bibKey = upserted.entry.bibKey;
+    item.verificationStatus = claim.verificationState;
+    item.accessState = claim.accessState;
+    item.reviewRequired = claim.reviewRequired;
+    item.failureCode = undefined;
+    item.failureMessage = undefined;
+    item.updatedAt = nowIso;
+
+    job.updatedAt = nowIso;
+    job.status = computeJobStatus(job.items, false, job.requiresConfirmation);
+    this.sqlite.recordSourceAttempt({
+      jobId: job.jobId,
+      itemId: item.itemId,
+      stage: 'manual_claim',
+      sourceName: claim.kind === 'caj' ? 'Local CAJ Claim' : 'Local PDF Claim',
+      authEpoch: item.authEpoch ?? 0,
+      accessState: claim.accessState ?? 'VERIFIED',
+      outcome: 'succeeded',
+      reason: claim.reason,
+      attemptedAt: nowIso,
+    });
+    this.emitUpdate(job);
+
+    return {
+      claim,
       job: this.cloneJob(job),
       counts: summarizeLiteratureJobCounts(job.items),
     };

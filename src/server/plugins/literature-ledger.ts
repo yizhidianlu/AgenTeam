@@ -19,6 +19,7 @@ import type {
   LiteratureLedgerEntry,
   LiteratureLedgerIndex,
 } from '../../shared/literatureV2';
+import type { LiteratureSqliteStore } from './literature-sqlite';
 import { normalizeDoiForCompare, validatePdfBinaryBuffer } from './literature-verifier';
 
 const MANAGED_MARKER_PREFIX = '% agenteam-managed:';
@@ -581,6 +582,15 @@ function rebuildEntriesFromPapersDir(papersDir: string): LiteratureLedgerEntry[]
  */
 export class LiteratureLedgerService {
   private readonly locks = new Map<string, Promise<void>>();
+  private sqlite?: LiteratureSqliteStore;
+
+  constructor(options?: { sqlite?: LiteratureSqliteStore }) {
+    this.sqlite = options?.sqlite;
+  }
+
+  attachSqliteStore(sqlite: LiteratureSqliteStore): void {
+    this.sqlite = sqlite;
+  }
 
   private withDirLock<T>(papersDir: string, fn: () => Promise<T> | T): Promise<T> {
     const key = path.resolve(papersDir).toLowerCase();
@@ -640,12 +650,23 @@ export class LiteratureLedgerService {
         Array.isArray((parsed as { entries?: unknown }).entries)
       ) {
         const obj = parsed as Partial<LiteratureLedgerIndex>;
+        const loadedIndex: LiteratureLedgerIndex = {
+          version: typeof obj.version === 'number' ? obj.version : 1,
+          updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+          entries: obj.entries as LiteratureLedgerEntry[],
+        };
+        if (this.sqlite && loadedIndex.entries.length > 0) {
+          try {
+            const existingSqlite = this.sqlite.loadLedgerEntries(dir);
+            if (existingSqlite.length === 0) {
+              this.sqlite.upsertLedgerEntries(dir, loadedIndex.entries);
+            }
+          } catch {
+            // non-fatal sqlite mirror sync
+          }
+        }
         return {
-          index: {
-            version: typeof obj.version === 'number' ? obj.version : 1,
-            updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
-            entries: obj.entries as LiteratureLedgerEntry[],
-          },
+          index: loadedIndex,
           indexPath,
           recoveredFromCorrupt: false,
         };
@@ -753,6 +774,9 @@ export class LiteratureLedgerService {
         updatedAt: new Date().toISOString(),
         entries: index.entries,
       };
+      if (this.sqlite) {
+        this.sqlite.upsertLedgerEntries(dir, [savedEntry]);
+      }
       atomicWriteText(loaded.indexPath, `${JSON.stringify(payload, null, 2)}\n`);
       const bibPath = syncLibraryBibNonDestructive(dir, index.entries);
 

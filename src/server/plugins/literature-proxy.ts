@@ -28,16 +28,22 @@ export type LiteratureProxyCredentialKey =
   | 'elsevier'
   | 'wiley'
   | 'springer'
+  | 'ieee'
   | 'ncbi'
   | 'openalex'
-  | 'unpaywall';
+  | 'unpaywall'
+  | 'core'
+  | 'semantic_scholar';
 
 const OFFICIAL_DOMAIN_ALLOWLIST = new Set<string>([
   'api.elsevier.com',
   'api.wiley.com',
   'api.springernature.com',
+  'api.ieee.org',
+  'ieeexploreapi.ieee.org',
   'eutils.ncbi.nlm.nih.gov',
   'www.ncbi.nlm.nih.gov',
+  'pmc.ncbi.nlm.nih.gov',
   'api.openalex.org',
   'api.unpaywall.org',
   'api.crossref.org',
@@ -49,15 +55,19 @@ const OFFICIAL_DOMAIN_ALLOWLIST = new Set<string>([
   'api2.openreview.net',
   'dblp.org',
   'api.semanticscholar.org',
+  'api.core.ac.uk',
 ]);
 
 const CREDENTIAL_ALLOWED_HOSTS: Record<LiteratureProxyCredentialKey, ReadonlySet<string>> = {
   elsevier: new Set(['api.elsevier.com']),
   wiley: new Set(['api.wiley.com']),
   springer: new Set(['api.springernature.com']),
-  ncbi: new Set(['eutils.ncbi.nlm.nih.gov', 'www.ncbi.nlm.nih.gov']),
+  ieee: new Set(['api.ieee.org', 'ieeexploreapi.ieee.org']),
+  ncbi: new Set(['eutils.ncbi.nlm.nih.gov', 'www.ncbi.nlm.nih.gov', 'pmc.ncbi.nlm.nih.gov']),
   openalex: new Set(['api.openalex.org']),
   unpaywall: new Set(['api.unpaywall.org']),
+  core: new Set(['api.core.ac.uk']),
+  semantic_scholar: new Set(['api.semanticscholar.org']),
 };
 
 const MAX_REDIRECT_HOPS = 3;
@@ -194,6 +204,12 @@ function attachCredential(
       targetUrl.searchParams.set('api_key', key);
       return { ok: true };
     }
+    case 'ieee': {
+      const key = config.tdm?.ieeeApiKey?.trim();
+      if (!key) return { ok: false, error: 'IEEE API key is not configured' };
+      targetUrl.searchParams.set('apikey', key);
+      return { ok: true };
+    }
     case 'ncbi': {
       const key = config.ncbiApiKey?.trim();
       if (!key) return { ok: false, error: 'NCBI API key is not configured' };
@@ -211,6 +227,18 @@ function attachCredential(
         return { ok: false, error: 'Contact email is required for Unpaywall' };
       }
       targetUrl.searchParams.set('email', config.email!.trim());
+      return { ok: true };
+    }
+    case 'core': {
+      const key = config.coreApiKey?.trim();
+      if (!key) return { ok: false, error: 'CORE API key is not configured' };
+      headers.Authorization = `Bearer ${key}`;
+      return { ok: true };
+    }
+    case 'semantic_scholar': {
+      const key = config.semanticScholarApiKey?.trim();
+      if (!key) return { ok: false, error: 'Semantic Scholar API key is not configured' };
+      headers['x-api-key'] = key;
       return { ok: true };
     }
   }

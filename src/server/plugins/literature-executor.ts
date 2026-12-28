@@ -27,6 +27,11 @@ import {
   type LiteratureJobRecord,
   type LiteratureVerificationState,
 } from '../../shared/literatureV2';
+import type {
+  LiteratureAccessState,
+  LiteratureBatchResolvedWork,
+  LiteratureBatchResolveResult,
+} from '../../shared/literatureV3';
 import { isValidLiteratureContactEmail, type LiteratureConfig } from '../../shared/literatureConfig';
 import {
   collectLiteratureSecrets,
@@ -46,6 +51,7 @@ import {
   type GlobalLiteratureRateLimiter,
 } from './literature-rate-limiter';
 import { scrubSecretsFromText } from './literature-security';
+import type { LiteratureSqliteStore } from './literature-sqlite';
 import {
   classifyLiteratureFailure,
   normalizeDoiForCompare,
@@ -59,6 +65,8 @@ export interface LiteratureItemExecutionOutcome {
   quarantinePath?: string;
   bibKey?: string;
   verificationStatus?: LiteratureVerificationState;
+  accessState?: LiteratureAccessState;
+  reviewRequired?: boolean;
   failureCode?: LiteratureFailureCode;
   failureMessage?: string;
   retryAfterIso?: string;
@@ -84,8 +92,147 @@ export interface ProductionLiteratureExecutorOptions {
   userDir?: string;
   ledger?: LiteratureLedgerService;
   rateLimiter?: GlobalLiteratureRateLimiter;
+  sqlite?: LiteratureSqliteStore;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+}
+
+const OPENALEX_MAX_DOI_BATCH_SIZE = 50;
+
+/**
+ * Resolve arbitrarily large DOI lists via OpenAlex in chunks of `<= 50` DOIs
+ * per request, preserving deduplicated matches and unresolved inputs with zero
+ * truncation (v3 Stage A fix for v2 50-DOI cap).
+ */
+export async function batchResolveDoisWithOpenAlex(
+  rawDois: readonly string[],
+  options?: {
+    email?: string;
+    openAlexApiKey?: string;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  },
+): Promise<LiteratureBatchResolveResult> {
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const userAgent = isValidLiteratureContactEmail(options?.email)
+    ? `AgenTeam-Literature/3.0 (mailto:${options!.email!.trim()})`
+    : 'AgenTeam-Literature/3.0';
+
+  const normalizedInputs: Array<{ raw: string; normalized: string }> = [];
+  const seenNorm = new Set<string>();
+  for (const raw of rawDois) {
+    const norm = normalizeDoiForCompare(raw);
+    if (!norm || seenNorm.has(norm)) continue;
+    seenNorm.add(norm);
+    normalizedInputs.push({ raw, normalized: norm });
+  }
+
+  const resolvedByNorm = new Map<string, LiteratureBatchResolvedWork>();
+  let batchCount = 0;
+
+  for (let offset = 0; offset < normalizedInputs.length; offset += OPENALEX_MAX_DOI_BATCH_SIZE) {
+    const chunk = normalizedInputs.slice(offset, offset + OPENALEX_MAX_DOI_BATCH_SIZE);
+    if (chunk.length === 0) continue;
+    batchCount += 1;
+
+    const filterValue = chunk.map((c) => `https://doi.org/${c.normalized}`).join('|');
+    const url = new URL('https://api.openalex.org/works');
+    url.searchParams.set('filter', `doi:${filterValue}`);
+    url.searchParams.set('per-page', String(OPENALEX_MAX_DOI_BATCH_SIZE));
+    if (options?.openAlexApiKey?.trim()) {
+      url.searchParams.set('api_key', options.openAlexApiKey.trim());
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(url.toString(), {
+        method: 'GET',
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) continue;
+      const data = (await resp.json()) as {
+        results?: Array<{
+          doi?: string;
+          title?: string;
+          publication_year?: number;
+          ids?: { pmid?: string; pmcid?: string };
+          authorships?: Array<{ author?: { display_name?: string } }>;
+          primary_location?: {
+            landing_page_url?: string;
+            pdf_url?: string | null;
+            source?: { display_name?: string; host_organization_name?: string };
+          };
+          best_oa_location?: { pdf_url?: string | null };
+          open_access?: { oa_url?: string | null };
+        }>;
+      };
+
+      for (const row of data.results ?? []) {
+        const doi = normalizeDoiForCompare(row.doi);
+        if (!doi) continue;
+        const pmidM = row.ids?.pmid?.match(/(\d{4,10})/);
+        const pmcM = row.ids?.pmcid?.match(/\b(PMC\d{4,10})\b/i);
+        const oaPdfUrls: string[] = [];
+        for (const u of [
+          row.best_oa_location?.pdf_url,
+          row.primary_location?.pdf_url,
+          row.open_access?.oa_url,
+        ]) {
+          if (u && /^https?:\/\//i.test(u) && !oaPdfUrls.includes(u)) {
+            oaPdfUrls.push(u);
+          }
+        }
+        const matchedInput = chunk.find((c) => c.normalized === doi);
+        resolvedByNorm.set(doi, {
+          inputDoi: matchedInput?.raw ?? doi,
+          doi,
+          ...(row.title?.trim() ? { title: row.title.trim() } : {}),
+          year: row.publication_year ?? null,
+          authors: (row.authorships ?? [])
+            .map((a) => a.author?.display_name?.trim() || '')
+            .filter(Boolean),
+          ...(row.primary_location?.source?.display_name
+            ? { journal: row.primary_location.source.display_name.trim() }
+            : {}),
+          ...(row.primary_location?.source?.host_organization_name
+            ? { publisher: row.primary_location.source.host_organization_name.trim() }
+            : {}),
+          ...(pmidM ? { pmid: pmidM[1] } : {}),
+          ...(pmcM ? { pmcid: pmcM[1].toUpperCase() } : {}),
+          ...(row.primary_location?.landing_page_url
+            ? { landingUrl: row.primary_location.landing_page_url.trim() }
+            : {}),
+          oaPdfUrls,
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const resolved: LiteratureBatchResolvedWork[] = [];
+  const unresolved: string[] = [];
+  for (const item of normalizedInputs) {
+    const hit = resolvedByNorm.get(item.normalized);
+    if (hit) {
+      resolved.push(hit);
+    } else {
+      unresolved.push(item.raw);
+    }
+  }
+
+  return {
+    totalRequested: normalizedInputs.length,
+    batchCount,
+    resolved,
+    unresolved,
+  };
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
@@ -357,13 +504,16 @@ function atomicWriteBufferSafe(dir: string, fileName: string, data: Buffer | str
     throw new Error('Unsafe target file path rejected');
   }
   fs.mkdirSync(resolvedDir, { recursive: true });
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const stagingPath = path.resolve(
+    resolvedDir,
+    `.staging-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.part`,
+  );
   if (typeof data === 'string') {
-    fs.writeFileSync(tmpPath, data, 'utf8');
+    fs.writeFileSync(stagingPath, data, 'utf8');
   } else {
-    fs.writeFileSync(tmpPath, data);
+    fs.writeFileSync(stagingPath, data);
   }
-  fs.renameSync(tmpPath, targetPath);
+  fs.renameSync(stagingPath, targetPath);
   return targetPath;
 }
 
@@ -1096,6 +1246,31 @@ export function createProductionLiteratureItemExecutor(
             fulltextOrigin = 'pmc_jats';
             sourceTier = 'pmc_jats';
             sourceName = 'Europe PMC JATS XML';
+          }
+        }
+        // Fallback to official NCBI E-utilities PMC efetch XML (zero retired S3 URLs)
+        if (!localMdPath) {
+          const efetchUrl = config.ncbiApiKey
+            ? `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${encodeURIComponent(meta.pmcid)}&retmode=xml&api_key=${encodeURIComponent(config.ncbiApiKey)}`
+            : `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=${encodeURIComponent(meta.pmcid)}&retmode=xml`;
+          const efetchResp = await safeExternalFetch(efetchUrl, {
+            'User-Agent': userAgent,
+            Accept: 'application/xml, text/xml',
+          });
+          if (efetchResp.ok) {
+            const xmlText = await efetchResp.text();
+            if (/<article\b/i.test(xmlText)) {
+              const md = convertJatsXmlToMarkdown(xmlText, {
+                title: meta.title,
+                doi: meta.doi,
+                pmcid: meta.pmcid,
+              });
+              localMdPath = atomicWriteBufferSafe(job.papersDir, `${safeStem}.md`, md);
+              mdSha256 = crypto.createHash('sha256').update(md, 'utf8').digest('hex');
+              fulltextOrigin = 'pmc_jats';
+              sourceTier = 'pmc_jats';
+              sourceName = 'NCBI E-utilities PMC XML';
+            }
           }
         }
       } catch (err) {

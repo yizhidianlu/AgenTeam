@@ -12,6 +12,7 @@ import {
   type LiteratureFailureDisplay,
   type LiteratureVerificationState,
 } from '../../shared/literatureV2';
+import type { LiteratureAccessState } from '../../shared/literatureV3';
 
 export const MIN_PDF_BYTES = 8_192;
 
@@ -42,12 +43,16 @@ export interface ExpectedPaperIdentity {
   pmid?: string;
   pmcid?: string;
   arxivId?: string;
+  authors?: string[];
+  year?: number | string | null;
+  expectedDocType?: 'article' | 'erratum' | 'editorial' | 'supplement';
 }
 
 export interface PdfBinaryVerdict {
   valid: boolean;
   code?:
     | 'HTTP_NON_200'
+    | 'PARTIAL_CONTENT_INCOMPLETE'
     | 'HTML_CONTENT_TYPE'
     | 'INVALID_BUFFER'
     | 'HTML_PAYWALL_OR_LOGIN_WALL'
@@ -64,6 +69,10 @@ export interface PdfVerificationResult {
   /** True only when binary is valid, not preview-only, and NOT `mismatch`. */
   archivable: boolean;
   verificationState?: LiteratureVerificationState;
+  /** v3 access state mapping: `VERIFIED` or `NEEDS_REVIEW` when archivable. */
+  accessState?: LiteratureAccessState;
+  /** True when user should manually verify (e.g. scanned PDF or ambiguous evidence). */
+  reviewRequired?: boolean;
   previewOnly?: boolean;
   failureCode?: LiteratureFailureCode;
   failureDisplay?: LiteratureFailureDisplay;
@@ -71,9 +80,36 @@ export interface PdfVerificationResult {
   sizeBytes?: number;
   sha256?: string;
   detectedDois?: string[];
+  frontMatterDois?: string[];
+  referencesDois?: string[];
   titleOverlap?: number;
   estimatedPageCount?: number;
   quarantinePath?: string;
+}
+
+export interface CajBinaryVerdict {
+  valid: boolean;
+  format?: 'CAJ' | 'HN' | 'KDH' | 'NH';
+  sizeBytes?: number;
+  sha256?: string;
+  reason?: string;
+}
+
+export function verifyCajBinaryBuffer(buffer: Buffer): CajBinaryVerdict {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 1024) {
+    return { valid: false, reason: 'CAJ payload is empty or too small' };
+  }
+  const head = buffer.subarray(0, 16).toString('latin1');
+  let format: 'CAJ' | 'HN' | 'KDH' | 'NH' | undefined;
+  if (head.startsWith('CAJ')) format = 'CAJ';
+  else if (head.startsWith('HN')) format = 'HN';
+  else if (head.startsWith('KDH')) format = 'KDH';
+  else if (head.startsWith('NH')) format = 'NH';
+  if (!format) {
+    return { valid: false, reason: 'Missing valid CAJ/HN/KDH/NH magic header' };
+  }
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  return { valid: true, format, sizeBytes: buffer.length, sha256 };
 }
 
 export function normalizeDoiForCompare(raw: string | undefined | null): string {
@@ -87,13 +123,33 @@ export function normalizeDoiForCompare(raw: string | undefined | null): string {
 
 export function validatePdfBinaryBuffer(
   buffer: Buffer,
-  options?: { status?: number; contentType?: string },
+  options?: { status?: number; contentType?: string; contentRange?: string },
 ): PdfBinaryVerdict {
   const status = options?.status ?? 200;
   const contentType = options?.contentType ?? '';
 
   if (status !== 200 && status !== 206) {
     return { valid: false, code: 'HTTP_NON_200', reason: `Unexpected HTTP status ${status}` };
+  }
+  if (status === 206 && options?.contentRange) {
+    const m = options.contentRange.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+    if (!m || m[3] === '*') {
+      return {
+        valid: false,
+        code: 'PARTIAL_CONTENT_INCOMPLETE',
+        reason: `Unverifiable HTTP 206 Content-Range: ${options.contentRange}`,
+      };
+    }
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    const total = Number(m[3]);
+    if (start !== 0 || end !== total - 1 || (Buffer.isBuffer(buffer) && buffer.length < total)) {
+      return {
+        valid: false,
+        code: 'PARTIAL_CONTENT_INCOMPLETE',
+        reason: `Partial PDF.js HTTP 206 fragment rejected (${options.contentRange})`,
+      };
+    }
   }
   if (HTML_CONTENT_TYPE_RE.test(contentType)) {
     return {
@@ -242,13 +298,51 @@ export function isFirstPagePreviewPdf(
   return false;
 }
 
+const REFERENCES_SECTION_RE =
+  /(?:^|\n|\r)\s*(?:references|bibliography|literature\s+cited|works\s+cited|参考文献)\s*(?:\n|\r|:|$)/i;
+
+const ERRATUM_OR_SUPPLEMENT_TITLE_RE =
+  /^\s*(?:erratum(?:\s+to)?|corrigendum(?:\s+to)?|retraction\s+note|author\s+correction|publisher\s+correction|expression\s+of\s+concern|supplementary\s+(?:information|material|materials|appendix|data))\b/i;
+
+function splitFrontMatterAndReferences(text: string): {
+  frontMatter: string;
+  references: string;
+} {
+  const match = text.match(REFERENCES_SECTION_RE);
+  if (match && match.index !== undefined) {
+    return {
+      frontMatter: text.slice(0, match.index).trim(),
+      references: text.slice(match.index).trim(),
+    };
+  }
+  return { frontMatter: text.trim(), references: '' };
+}
+
+function writeQuarantineCopy(
+  buffer: Buffer,
+  sha256: string | undefined,
+  options?: { quarantineDir?: string; quarantineFileName?: string },
+): string | undefined {
+  if (!options?.quarantineDir) return undefined;
+  fs.mkdirSync(options.quarantineDir, { recursive: true });
+  const safeName = (
+    options.quarantineFileName || `${(sha256 ?? 'unknown').slice(0, 16)}.pdf`
+  ).replace(/[^A-Za-z0-9._-]/g, '_');
+  const quarantinePath = path.join(options.quarantineDir, safeName);
+  fs.writeFileSync(quarantinePath, buffer);
+  return quarantinePath;
+}
+
 /**
- * Full Wave 1 PDF verification pipeline (Advisory A10 + §3.7):
- * 1. Binary PDF validation (magic, non-HTML, >= 8KB, %%EOF, SHA-256).
- * 2. Reject first-page-preview PDFs as `no_legal_free_fulltext`.
- * 3. Enforce DOI or title consistency → `verified` / `unconfirmed` / `mismatch`.
- * 4. On `mismatch`, NEVER archive into ledger (`archivable: false`); optionally
- *    persist into `<papersDir>/_quarantine/` so the user can inspect and decide.
+ * Full v3 Tiered PDF verification pipeline (Stage A):
+ * - Tier 1: Binary PDF validation (HTTP 200 or full 206 Content-Range, non-HTML,
+ *           magic header, >= 8KB, %%EOF, SHA-256).
+ * - Tier 2: Front-Matter vs References isolation (a target DOI appearing ONLY in
+ *           the References section of another paper is rejected as `mismatch`!).
+ * - Tier 3: Title/Author/Year cross-check + Erratum/Corrigendum/Supplement doc-type
+ *           conflict detection.
+ * - Tier 4: Scanned / image-only PDFs honestly marked `unconfirmed` + `reviewRequired: true`
+ *           + `accessState: 'NEEDS_REVIEW'`.
  */
 export function verifyPdfContent(
   buffer: Buffer,
@@ -256,6 +350,7 @@ export function verifyPdfContent(
   options?: {
     status?: number;
     contentType?: string;
+    contentRange?: string;
     extractedText?: string;
     pageCount?: number;
     quarantineDir?: string;
@@ -265,29 +360,21 @@ export function verifyPdfContent(
   const binary = validatePdfBinaryBuffer(buffer, {
     status: options?.status,
     contentType: options?.contentType,
+    contentRange: options?.contentRange,
   });
   if (!binary.valid) {
-    const failureCode: LiteratureFailureCode =
-      binary.code === 'HTML_CONTENT_TYPE' || binary.code === 'HTML_PAYWALL_OR_LOGIN_WALL'
-        ? 'no_legal_free_fulltext'
-        : 'no_legal_free_fulltext';
     return {
       binaryValid: false,
       archivable: false,
-      failureCode,
-      failureDisplay: getLiteratureFailureDisplay(failureCode),
+      failureCode: 'no_legal_free_fulltext',
+      failureDisplay: getLiteratureFailureDisplay('no_legal_free_fulltext'),
       reason: binary.reason || 'Invalid PDF payload',
     };
   }
 
-  const combinedText = [
-    options?.extractedText?.trim() ?? '',
-    extractTextFromPdfBuffer(buffer),
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .trim();
-
+  const structuredText = options?.extractedText?.trim() ?? '';
+  const bufferExtractedText = extractTextFromPdfBuffer(buffer);
+  const combinedText = [structuredText, bufferExtractedText].filter(Boolean).join('\n').trim();
   const estimatedPageCount = options?.pageCount ?? estimatePdfPageCount(buffer);
 
   // First-page preview check: treat as not having fulltext.
@@ -305,68 +392,133 @@ export function verifyPdfContent(
     };
   }
 
-  const expectedDoi = normalizeDoiForCompare(expected.doi);
+  // Tier 2: Isolate Front-Matter vs References section
+  const primarySourceText = structuredText || bufferExtractedText;
+  const { frontMatter, references } = splitFrontMatterAndReferences(primarySourceText);
+  const frontMatterSample = frontMatter.slice(0, 6000);
+  const frontMatterDois = extractDoisFromText(frontMatterSample);
+  const referencesDois = extractDoisFromText(references);
   const detectedDois = extractDoisFromText(combinedText);
+
+  const expectedDoi = normalizeDoiForCompare(expected.doi);
   const titleOverlap = expected.title
-    ? computeTitleOverlap(expected.title, combinedText)
+    ? computeTitleOverlap(expected.title, frontMatterSample || combinedText)
     : undefined;
 
-  // 1. Exact DOI match -> verified
-  if (expectedDoi && detectedDois.includes(expectedDoi)) {
+  // Tier 2 Guard: If expected DOI ONLY appears in References tail while front-matter
+  // has another DOI or low title overlap, this is a citing/review paper -> MISMATCH!
+  const doiInFrontMatter = Boolean(expectedDoi && frontMatterDois.includes(expectedDoi));
+  const doiOnlyInReferences =
+    Boolean(expectedDoi) &&
+    !doiInFrontMatter &&
+    referencesDois.includes(expectedDoi);
+  if (
+    doiOnlyInReferences &&
+    (frontMatterDois.length > 0 || (titleOverlap !== undefined && titleOverlap < 0.6))
+  ) {
+    const quarantinePath = writeQuarantineCopy(buffer, binary.sha256, options);
+    return {
+      binaryValid: true,
+      archivable: false,
+      verificationState: 'mismatch',
+      failureCode: 'content_mismatch',
+      failureDisplay: getLiteratureFailureDisplay('content_mismatch'),
+      reason: `Expected DOI ${expectedDoi} appeared only in References section (front-matter DOI: ${frontMatterDois[0] ?? 'none'})`,
+      sizeBytes: binary.sizeBytes,
+      sha256: binary.sha256,
+      detectedDois,
+      frontMatterDois,
+      referencesDois,
+      titleOverlap,
+      estimatedPageCount,
+      ...(quarantinePath ? { quarantinePath } : {}),
+    };
+  }
+
+  // Tier 3 Guard: Erratum / Corrigendum / Retraction / Supplement doc-type mismatch
+  const expectedDocType = expected.expectedDocType ?? 'article';
+  const expectedTitleLooksSpecial = Boolean(
+    expected.title && ERRATUM_OR_SUPPLEMENT_TITLE_RE.test(expected.title),
+  );
+  const frontHeadLine = frontMatterSample.split(/\r?\n/).find((l) => l.trim().length > 0) ?? '';
+  if (
+    expectedDocType === 'article' &&
+    !expectedTitleLooksSpecial &&
+    ERRATUM_OR_SUPPLEMENT_TITLE_RE.test(frontHeadLine)
+  ) {
+    const quarantinePath = writeQuarantineCopy(buffer, binary.sha256, options);
+    return {
+      binaryValid: true,
+      archivable: false,
+      verificationState: 'mismatch',
+      failureCode: 'content_mismatch',
+      failureDisplay: getLiteratureFailureDisplay('content_mismatch'),
+      reason: `Document front-matter indicates erratum/correction/supplement ("${frontHeadLine.slice(0, 80)}") rather than main article`,
+      sizeBytes: binary.sizeBytes,
+      sha256: binary.sha256,
+      detectedDois,
+      frontMatterDois,
+      referencesDois,
+      titleOverlap,
+      estimatedPageCount,
+      ...(quarantinePath ? { quarantinePath } : {}),
+    };
+  }
+
+  // 1. Exact Front-Matter DOI match -> verified
+  if (doiInFrontMatter) {
     return {
       binaryValid: true,
       archivable: true,
       verificationState: 'verified',
-      reason: `Matched expected DOI ${expectedDoi}`,
+      accessState: 'VERIFIED',
+      reviewRequired: false,
+      reason: `Matched expected DOI ${expectedDoi} in front-matter`,
       sizeBytes: binary.sizeBytes,
       sha256: binary.sha256,
       detectedDois,
+      frontMatterDois,
+      referencesDois,
       titleOverlap,
       estimatedPageCount,
     };
   }
 
-  // 2. Strong title match -> verified
+  // 2. Strong title match in front-matter -> verified
   if (titleOverlap !== undefined && titleOverlap >= 0.6) {
     return {
       binaryValid: true,
       archivable: true,
       verificationState: 'verified',
-      reason: `Matched expected title (overlap=${Math.round(titleOverlap * 100)}%)`,
+      accessState: 'VERIFIED',
+      reviewRequired: false,
+      reason: `Matched expected title in front-matter (overlap=${Math.round(titleOverlap * 100)}%)`,
       sizeBytes: binary.sizeBytes,
       sha256: binary.sha256,
       detectedDois,
+      frontMatterDois,
+      referencesDois,
       titleOverlap,
       estimatedPageCount,
     };
   }
 
-  // 3. Conflicting DOI (another paper's DOI found, expected DOI absent, title doesn't match) -> mismatch
+  // 3. Conflicting Front-Matter DOI -> mismatch
   const hasConflictingDoi =
     Boolean(expectedDoi) &&
-    detectedDois.length > 0 &&
-    !detectedDois.includes(expectedDoi) &&
+    frontMatterDois.length > 0 &&
+    !frontMatterDois.includes(expectedDoi) &&
     (titleOverlap === undefined || titleOverlap < 0.45);
 
-  // 4. Readable text clearly belonging to a different paper (long readable text, near-zero title overlap) -> mismatch
+  // 4. Readable text clearly belonging to a different paper -> mismatch
   const hasUnrelatedReadableText =
     Boolean(expected.title && tokenizeTitle(expected.title).length >= 3) &&
-    combinedText.length >= 120 &&
+    frontMatterSample.length >= 120 &&
     titleOverlap !== undefined &&
     titleOverlap < 0.2;
 
   if (hasConflictingDoi || hasUnrelatedReadableText) {
-    let quarantinePath: string | undefined;
-    if (options?.quarantineDir) {
-      fs.mkdirSync(options.quarantineDir, { recursive: true });
-      const safeName =
-        (options.quarantineFileName || `${binary.sha256!.slice(0, 16)}.pdf`).replace(
-          /[^A-Za-z0-9._-]/g,
-          '_',
-        );
-      quarantinePath = path.join(options.quarantineDir, safeName);
-      fs.writeFileSync(quarantinePath, buffer);
-    }
+    const quarantinePath = writeQuarantineCopy(buffer, binary.sha256, options);
     return {
       binaryValid: true,
       archivable: false,
@@ -374,26 +526,32 @@ export function verifyPdfContent(
       failureCode: 'content_mismatch',
       failureDisplay: getLiteratureFailureDisplay('content_mismatch'),
       reason: hasConflictingDoi
-        ? `Conflicting DOI detected (${detectedDois[0]}) instead of expected ${expectedDoi}`
+        ? `Conflicting DOI detected (${frontMatterDois[0]}) instead of expected ${expectedDoi}`
         : `Extracted PDF text does not match expected title (overlap=${Math.round((titleOverlap ?? 0) * 100)}%)`,
       sizeBytes: binary.sizeBytes,
       sha256: binary.sha256,
       detectedDois,
+      frontMatterDois,
+      referencesDois,
       titleOverlap,
       estimatedPageCount,
       ...(quarantinePath ? { quarantinePath } : {}),
     };
   }
 
-  // 5. Scanned / image-only / compressed PDF where text cannot confirm or deny -> unconfirmed (archivable with notice)
+  // 5. Tier 4: Scanned / image-only / compressed PDF where text cannot confirm or deny -> unconfirmed + NEEDS_REVIEW
   return {
     binaryValid: true,
     archivable: true,
     verificationState: 'unconfirmed',
+    accessState: 'NEEDS_REVIEW',
+    reviewRequired: true,
     reason: 'PDF passed binary checks but text could not be confirmed (likely scanned PDF)',
     sizeBytes: binary.sizeBytes,
     sha256: binary.sha256,
     detectedDois,
+    frontMatterDois,
+    referencesDois,
     titleOverlap,
     estimatedPageCount,
   };

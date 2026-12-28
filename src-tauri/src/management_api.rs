@@ -1013,6 +1013,11 @@ fn build_management_router() -> Router {
             post(literature::literature_secrets_migrate_handler)
                 .layer(DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/api/internal/literature/secrets/update",
+            post(literature::literature_secrets_update_handler)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         // ISS-041 Wave 3A: Host-authoritative PeerReviewRun state machine &
         // `host-run` result Sink (guarded by `require_internal_cli_request` +
         // `egress_restricted_response`).
