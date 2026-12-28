@@ -1401,6 +1401,7 @@
       "onlyConclusion": "仅结论",
       "statusWaiting": "等我",
       "statusRunning": "推进中",
+      "awaitingMerge": "等合并",
       "statusCompleted": "已完成",
       "statusDormant": "已休眠",
       "statusStopped": "已停止",

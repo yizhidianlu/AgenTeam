@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -278,6 +278,9 @@ describe('ProjectManagementPage Wave 1B', () => {
     // 推进中: 8 of 9, no executor name as title, hold dot is hollow.
     expect(container.querySelectorAll('.pm-root .row.r-run')).toHaveLength(8);
     expect(container.querySelector('.pm-root .row.r-run .dot.hold')).toBeTruthy();
+    const holdRow = screen.getByRole('button', { name: '推进事项 01' }).closest('.row') as HTMLElement;
+    expect(holdRow.textContent).toContain('等待合并');
+    expect(holdRow.textContent).not.toContain('研发一号');
     expect(screen.getByRole('button', { name: '再显示 1 条' })).toBeTruthy();
 
     // 今天完成: 5 of 7 + primary artifact tag.
@@ -367,15 +370,23 @@ describe('ProjectManagementPage Wave 1B', () => {
     }, { timeout: 3000 });
   });
 
-  it('free reply sends the typed text and supports cancel', async () => {
+  it('free reply sends the typed text, focuses the input, and restores focus on cancel or Esc', async () => {
     const user = userEvent.setup();
     renderPage();
     await screen.findByText('分阶段发版清单');
     await user.click(screen.getByRole('button', { name: '其他' }));
     const input = screen.getByLabelText('回复');
+    expect(document.activeElement).toBe(input);
     await user.type(input, '周三一起发');
     await user.click(screen.getByRole('button', { name: '取消' }));
     expect(screen.queryByLabelText('回复')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '其他' }));
+
+    await user.click(screen.getByRole('button', { name: '其他' }));
+    expect(document.activeElement).toBe(screen.getByLabelText('回复'));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByLabelText('回复')).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '其他' }));
 
     await user.click(screen.getByRole('button', { name: '其他' }));
     await user.type(screen.getByLabelText('回复'), '周三一起发');
@@ -591,12 +602,14 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(within(drawer).getByRole('button', { name: '收起过程' })).toBeTruthy();
     expect(drawer.querySelectorAll('.tl.full li').length).toBeGreaterThanOrEqual(drawer.querySelectorAll('.tl li').length);
 
-    await user.click(within(drawer).getByRole('button', { name: '打开' }));
+    const openArtifact = within(drawer).getByRole('button', { name: '打开' });
+    await user.click(openArtifact);
     const pvw = await screen.findByRole('dialog');
     expect(within(pvw).getByText('发版说明.md')).toBeTruthy();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByRole('complementary')).toBeTruthy();
+    expect(document.activeElement).toBe(openArtifact);
 
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
@@ -717,6 +730,25 @@ describe('ProjectManagementPage Wave 1B', () => {
     await waitFor(() => expect(mock.matterCreate).toHaveBeenCalledWith(expect.objectContaining({
       title: '今日交付 01', progressSummary: '补充验收数据',
     })));
+  });
+
+  it('accepts IME composition in search and filters earlier counts while searching', async () => {
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('分阶段发版清单');
+    const search = screen.getByLabelText('搜索事项') as HTMLInputElement;
+    fireEvent.compositionStart(search);
+    fireEvent.change(search, { target: { value: '发布' } });
+    fireEvent.compositionEnd(search, { target: { value: '发布' } });
+    expect(search.value).toBe('发布');
+    expect(await screen.findByText('生产发布审批')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(1);
+
+    await user.clear(search);
+    await user.type(search, '事项');
+    expect(await screen.findByText('休眠事项')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(2);
+    expect(screen.getByRole('button', { name: /更早/ }).textContent).toContain('2');
   });
 
   it('renders loading skeleton, error with retry, empty states and search clearing', async () => {

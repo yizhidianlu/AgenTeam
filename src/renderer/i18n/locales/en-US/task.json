@@ -1401,6 +1401,7 @@
       "onlyConclusion": "Conclusion only",
       "statusWaiting": "Needs me",
       "statusRunning": "In progress",
+      "awaitingMerge": "Awaiting merge",
       "statusCompleted": "Completed",
       "statusDormant": "Dormant",
       "statusStopped": "Stopped",

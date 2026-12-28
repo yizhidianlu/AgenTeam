@@ -341,6 +341,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
+  const freeCardRef = useRef<HTMLElement | null>(null);
+  const freeRestoreFocusRef = useRef(false);
   const composingRef = useRef(false);
   const aliveRef = useRef(true);
   const submittingRef = useRef(0);
@@ -551,6 +553,20 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (drawerId) closeBtnRef.current?.focus();
   }, [drawerId]);
 
+  useEffect(() => {
+    if (freeFor) {
+      freeCardRef.current?.querySelector<HTMLInputElement>('.reply input')?.focus();
+      return;
+    }
+    if (!freeRestoreFocusRef.current) return;
+    freeRestoreFocusRef.current = false;
+    const card = freeCardRef.current;
+    if (!card) return;
+    const other = Array.from(card.querySelectorAll<HTMLButtonElement>('.acts button'))
+      .find((button) => button.textContent === t('matter.pm.other'));
+    other?.focus();
+  }, [freeFor, t]);
+
   const showToast = useCallback((message: string, undo?: () => void | Promise<void>) => {
     toastSeqRef.current += 1;
     const id = toastSeqRef.current;
@@ -649,7 +665,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || composingRef.current) return;
       if (event.key === 'Escape') {
         if (menu) {
           event.preventDefault();
@@ -663,6 +679,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         }
         if (freeFor) {
           event.preventDefault();
+          freeRestoreFocusRef.current = true;
           setFreeFor(null);
           setFreeText('');
           return;
@@ -969,8 +986,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     });
   }, [createManualMatter, t]);
 
-  const openArtifactPreview = useCallback((artifact: PmArtifact) => {
-    openDialog({ kind: 'preview', artifactId: artifact.hiddenKey });
+  const openArtifactPreview = useCallback((artifact: PmArtifact, triggerEl?: HTMLElement | null) => {
+    openDialog({ kind: 'preview', artifactId: artifact.hiddenKey }, triggerEl);
   }, [openDialog]);
 
   const relocateArtifact = useCallback(async (deliverable: MatterDeliverable) => {
@@ -1031,7 +1048,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         key: 'open',
         label: t('matter.pm.open'),
         icon: <ExternalIcon size={16} />,
-        onSelect: () => openArtifactPreview(artifact),
+        onSelect: () => openArtifactPreview(artifact, triggerEl),
       },
     ];
     if (artifact.type !== 'PR' && artifact.type !== '发布') {
@@ -1252,6 +1269,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (view === next) return;
     setView(next);
     setQuery('');
+    freeRestoreFocusRef.current = false;
     setFreeFor(null);
     setFreeText('');
     setDrawerId(null);
@@ -1362,7 +1380,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           type="button"
           className="tag"
           title={artifact.name}
-          onClick={() => openArtifactPreview(artifact)}
+          onClick={(event) => openArtifactPreview(artifact, triggerRefCapture(event))}
         >
           {artifact.tagName}
         </button>
@@ -1416,13 +1434,16 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       if (!text || locked) return;
       submit(text);
     };
-    const openFree = () => {
+    const openFree = (event: ReactMouseEvent<HTMLButtonElement>) => {
       if (locked) return;
+      freeCardRef.current = event.currentTarget.closest<HTMLElement>('.card');
+      freeRestoreFocusRef.current = false;
       setFreeFor(decision.decision.decisionId);
       setFreeText('');
     };
-    const cancelFree = () => {
+    const closeFree = () => {
       if (locked) return;
+      freeRestoreFocusRef.current = true;
       setFreeFor(null);
       setFreeText('');
     };
@@ -1518,7 +1539,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
             {sendBusy ? <LoaderIcon size={14} className="spin" /> : null}
             {sendBusy ? t('matter.pm.busySubmitting') : t('matter.pm.send')}
           </button>
-          <button type="button" className="btn gho" disabled={locked} onClick={cancelFree}>
+          <button type="button" className="btn gho" disabled={locked} onClick={closeFree}>
             {t('matter.pm.cancel')}
           </button>
         </form>
@@ -1753,7 +1774,9 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                     {viewItem.title}
                   </button>
                   <span className="m ell">
-                    {viewItem.execName}{viewItem.activity ? ` · ${viewItem.activity}` : ''}
+                    {viewItem.hold
+                      ? (viewItem.activity || t('matter.pm.awaitingMerge'))
+                      : `${viewItem.execName}${viewItem.activity ? ` · ${viewItem.activity}` : ''}`}
                   </span>
                   <span className="m r num">{viewItem.steps}</span>
                   <span className="m r num">{viewItem.elapsedLabel}</span>
@@ -1801,7 +1824,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               aria-expanded={earlyExpanded}
               onClick={() => setEarlyOpen((open) => !open)}
             >
-              {t('matter.pm.sectionEarlier')} <i>{earlierAll.length}</i>
+              {t('matter.pm.sectionEarlier')} <i>{earlyExpanded ? earlierRows.length : earlierAll.length}</i>
               <ChevronRightIcon size={14} />
             </button>
             {earlyExpanded ? (
@@ -1848,7 +1871,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           <button
             type="button"
             className="tt ell"
-            onClick={() => openArtifactPreview(artifact)}
+            onClick={(event) => openArtifactPreview(artifact, triggerRefCapture(event))}
           >
             {artifact.name}
           </button>
@@ -1921,7 +1944,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               </button>
             </div>
           ) : artifactGroups.map(({ group, items }) => (
-            <div key={group} data-group={group} style={{ marginBottom: 16 }}>
+            <div key={group} data-group={group} className="agroup">
               <div className="group-h">{groupLabel(group)}</div>
               <div className="rows">
                 {items.map(renderArtifactRow)}
@@ -1971,7 +1994,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       if (drawerView.primaryArtifact) {
         const artifact = drawerView.primaryArtifact;
         footerButtons.push(
-          <button key="open" type="button" className="btn pri" onClick={() => openArtifactPreview(artifact)}>
+          <button key="open" type="button" className="btn pri" onClick={(event) => openArtifactPreview(artifact, triggerRefCapture(event))}>
             {t('matter.pm.openArtifact')}
           </button>,
         );
@@ -2143,11 +2166,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                       <button
                         type="button"
                         className="btn gho sm"
-                        onClick={() => {
+                        onClick={(event) => {
                           if (gone) {
                             void relocateArtifact(artifact.deliverable);
                           } else {
-                            openArtifactPreview(artifact);
+                            openArtifactPreview(artifact, triggerRefCapture(event));
                           }
                         }}
                       >
@@ -2507,9 +2530,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           placeholder={view === 'matters' ? t('matter.pm.searchMatters') : t('matter.pm.searchArtifacts')}
           value={query}
           onCompositionStart={() => { composingRef.current = true; }}
-          onCompositionEnd={() => { composingRef.current = false; }}
+          onCompositionEnd={(event) => {
+            composingRef.current = false;
+            setQuery(event.currentTarget.value);
+          }}
           onChange={(event) => {
-            if (composingRef.current) return;
             setQuery(event.target.value);
           }}
         />

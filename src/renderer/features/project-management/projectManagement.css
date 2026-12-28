@@ -278,10 +278,10 @@
   line-height: 18px;
   color: var(--ink-muted);
   padding: 0 12px 0 40px;
-  margin: 0 -12px;
+  margin: 0;
   border-radius: 8px;
   text-align: left;
-  width: calc(100% + 24px);
+  width: 100%;
 }
 .pm-root .more:hover { background: var(--hover-bg); color: var(--ink); }
 .pm-root .disc {
@@ -344,6 +344,10 @@
 .pm-root .lnk:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .pm-root .src-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pm-root .group-h { font-size: 14px; line-height: 21px; font-weight: 600; margin-bottom: 6px; }
+.pm-root .wrap.artifacts > .sec > .chips { margin-bottom: 16px; }
+.pm-root .wrap.artifacts .group-h { margin-bottom: 8px; }
+.pm-root .agroup { margin-bottom: 24px; }
+.pm-root .agroup:last-child { margin-bottom: 0; }
 
 /* 空与失败 */
 .pm-root .void {
