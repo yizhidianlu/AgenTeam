@@ -10,7 +10,7 @@ import {
 } from '../../../shared/types/matter';
 import { cleanTitle } from './conversationRows';
 
-export type PmState = 'waiting' | 'running' | 'completed' | 'archived' | 'dormant' | 'stopped' | 'ended';
+export type PmState = 'waiting' | 'running' | 'interrupted' | 'completed' | 'archived' | 'dormant' | 'stopped' | 'ended';
 export type PmSection = 'waiting' | 'running' | 'completed_today' | 'earlier';
 export type PmDecisionKind = 'choice' | 'fail' | 'perm';
 export type PmArtifactType = 'PR' | 'MD' | 'HTML' | 'XLS' | '发布';
@@ -34,6 +34,7 @@ export interface PmLabels {
   archived: string;
   dormant: string;
   stopped: string;
+  interrupted: string;
   inProgress: string;
   youAnswered: (answer: string) => string;
   justNow: string;
@@ -71,6 +72,7 @@ export const defaultPmLabels: PmLabels = {
   archived: '已归档',
   dormant: '已休眠',
   stopped: '已停止',
+  interrupted: '已中断',
   inProgress: '处理中',
   youAnswered: (answer) => `你已答复：${answer}`,
   justNow: '刚刚',
@@ -93,8 +95,20 @@ export interface PmTimelineNode {
   state: PmTraceState;
   text: string;
   depth?: 0 | 1 | 2;
+  /** Set for span-backed nodes, whose nesting may exceed `depth`. */
+  id?: string;
+  parentId?: string | null;
   anchorSessionId?: string;
   anchorMessageId?: string;
+}
+
+export interface PmTraceTreeNode {
+  key: string;
+  node: PmTimelineNode;
+  children: PmTraceTreeNode[];
+  descendants: number;
+  /** Running and failed branches start open; finished ones start closed. */
+  defaultOpen: boolean;
 }
 
 export interface PmDecisionView {
@@ -150,6 +164,7 @@ export interface PmMatterView {
   activity: string;
   steps: string;
   stepsDetail: string;
+  stepCount: { completed: number; total: number } | null;
   elapsedLabel: string;
   elapsedMs: number;
   updatedAtMs: number;
@@ -259,6 +274,11 @@ export function isLegacyReadOnlyMatter(matter: MatterRecord): boolean {
   return matter.legacyHistory === true || matter.confidenceTier === 'candidate';
 }
 
+/** The host marked the last run as failed. An open decision takes precedence. */
+export function hasInterruptEvidence(matter: MatterRecord): boolean {
+  return matter.hostBlocked === true && getOpenDecision(matter) === null;
+}
+
 /** Strict "等我" predicate shared by the sidebar badge, page section and reminders. */
 export function isStrictNeedsMeMatter(matter: MatterRecord): boolean {
   return (
@@ -267,6 +287,7 @@ export function isStrictNeedsMeMatter(matter: MatterRecord): boolean {
     && matter.section !== 'earlier'
     && matter.reminderMuted !== true
     && matter.legacyHistory !== true
+    && !hasInterruptEvidence(matter)
     && (Array.isArray(matter.decisions) ? getOpenDecision(matter) !== null : true)
   );
 }
@@ -294,6 +315,7 @@ function mapState(matter: MatterRecord): PmState {
     // Wave 1 read-only fallback: cannot prove the reply, never paint as completed.
     return 'ended';
   }
+  if (hasInterruptEvidence(matter)) return 'interrupted';
   if (isV2Projection(matter) || !Array.isArray(matter.decisions)) {
     return 'waiting';
   }
@@ -564,9 +586,8 @@ function buildProcessFiles(matter: MatterRecord): PmProcessFile[] {
 }
 
 function summaryTextOf(raw: string): string {
-  const text = (raw ?? '').replace(/\s+/g, ' ').trim();
-  if (!text) return '';
-  return cleanTitle(text) || Array.from(text).slice(0, 80).join('');
+  // Cards clamp the summary to two lines, so it must not inherit the title cap.
+  return cleanTitle((raw ?? '').replace(/\s+/g, ' '), 160);
 }
 
 function normalizeTraceSpans(raw: MatterRecord['traceTimeline']): MatterSpan[] {
@@ -598,6 +619,7 @@ function buildV2Trace(
   if (spans.length === 0) return null;
 
   const byReqId = new Map(spans.map((s) => [s.requestId, s]));
+  const rootId = spans.find((s) => s.kind === 'user_turn')?.requestId ?? 'turn';
   const hasUserTurnSpan = spans.some((s) => s.kind === 'user_turn');
   const anchorTurnId = matter.sourceAnchor?.turnId?.trim() || null;
 
@@ -616,9 +638,18 @@ function buildV2Trace(
     return depth as 0 | 1 | 2;
   };
 
+  const parentIdOf = (span: MatterSpan): string | null => {
+    const parent = span.parentSpanId;
+    if (span.requestId === rootId || !parent) return null;
+    if (byReqId.get(parent)?.kind === 'user_turn' || parent === anchorTurnId) return rootId;
+    return byReqId.has(parent) ? parent : null;
+  };
+
   const nodes: PmTimelineNode[] = [];
   if (!hasUserTurnSpan) {
     nodes.push({
+      id: rootId,
+      parentId: null,
       time: formatClock(matter.createdAtMs),
       state: 'ok',
       text: labels.traceTurnStarted,
@@ -664,6 +695,8 @@ function buildV2Trace(
       : undefined;
 
     nodes.push({
+      id: span.requestId,
+      parentId: parentIdOf(span),
       time: formatClock(span.startedAtMs),
       state,
       text: parts.join(' · '),
@@ -675,6 +708,8 @@ function buildV2Trace(
 
   if (matter.finalReply) {
     nodes.push({
+      id: 'final',
+      parentId: null,
       time: formatClock(matter.finalReply.atMs || matter.updatedAtMs),
       state: 'ok',
       text: labels.traceFinalReply,
@@ -757,6 +792,10 @@ function buildTrace(
     });
   }
 
+  if (state === 'interrupted') {
+    terminal.push({ time: updatedTime, state: 'err', text: labels.interrupted, depth: 0 });
+  }
+
   const progressNode: PmTimelineNode[] = summary && cleanTitle(summary) !== cleanTitle(title)
     ? [{ time: updatedTime, state: state === 'running' ? 'run' : 'ok', text: cleanTitle(summary) ? labels.progress(summary) : summary, depth: 0 }]
     : [];
@@ -803,6 +842,49 @@ function buildTrace(
   return { timeline, fullTimeline: full };
 }
 
+/** Nests timeline nodes by span parent, falling back to `depth` for nodes without ids. */
+export function buildTraceTree(nodes: readonly PmTimelineNode[]): PmTraceTreeNode[] {
+  const entries = nodes.map((node, index): PmTraceTreeNode => ({
+    key: node.id ?? `n${index}`, node, children: [], descendants: 0, defaultOpen: false,
+  }));
+  const byId = new Map(entries.filter((e) => e.node.id).map((e) => [e.node.id as string, e]));
+  const isCyclic = (entry: PmTraceTreeNode): boolean => {
+    const seen = new Set<string>();
+    let cur: PmTraceTreeNode | undefined = entry;
+    while (cur?.node.parentId) {
+      if (seen.has(cur.key)) return true;
+      seen.add(cur.key);
+      cur = byId.get(cur.node.parentId);
+    }
+    return false;
+  };
+  const roots: PmTraceTreeNode[] = [];
+  const stack: PmTraceTreeNode[] = [];
+  for (const entry of entries) {
+    let parent: PmTraceTreeNode | undefined;
+    if (entry.node.id) {
+      parent = entry.node.parentId && !isCyclic(entry) ? byId.get(entry.node.parentId) : undefined;
+    } else {
+      const depth = entry.node.depth ?? 0;
+      while (stack.length > 0 && (stack[stack.length - 1].node.depth ?? 0) >= depth) stack.pop();
+      parent = stack[stack.length - 1];
+      stack.push(entry);
+    }
+    (parent ? parent.children : roots).push(entry);
+  }
+  const settle = (entry: PmTraceTreeNode): boolean => {
+    let attention = entry.node.state === 'run' || entry.node.state === 'err' || entry.node.state === 'wait';
+    for (const child of entry.children) {
+      if (settle(child)) attention = true;
+      entry.descendants += 1 + child.descendants;
+    }
+    entry.defaultOpen = attention;
+    return attention;
+  };
+  roots.forEach(settle);
+  return roots;
+}
+
 function matchingPlan(matter: MatterRecord, plans: readonly PmLivePlanRow[] | undefined): PmLivePlanRow | null {
   if (!plans || plans.length === 0) return null;
   const sessionId = matter.sourceAnchor.sessionId;
@@ -822,7 +904,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
   const section: PmSection =
     state === 'waiting'
       ? 'waiting'
-      : state === 'running'
+      : state === 'running' || state === 'interrupted'
         ? 'running'
         : state === 'completed'
           ? (record.section === 'completed_today'
@@ -856,10 +938,15 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     ? labels.stepsProgress(record.steps.completed, record.steps.total)
     : '';
   const activity = state === 'running'
-    ? (plan?.excerpt || (summary && summary !== title ? summary : ''))
-    : (summary && summary !== title ? summary : '');
-  const steps = v2StepsCompact || (state === 'running' ? planSteps : '');
-  const stepsDetail = v2StepsDetail || (state === 'running' ? planSteps : '');
+    ? (plan?.excerpt || (summary && cleanTitle(summary) !== title ? summary : ''))
+    : (summary && cleanTitle(summary) !== title ? summary : '');
+  const live = state === 'running' || state === 'interrupted';
+  const steps = v2StepsCompact || (live ? planSteps : '');
+  const stepsDetail = v2StepsDetail || (live ? planSteps : '');
+  const [completedSteps, totalSteps] = steps.split('/').map(Number);
+  const stepCount = totalSteps > 0
+    ? { completed: Math.min(completedSteps, totalSteps), total: totalSteps }
+    : null;
 
   const decision = mapDecision(record, labels);
   const artifacts = buildMatterArtifacts(record, title, goal, ctx);
@@ -875,10 +962,11 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
 
   const processFiles = buildProcessFiles(record);
 
-  const elapsedMs = state === 'waiting'
+  const elapsedMs = state === 'waiting' || state === 'interrupted'
     ? Math.max(0, ctx.nowMs - record.updatedAtMs)
     : Math.max(0, ctx.nowMs - record.createdAtMs);
-  const elapsedLabel = formatDurationLabel(elapsedMs, labels);
+  // "Stopped just now" does not read as a duration, so an interruption starts at one minute.
+  const elapsedLabel = formatDurationLabel(state === 'interrupted' ? Math.max(MINUTE, elapsedMs) : elapsedMs, labels);
 
   const hold = typeof record.awaitingMerge === 'boolean'
     ? record.awaitingMerge
@@ -908,6 +996,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     activity,
     steps,
     stepsDetail,
+    stepCount,
     elapsedLabel,
     elapsedMs,
     updatedAtMs: record.updatedAtMs,

@@ -152,7 +152,7 @@ function makeFixture(): FullMatterRecord[] {
     sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-perm', messageId: 'msg-perm', turnId: 'turn-1', quote: '发布生产', channelKind: 'desktop' },
     decisions: [dec({ decisionId: 'd-perm', kind: 'approval', prompt: '需要你在对话中审批发布单', options: [], sourceSessionId: 'sess-perm' })],
   });
-  const running = Array.from({ length: 9 }, (_, i) => rec({
+  const running = Array.from({ length: 10 }, (_, i) => rec({
     id: `m-run-${i + 1}`,
     title: `推进事项 0${i + 1}`,
     progressSummary: i === 8 || i === 0 ? '等待合并' : '正在整理材料',
@@ -204,6 +204,10 @@ function renderPage(overrides: Partial<{
     />,
   );
   return { ...utils, onOpenSession, onNewChat };
+}
+
+function section(container: HTMLElement, name: 'running' | 'done'): HTMLElement {
+  return container.querySelector(`section[data-sec="${name}"]`) as HTMLElement;
 }
 
 let records: FullMatterRecord[];
@@ -337,8 +341,8 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(screen.getByRole('tab', { name: '事项' }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByRole('tab', { name: /成果 4/ })).toBeTruthy();
 
-    // 等我: all 3 cards expanded, with elapsed and actions; permission card omits 去对话.
-    const cards = container.querySelectorAll('.pm-root .card');
+    // 等我处理: all 3 cards expanded, with elapsed and actions; permission card omits 去对话.
+    const cards = container.querySelectorAll('.pm-root .c-wait');
     expect(cards).toHaveLength(3);
     expect(screen.getByText('已等 12 分钟')).toBeTruthy();
     expect(screen.getAllByRole('button', { name: '去对话' })).toHaveLength(2);
@@ -348,29 +352,30 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(screen.getByRole('button', { name: '继续' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '结束' })).toBeTruthy();
 
-    // 推进中: 8 of 9, no executor name as title, hold dot is hollow.
-    expect(container.querySelectorAll('.pm-root .row.r-run')).toHaveLength(8);
-    expect(container.querySelector('.pm-root .row.r-run .dot.hold')).toBeTruthy();
-    const holdRow = screen.getByRole('button', { name: '推进事项 01' }).closest('.row') as HTMLElement;
+    // 推进中: 9 of 10, hold dot is hollow; the owner sits in the card foot, never in the title.
+    expect(container.querySelectorAll('.pm-root .c-run')).toHaveLength(9);
+    expect(container.querySelector('.pm-root .c-run .dot.hold')).toBeTruthy();
+    const holdRow = screen.getByRole('button', { name: '推进事项 01' }).closest('article') as HTMLElement;
     expect(holdRow.textContent).toContain('等待合并');
-    expect(holdRow.textContent).not.toContain('研发一号');
-    expect(screen.getByRole('button', { name: '再显示 1 条' })).toBeTruthy();
+    expect(within(holdRow).getByRole('heading', { level: 3 }).textContent).toBe('推进事项 01');
+    expect(holdRow.querySelector('.c-foot')?.textContent).toContain('研发一号');
+    expect(within(section(container, 'running')).getByRole('button', { name: '再显示 1 条' })).toBeTruthy();
 
-    // 今天完成: 5 of 7 + primary artifact tag.
-    expect(container.querySelectorAll('.pm-root .row.r-done')).toHaveLength(5);
-    expect(screen.getByRole('button', { name: '再显示 2 条' })).toBeTruthy();
+    // 今日完成: 6 of 7 + primary artifact tag.
+    expect(container.querySelectorAll('[data-sec="done"] .c-min')).toHaveLength(6);
+    expect(within(section(container, 'done')).getByRole('button', { name: '再显示 1 条' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '发版说明.md' })).toBeTruthy();
 
     // 更早 collapsed; expands with filter chips incl 已结束.
     expect(screen.queryByText('旧历史事项')).toBeNull();
     await user.click(screen.getByRole('button', { name: /更早/ }));
     expect(await screen.findByText('旧历史事项')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(3);
-    const legacyRow = screen.getByText('旧历史事项').closest('.row')!;
-    expect(within(legacyRow as HTMLElement).getByText('已结束')).toBeTruthy();
-    expect(within(legacyRow as HTMLElement).queryByText('已完成')).toBeNull();
+    expect(container.querySelectorAll('[data-sec="old"] .c-min')).toHaveLength(3);
+    const legacyRow = screen.getByText('旧历史事项').closest('article')!;
+    expect(within(legacyRow as HTMLElement).getByText(/^已结束/)).toBeTruthy();
+    expect(within(legacyRow as HTMLElement).queryByText(/已完成/)).toBeNull();
     await user.click(screen.getByRole('button', { name: '已休眠' }));
-    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-sec="old"] .c-min')).toHaveLength(1);
     expect(screen.getByText('休眠事项')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '已停止' }));
     expect(screen.getByText('没有已停止的事项')).toBeTruthy();
@@ -380,10 +385,10 @@ describe('ProjectManagementPage Wave 1B', () => {
     const user = userEvent.setup();
     const { container } = renderPage();
     await screen.findByText('分阶段发版清单');
-    await user.click(screen.getByRole('button', { name: '再显示 1 条' }));
-    expect(container.querySelectorAll('.pm-root .row.r-run')).toHaveLength(9);
-    await user.click(screen.getByRole('button', { name: '再显示 2 条' }));
-    expect(container.querySelectorAll('.pm-root .row.r-done')).toHaveLength(7);
+    await user.click(within(section(container, 'running')).getByRole('button', { name: '再显示 1 条' }));
+    expect(container.querySelectorAll('.pm-root .c-run')).toHaveLength(10);
+    await user.click(within(section(container, 'done')).getByRole('button', { name: '再显示 1 条' }));
+    expect(container.querySelectorAll('[data-sec="done"] .c-min')).toHaveLength(7);
   });
 
   it('submits a choice answer with busy state, then moves the matter into running', async () => {
@@ -409,8 +414,8 @@ describe('ProjectManagementPage Wave 1B', () => {
     });
     expect(await screen.findByText('已处理')).toBeTruthy();
     await waitFor(() => {
-      expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
-      expect(container.querySelector('.pm-root .row.r-run .tt')?.textContent).toContain('分阶段发版清单');
+      expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2);
+      expect(container.querySelector('.pm-root .c-run .tt')?.textContent).toContain('分阶段发版清单');
     }, { timeout: 3000 });
   });
 
@@ -423,7 +428,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     await user.click(screen.getByRole('button', { name: '周五晚' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByText('提交失败，请重试')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(3);
     expect((screen.getByRole('button', { name: '周五晚' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
@@ -439,7 +444,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     await user.click(screen.getByRole('button', { name: '周五晚' }));
     expect(await screen.findByText('已在微信处理')).toBeTruthy();
     await waitFor(() => {
-      expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+      expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2);
     }, { timeout: 3000 });
   });
 
@@ -539,13 +544,13 @@ describe('ProjectManagementPage Wave 1B', () => {
     const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
     await user.click(within(failCard).getByRole('button', { name: '更多' }));
     await user.click(screen.getByRole('menuitem', { name: '移除' }));
-    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2));
     expect(mock.matterDismissDecision).not.toHaveBeenCalled();
     expect(mock.matterArchive).not.toHaveBeenCalled();
     expect(screen.getByRole('status').textContent).toContain('已移除');
     await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
     expect(await screen.findByText('夜间回归构建')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(3);
     expect(mock.matterArchive).not.toHaveBeenCalled();
   });
 
@@ -574,7 +579,7 @@ describe('ProjectManagementPage Wave 1B', () => {
       await Promise.resolve();
     });
     expect(await screen.findByText('分阶段发版清单')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(3);
     expect(mock.matterArchive).not.toHaveBeenCalled();
 
     const current = records.find((r) => r.id === 'm-choice')!;
@@ -603,7 +608,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
     await user.click(within(failCard).getByRole('button', { name: '更多' }));
     await user.click(screen.getByRole('menuitem', { name: '移除' }));
-    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2));
     expect(mock.matterArchive).not.toHaveBeenCalled();
     unmount();
     await waitFor(() => {
@@ -619,7 +624,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     const failCard = screen.getByText('夜间回归构建').closest('.card') as HTMLElement;
     await user.click(within(failCard).getByRole('button', { name: '更多' }));
     await user.click(screen.getByRole('menuitem', { name: '移除' }));
-    await waitFor(() => expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2));
     expect(mock.matterArchive).not.toHaveBeenCalled();
     rerender(
       <ProjectManagementPage
@@ -646,7 +651,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2);
     expect(mock.matterDismissDecision).not.toHaveBeenCalled();
     expect(mock.matterArchive).not.toHaveBeenCalled();
 
@@ -656,7 +661,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(mock.matterDismissDecision).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', decisionId: 'd-fail' }));
     expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
     expect(screen.queryByRole('status')).toBeNull();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2);
   });
 
   it('stops a running matter from the drawer and restores the page item on undo', async () => {
@@ -805,7 +810,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     }));
     expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail', expectedRevision: 5 }));
     expect(screen.queryByText('操作失败，请重试')).toBeNull();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(2);
   });
 
   it('refuses to archive a matter with a confirming decision without partial writes', async () => {
@@ -984,10 +989,11 @@ describe('ProjectManagementPage Wave 1B', () => {
     await screen.findByLabelText('搜索成果');
     await user.click(screen.getByRole('button', { name: '发布' }));
     expect(await screen.findByText('没有匹配的成果')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '全部类型' })).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: '清除搜索' }));
+    // Nothing was searched, so the way back is the 全部 chip.
+    expect(screen.queryByRole('button', { name: '清除搜索' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '全部' }));
     expect(await screen.findByText('发版说明.md')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '全部类型' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('button', { name: '全部' }).getAttribute('aria-pressed')).toBe('true');
   });
 
   it('relocates a moved artifact directly from the drawer row without opening preview', async () => {
@@ -1054,9 +1060,10 @@ describe('ProjectManagementPage Wave 1B', () => {
     await user.click(jump);
     expect(onOpenSession).toHaveBeenCalledWith('sess-1', 'msg-1');
 
-    await user.click(within(drawer).getByRole('button', { name: '完整过程' }));
-    expect(within(drawer).getByRole('button', { name: '收起过程' })).toBeTruthy();
-    expect(drawer.querySelectorAll('.tl.full li').length).toBeGreaterThanOrEqual(drawer.querySelectorAll('.tl li').length);
+    const foldedCount = drawer.querySelectorAll('.tr li').length;
+    await user.click(within(drawer).getByRole('button', { name: '全部展开' }));
+    expect(within(drawer).getByRole('button', { name: '全部收起' })).toBeTruthy();
+    expect(drawer.querySelectorAll('.tr li').length).toBeGreaterThan(foldedCount);
 
     const openArtifact = within(drawer).getByRole('button', { name: '打开' });
     await user.click(openArtifact);
@@ -1070,21 +1077,22 @@ describe('ProjectManagementPage Wave 1B', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(trigger));
-    expect(container.querySelector('.pm-root .row.on')).toBeNull();
+    expect(container.querySelector('.pm-root .card.on')).toBeNull();
   });
 
-  it('opens a waiting matter drawer with its question card first and no footer', async () => {
+  it('opens a waiting matter drawer with its question card first and its own footer', async () => {
     const user = userEvent.setup();
     renderPage();
     await screen.findByText('分阶段发版清单');
     await user.click(screen.getByRole('button', { name: '分阶段发版清单' }));
     const drawer = await screen.findByRole('complementary');
-    const firstQuestion = within(drawer).getByText('选哪个发布窗口？');
+    const firstQuestion = within(drawer).getByText('选哪个发布窗口？', { selector: '.c-wait .q' });
     const goal = within(drawer).getByText('目标');
     expect(firstQuestion.compareDocumentPosition(goal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // Question card variants work inside the drawer too.
     expect(within(drawer).getByRole('button', { name: '周五晚' })).toBeTruthy();
-    expect(drawer.querySelector('.d-f')).toBeNull();
+    expect(within(drawer.querySelector('.d-f') as HTMLElement).getAllByRole('button').map((b) => b.textContent)).toEqual(['回到对话', '结束事项']);
+    expect(within(drawer).queryByRole('button', { name: '去对话' })).toBeNull();
     // More menu exposes snooze/merge/split/remove for a waiting matter.
     await user.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
     expect(screen.getByRole('menuitem', { name: '稍后' })).toBeTruthy();
@@ -1099,10 +1107,10 @@ describe('ProjectManagementPage Wave 1B', () => {
     await screen.findByText('分阶段发版清单');
     await user.click(screen.getByRole('tab', { name: /成果 4/ }));
     expect(await screen.findByRole('heading', { name: '项目管理' })).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(4);
+    expect(container.querySelectorAll('.pm-root .c-art')).toHaveLength(4);
     expect(screen.getByRole('tab', { name: /成果 4/ }).getAttribute('aria-selected')).toBe('true');
     expect(screen.getByText('今天')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '全部类型' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全部' })).toBeTruthy();
 
     // Evidence badges carry icon + text.
     expect(screen.getAllByText('已附上').length).toBeGreaterThanOrEqual(1);
@@ -1110,12 +1118,12 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(screen.getAllByText('文件已移动').length).toBeGreaterThanOrEqual(1);
 
     await user.click(screen.getByRole('button', { name: 'PR' }));
-    expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(2);
+    expect(container.querySelectorAll('.pm-root .c-art')).toHaveLength(2);
     expect(screen.getByText('PR #124 回归修复')).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: '全部类型' }));
+    await user.click(screen.getByRole('button', { name: '全部' }));
 
     // Normal artifact menu: open / locate / copy / move out.
-    const notesRow = screen.getByText('发版说明.md').closest('.row')!;
+    const notesRow = screen.getByText('发版说明.md').closest('article')!;
     await user.click(within(notesRow as HTMLElement).getByRole('button', { name: '更多' }));
     expect(screen.getByRole('menuitem', { name: '打开' })).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: '定位文件' })).toBeTruthy();
@@ -1126,13 +1134,13 @@ describe('ProjectManagementPage Wave 1B', () => {
 
     await user.click(within(notesRow as HTMLElement).getByRole('button', { name: '更多' }));
     await user.click(screen.getByRole('menuitem', { name: '移出成果' }));
-    await waitFor(() => expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(3));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .c-art')).toHaveLength(3));
     expect(screen.getByRole('tab', { name: /成果 3/ })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '撤销' }));
-    await waitFor(() => expect(container.querySelectorAll('.pm-root .row.r-art')).toHaveLength(4));
+    await waitFor(() => expect(container.querySelectorAll('.pm-root .c-art')).toHaveLength(4));
 
     // Missing artifact only offers relocate + hide.
-    const missingRow = screen.getByText('预览页.html').closest('.row')!;
+    const missingRow = screen.getByText('预览页.html').closest('article')!;
     await user.click(within(missingRow as HTMLElement).getByRole('button', { name: '更多' }));
     expect(screen.getByRole('menuitem', { name: '重新定位' })).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: '复制链接' })).toBeNull();
@@ -1198,12 +1206,12 @@ describe('ProjectManagementPage Wave 1B', () => {
     fireEvent.compositionEnd(search, { target: { value: '发布' } });
     expect(search.value).toBe('发布');
     expect(await screen.findByText('生产发布审批')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(1);
+    expect(container.querySelectorAll('.pm-root .c-wait')).toHaveLength(1);
 
     await user.clear(search);
     await user.type(search, '事项');
     expect(await screen.findByText('休眠事项')).toBeTruthy();
-    expect(container.querySelectorAll('.pm-root .row.r-old')).toHaveLength(2);
+    expect(container.querySelectorAll('[data-sec="old"] .c-min')).toHaveLength(2);
     expect(screen.getByRole('button', { name: /更早/ }).textContent).toContain('2');
   });
 
@@ -1328,13 +1336,12 @@ describe('ProjectManagementPage Wave 1B', () => {
     await user.click(within(waitCard).getByRole('button', { name: '去对话' }));
     expect(onOpenSession).toHaveBeenCalledWith('sess-w2', 'msg-w2');
 
-    const runRow = screen.getByText('V2 推进事项').closest('.row') as HTMLElement;
+    const runRow = screen.getByText('V2 推进事项').closest('article') as HTMLElement;
     // B1: list row shows compact "2/3" without overflowing label text
-    const stepCells = Array.from(runRow.querySelectorAll('.m.r.num'));
-    expect(stepCells[0]?.textContent).toBe('2/3');
+    expect(within(runRow).getByRole('img', { name: '已完成 2/3 步' }).textContent).toBe('2/3');
     expect(runRow).toHaveTextContent('确认结果中');
 
-    const doneRow = screen.getByText('V2 纯结论完成').closest('.row') as HTMLElement;
+    const doneRow = screen.getByText('V2 纯结论完成').closest('article') as HTMLElement;
     expect(doneRow).toHaveTextContent('纯结论');
   });
 
@@ -1417,27 +1424,27 @@ describe('ProjectManagementPage Wave 1B', () => {
     // B2: grace item renders inside running section with calm tag and compact steps "2/3"
     const runningSection = document.querySelector('section[data-sec="running"]') as HTMLElement;
     expect(runningSection).toBeTruthy();
-    const graceRow = within(runningSection).getByText('真实宽限期事项').closest('.row') as HTMLElement;
+    const graceRow = within(runningSection).getByText('真实宽限期事项').closest('article') as HTMLElement;
     expect(graceRow).toHaveTextContent('确认结果中');
-    expect(Array.from(graceRow.querySelectorAll('.m.r.num'))[0]?.textContent).toBe('2/3');
+    expect(within(graceRow).getByRole('img', { name: '已完成 2/3 步' }).textContent).toBe('2/3');
 
-    // Open drawer for grace item: status is running (not dormant), drawer h3 shows "已完成 2/3 步",
-    // trace depth class is d1 (default indented), raw team ID is never exposed, no-op toggle hidden
+    // Open drawer for grace item: status is running (not dormant), drawer header shows the 2/3 progress bar,
+    // the dispatch is nested one level down, raw team ID is never exposed, an open chain offers no 全部展开
     await user.click(within(graceRow).getByRole('button', { name: '真实宽限期事项' }));
     const drawer = screen.getByRole('complementary');
     expect(within(drawer).getByText('推进中')).toBeTruthy();
     expect(within(drawer).queryByText('已休眠')).toBeNull();
-    expect(within(drawer).getByText('已完成 2/3 步')).toBeTruthy();
+    expect(within(drawer).getByRole('img', { name: '已完成 2/3 步' })).toBeTruthy();
     expect(within(drawer).getByRole('button', { name: '结束事项' })).toBeTruthy();
-    await waitFor(() => {
-      expect(within(drawer).getByText(/跨团队派单/)).toBeTruthy();
-    });
+    // Finished branches start folded.
+    await user.click(await within(drawer).findByRole('button', { name: '全部展开' }));
+    expect(within(drawer).getByText(/跨团队派单/)).toBeTruthy();
     expect(drawer.textContent).not.toContain('team-unknown-uuid');
-    expect(drawer.querySelector('.tl li.d1')).toBeTruthy();
-    expect(within(drawer).queryByRole('button', { name: '完整过程' })).toBeNull();
+    expect(drawer.querySelector('.tr .tr li')).toBeTruthy();
+    expect(within(drawer).queryByRole('button', { name: '全部展开' })).toBeNull();
 
     // N1: click "纯结论" tag directly on list row -> fetches matterGet -> jumps to finalReply.messageId
-    const conclRow = screen.getByText('纯结论一键跳转事项').closest('.row') as HTMLElement;
+    const conclRow = screen.getByText('纯结论一键跳转事项').closest('article') as HTMLElement;
     await user.click(within(conclRow).getByRole('button', { name: '纯结论' }));
     await waitFor(() => {
       expect(onOpenSession).toHaveBeenCalledWith('sess-cj', 'msg-cj-final');
@@ -1528,6 +1535,7 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(within(drawer).getByText('已合并')).toBeTruthy();
 
     // Jump to turn-started anchor, dispatch session & finalReply message
+    await user.click(within(drawer).getByRole('button', { name: '展开 1 步' }));
     const viewButtons = within(drawer).getAllByRole('button', { name: '查看 ›' });
     expect(viewButtons).toHaveLength(3);
     await user.click(viewButtons[0]);
@@ -1588,7 +1596,7 @@ describe('ProjectManagementPage Wave 1B', () => {
         } as unknown as MatterRecord,
       ]);
       renderPage();
-      const row = (await screen.findByText('English V2 item')).closest('.row') as HTMLElement;
+      const row = (await screen.findByText('English V2 item')).closest('article') as HTMLElement;
       expect(row).toHaveTextContent('Confirming result');
       expect(row).toHaveTextContent('1/4');
       expect(row.textContent).not.toMatch(/[\u4e00-\u9fff]/);
