@@ -3,11 +3,12 @@ import { curatorAgentOptions } from './curatorAgentOptions';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { BookIcon, PlusIcon } from '@/components/icons';
 import { useToast } from '@/components/Toast';
 import { useConfig } from '@/hooks/useConfig';
 
 import { resolveDefaultCuratorAgentId } from './curatorAgentOptions';
-import KnowledgeDetail from './KnowledgeDetail';
+import KnowledgeDetail, { type KnowledgeDetailTab } from './KnowledgeDetail';
 import { knowledgeClient, knowledgeErrorCode } from './knowledgeClient';
 import KnowledgeStream from './KnowledgeStream';
 import type { KnowledgeBaseRecord } from './types';
@@ -43,6 +44,7 @@ export default function KnowledgeHome({
   }, [toast]);
 
   const [localId, setLocalId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<KnowledgeDetailTab>('sources');
   const selectedKbId = embedded ? selected : localId;
   const setSelectedKbId = onSelect ?? setLocalId;
   const [bases, setBases] = useState<KnowledgeBaseRecord[] | null>(null);
@@ -128,9 +130,10 @@ export default function KnowledgeHome({
     const initialBase = bases?.find((base) => base.id === id);
     return (
       <KnowledgeDetail
-        key={id}
+        key={id + ':' + detailTab}
         kbId={id}
         embedded={embedded}
+        initialTab={detailTab}
         bindings={bindings}
         initialBase={initialBase}
         isActive={isActive}
@@ -197,27 +200,44 @@ export default function KnowledgeHome({
   ) : undefined;
 
   if (embedded) {
-    const current = bases?.find((b) => b.id === selectedKbId) ?? bases?.[0];
+    const current = selectedKbId ? bases?.find((b) => b.id === selectedKbId) : undefined;
     const agents = config.agents ?? [];
     const available = curatorAgentOptions(projects, agents, '');
+    const openBase = (id: string, nextTab: KnowledgeDetailTab = 'sources') => {
+      setCreating(false);
+      setDetailTab(nextTab);
+      setSelectedKbId(id);
+      closeSheet?.();
+    };
+
     return (
       <>
-        <aside className={sheet ? 'is-open' : ''}>
-          <h3>{t('memory.ui.bases')}</h3>
+        <aside className={`sub-nav${sheet ? ' is-open' : ''}`}>
+          <h3 className="sub-grp">{t('memory.ui.bases')}</h3>
+          <button
+            className="sub-item"
+            aria-pressed={!creating && !current}
+            onClick={() => {
+              setCreating(false);
+              setSelectedKbId(null);
+              closeSheet?.();
+            }}
+          >
+            <span className="truncate">{t('memory.ui.allBases')}</span>
+            {bases && <small className="sub-cnt">{bases.length}</small>}
+          </button>
           {bases?.map((base) => (
             <button
+              className="sub-item"
               key={base.id}
               aria-pressed={!creating && current?.id === base.id}
-              onClick={() => {
-                setCreating(false);
-                setSelectedKbId(base.id);
-                closeSheet?.();
-              }}
+              onClick={() => openBase(base.id, 'sources')}
             >
               <span className="truncate">{base.name}</span>
             </button>
           ))}
           <button
+            className="sub-item act-link"
             onClick={() => {
               setCreating(true);
               closeSheet?.();
@@ -226,16 +246,27 @@ export default function KnowledgeHome({
             ＋ {t('knowledge.create')}
           </button>
         </aside>
-        <main className="flex min-w-0 flex-1 flex-col">
+        <main className="mem-main flex min-w-0 flex-1 flex-col">
           {creating ? (
-            <div className="mem-reader w-full">{createForm}</div>
+            <div className="mem-scroll">
+              <div className="mem-wrap mem-reader w-full">{createForm}</div>
+            </div>
           ) : loadFailed ? (
-            <button onClick={() => void reload()}>{t('knowledge.retry')}</button>
+            <div className="mem-scroll">
+              <div className="mem-wrap">
+                <div className="mcard empty-card compact">
+                  <p className="empty-title">{t('knowledge.loadFailed')}</p>
+                  <button className="btn sm" onClick={() => void reload()}>
+                    {t('knowledge.retry')}
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : current ? (
             detail(
               current.id,
               <div className="mem-bindings flex max-h-24 shrink-0 flex-wrap items-center gap-2 overflow-auto py-1 text-xs">
-                {t('memory.ui.useTeams')}
+                <span>{t('memory.ui.useTeams')}</span>
                 {available.map((team) => {
                   const ids = agents.find((agent) => agent.id === team.id)?.knowledgeBaseIds ?? [];
                   const bound = ids.includes(current.id);
@@ -264,11 +295,116 @@ export default function KnowledgeHome({
                     </button>
                   );
                 })}
-                <small>{t('memory.ui.next')}</small>
+                <small className="mut">{t('memory.ui.next')}</small>
               </div>,
             )
+          ) : bases && bases.length > 0 ? (
+            <div className="mem-scroll">
+              <div className="mem-wrap">
+                <div className="mcard toolbar-card">
+                  <h2>{t('memory.ui.allBases')}</h2>
+                  <span className="chip-tag ro num">{bases.length}</span>
+                  <div className="sp" />
+                  <button type="button" className="btn sm pri" onClick={() => setCreating(true)}>
+                    <PlusIcon className="h-3.5 w-3.5" />
+                    {t('knowledge.create')}
+                  </button>
+                </div>
+                <div className="kb-grid">
+                  {bases.map((base) => {
+                    const boundTeams = available.filter((team) =>
+                      (agents.find((agent) => agent.id === team.id)?.knowledgeBaseIds ?? []).includes(
+                        base.id,
+                      ),
+                    );
+                    const folderCount = base.linkedFolders?.length ?? 0;
+                    return (
+                      <article
+                        key={base.id}
+                        data-testid="kb-grid-card"
+                        className="mcard interactive kb-card"
+                      >
+                        <div className="kb-card-hd">
+                          <span className="hero-glyph">
+                            <BookIcon className="h-5 w-5" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <button
+                              type="button"
+                              className="kb-card-title ell block w-full"
+                              onClick={() => openBase(base.id, 'sources')}
+                            >
+                              {base.name}
+                            </button>
+                            <div className="kb-card-stats mt-1">
+                              <span className="chip-tag ok">{t('memory.ui.kbReady')}</span>
+                              {folderCount > 0 && (
+                                <span className="num">
+                                  {t('memory.ui.kbFoldersCount', { count: folderCount })}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                        {base.description && (
+                          <p className="mem-card-desc clamp2">{base.description}</p>
+                        )}
+                        <div className="kb-card-teams">
+                          {boundTeams.length > 0 ? (
+                            boundTeams.map((team) => (
+                              <span className="team-pill" key={team.id}>
+                                {team.name}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="mut text-xs">{t('memory.ui.kbNoBindings')}</span>
+                          )}
+                        </div>
+                        <div className="kb-card-ft">
+                          <span className="mut text-xs">
+                            {base.curationMode === 'auto'
+                              ? t('knowledge.settings.curationModes.auto')
+                              : t('knowledge.settings.curationModes.manual')}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              className="btn sm"
+                              onClick={() => openBase(base.id, 'search')}
+                            >
+                              {t('knowledge.detail.tabs.search')}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm pri"
+                              onClick={() => openBase(base.id, 'sources')}
+                            >
+                              {t('knowledge.detail.tabs.sources')}
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
           ) : (
-            bases && <button onClick={() => setCreating(true)}>{t('knowledge.create')}</button>
+            bases && (
+              <div className="mem-scroll">
+                <div className="mem-wrap">
+                  <div className="mcard empty-card compact">
+                    <span className="empty-glyph">
+                      <BookIcon className="h-5 w-5" />
+                    </span>
+                    <p className="empty-title">{t('knowledge.stream.empty')}</p>
+                    <button className="btn sm pri" onClick={() => setCreating(true)}>
+                      {t('knowledge.create')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
           )}
         </main>
       </>

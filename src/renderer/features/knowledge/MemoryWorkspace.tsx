@@ -4,6 +4,8 @@ import { isProjectActiveForUser } from '../../../shared/config-types';
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { KNOWLEDGE_ERROR_CODES } from '../../../shared/knowledge';
+import { copyPlainText } from '@/utils/clipboard';
+import { CopyIcon, LockIcon, SearchIcon } from '@/components/icons';
 import { Panel } from './MemoryPanel';
 import KnowledgeHome from './KnowledgeHome';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
@@ -38,6 +40,7 @@ import './memory.css';
 
 const tabs = ['agent', 'bases', 'plugins'];
 const menus = ['recent', 'vault', 'auto', 'export'];
+
 function exportRows(data: Data, format: string) {
   const rows = data.rows
     .filter(
@@ -57,6 +60,7 @@ function exportRows(data: Data, format: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
+
 export default function MemoryWorkspace({ isActive = true }: { isActive?: boolean }) {
   const { t } = useTranslation('launcher');
   const [tab, setTab] = useState(0);
@@ -68,7 +72,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   const config = useConfigDataOptional();
   const data = snapshot && { ...snapshot, teams: [...snapshot.teams] };
   if (data && config) {
-    const teams = new Map(data.teams.map((t) => [t.value, t]));
+    const teams = new Map(data.teams.map((item) => [item.value, item]));
     for (const project of config.projects.filter(isProjectActiveForUser)) {
       const agent = config.config.agents?.find((a) => a.id === project.agentId);
       const value = 'team:' + project.id;
@@ -102,6 +106,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   const targets = useRef(new Map<string, HTMLElement>());
   const query = queries[tab];
   const more = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!menu) return;
     const outside = (event: PointerEvent) => {
@@ -113,6 +118,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
   }, [menu]);
+
   function remember(key: string) {
     if (document.activeElement instanceof HTMLElement) targets.current.set(key, document.activeElement);
   }
@@ -149,6 +155,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   function update(value: string) {
     search(queries.map((q, i) => (i === tab ? value : q)));
   }
+
   const refresh = useCallback(async () => {
     const seq = ++generation.current;
     inFlight.current = true;
@@ -181,10 +188,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       }
     }
   }, []);
+
   useEffect(() => {
     const onVaultChanged = (event: Event) => {
-      const detail = (event as CustomEvent<{ locked?: boolean }>).detail;
-      if (detail?.locked) {
+      const detailPayload = (event as CustomEvent<{ locked?: boolean }>).detail;
+      if (detailPayload?.locked) {
         generation.current += 1;
         inFlight.current = false;
         trailing.current = false;
@@ -197,6 +205,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     window.addEventListener('memory-vault-changed', onVaultChanged);
     return () => window.removeEventListener('memory-vault-changed', onVaultChanged);
   }, []);
+
   useEffect(() => {
     if (!isActive) {
       trailing.current = false;
@@ -222,6 +231,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       window.removeEventListener('open-team-memory', jump);
     };
   }, [refresh, isActive]);
+
   useKnowledgeChangeSubscription(() => {
     if (!isActive) return;
     if (inFlight.current) {
@@ -230,6 +240,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     }
     void refresh();
   });
+
   // Grant switches must stay focusable while saving. The general runner makes
   // the workspace inert and closes the drawer after a successful mutation.
   const savingGrant = useRef(false);
@@ -246,6 +257,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       savingGrant.current = false;
     }
   };
+
   const run: Run = async (task) => {
     if (busy) return;
     wait(true);
@@ -267,6 +279,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       wait(false);
     }
   };
+
   function escape() {
     if (menu) {
       toggle(false);
@@ -286,6 +299,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       root.current?.querySelector<HTMLInputElement>('input[type=search]')?.focus();
     }
   }
+
   const team = data?.teams.find((x) => x.value === owner);
   const rows =
     data?.rows.filter(
@@ -293,6 +307,15 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     ) ?? [];
   const journals = rows.filter((r) => r.category === 'journal');
   const meta = data?.catalog.find((c) => c.id === detail?.id);
+
+  function categoryLabel(r: Row) {
+    if (r.category === 'long_term') return t('memory.ui.long');
+    if (r.category === 'topic') return t('memory.ui.topics');
+    if (r.category === 'journal') return t('memory.ui.journals');
+    if (r.feed && sources[r.feed]) return t('memory.ui.' + sources[r.feed]);
+    return t('memory.ui.conclusions');
+  }
+
   function feedRows(model: Data) {
     const dates = new Map(model.catalog.map((c) => [c.id, c.at ?? 0]));
     const groups = new Map<string, Row[]>();
@@ -304,29 +327,113 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)?.push(r);
     }
+    if (groups.size === 0) {
+      return (
+        <div className="mcard empty-card compact">
+          <p className="empty-title">{t('memory.ui.noFeedItems')}</p>
+          <p className="empty-sub">{t('memory.ui.noFeedItemsHint')}</p>
+        </div>
+      );
+    }
     return Array.from(groups, ([day, items]) => (
-      <section key={day}>
-        <h3>{day}</h3>
-        {items.map(entry)}
+      <section className="sec-block" key={day}>
+        <div className="sec-hd">
+          <h3>
+            {day} <span className="cnt">{items.length}</span>
+          </h3>
+        </div>
+        <div className="card-stack">{items.map(feedCard)}</div>
       </section>
     ));
   }
+
   const pending = data ? queue(data).length + conflicts(data).length : 0;
-  function entry(r: Row) {
+
+  function feedCard(r: Row) {
+    const isSelected = drawer === 'detail' && detail?.id === r.id;
+    const sourceText =
+      r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
     return (
-      <button className="mem-entry" key={r.id} onClick={() => inspect(r)}>
-        <strong>{r.title}</strong>
-        {r.locked && <span aria-label={t('memory.ui.locked')}>🔒</span>}
-        <p className="line-clamp-2">{r.text}</p>
-        <small>
-          {r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'))}
-        </small>
-      </button>
+      <article
+        className={`mcard interactive item-card${isSelected ? ' is-selected' : ''}`}
+        key={r.id}
+      >
+        <div className="item-card-hd">
+          <span className="chip-tag">{categoryLabel(r)}</span>
+          <button
+            type="button"
+            className="item-card-title stretch ell"
+            onClick={() => inspect(r)}
+          >
+            {r.title}
+          </button>
+          {r.locked && (
+            <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
+              <LockIcon className="h-3 w-3" />
+            </span>
+          )}
+        </div>
+        <p className="mem-card-desc clamp2">{r.text}</p>
+        <div className="item-card-ft">
+          <span className="mem-card-src">{sourceText}</span>
+        </div>
+      </article>
     );
   }
+
+  function memoryCard(r: Row) {
+    const isSelected = drawer === 'detail' && detail?.id === r.id;
+    const ownerLabel =
+      r.teamName ||
+      data?.teams.find((x) => x.value === r.owner)?.label ||
+      (r.owner === 'user' ? t('memory.ui.me') : undefined);
+    const sourceText =
+      r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
+    return (
+      <article
+        className={`mcard interactive mem-card${isSelected ? ' is-selected' : ''}`}
+        key={r.id}
+      >
+        <div className="mem-card-top">
+          <span className="chip-tag">{categoryLabel(r)}</span>
+          {ownerLabel && <span className="team-pill">{ownerLabel}</span>}
+          <div className="sp" />
+          {r.locked && (
+            <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
+              <LockIcon className="h-3 w-3" />
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="mem-card-title-btn"
+          onClick={() => inspect(r)}
+        >
+          {r.title}
+        </button>
+        <p className="mem-card-desc clamp2">{r.text}</p>
+        <div className="mem-card-foot">
+          <span className="mem-card-src">{sourceText}</span>
+          <div className="card-hover-acts">
+            <button
+              type="button"
+              className="ib xs"
+              aria-label={`${t('memory.ui.copyContent')} ${r.title}`}
+              title={t('memory.ui.copyContent')}
+              onClick={() => void copyPlainText(r.text)}
+            >
+              <CopyIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  }
+
   const rail = (id: string, label: string, count?: number) => (
     <button
       key={id}
+      className="sub-item"
       aria-pressed={(tab === 0 ? owner : source) === id}
       onClick={() => {
         reset();
@@ -336,9 +443,12 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     >
       {id.startsWith('team:') && <Avatar id={id.slice(5)} />}
       <span className="truncate">{label}</span>
-      {count !== undefined && <small className={id === 'pending' && count ? 'mem-badge' : ''}>{count}</small>}
+      {count !== undefined && (
+        <small className={id === 'pending' && count ? 'mem-badge badge-warm' : 'sub-cnt'}>{count}</small>
+      )}
     </button>
   );
+
   const alert = error && (
     <div role="alert" className="flex gap-3 p-3 text-[var(--error)]">
       {t('memory.failed')}
@@ -347,6 +457,13 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       </button>
     </div>
   );
+
+  const detailOwnerLabel =
+    detail &&
+    (detail.teamName ||
+      data?.teams.find((x) => x.value === detail.owner)?.label ||
+      (detail.owner === 'user' ? t('memory.ui.me') : t('memory.ui.library')));
+
   return (
     <div
       ref={root}
@@ -363,7 +480,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       }}
     >
       <header className="mem-head" inert={!!modal || busy}>
-        <button className="sm:hidden" onClick={() => expand(!sheet)}>
+        <button className="ib sm sm:hidden" onClick={() => expand(!sheet)}>
           ☰
         </button>
         <h1 className="text-base font-semibold">{t('memory.title')}</h1>
@@ -399,24 +516,29 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             </button>
           ))}
         </div>
-        <div className="flex-1" />
+        <div className="sp flex-1" />
         {data?.privacy.locked && (
-          <button className="mem-lock" onClick={() => dialog('vault')}>
+          <button className="mem-lock vault-pill" onClick={() => dialog('vault')}>
+            <LockIcon className="h-3.5 w-3.5" aria-hidden="true" />
             {t('memory.ui.vaultLocked')}
           </button>
         )}
-        <input
-          type="search"
-          aria-label={t('memory.ui.search')}
-          placeholder={t('memory.ui.search')}
-          value={query}
-          onChange={(e) => {
-            reset();
-            update(e.target.value);
-          }}
-        />
+        <div className="srch">
+          <SearchIcon className="h-3.5 w-3.5" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label={t('memory.ui.search')}
+            placeholder={t('memory.ui.search')}
+            value={query}
+            onChange={(e) => {
+              reset();
+              update(e.target.value);
+            }}
+          />
+        </div>
         <div ref={more} className="mem-more relative">
           <button
+            className="ib"
             aria-expanded={menu}
             onClick={() => {
               remember('menu');
@@ -457,37 +579,49 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
           />
         ) : data ? (
           <>
-              {!query && (
-                <aside className={sheet ? 'is-open' : ''}>
-                  {tab === 0 ? (
-                    <>
-                      {rail('pending', t('memory.ui.pending'), pending)}
-                      {rail('user', t('memory.ui.me'))}
-                      <h3>{t('memory.ui.teams')}</h3>
-                      {data.teams.map((x) =>
-                        rail(
-                          x.value,
-                          x.label,
-                          data.rows.filter((r) => r.owner === x.value && r.origin !== 'profile').length,
-                        ),
-                      )}
-                      <h3>{t('memory.ui.others')}</h3>
-                      {rail('archive', t('memory.ui.imports'), data.candidates.length)}
-                      <button onClick={() => dialog('import')}>{t('memory.ui.import')}</button>
-                    </>
-                  ) : (
-                    Object.entries(sources).map(([id, label]) => rail(id, t('memory.ui.' + label)))
-                  )}
-                </aside>
-              )}
-              <main>
-                <div className="mem-reader">
+            {!query && (
+              <aside className={`sub-nav${sheet ? ' is-open' : ''}`}>
+                {tab === 0 ? (
+                  <>
+                    {rail('pending', t('memory.ui.pending'), pending)}
+                    {rail('user', t('memory.ui.me'))}
+                    <h3 className="sub-grp">{t('memory.ui.teams')}</h3>
+                    {data.teams.map((x) =>
+                      rail(
+                        x.value,
+                        x.label,
+                        data.rows.filter((r) => r.owner === x.value && r.origin !== 'profile').length,
+                      ),
+                    )}
+                    <h3 className="sub-grp">{t('memory.ui.others')}</h3>
+                    {rail('archive', t('memory.ui.imports'), data.candidates.length)}
+                    <button className="sub-item act-link" onClick={() => dialog('import')}>
+                      {t('memory.ui.import')}
+                    </button>
+                  </>
+                ) : (
+                  Object.entries(sources).map(([id, label]) => rail(id, t('memory.ui.' + label)))
+                )}
+              </aside>
+            )}
+            <main className="mem-main">
+              <div className="mem-scroll">
+                <div className="mem-wrap mem-reader">
                   {query ? (
                     <SearchResults key={tab + query} data={data} tab={tab} query={query} inspect={inspect} />
                   ) : tab === 2 ? (
                     <>
-                      <FeedHeader source={source} data={data} settings={() => side('settings')} run={run} />
-                      {['work', 'personal'].includes(source) ? <MailView source={source} /> : feedRows(data)}
+                      <FeedHeader
+                        source={source}
+                        data={data}
+                        settings={() => side('settings')}
+                        run={run}
+                        onSelectSource={(next) => {
+                          reset();
+                          choose(next);
+                        }}
+                      />
+                      {source === 'mail' ? <MailView /> : feedRows(data)}
                     </>
                   ) : owner === 'pending' ? (
                     <Review
@@ -514,46 +648,62 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           }}
                         />
                       ) : owner === 'archive' ? (
-                        <>
-                          <h2>{t('memory.ui.others')}</h2>
-                          {data.privacy.locked && (
-                            <button onClick={() => dialog('vault')}>{t('memory.ui.unlockSearch')}</button>
-                          )}
-                          <input
-                            type="search"
-                            disabled={data.privacy.locked}
-                            placeholder={t('memory.ui.searchRaw')}
-                            value={archiveQuery}
-                            onChange={(e) => filterArchive(e.target.value)}
-                          />
-                          {data.candidates
-                            .filter((c) => !data.privacy.locked && c.text.includes(archiveQuery))
-                            .map((c) => (
-                              <article key={c.id}>{c.text}</article>
-                            ))}
-                        </>
-                      ) : (
-                        <>
-                          <div className="flex flex-wrap items-center gap-3">
-                            <h2 className="mem-team-heading">
-                              <Avatar id={owner.slice(5)} />
-                              {team?.label}
-                            </h2>
-                            <button className="mem-secondary" onClick={() => side('ai')}>
-                              {t('memory.ui.ai')}
-                            </button>
-                            <button className="mem-primary" onClick={() => dialog('new')}>
-                              {t('memory.ui.new')}
-                            </button>
+                        <div className="sec-block">
+                          <div className="mcard toolbar-card">
+                            <h2>{t('memory.ui.others')}</h2>
+                            <div className="sp" />
+                            {data.privacy.locked && (
+                              <button className="btn sm" onClick={() => dialog('vault')}>
+                                {t('memory.ui.unlockSearch')}
+                              </button>
+                            )}
                           </div>
-                          <div className="mem-pills">
+                          <div className="mcard compact">
+                            <input
+                              className="inp"
+                              type="search"
+                              disabled={data.privacy.locked}
+                              placeholder={t('memory.ui.searchRaw')}
+                              value={archiveQuery}
+                              onChange={(e) => filterArchive(e.target.value)}
+                            />
+                          </div>
+                          <div className="card-stack">
+                            {data.candidates
+                              .filter((c) => !data.privacy.locked && c.text.includes(archiveQuery))
+                              .map((c) => (
+                                <article className="mcard compact" key={c.id}>
+                                  <p className="d-prose">{c.text}</p>
+                                </article>
+                              ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="mcard toolbar-card">
+                          <h2 className="mem-team-heading">
+                            <Avatar id={owner.slice(5)} />
+                            {team?.label}
+                          </h2>
+                          <button className="btn sm mem-secondary" onClick={() => side('ai')}>
+                            {t('memory.ui.ai')}
+                          </button>
+                          <button className="btn sm pri mem-primary" onClick={() => dialog('new')}>
+                            {t('memory.ui.new')}
+                          </button>
+                          <div className="toolbar-divider" />
+                          <div className="pills mem-pills">
                             {['all', 'long', 'topics', 'conclusions'].map((c) => (
-                              <button key={c} aria-pressed={category === c} onClick={() => setCategory(c)}>
+                              <button
+                                className="pill"
+                                key={c}
+                                aria-pressed={category === c}
+                                onClick={() => setCategory(c)}
+                              >
                                 {t('memory.ui.' + c)}
                               </button>
                             ))}
                           </div>
-                        </>
+                        </div>
                       )}
                       {owner !== 'archive' &&
                         ['long', 'topics', 'conclusions'].map((c) => {
@@ -569,142 +719,226 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           return (
                             items.length > 0 &&
                             (owner === 'user' || category === 'all' || category === c) && (
-                              <section key={c}>
-                                <h2>{c === 'long' ? t('memory.ui.longTitle') : t('memory.ui.' + c)}</h2>
-                                {items.map(entry)}
+                              <section className="sec-block" key={c}>
+                                <div className="sec-hd">
+                                  <h3>
+                                    {c === 'long' ? t('memory.ui.longTitle') : t('memory.ui.' + c)}{' '}
+                                    <span className="cnt">{items.length}</span>
+                                  </h3>
+                                </div>
+                                <div className="mem-card-grid">{items.map(memoryCard)}</div>
                               </section>
                             )
                           );
                         })}
                       {!!journals.length && (
-                        <details>
-                          <summary>{t('memory.ui.journals')}</summary>
-                          {journals.map(entry)}
+                        <details className="sec-block">
+                          <summary className="fold-btn">{t('memory.ui.journals')}</summary>
+                          <div className="mem-card-grid mt-2">{journals.map(memoryCard)}</div>
                         </details>
                       )}
                     </>
                   )}
                 </div>
-              </main>
-              {drawer && (
-                <>
-                  <button aria-label={t('memory.ui.scrim')} className="scrim" onClick={escape} />
-                  <div className="drawer">
-                    <button
-                      className="float-right"
-                      aria-label={t('memory.ui.close')}
-                      onClick={() => {
-                        show('');
-                        restore('drawer');
-                      }}
-                    >
-                      ×
-                    </button>
+              </div>
+            </main>
+            {drawer && (
+              <>
+                <button aria-label={t('memory.ui.scrim')} className="scrim" onClick={escape} />
+                <div className="drawer in">
+                  <div className="d-hd">
+                    <div className="d-top">
+                      {drawer === 'detail' && detail && (
+                        <span className="chip-tag">{categoryLabel(detail)}</span>
+                      )}
+                      {drawer === 'detail' && detail?.locked && (
+                        <span className="chip-tag ro">{t('memory.ui.locked')}</span>
+                      )}
+                      <div className="flex-1" />
+                      <button
+                        className="ib sm"
+                        aria-label={t('memory.ui.close')}
+                        onClick={() => {
+                          show('');
+                          restore('drawer');
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <h3>
+                      {drawer === 'ai'
+                        ? t('memory.ui.ai')
+                        : drawer === 'settings'
+                          ? t('memory.ui.settings')
+                          : drawer === 'excerpt'
+                            ? t('memory.ui.view')
+                            : detail?.title}
+                    </h3>
+                  </div>
+
+                  <div className="d-bd">
                     {drawer === 'ai' ? (
                       <AiView id={owner.slice(5)} />
                     ) : drawer === 'settings' ? (
                       <>
                         <Grants data={data} source={source} run={runGrant} />
-                        <Panel tab="privacy" source={source} onUpdated={refresh} />
+                        <div className="d-card">
+                          <Panel tab="privacy" source={source} onUpdated={refresh} />
+                        </div>
                       </>
                     ) : drawer === 'excerpt' ? (
-                      <p>{excerpt}</p>
+                      <div className="d-card">
+                        <p className="d-prose">{excerpt}</p>
+                      </div>
                     ) : (
                       detail && (
                         <>
-                          <h2>{detail.title}</h2>
-                          <small>
-                            {[
-                              detail.path,
-                              detail.teamName ||
-                                data.teams.find((t) => t.value === detail.owner)?.label ||
-                                (detail.owner === 'user' ? t('memory.ui.me') : undefined),
-                            ]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </small>
-                          <p>{detail.text}</p>
-                          {meta?.kb && meta.revision && !data.privacy.locked && (
-                            <Original
-                              key={meta.id + meta.revision}
-                              id={meta.id}
-                              kb={meta.kb}
-                              revision={meta.revision}
-                            />
-                          )}
-                          {detail.state === 'conflict' ? (
-                            <button onClick={() => merge(detail)}>{t('memory.ui.compare')}</button>
-                          ) : detail.category === 'journal' ||
+                          <div className="d-card">
+                            <div className="d-card-hd">
+                              <span>{t('memory.ui.contentCard')}</span>
+                            </div>
+                            <p className="d-prose">{detail.text}</p>
+                            {meta?.kb && meta.revision && !data.privacy.locked && (
+                              <Original
+                                key={meta.id + meta.revision}
+                                id={meta.id}
+                                kb={meta.kb}
+                                revision={meta.revision}
+                              />
+                            )}
+                          </div>
+
+                          <div className="d-card">
+                            <div className="d-card-hd">
+                              <span>{t('memory.ui.metaCard')}</span>
+                            </div>
+                            <dl className="d-kv">
+                              <dt>{t('memory.ui.owner')}</dt>
+                              <dd>{detailOwnerLabel}</dd>
+                              {detail.path && (
+                                <>
+                                  <dt>{t('memory.ui.sourceLabel')}</dt>
+                                  <dd className="mem-card-src">{detail.path}</dd>
+                                </>
+                              )}
+                              <dt>{t('memory.ui.lockStatus')}</dt>
+                              <dd>
+                                {detail.locked ? t('memory.ui.retain') : t('memory.ui.unlockedStatus')}
+                              </dd>
+                            </dl>
+                          </div>
+
+                          {(detail.category === 'journal' ||
                             detail.origin === 'profile' ||
-                            detail.state === 'pending' ? (
-                            <small>{t('memory.ui.readonly')}</small>
-                          ) : (
-                            <>
-                              {detail.locked && <small>{t('memory.ui.retain')}</small>}
-                              {isFeed(detail) ? (
-                                <FeedActions row={detail} run={run} />
-                              ) : (
-                                (detail.origin === 'team_file' || meta?.editable) && (
-                                  <>
-                                    <button onClick={() => dialog('edit')}>{t('memory.ui.edit')}</button>
-                                    <button
-                                      onClick={() =>
-                                        void run(() =>
-                                          center('lock', {
-                                            id: detail.id,
-                                            revision: meta?.revision ?? detail.revision,
-                                            locked: !detail.locked,
-                                          }),
-                                        )
-                                      }
-                                    >
-                                      {detail.locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
-                                    </button>
-                                  </>
-                                )
-                              )}
-                              {(detail.origin === 'team_file' || meta?.removable) && (
-                                <details>
-                                  <summary>⋯</summary>
-                                  <button
-                                    className="text-[var(--error)]"
-                                    data-id={detail.id}
-                                    onClick={async (e) => {
-                                      const eTarget = e.currentTarget;
-                                      try {
-                                        const result = await center<{
-                                          invalidatedCount: number;
-                                          lockedRetainedCount: number;
-                                        }>('forget_impact', { id: detail.id });
-                                        if (
-                                          !root.current?.contains(eTarget) ||
-                                          eTarget.dataset.id !== detail.id
-                                        )
-                                          return;
-                                        counts(result);
-                                        dialog('forget');
-                                      } catch {
-                                        fail(true);
-                                      }
-                                    }}
-                                  >
-                                    {t('memory.ui.forget')}
-                                  </button>
-                                </details>
-                              )}
-                            </>
+                            detail.state === 'pending' ||
+                            detail.revision) && (
+                            <div className="d-card">
+                              <div className="d-card-hd">
+                                <span>{t('memory.ui.historyCard')}</span>
+                              </div>
+                              <ul className="d-hist">
+                                {detail.revision && (
+                                  <li>
+                                    <span className="ht">rev</span>
+                                    <span className="mem-card-src">{detail.revision}</span>
+                                  </li>
+                                )}
+                                {(detail.category === 'journal' ||
+                                  detail.origin === 'profile' ||
+                                  detail.state === 'pending') && (
+                                  <li>
+                                    <span>{t('memory.ui.readonly')}</span>
+                                  </li>
+                                )}
+                              </ul>
+                            </div>
                           )}
                         </>
                       )
                     )}
                   </div>
-                </>
-              )}
+
+                  {drawer === 'detail' && detail && (
+                    <div className="d-ft">
+                      {detail.state === 'conflict' ? (
+                        <button className="btn pri" onClick={() => merge(detail)}>
+                          {t('memory.ui.compare')}
+                        </button>
+                      ) : detail.category === 'journal' ||
+                        detail.origin === 'profile' ||
+                        detail.state === 'pending' ? (
+                        <small className="mut">{t('memory.ui.readonly')}</small>
+                      ) : (
+                        <>
+                          {isFeed(detail) ? (
+                            <FeedActions row={detail} run={run} />
+                          ) : (
+                            (detail.origin === 'team_file' || meta?.editable) && (
+                              <>
+                                <button className="btn pri" onClick={() => dialog('edit')}>
+                                  {t('memory.ui.edit')}
+                                </button>
+                                <button
+                                  className="btn"
+                                  onClick={() =>
+                                    void run(() =>
+                                      center('lock', {
+                                        id: detail.id,
+                                        revision: meta?.revision ?? detail.revision,
+                                        locked: !detail.locked,
+                                      }),
+                                    )
+                                  }
+                                >
+                                  {detail.locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
+                                </button>
+                              </>
+                            )
+                          )}
+                          {(detail.origin === 'team_file' || meta?.removable) && (
+                            <details className="relative">
+                              <summary className="ib sm">⋯</summary>
+                              <div className="mem-menu bottom-full right-0 top-auto mb-1">
+                                <button
+                                  className="dan text-[var(--error)]"
+                                  data-id={detail.id}
+                                  onClick={async (e) => {
+                                    const eTarget = e.currentTarget;
+                                    try {
+                                      const result = await center<{
+                                        invalidatedCount: number;
+                                        lockedRetainedCount: number;
+                                      }>('forget_impact', { id: detail.id });
+                                      if (
+                                        !root.current?.contains(eTarget) ||
+                                        eTarget.dataset.id !== detail.id
+                                      )
+                                        return;
+                                      counts(result);
+                                      dialog('forget');
+                                    } catch {
+                                      fail(true);
+                                    }
+                                  }}
+                                >
+                                  {t('memory.ui.forget')}
+                                </button>
+                              </div>
+                            </details>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </>
         ) : !error ? (
           <>
             {!query && (
-              <aside className="mem-skeleton-rail" aria-hidden="true">
+              <aside className="sub-nav mem-skeleton-rail" aria-hidden="true">
                 <div className="mem-skel mem-skel-item" />
                 <div className="mem-skel mem-skel-item mem-skel-short" />
                 <div className="mem-skel mem-skel-section" />
@@ -713,22 +947,29 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 <div className="mem-skel mem-skel-item mem-skel-short" />
               </aside>
             )}
-            <main data-testid="memory-skeleton" aria-busy="true">
-              <div className="mem-reader mem-skeleton-body" aria-hidden="true">
-                <div className="mem-skel mem-skel-title" />
-                <div className="mem-skel-card">
-                  <div className="mem-skel mem-skel-line-lg" />
-                  <div className="mem-skel mem-skel-line" />
-                  <div className="mem-skel mem-skel-line-sm" />
-                </div>
-                <div className="mem-skel-card">
-                  <div className="mem-skel mem-skel-line-lg" />
-                  <div className="mem-skel mem-skel-line" />
-                  <div className="mem-skel mem-skel-line-sm" />
-                </div>
-                <div className="mem-skel-card">
-                  <div className="mem-skel mem-skel-line-lg" />
-                  <div className="mem-skel mem-skel-line" />
+            <main className="mem-main" data-testid="memory-skeleton" aria-busy="true">
+              <div className="mem-scroll">
+                <div className="mem-wrap mem-reader mem-skeleton-body" aria-hidden="true">
+                  <div className="mcard toolbar-card">
+                    <div className="mem-skel mem-skel-title" />
+                  </div>
+                  <div className="mem-card-grid">
+                    <div className="mcard mem-skel-card">
+                      <div className="mem-skel mem-skel-line-lg" />
+                      <div className="mem-skel mem-skel-line" />
+                      <div className="mem-skel mem-skel-line-sm" />
+                    </div>
+                    <div className="mcard mem-skel-card">
+                      <div className="mem-skel mem-skel-line-lg" />
+                      <div className="mem-skel mem-skel-line" />
+                      <div className="mem-skel mem-skel-line-sm" />
+                    </div>
+                    <div className="mcard mem-skel-card">
+                      <div className="mem-skel mem-skel-line-lg" />
+                      <div className="mem-skel mem-skel-line" />
+                      <div className="mem-skel mem-skel-line-sm" />
+                    </div>
+                  </div>
                 </div>
               </div>
             </main>
@@ -738,7 +979,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       {modal && (
         <div className="mem-overlay">
           <div role="dialog" aria-modal="true" className="mem-dialog">
-            <button autoFocus className="float-right" aria-label={t('memory.ui.close')} onClick={escape}>
+            <button autoFocus className="ib sm float-right" aria-label={t('memory.ui.close')} onClick={escape}>
               ×
             </button>
             {alert}
@@ -757,26 +998,29 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                   teams={data?.teams ?? []}
                 />
               ) : modal === 'forget' && detail && impact ? (
-                <>
-                  <p>
+                <div className="flex flex-col gap-3">
+                  <p className="d-prose">
                     {t('memory.ui.impact', {
                       affected: impact.invalidatedCount,
                       locked: impact.lockedRetainedCount,
                     })}
                   </p>
-                  <button
-                    onClick={() =>
-                      void run(() =>
-                        center('forget', {
-                          id: detail.id,
-                          revision: meta?.revision ?? detail.revision,
-                        }),
-                      )
-                    }
-                  >
-                    {t('memory.ui.confirmForget')}
-                  </button>
-                </>
+                  <div className="flex justify-end">
+                    <button
+                      className="btn pri"
+                      onClick={() =>
+                        void run(() =>
+                          center('forget', {
+                            id: detail.id,
+                            revision: meta?.revision ?? detail.revision,
+                          }),
+                        )
+                      }
+                    >
+                      {t('memory.ui.confirmForget')}
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <>
                   <h2>{t('memory.ui.' + modal)}</h2>
@@ -784,19 +1028,24 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     data?.catalog
                       .filter((c) => c.state === 'archived' && c.restorable)
                       .map((c) => (
-                        <article key={c.id}>
-                          {c.title}
-                          <button onClick={() => void run(() => memoryCurator.restore(c.id))}>
+                        <article className="mcard compact mb-2 flex items-center justify-between gap-2" key={c.id}>
+                          <span>{c.title}</span>
+                          <button
+                            className="btn sm"
+                            onClick={() => void run(() => memoryCurator.restore(c.id))}
+                          >
                             {t('memory.ui.restore')}
                           </button>
                         </article>
                       ))}
                   {modal === 'export' ? (
-                    ['Markdown', 'prompt', 'JSON'].map((f) => (
-                      <button key={f} onClick={() => data && exportRows(data, f)}>
-                        {f === 'prompt' ? t('memory.ui.prompt') : f}
-                      </button>
-                    ))
+                    <div className="flex flex-wrap gap-2">
+                      {['Markdown', 'prompt', 'JSON'].map((f) => (
+                        <button className="btn sm" key={f} onClick={() => data && exportRows(data, f)}>
+                          {f === 'prompt' ? t('memory.ui.prompt') : f}
+                        </button>
+                      ))}
+                    </div>
                   ) : (
                     <Panel
                       policy={modal === 'auto'}

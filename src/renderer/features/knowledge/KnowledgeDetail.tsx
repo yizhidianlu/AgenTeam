@@ -33,6 +33,7 @@ interface DrawerState {
 
 interface KnowledgeDetailProps {
   embedded?: boolean;
+  initialTab?: KnowledgeDetailTab;
   bindings?: React.ReactNode;
   kbId: string;
   initialBase?: KnowledgeBaseRecord;
@@ -45,6 +46,7 @@ export default function KnowledgeDetail({
   kbId,
   initialBase,
   embedded = false,
+  initialTab = 'sources',
   bindings,
   isActive,
   onBack,
@@ -62,7 +64,7 @@ export default function KnowledgeDetail({
     onBackRef.current = onBack;
   }, [onBack]);
 
-  const [tab, setTab] = useState<KnowledgeDetailTab>('sources');
+  const [tab, setTab] = useState<KnowledgeDetailTab>(initialTab);
   const [kb, setKb] = useState<KnowledgeBaseRecord | null>(initialBase ?? null);
   const [sources, setSources] = useState<KnowledgeSourceView[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
@@ -287,158 +289,161 @@ export default function KnowledgeDetail({
 
   return (
     <div
-      className="mx-auto flex h-full w-full max-w-5xl min-h-0 flex-col px-4 py-4 sm:px-6 sm:py-5"
+      className="mx-auto flex h-full w-full max-w-[1248px] min-h-0 flex-col px-4 py-4 sm:px-6 sm:py-5"
       data-testid="knowledge-detail"
     >
-      {/* Top header */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
-          {!embedded && (
-            <button
-              type="button"
-              onClick={onBack}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-            >
-              <ArrowLeftIcon className="h-4 w-4" />
-              <span>{t('knowledge.detail.back')}</span>
-            </button>
-          )}
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold text-[var(--ink)]">{kb?.name ?? kbId}</h1>
-            {!embedded && kb?.description && (
-              <p className="truncate text-xs text-[var(--ink-muted)]">{kb.description}</p>
-            )}
-          </div>
-        </div>
-
-        {embedded ? (
-          <div ref={tools} className="relative flex gap-1">
-            {(['add', 'options'] as const).map((id) => (
+      {/* Top overview hero card */}
+      <div className="mcard hero-card shrink-0">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            {!embedded && (
               <button
-                key={id}
-                disabled={working || importing}
-                aria-expanded={menu === id}
-                aria-label={t('memory.ui.' + id)}
-                onClick={(e) => {
-                  trigger.current = e.currentTarget;
-                  setMenu(menu === id ? null : id);
-                }}
+                type="button"
+                onClick={onBack}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
               >
-                {id === 'add' ? (
-                  <>
-                    <span>{t('memory.ui.add')}</span> ▾
-                  </>
-                ) : (
-                  '⋯'
-                )}
+                <ArrowLeftIcon className="h-4 w-4" />
+                <span>{t('knowledge.detail.back')}</span>
               </button>
-            ))}
-            {menu && (
-              <div className="mem-menu max-h-64">
-                {menu === 'add' ? (
-                  <>
-                    <button
-                      onClick={() => {
-                        setMenu(null);
-                        void handlePickFiles();
+            )}
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-base font-semibold text-[var(--ink)]">{kb?.name ?? kbId}</h1>
+              {!embedded && kb?.description && (
+                <p className="truncate text-xs text-[var(--ink-muted)]">{kb.description}</p>
+              )}
+            </div>
+          </div>
+
+          {embedded ? (
+            <div ref={tools} className="relative flex gap-1.5">
+              {(['add', 'options'] as const).map((id) => (
+                <button
+                  key={id}
+                  className={id === 'add' ? 'btn sm pri' : 'ib sm'}
+                  disabled={working || importing}
+                  aria-expanded={menu === id}
+                  aria-label={t('memory.ui.' + id)}
+                  onClick={(e) => {
+                    trigger.current = e.currentTarget;
+                    setMenu(menu === id ? null : id);
+                  }}
+                >
+                  {id === 'add' ? (
+                    <>
+                      <span>{t('memory.ui.add')}</span> ▾
+                    </>
+                  ) : (
+                    '⋯'
+                  )}
+                </button>
+              ))}
+              {menu && (
+                <div className="mem-menu max-h-64">
+                  {menu === 'add' ? (
+                    <>
+                      <button
+                        onClick={() => {
+                          setMenu(null);
+                          void handlePickFiles();
+                        }}
+                      >
+                        {t('memory.ui.files')}
+                      </button>
+                      <button onClick={() => void perform(attach)}>{t('memory.ui.folder')}</button>
+                      <button onClick={() => setMenu('url')}>{t('memory.ui.url')}</button>
+                    </>
+                  ) : menu === 'url' ? (
+                    <form
+                      className="w-52 p-2"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const url = String(new FormData(e.currentTarget).get('url')).trim();
+                        void perform(async () => {
+                          const result = await knowledgeClient.importUrl(kbId, url);
+                          if (result.outcome === 'rejected') throw result.error;
+                          setTab('sources');
+                        });
                       }}
                     >
-                      {t('memory.ui.files')}
-                    </button>
-                    <button onClick={() => void perform(attach)}>{t('memory.ui.folder')}</button>
-                    <button onClick={() => setMenu('url')}>{t('memory.ui.url')}</button>
-                  </>
-                ) : menu === 'url' ? (
-                  <form
-                    className="w-52 p-2"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const url = String(new FormData(e.currentTarget).get('url')).trim();
-                      void perform(async () => {
-                        const result = await knowledgeClient.importUrl(kbId, url);
-                        if (result.outcome === 'rejected') throw result.error;
-                        setTab('sources');
-                      });
-                    }}
-                  >
-                    <input
-                      className="w-full text-sm"
-                      aria-label={t('memory.ui.url')}
-                      name="url"
-                      type="url"
-                      required
-                      autoFocus
-                      placeholder={t('memory.ui.url')}
-                    />
-                    <button>{t('memory.ui.add')}</button>
-                  </form>
-                ) : (
-                  <>
-                    <button onClick={() => void perform(scan)}>{t('memory.ui.scan')}</button>
-                    {tabs
-                      .slice(2)
-                      .filter((item) => item.id !== 'wiki' || hasWiki)
-                      .map((item) => (
-                        <button
-                          key={item.id}
-                          onClick={() => {
-                            setTab(item.id);
-                            setMenu(null);
-                            trigger.current?.focus();
-                          }}
-                        >
-                          {item.id === 'organize' ? t('memory.ui.plans') : item.label}
-                        </button>
-                      ))}
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          <button
-            type="button"
-            disabled={importing}
-            onClick={() => void handlePickFiles()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
-          >
-            <UploadIcon className="h-4 w-4" />
-            {importing ? t('knowledge.detail.importing') : t('knowledge.detail.importFiles')}
-          </button>
-        )}
-      </div>
-
-      {bindings}
-      <div
-        role="tablist"
-        aria-label={t('knowledge.detail.tabsLabel')}
-        className="mt-3 flex shrink-0 flex-wrap items-center gap-1"
-      >
-        {(embedded ? tabs.slice(0, 2) : tabs).map((item) => {
-          const selected = item.id === tab;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              onClick={() => setTab(item.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
-                selected
-                  ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
-                  : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-              {item.badge !== undefined && (
-                <span className="rounded-full bg-[var(--warning-bg)] px-1.5 text-xs text-[var(--warning)]">
-                  {item.badge}
-                </span>
+                      <input
+                        className="inp w-full text-sm"
+                        aria-label={t('memory.ui.url')}
+                        name="url"
+                        type="url"
+                        required
+                        autoFocus
+                        placeholder={t('memory.ui.url')}
+                      />
+                      <button className="btn sm pri mt-2 w-full">{t('memory.ui.add')}</button>
+                    </form>
+                  ) : (
+                    <>
+                      <button onClick={() => void perform(scan)}>{t('memory.ui.scan')}</button>
+                      {tabs
+                        .slice(2)
+                        .filter((item) => item.id !== 'wiki' || hasWiki)
+                        .map((item) => (
+                          <button
+                            key={item.id}
+                            onClick={() => {
+                              setTab(item.id);
+                              setMenu(null);
+                              trigger.current?.focus();
+                            }}
+                          >
+                            {item.id === 'organize' ? t('memory.ui.plans') : item.label}
+                          </button>
+                        ))}
+                    </>
+                  )}
+                </div>
               )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => void handlePickFiles()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-50"
+            >
+              <UploadIcon className="h-4 w-4" />
+              {importing ? t('knowledge.detail.importing') : t('knowledge.detail.importFiles')}
             </button>
-          );
-        })}
+          )}
+        </div>
+
+        {bindings}
+        <div
+          role="tablist"
+          aria-label={t('knowledge.detail.tabsLabel')}
+          className="flex shrink-0 flex-wrap items-center gap-1 border-t border-[var(--line)] pt-2.5"
+        >
+          {(embedded ? tabs.slice(0, 2) : tabs).map((item) => {
+            const selected = item.id === tab;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                  selected
+                    ? 'bg-[var(--selected-bg)] text-[var(--ink)]'
+                    : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+                {item.badge !== undefined && (
+                  <span className="rounded-full bg-[var(--warning-bg)] px-1.5 text-xs text-[var(--warning)]">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Tab content */}

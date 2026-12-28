@@ -259,8 +259,7 @@ export const sources: Record<string, string> = {
   all: 'all',
   plaud: 'plaud',
   record: 'record',
-  work: 'work',
-  personal: 'personal',
+  mail: 'mail',
 };
 export const sections: Record<string, string> = {
   basic: 'basic',

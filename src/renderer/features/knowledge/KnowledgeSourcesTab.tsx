@@ -445,7 +445,7 @@ export default function KnowledgeSourcesTab({
               {t('knowledge.sources.emptyFolder')}
             </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="doc-grid grid grid-cols-1 gap-3 md:grid-cols-2">
               {visibleSources.map((source) => {
                 const title = sourceDisplayTitle(source);
                 const cat = sourceCategory(source);
@@ -477,7 +477,7 @@ export default function KnowledgeSourcesTab({
                       event.dataTransfer.effectAllowed = 'move';
                     }}
                     data-testid="knowledge-source-row"
-                    className="group flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-3 transition-colors hover:border-[var(--line-strong)]"
+                    className="mcard interactive doc-card group flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-3 transition-colors hover:border-[var(--line-strong)]"
                   >
                     <div className="mt-0.5 shrink-0">
                       {inProgress ? (
