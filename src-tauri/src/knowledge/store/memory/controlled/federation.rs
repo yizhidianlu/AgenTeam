@@ -31,13 +31,145 @@ pub(super) fn visible(e: &Entry, a: &Principal, user: bool, g: &Grants) -> bool 
     }
     readable(e, a, user)
 }
-pub(super) fn all(f: &StoreFiles) -> StoreResult<Vec<Value>> {
-    let mut out = vec![];
-    let teams = teams(f)?;
-    for t in &teams {
-        out.extend(team_files::rows(f, t)?);
+pub(super) fn source_grants_with(
+    f: &StoreFiles,
+    registry: &BTreeSet<KnowledgeBaseId>,
+    teams: &[Team],
+) -> StoreResult<Value> {
+    let mut g = grants(f)?;
+    for id in ["record", "plaud"] {
+        g.entry(id.into()).or_default();
     }
-    for path in profile::targets(f)?.keys() {
+    let mut kbs = vec![];
+    for id in registry {
+        let kb = f.read_kb(id)?;
+        if kb
+            .scope
+            .feeds
+            .iter()
+            .any(|s| matches!(s.as_str(), "record" | "plaud"))
+        {
+            kbs.push(json!({"id":id,"name":kb.name,"includedFeeds":kb.scope.feeds,"teamIds":teams.iter().filter(|t|t.bound.contains(id)).map(|t|&t.id).collect::<Vec<_>>()}));
+        }
+    }
+    Ok(json!({"grants":g,"knowledgeBases":kbs}))
+}
+
+pub(super) fn all_and_catalog_items(
+    f: &StoreFiles,
+    registry: &BTreeSet<KnowledgeBaseId>,
+    targets: &BTreeMap<String, BTreeSet<String>>,
+    teams: &[Team],
+    catalog: &Catalog,
+    profile_texts: Option<&BTreeMap<String, String>>,
+) -> StoreResult<(Vec<Value>, Vec<Value>)> {
+    #[cfg(test)]
+    crate::knowledge::store::io_metrics::record_federation_scan();
+    let mut out = team_files::rows_for_teams(f, teams)?;
+    for path in targets.keys() {
+        let text = match profile_texts {
+            Some(map) => map.get(path).cloned(),
+            None => profile::disk(f, path)?,
+        };
+        if let Some(text) = text {
+            let team = teams
+                .iter()
+                .find(|t| path == &format!("{}/.claude/rules/03-USER.md", t.root));
+            out.push(json!({"id":sha(path),"origin":"profile","category":"profile","owner":team.map_or("user".into(),|t|format!("team:{}",t.id)),"title":path,"text":text,"state":"active"}));
+        }
+    }
+    let mut catalog_items = Vec::new();
+    for (id, e) in &catalog.entries {
+        let in_registry = registry.contains(&e.home);
+        let mut archived = false;
+        if in_registry {
+            if let Some(archive) = catalog.archives.get(id) {
+                archived = true;
+                let row = json!(archive);
+                if row["purged"] == false {
+                    let at = row["at"].as_i64().ok_or(KbStoreCorrupt)?;
+                    catalog_items.push(json!({
+                        "id":id, "title":row["summary"], "kind":e.kind, "state":"archived",
+                        "at":at, "restorable":Utc::now().timestamp_millis().saturating_sub(at) <= 7 * 86_400_000
+                    }));
+                }
+            }
+        }
+        if !e.visible_in_inbox() {
+            continue;
+        }
+        let scope = match (
+            e.sensitivity,
+            e.scopes.is_empty(),
+            e.scopes.contains("user"),
+        ) {
+            (Sensitivity::Sensitive, _, _) => "private",
+            (_, true, _) => "library",
+            (_, _, true) => "user",
+            _ => "restricted",
+        };
+        let (title, text, locked, removed) = if let Some(d) = catalog.derived.get(id) {
+            if !d.valid(f, catalog)? {
+                continue;
+            }
+            if in_registry && !archived {
+                catalog_items.push(json!({
+                    "id":id, "title":d.text, "at":d.at, "kind":e.kind,
+                    "state":"active", "scope":scope, "evidence":e.evidence, "removable":true
+                }));
+            }
+            (
+                d.text.chars().take(60).collect(),
+                d.text.clone(),
+                d.user_locked,
+                d.evidence_removed,
+            )
+        } else {
+            let source = match f.require_source(&e.home, id) {
+                Ok(s) if s.facts.status == SourceStatus::Ready => s,
+                Ok(_) | Err(KbNotFound) => continue,
+                Err(err) => return Err(err),
+            };
+            if in_registry && !archived {
+                let at = source.provenance.as_ref().map_or(0, |p| p.occurred_at_ms);
+                let editable =
+                    source.provenance.is_some() && scope != "restricted" && e.evidence.is_empty();
+                catalog_items.push(json!({
+                    "id":id, "title":source.display_title(), "at":at, "kind":e.kind, "scope":scope,
+                    "state":if e.pending||e.quarantined() {"pending"} else {"active"}, "kb":e.home,
+                    "revision":source.facts.content_hash, "editable":editable, "removable":source.provenance.is_some()
+                }));
+            }
+            (
+                source.display_title().to_string(),
+                body(f, e, id)?,
+                e.manual_lock,
+                false,
+            )
+        };
+        let owner = e
+            .scopes
+            .iter()
+            .next()
+            .map(|s| s.replacen("project:", "team:", 1));
+        let category = match e.kind {
+            Kind::AgentNote => "note",
+            Kind::Fact => "fact",
+            _ => "episode",
+        };
+        out.push(json!({"id":id,"origin":"catalog","category":category,"owner":owner,"feed":feed(e),"title":title,"text":text,"locked":locked,"evidenceRemoved":removed,"state":if e.pending||e.quarantined(){"pending"}else{"active"}}));
+    }
+    catalog_items.sort_by_key(|r| std::cmp::Reverse(r["at"].as_i64().unwrap_or_default()));
+    Ok((out, catalog_items))
+}
+
+pub(super) fn all(f: &StoreFiles) -> StoreResult<Vec<Value>> {
+    #[cfg(test)]
+    crate::knowledge::store::io_metrics::record_federation_scan();
+    let (targets, project_rows) = profile::targets_with_projects(f)?;
+    let teams = team_files::teams_from_loaded(f, &targets, &project_rows)?;
+    let mut out = team_files::rows_for_teams(f, &teams)?;
+    for path in targets.keys() {
         if let Some(text) = profile::disk(f, path)? {
             let team = teams
                 .iter()
@@ -155,6 +287,10 @@ pub(super) fn query(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
                     .contains(&query)
             })
     });
+    if r["cursor"].is_null() && limit >= rows.len() {
+        let total = rows.len();
+        return Ok(json!({"items": rows, "nextCursor": Value::Null, "total": total}));
+    }
     let mut context = r.clone();
     context["cursor"] = Value::Null;
     let ctx = ("views", context, hash(&rows)?);

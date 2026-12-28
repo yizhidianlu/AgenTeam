@@ -10,6 +10,8 @@ import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 import { takeTarget } from './memoryNavigation';
 import {
   center,
+  clearMemoryCache,
+  getCachedMemory,
   isFeed,
   loadMemory,
   sources,
@@ -62,7 +64,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   const [source, choose] = useState('all');
   const [filter, setFilter] = useState('all');
   const [category, setCategory] = useState('all');
-  const [snapshot, set] = useState<Data>();
+  const [snapshot, set] = useState<Data | undefined>(() => getCachedMemory());
   const config = useConfigDataOptional();
   const data = snapshot && { ...snapshot, teams: [...snapshot.teams] };
   if (data && config) {
@@ -92,6 +94,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }>();
   const [excerpt, view] = useState('');
   const generation = useRef(0);
+  const inFlight = useRef(false);
+  const trailing = useRef(false);
+  const activeRef = useRef(isActive);
+  activeRef.current = isActive;
   const root = useRef<HTMLDivElement>(null);
   const targets = useRef(new Map<string, HTMLElement>());
   const query = queries[tab];
@@ -145,6 +151,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }
   const refresh = useCallback(async () => {
     const seq = ++generation.current;
+    inFlight.current = true;
     try {
       const next = await loadMemory();
       if (seq === generation.current) {
@@ -157,16 +164,44 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         );
       }
     } catch (e) {
+      clearMemoryCache();
       if (seq === generation.current) {
         const code = e && typeof e === 'object' && 'code' in e ? e.code : e;
         console.warn('[MemoryCenter]', KNOWLEDGE_ERROR_CODES.find((c) => c === code) ?? 'unknown');
         fail(true);
         set(undefined);
       }
+    } finally {
+      if (seq === generation.current) {
+        inFlight.current = false;
+        if (trailing.current && activeRef.current) {
+          trailing.current = false;
+          void refresh();
+        }
+      }
     }
   }, []);
   useEffect(() => {
-    if (!isActive) return;
+    const onVaultChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ locked?: boolean }>).detail;
+      if (detail?.locked) {
+        generation.current += 1;
+        inFlight.current = false;
+        trailing.current = false;
+        clearMemoryCache();
+        set((prev) =>
+          prev ? { ...prev, privacy: { ...prev.privacy, locked: true } } : undefined,
+        );
+      }
+    };
+    window.addEventListener('memory-vault-changed', onVaultChanged);
+    return () => window.removeEventListener('memory-vault-changed', onVaultChanged);
+  }, []);
+  useEffect(() => {
+    if (!isActive) {
+      trailing.current = false;
+      return;
+    }
     function jump() {
       const id = takeTarget();
       if (id) {
@@ -182,11 +217,18 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     window.addEventListener('open-team-memory', jump);
     return () => {
       token.current++;
+      inFlight.current = false;
+      trailing.current = false;
       window.removeEventListener('open-team-memory', jump);
     };
   }, [refresh, isActive]);
   useKnowledgeChangeSubscription(() => {
-    if (isActive) void refresh();
+    if (!isActive) return;
+    if (inFlight.current) {
+      trailing.current = true;
+      return;
+    }
+    void refresh();
   });
   // Grant switches must stay focusable while saving. The general runner makes
   // the workspace inert and closes the drawer after a successful mutation.
@@ -413,9 +455,8 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             sheet={sheet}
             closeSheet={() => expand(false)}
           />
-        ) : (
-          data && (
-            <>
+        ) : data ? (
+          <>
               {!query && (
                 <aside className={sheet ? 'is-open' : ''}>
                   {tab === 0 ? (
@@ -659,9 +700,40 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                   </div>
                 </>
               )}
-            </>
-          )
-        )}
+          </>
+        ) : !error ? (
+          <>
+            {!query && (
+              <aside className="mem-skeleton-rail" aria-hidden="true">
+                <div className="mem-skel mem-skel-item" />
+                <div className="mem-skel mem-skel-item mem-skel-short" />
+                <div className="mem-skel mem-skel-section" />
+                <div className="mem-skel mem-skel-item" />
+                <div className="mem-skel mem-skel-item" />
+                <div className="mem-skel mem-skel-item mem-skel-short" />
+              </aside>
+            )}
+            <main data-testid="memory-skeleton" aria-busy="true">
+              <div className="mem-reader mem-skeleton-body" aria-hidden="true">
+                <div className="mem-skel mem-skel-title" />
+                <div className="mem-skel-card">
+                  <div className="mem-skel mem-skel-line-lg" />
+                  <div className="mem-skel mem-skel-line" />
+                  <div className="mem-skel mem-skel-line-sm" />
+                </div>
+                <div className="mem-skel-card">
+                  <div className="mem-skel mem-skel-line-lg" />
+                  <div className="mem-skel mem-skel-line" />
+                  <div className="mem-skel mem-skel-line-sm" />
+                </div>
+                <div className="mem-skel-card">
+                  <div className="mem-skel mem-skel-line-lg" />
+                  <div className="mem-skel mem-skel-line" />
+                </div>
+              </div>
+            </main>
+          </>
+        ) : null}
       </div>
       {modal && (
         <div className="mem-overlay">
