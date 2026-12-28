@@ -745,6 +745,12 @@ export class LiteratureLedgerService {
         ...(record.verificationStatus ? { verificationStatus: record.verificationStatus } : {}),
         ...(record.fulltextOrigin ? { fulltextOrigin: record.fulltextOrigin } : {}),
         ...(record.abstractOnly !== undefined ? { abstractOnly: record.abstractOnly } : {}),
+        ...(record.reviewRequired !== undefined ? { reviewRequired: record.reviewRequired } : {}),
+        ...(record.supplements ? { supplements: record.supplements } : {}),
+        ...(record.kbSourceRef ? { kbSourceRef: record.kbSourceRef } : {}),
+        ...(record.retractionAlert ? { retractionAlert: record.retractionAlert } : {}),
+        ...(record.metrics ? { metrics: record.metrics } : {}),
+        ...(record.versionKind ? { versionKind: record.versionKind } : {}),
       };
 
       const existingIdx = index.entries.findIndex((e) => entryMatchesLedgerKey(e, normalized));

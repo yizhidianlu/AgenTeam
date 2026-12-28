@@ -12,7 +12,13 @@ import {
   type LiteratureConfig,
   type LiteratureDiscipline,
 } from './literatureConfig';
-import type { LiteratureAccessState, LiteratureSupplementRecord } from './literatureV3';
+import type {
+  LiteratureAccessState,
+  LiteraturePaperMetrics,
+  LiteratureRetractionAlert,
+  LiteratureSupplementRecord,
+  LiteratureVersionKind,
+} from './literatureV3';
 
 export const LITERATURE_EXIT_CODES = {
   OK: 0,
@@ -205,6 +211,10 @@ export interface LiteratureLedgerEntry {
   /** v3 additive fields */
   reviewRequired?: boolean;
   supplements?: LiteratureSupplementRecord[];
+  kbSourceRef?: string;
+  retractionAlert?: LiteratureRetractionAlert;
+  metrics?: LiteraturePaperMetrics;
+  versionKind?: LiteratureVersionKind;
 }
 
 export interface LiteratureLedgerIndex {

@@ -145,3 +145,128 @@ export interface LiteratureBatchResolveResult {
   failedBatches: LiteratureBatchResolveFailure[];
   warningMessage?: string;
 }
+
+// ─── Stage B (#137-B): Federated Union Search, 4-Layer Adapters, Institution, Zotero & KB ───
+
+export type LiteratureVersionKind = 'published' | 'accepted_manuscript' | 'preprint';
+
+export interface LiteratureRetractionNotice {
+  doi?: string;
+  type: string;
+  label?: string;
+  updatedAt?: string;
+}
+
+export interface LiteratureRetractionAlert {
+  isRetracted: boolean;
+  hasCorrection: boolean;
+  updateTypes: string[];
+  notices: LiteratureRetractionNotice[];
+}
+
+export interface LiteraturePaperMetrics {
+  citedByCount?: number;
+  isOa?: boolean;
+  oaStatus?: string;
+  venueType?: string;
+}
+
+export type LiteratureSearchSourceStatusKind = 'ok' | 'rate_limited' | 'error' | 'skipped';
+
+export interface LiteratureSearchSourceStatus {
+  source: string;
+  status: LiteratureSearchSourceStatusKind;
+  count: number;
+  retryAfterSeconds?: number;
+  warningMessage?: string;
+  nextCursor?: string;
+}
+
+export interface LiteratureSourceRecordRef {
+  source: string;
+  recordId: string;
+  url?: string;
+}
+
+export interface LiteratureSearchCandidate {
+  id: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  journal?: string;
+  publisher?: string;
+  abstract?: string;
+  doi?: string;
+  pmid?: string;
+  pmcid?: string;
+  arxivId?: string;
+  landingUrl?: string;
+  oaPdfUrls: string[];
+  linkOutUrls?: string[];
+  sourceArchiveUrl?: string;
+  versionKind?: LiteratureVersionKind;
+  sourceRecords: LiteratureSourceRecordRef[];
+  retractionAlert?: LiteratureRetractionAlert;
+  metrics?: LiteraturePaperMetrics;
+}
+
+export interface LiteratureSearchResponse {
+  query: string;
+  discipline: string;
+  queriedSources: string[];
+  sourceStatuses: LiteratureSearchSourceStatus[];
+  partial: boolean;
+  rateLimited: boolean;
+  retryAfterSeconds?: number;
+  warningMessage?: string;
+  nextCursor?: string;
+  total: number;
+  results: LiteratureSearchCandidate[];
+}
+
+export type LiteratureAdapterEngineKind =
+  | 'pmc_jats_xml'
+  | 'arxiv_repository'
+  | 'direct_oa_http'
+  | 'official_tdm_api'
+  | 'playwright_visible_institution'
+  | 'visible_human_click_handoff'
+  | 'external_browser_manual_claim';
+
+export interface LiteratureJournalOverride {
+  journalPattern: string;
+  displayName: string;
+  isGoldOa?: boolean;
+  pdfPathHint?: string;
+}
+
+export interface LiteratureAdapterResolution {
+  engine: LiteratureAdapterEngineKind;
+  platformId: string;
+  platformName: string;
+  publisherId: string;
+  rateLimitBucket: string;
+  logicalHost: string;
+  networkHost: string;
+  isProxied: boolean;
+  capabilities: LiteraturePlatformCapabilities;
+  journalOverride?: LiteratureJournalOverride;
+  planSteps: LiteratureAdapterEngineKind[];
+}
+
+export interface LiteratureZoteroStatus {
+  running: boolean;
+  connectorAvailable: boolean;
+  localApiEnabled: boolean;
+  version?: string;
+}
+
+export interface LiteratureZoteroItem {
+  key: string;
+  itemType: string;
+  title: string;
+  doi?: string;
+  date?: string;
+  creators: string[];
+  localPdfPaths?: string[];
+}

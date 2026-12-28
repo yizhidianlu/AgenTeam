@@ -20,10 +20,31 @@ import {
 import { isLiteratureDiscipline } from '../../shared/literatureConfig';
 import { getAgenTeamUserDir } from '../utils/project-user-config-sync';
 import {
+  listLiteratureAdapterPlatforms,
+  resolveLiteratureAdapter,
+} from './literature-adapters';
+import {
   getGlobalLiteratureBrowserManager,
   validateExternalBrowserUrlAsync,
   type LiteratureBrowserEngineManager,
 } from './literature-browser';
+import {
+  resolveInstitutionAccessPlan,
+  type ResolveInstitutionAccessInput,
+} from './literature-institution';
+import {
+  exportCitationFormat,
+  federatedUnionSearch,
+  fetchBidirectionalCitations,
+  resolveIdentifiersMultiSource,
+  verifyStructuredReview,
+} from './literature-search';
+import {
+  prepareLedgerEntriesForKb,
+  probeZoteroStatus,
+  queryZoteroLocalItems,
+  saveLedgerEntriesToZotero,
+} from './literature-zotero';
 import {
   collectLiteratureSecrets,
   ensureLiteratureSecretsHydrated,
@@ -372,6 +393,321 @@ export async function handleLiteratureRoutes(
       const message = safeErrorMessage(error, userDir);
       console.error('[api/plugins/literature/test] POST error:', message);
       return json({ success: false, error: message }, 500);
+    }
+  }
+
+  // GET / POST /api/plugins/literature/search — federated union search across 14 compliant sources
+  if (
+    pathname === '/api/plugins/literature/search' &&
+    (request.method === 'GET' || request.method === 'POST')
+  ) {
+    try {
+      const body =
+        request.method === 'POST'
+          ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
+          : {};
+      const query = String(body.query ?? url.searchParams.get('query') ?? url.searchParams.get('q') ?? '').trim();
+      if (!query) {
+        return json({ success: false, error: 'query is required' }, 400);
+      }
+      const rawSources = body.sources ?? url.searchParams.get('sources');
+      const sources = Array.isArray(rawSources)
+        ? rawSources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : typeof rawSources === 'string' && rawSources.trim()
+          ? rawSources.split(',').map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const result = await federatedUnionSearch({
+        query,
+        discipline: typeof body.discipline === 'string'
+          ? body.discipline
+          : url.searchParams.get('discipline') ?? internal.defaultDiscipline,
+        sources,
+        limit: Number(body.limit ?? url.searchParams.get('limit') ?? 10) || 10,
+        cursor: typeof body.cursor === 'string' ? body.cursor : url.searchParams.get('cursor') ?? undefined,
+        page: Number(body.page ?? url.searchParams.get('page') ?? 0) || undefined,
+        mesh: typeof body.mesh === 'string' ? body.mesh : url.searchParams.get('mesh') ?? undefined,
+        studyType: typeof body.studyType === 'string' ? body.studyType : url.searchParams.get('studyType') ?? undefined,
+        yearFrom: Number(body.yearFrom ?? url.searchParams.get('yearFrom') ?? 0) || undefined,
+        yearTo: Number(body.yearTo ?? url.searchParams.get('yearTo') ?? 0) || undefined,
+        compact: body.compact === true || url.searchParams.get('compact') === 'true',
+        config: internal,
+        fetchImpl: deps.fetchImpl,
+        rateLimiter,
+      });
+      return json({ success: true, ...result });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/resolve — multi-identifier resolver (DOI/PMID/PMCID/arXivId/URL, >50 chunked)
+  if (pathname === '/api/plugins/literature/resolve' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as { identifiers?: unknown; ids?: unknown };
+      const rawList = Array.isArray(body?.identifiers)
+        ? body.identifiers
+        : Array.isArray(body?.ids)
+          ? body.ids
+          : [];
+      const identifiers = rawList.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+      if (identifiers.length === 0) {
+        return json({ success: false, error: 'non-empty identifiers array is required' }, 400);
+      }
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const result = await resolveIdentifiersMultiSource(identifiers, {
+        config: internal,
+        fetchImpl: deps.fetchImpl,
+        rateLimiter,
+      });
+      return json({ success: true, ...result });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // GET / POST /api/plugins/literature/citations — bidirectional citation graph
+  if (
+    pathname === '/api/plugins/literature/citations' &&
+    (request.method === 'GET' || request.method === 'POST')
+  ) {
+    try {
+      const body =
+        request.method === 'POST'
+          ? ((await request.json().catch(() => ({}))) as Record<string, unknown>)
+          : {};
+      const doi = typeof body.doi === 'string' ? body.doi : url.searchParams.get('doi') ?? undefined;
+      const openAlexId = typeof body.openAlexId === 'string' ? body.openAlexId : url.searchParams.get('openAlexId') ?? undefined;
+      const s2Id = typeof body.s2Id === 'string' ? body.s2Id : url.searchParams.get('s2Id') ?? undefined;
+      const pmid = typeof body.pmid === 'string' ? body.pmid : url.searchParams.get('pmid') ?? undefined;
+      if (!doi && !openAlexId && !s2Id && !pmid) {
+        return json({ success: false, error: 'one of doi, openAlexId, s2Id, or pmid is required' }, 400);
+      }
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const result = await fetchBidirectionalCitations(
+        {
+          doi,
+          openAlexId,
+          s2Id,
+          pmid,
+          limit: Number(body.limit ?? url.searchParams.get('limit') ?? 20) || 20,
+        },
+        { config: internal, fetchImpl: deps.fetchImpl },
+      );
+      return json({ success: true, ...result });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/cite — BibTeX / RIS / CSL JSON export from ledger or online resolve
+  if (pathname === '/api/plugins/literature/cite' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as {
+        workspace?: string;
+        identifier?: string;
+        format?: 'bibtex' | 'ris' | 'csl';
+      };
+      const identifier = body?.identifier?.trim();
+      if (!identifier) {
+        return json({ success: false, error: 'identifier is required' }, 400);
+      }
+      const format: 'bibtex' | 'ris' | 'csl' =
+        body.format === 'ris' || body.format === 'csl' ? body.format : 'bibtex';
+
+      let entry: Partial<LiteratureLedgerEntry> | undefined;
+      if (body.workspace?.trim()) {
+        const papersDir = resolvePapersDir(body.workspace.trim());
+        const loaded = await ledger.load(papersDir);
+        const lower = identifier.toLowerCase();
+        entry = loaded.index.entries.find(
+          (e) =>
+            e.bibKey.toLowerCase() === lower ||
+            e.doi.toLowerCase() === lower ||
+            e.pmid === identifier ||
+            e.pmcid.toLowerCase() === lower ||
+            e.arxivId.toLowerCase() === lower,
+        );
+      }
+      if (!entry) {
+        const internal = readLiteratureConfigInternal(userDir, {
+          secretVault: deps.secretVault,
+        }).config;
+        const resolved = await resolveIdentifiersMultiSource([identifier], {
+          config: internal,
+          fetchImpl: deps.fetchImpl,
+          rateLimiter,
+        });
+        const first = resolved.resolved[0];
+        if (!first) {
+          return json({ success: false, error: `Identifier not found: ${identifier}` }, 404);
+        }
+        entry = {
+          bibKey: first.id.replace(/[^A-Za-z0-9_]/g, '_'),
+          title: first.title,
+          authors: first.authors,
+          year: first.year,
+          journal: first.journal,
+          doi: first.doi,
+          landingUrl: first.landingUrl,
+          versionKind: first.versionKind,
+        };
+      }
+      const exported = exportCitationFormat(entry, format);
+      return json({ success: true, ...exported });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/review/check — structured review citation verification against ledger
+  if (pathname === '/api/plugins/literature/review/check' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as {
+        workspace?: string;
+        papersDir?: string;
+        review?: { citations?: Array<{ paperId: string; highlightQuote?: string }> };
+      };
+      const papersDir = body.papersDir?.trim()
+        ? body.papersDir.trim()
+        : body.workspace?.trim()
+          ? resolvePapersDir(body.workspace.trim())
+          : '';
+      if (!papersDir || !body.review) {
+        return json({ success: false, error: 'workspace/papersDir and review payload are required' }, 400);
+      }
+      const result = await verifyStructuredReview(papersDir, body.review, ledger);
+      return json({ success: true, ...result });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // GET /api/plugins/literature/adapters — introspect 4-layer clean-room publisher adapters
+  if (pathname === '/api/plugins/literature/adapters' && request.method === 'GET') {
+    const rawUrl = url.searchParams.get('url') ?? undefined;
+    const rawDoi = url.searchParams.get('doi') ?? undefined;
+    const rawJournal = url.searchParams.get('journal') ?? undefined;
+    const rawPublisher = url.searchParams.get('publisher') ?? undefined;
+    const internal = readLiteratureConfigInternal(userDir, {
+      secretVault: deps.secretVault,
+    }).config;
+    const platforms = listLiteratureAdapterPlatforms();
+    if (rawUrl || rawDoi || rawJournal || rawPublisher) {
+      const hasTdmKey = Boolean(
+        internal.tdm?.elsevierApiKey ||
+          internal.tdm?.wileyTdmToken ||
+          internal.tdm?.springerApiKey ||
+          internal.tdm?.ieeeApiKey,
+      );
+      const resolution = resolveLiteratureAdapter({
+        url: rawUrl,
+        doi: rawDoi,
+        journal: rawJournal,
+        publisher: rawPublisher,
+        hasTdmKey,
+        institutionConfig: internal.institution,
+      });
+      return json({ success: true, totalPlatforms: platforms.length, resolution });
+    }
+    return json({ success: true, totalPlatforms: platforms.length, platforms });
+  }
+
+  // POST /api/plugins/literature/institution/resolve-access — compliant institutional access plan
+  if (
+    pathname === '/api/plugins/literature/institution/resolve-access' &&
+    request.method === 'POST'
+  ) {
+    try {
+      const body = (await request.json()) as ResolveInstitutionAccessInput;
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const plan = resolveInstitutionAccessPlan(body ?? {}, internal);
+      return json({ success: true, ...plan });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 400);
+    }
+  }
+
+  // GET /api/plugins/literature/zotero/status — Zotero 7 local loopback status
+  if (pathname === '/api/plugins/literature/zotero/status' && request.method === 'GET') {
+    const status = await probeZoteroStatus({ fetchImpl: deps.fetchImpl });
+    return json({ success: true, ...status });
+  }
+
+  // GET /api/plugins/literature/zotero/items — query local Zotero read-only API
+  if (pathname === '/api/plugins/literature/zotero/items' && request.method === 'GET') {
+    const q = url.searchParams.get('q') ?? undefined;
+    const doi = url.searchParams.get('doi') ?? undefined;
+    const limit = Number(url.searchParams.get('limit') ?? 20) || 20;
+    const result = await queryZoteroLocalItems({ q, doi, limit }, { fetchImpl: deps.fetchImpl });
+    return json({ success: true, ...result });
+  }
+
+  // POST /api/plugins/literature/zotero/save — push verified ledger entries via Zotero Connector
+  if (pathname === '/api/plugins/literature/zotero/save' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as {
+        workspace?: string;
+        identifiers?: string[];
+      };
+      if (!body?.workspace?.trim()) {
+        return json({ success: false, error: 'workspace is required' }, 400);
+      }
+      const papersDir = resolvePapersDir(body.workspace.trim());
+      const loaded = await ledger.load(papersDir);
+      const idSet = Array.isArray(body.identifiers) && body.identifiers.length > 0
+        ? new Set(body.identifiers.map((s) => s.trim().toLowerCase()))
+        : null;
+      const entries = loaded.index.entries.filter((e) => {
+        if (e.abstractOnly) return false;
+        if (!idSet) return true;
+        return idSet.has(e.bibKey.toLowerCase()) || (Boolean(e.doi) && idSet.has(e.doi.toLowerCase()));
+      });
+      const result = await saveLedgerEntriesToZotero(entries, { fetchImpl: deps.fetchImpl });
+      return json({ success: result.ok, ...result }, result.ok ? 200 : result.status || 503);
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
+    }
+  }
+
+  // POST /api/plugins/literature/kb/prepare — prepare (and optionally ingest) verified papers for AgenTeam KB
+  if (pathname === '/api/plugins/literature/kb/prepare' && request.method === 'POST') {
+    try {
+      const body = (await request.json()) as {
+        workspace?: string;
+        identifiers?: string[];
+        execute?: boolean;
+        sessionSidecarUrl?: string;
+      };
+      if (!body?.workspace?.trim()) {
+        return json({ success: false, error: 'workspace is required' }, 400);
+      }
+      const papersDir = resolvePapersDir(body.workspace.trim());
+      const loaded = await ledger.load(papersDir);
+      const idSet = Array.isArray(body.identifiers) && body.identifiers.length > 0
+        ? new Set(body.identifiers.map((s) => s.trim().toLowerCase()))
+        : null;
+      const entries = loaded.index.entries.filter((e) => {
+        if (!idSet) return true;
+        return idSet.has(e.bibKey.toLowerCase()) || (Boolean(e.doi) && idSet.has(e.doi.toLowerCase()));
+      });
+      const result = await prepareLedgerEntriesForKb(papersDir, entries, {
+        execute: body.execute === true,
+        sessionSidecarUrl: body.sessionSidecarUrl,
+        ledger,
+        fetchImpl: deps.fetchImpl,
+      });
+      return json({ success: true, ...result });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
     }
   }
 

@@ -235,10 +235,6 @@ export async function batchResolveDoisWithOpenAlex(
         continue;
       }
 
-      for (const c of chunk) {
-        queriedNorm.add(c.normalized);
-      }
-
       const data = (await resp.json()) as {
         results?: Array<{
           doi?: string;
@@ -255,6 +251,12 @@ export async function batchResolveDoisWithOpenAlex(
           open_access?: { oa_url?: string | null };
         }>;
       };
+
+      // P2-R2: mark chunk as queried ONLY after JSON parsing succeeds so a malformed
+      // 200 body does not appear simultaneously in both `unresolved` and `unqueriedDois`.
+      for (const c of chunk) {
+        queriedNorm.add(c.normalized);
+      }
 
       for (const row of data.results ?? []) {
         const doi = normalizeDoiForCompare(row.doi);
@@ -1093,6 +1095,42 @@ export function createProductionLiteratureItemExecutor(
     let lastHttpStatus: number | undefined;
     let lastResponseText = '';
 
+    // Early fine-grained negative cache check (NOT_ENTITLED / READ_ONLY) when identifier & publisher are already known
+    const earlyRecordKey =
+      (meta.doi ? `doi:${meta.doi}` : '') ||
+      (meta.pmcid ? `pmc:${meta.pmcid}` : '') ||
+      (meta.pmid ? `pmid:${meta.pmid}` : '') ||
+      (meta.arxivId ? `arxiv:${meta.arxivId}` : '') ||
+      (meta.landingUrl ? `url:${meta.landingUrl}` : '');
+    const earlyScope = `${meta.publisher || inferPublisherFromDoi(meta.doi) || 'unknown'}:${(meta.journal || meta.doi || 'default').toLowerCase()}`;
+    const earlyHasInst = Boolean(
+      config.institution?.schoolName ||
+        config.institution?.libraryUrl ||
+        config.institution?.webvpnUrl ||
+        config.institution?.portalUrl ||
+        config.institution?.ezproxyPrefix ||
+        config.institution?.ezproxyHostPattern ||
+        config.institution?.openUrlResolver,
+    );
+    if (sqliteStore && earlyHasInst && earlyRecordKey) {
+      const earlyNeg = sqliteStore.getNegativeCache({
+        recordKey: earlyRecordKey,
+        entitlementScope: earlyScope,
+        institutionIdentity: schoolEntityId,
+        authEpoch: currentAuthEpoch,
+      });
+      if (earlyNeg?.accessState === 'NOT_ENTITLED' || earlyNeg?.accessState === 'READ_ONLY') {
+        const disp = getLiteratureFailureDisplay('institution_not_subscribed');
+        return {
+          status: 'failed',
+          accessState: earlyNeg.accessState,
+          failureCode: disp.code,
+          failureMessage: scrub(earlyNeg.reason || disp.message),
+          ...pickMetadataFields(meta),
+        };
+      }
+    }
+
     // Step 1: Title/query search & disambiguation when no unique identifier is present
     if (!meta.doi && !meta.pmid && !meta.pmcid && !meta.arxivId) {
       const queryText = (meta.title || item.rawQuery || '').trim();
@@ -1583,10 +1621,16 @@ export function createProductionLiteratureItemExecutor(
         }
         if (tdm.responseMode === 'base64' && proxyRes.bodyBase64) {
           const buf = Buffer.from(proxyRes.bodyBase64, 'base64');
-          const handled = handleDownloadedPdf(buf, proxyRes.status, proxyRes.contentType, {
-            tier: 'publisher_tdm',
-            name: tdm.label,
-          });
+          const handled = handleDownloadedPdf(
+            buf,
+            proxyRes.status,
+            proxyRes.contentType,
+            {
+              tier: 'publisher_tdm',
+              name: tdm.label,
+            },
+            proxyRes.contentRange,
+          );
           if (handled.kind === 'mismatch') {
             return handled.outcome;
           }
@@ -1669,13 +1713,13 @@ export function createProductionLiteratureItemExecutor(
         institutionIdentity: schoolEntityId,
         authEpoch: currentAuthEpoch,
       });
-      if (cachedNeg?.accessState === 'NOT_ENTITLED') {
+      if (cachedNeg?.accessState === 'NOT_ENTITLED' || cachedNeg?.accessState === 'READ_ONLY') {
         const disp = getLiteratureFailureDisplay('institution_not_subscribed');
         return {
           status: 'failed',
-          accessState: 'NOT_ENTITLED',
+          accessState: cachedNeg.accessState,
           failureCode: disp.code,
-          failureMessage: scrub(disp.message),
+          failureMessage: scrub(cachedNeg.reason || disp.message),
           ...pickMetadataFields(meta),
         };
       }
@@ -1728,12 +1772,15 @@ export function createProductionLiteratureItemExecutor(
       negRecordKey &&
       classified.code === 'institution_not_subscribed'
     ) {
+      const isReadOnlyHint = Boolean(
+        lastResponseText && /read[\s-]?only|online[\s-]+reading[\s-]+only|view[\s-]+online[\s-]+only/i.test(lastResponseText),
+      );
       sqliteStore.recordNegativeCache({
         recordKey: negRecordKey,
         entitlementScope: negScope,
         institutionIdentity: schoolEntityId,
         authEpoch: currentAuthEpoch,
-        accessState: 'NOT_ENTITLED',
+        accessState: isReadOnlyHint ? 'READ_ONLY' : 'NOT_ENTITLED',
         reason: classified.message,
       });
     }

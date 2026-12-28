@@ -87,6 +87,7 @@ export interface LiteratureProxyResult {
   ok: boolean;
   status: number;
   contentType?: string;
+  contentRange?: string;
   bodyText?: string;
   bodyBase64?: string;
   sizeBytes?: number;
@@ -362,11 +363,13 @@ export async function executeLiteratureProxyRequest(
       }
 
       const contentType = resp.headers.get('content-type') ?? undefined;
+      const contentRange = resp.headers.get('content-range') ?? undefined;
       if (method === 'HEAD') {
         return {
           ok: resp.status >= 200 && resp.status < 300,
           status: resp.status,
           contentType,
+          ...(contentRange ? { contentRange } : {}),
           sizeBytes: 0,
         };
       }
@@ -388,6 +391,7 @@ export async function executeLiteratureProxyRequest(
           ok: isOk,
           status: resp.status,
           contentType,
+          ...(contentRange ? { contentRange } : {}),
           bodyBase64: buf.toString('base64'),
           sizeBytes: buf.byteLength,
         };
@@ -397,6 +401,7 @@ export async function executeLiteratureProxyRequest(
         ok: isOk,
         status: resp.status,
         contentType,
+        ...(contentRange ? { contentRange } : {}),
         bodyText: scrubSecretsFromText(rawText, secrets),
         sizeBytes: buf.byteLength,
       };

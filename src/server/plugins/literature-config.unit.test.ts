@@ -192,9 +192,12 @@ describe('literature plugin config & connectivity', () => {
       recognizeLiteratureLibraryDomain(
         'https://www-nature-com.ezproxy.lib.pku.edu.cn/articles/s41591-024-02901-4',
       ),
-    ).toEqual({
+    ).toMatchObject({
       domain: 'ezproxy.lib.pku.edu.cn',
+      mode: 'host_rewrite',
+      logicalHost: 'www.nature.com',
       ezproxyPrefix: 'https://ezproxy.lib.pku.edu.cn/login?url=',
+      ezproxyHostPattern: 'https://{host_dashed}.ezproxy.lib.pku.edu.cn{path_and_query}',
     });
     expect(recognizeLiteratureLibraryDomain('javascript:alert(1)')).toBeNull();
 

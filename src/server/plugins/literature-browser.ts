@@ -744,6 +744,7 @@ export class LiteratureBrowserEngineManager {
   private readonly sqlite: LiteratureSqliteStore;
   private readonly loader: PlaywrightCoreLoader;
   private readonly probeOptions?: ProbeBrowserEnginesOptions;
+  private readonly forbiddenPlaywrightRoots: readonly string[];
   private readonly activeContexts = new Map<string, ActiveContextEntry>();
   private readonly profileMutex = new Map<string, Promise<void>>();
 
@@ -752,11 +753,32 @@ export class LiteratureBrowserEngineManager {
     sqlite?: LiteratureSqliteStore;
     browserTypeLoader?: PlaywrightCoreLoader;
     probeOptions?: ProbeBrowserEnginesOptions;
+    workspaceDir?: string;
+    forbiddenRoots?: readonly string[];
   }) {
     this.userDir = path.resolve(options?.userDir ?? getAgenTeamUserDir());
     this.sqlite = options?.sqlite ?? getLiteratureSqliteStore(this.userDir);
-    this.loader = options?.browserTypeLoader ?? (() => loadBundledPlaywrightChromium());
+    const forbidden = new Set<string>();
+    forbidden.add(this.userDir);
+    if (options?.workspaceDir) {
+      forbidden.add(path.resolve(options.workspaceDir));
+    }
+    for (const root of options?.forbiddenRoots ?? []) {
+      if (root?.trim()) forbidden.add(path.resolve(root));
+    }
+    this.forbiddenPlaywrightRoots = [...forbidden];
+    this.loader =
+      options?.browserTypeLoader ??
+      (() =>
+        loadBundledPlaywrightChromium({
+          forbiddenRoots: this.forbiddenPlaywrightRoots,
+          workspaceDir: options?.workspaceDir,
+        }));
     this.probeOptions = options?.probeOptions;
+  }
+
+  getForbiddenPlaywrightRoots(): readonly string[] {
+    return this.forbiddenPlaywrightRoots;
   }
 
   private withProfileMutex<T>(profileDir: string, fn: () => Promise<T>): Promise<T> {
