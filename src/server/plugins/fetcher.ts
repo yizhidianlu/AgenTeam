@@ -6,7 +6,7 @@
  * we walk the directory or extract a ZIP and produce the same `ExtractedTree` shape so the
  * downstream installer can stay source-agnostic.
  *
- * Local-directory limits mirror the tarball limits (50MB / 2000 files / 5MB
+ * Local-directory limits mirror the tarball limits (100MB / 10,000 files / 10MB
  * per file) to keep "drop a project folder by mistake" failures predictable.
  */
 

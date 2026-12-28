@@ -34,12 +34,52 @@ import { SKILL_DOWNLOAD_TIMEOUT_MS } from '../../shared/skillDownloadPolicy';
 // Limits (tuned for "pit of success" — refuse anything suspicious by default)
 // ---------------------------------------------------------------------------
 
-export const SKILL_PACKAGE_LIMITS = Object.freeze({
-  maxTotalBytes: 50 * 1024 * 1024,
-  maxFiles: 2000,
-  maxFileBytes: 5 * 1024 * 1024,
+export interface SkillPackageLimits {
+  readonly maxTotalBytes: number;
+  readonly maxFiles: number;
+  readonly maxFileBytes: number;
+  readonly maxRawZipEntries: number;
+}
+
+export const SKILL_PACKAGE_LIMITS: SkillPackageLimits = Object.freeze({
+  maxTotalBytes: 100 * 1024 * 1024,
+  maxFiles: 10_000,
+  maxFileBytes: 10 * 1024 * 1024,
+  maxRawZipEntries: 30_000,
 });
 const FETCH_TIMEOUT_MS = SKILL_DOWNLOAD_TIMEOUT_MS;
+
+const SKIPPED_PACKAGE_ENTRY_NAMES = new Set([
+  '__pycache__',
+  'node_modules',
+  '.git',
+  '__MACOSX',
+  '.DS_Store',
+]);
+
+const PRESERVED_HIDDEN_PACKAGE_ENTRIES = new Set([
+  '.claude-plugin',
+  '.mcp.json',
+  '.lsp.json',
+]);
+
+/**
+ * Shared filter for local directory trees and ZIP/GitHub archives.
+ * Omits build/cache/VCS noise and private hidden entries while preserving
+ * product manifests (.claude-plugin, .mcp.json, .lsp.json).
+ */
+export function shouldSkipPackageEntryName(entryName: string): boolean {
+  if (SKIPPED_PACKAGE_ENTRY_NAMES.has(entryName)) {
+    return true;
+  }
+  return entryName.startsWith('.') && !PRESERVED_HIDDEN_PACKAGE_ENTRIES.has(entryName);
+}
+
+export function shouldSkipPackageRelativePath(relativePath: string): boolean {
+  return relativePath
+    .split('/')
+    .some((segment) => segment.length > 0 && shouldSkipPackageEntryName(segment));
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -304,11 +344,13 @@ async function downloadZip(
       throw new TarballFetchError(`下载失败：HTTP ${resp.status}`, resp.status);
     }
 
+    const maxTotalMb = Math.round(SKILL_PACKAGE_LIMITS.maxTotalBytes / 1024 / 1024);
+
     // Early abort if Content-Length is too big
     const contentLength = resp.headers.get('content-length');
     if (contentLength && Number(contentLength) > SKILL_PACKAGE_LIMITS.maxTotalBytes) {
       throw new TarballFetchError(
-        `仓库太大 (${Math.round(Number(contentLength) / 1024 / 1024)} MB > 50 MB)`,
+        `仓库太大 (${Math.round(Number(contentLength) / 1024 / 1024)} MB > ${maxTotalMb} MB)`,
         413,
       );
     }
@@ -316,7 +358,7 @@ async function downloadZip(
     const arrayBuffer = await resp.arrayBuffer();
     if (arrayBuffer.byteLength > SKILL_PACKAGE_LIMITS.maxTotalBytes) {
       throw new TarballFetchError(
-        `下载体积超限 (${Math.round(arrayBuffer.byteLength / 1024 / 1024)} MB > 50 MB)`,
+        `下载体积超限 (${Math.round(arrayBuffer.byteLength / 1024 / 1024)} MB > ${maxTotalMb} MB)`,
         413,
       );
     }
@@ -345,7 +387,10 @@ async function downloadZip(
 // Zip → in-memory tree, stripping the GitHub wrapper root if present
 // ---------------------------------------------------------------------------
 
-export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
+export function extractZipInMemory(
+  buffer: Buffer,
+  limits: SkillPackageLimits = SKILL_PACKAGE_LIMITS,
+): Map<string, Buffer> {
   let zip: AdmZip;
   try {
     zip = new AdmZip(buffer);
@@ -357,9 +402,10 @@ export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
   if (entries.length === 0) {
     throw new TarballFetchError('zip 是空的', 422);
   }
-  if (entries.length > SKILL_PACKAGE_LIMITS.maxFiles) {
+  // Hard cap on raw archive entries before scanning/decompression (zip-bomb defense).
+  if (entries.length > limits.maxRawZipEntries) {
     throw new TarballFetchError(
-      `文件数过多 (${entries.length} > ${SKILL_PACKAGE_LIMITS.maxFiles})`,
+      `压缩包原始条目数过多 (${entries.length} > ${limits.maxRawZipEntries})`,
       413,
     );
   }
@@ -383,12 +429,15 @@ export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
   const topLevel = new Set<string>();
   for (const entry of entries) {
     const head = entry.entryName.replace(/\\/g, '/').split('/')[0];
-    if (head && head !== '__MACOSX') topLevel.add(head);
+    if (head && !shouldSkipPackageEntryName(head)) topLevel.add(head);
   }
   const stripRoot = topLevel.size === 1 ? Array.from(topLevel)[0] : null;
   const prefixToStrip = stripRoot && stripRoot !== '.claude-plugin' ? `${stripRoot}/` : '';
 
+  const maxFileMb = Math.round(limits.maxFileBytes / 1024 / 1024);
+  const maxTotalMb = Math.round(limits.maxTotalBytes / 1024 / 1024);
   const files = new Map<string, Buffer>();
+  let effectiveFileCount = 0;
   let totalBytes = 0;
   for (const entry of entries) {
     // Check mode before directory/noise skips. A zip symlink whose name ends
@@ -398,7 +447,6 @@ export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
       throw new TarballFetchError(`压缩包包含 symlink：${entry.entryName}`, 422);
     }
     if (entry.isDirectory) continue;
-    if (entry.entryName.startsWith('__MACOSX')) continue;
 
     // Normalize both archive separator forms before traversal checks. On
     // Windows a backslash is a real path separator at publish time.
@@ -418,26 +466,35 @@ export function extractZipInMemory(buffer: Buffer): Map<string, Buffer> {
       throw new TarballFetchError(`压缩包包含非法路径：${entry.entryName}`, 422);
     }
 
-    // Unix zip attributes encode the file type in the high mode bits. Never
-    // materialize archive symlinks as either links or misleading regular files.
-    // Per-file size limit
-    if (entry.header.size > SKILL_PACKAGE_LIMITS.maxFileBytes) {
+    // Filter noisy/ignored directories and hidden files before counting effective files.
+    if (shouldSkipPackageRelativePath(rel)) continue;
+
+    effectiveFileCount += 1;
+    if (effectiveFileCount > limits.maxFiles) {
       throw new TarballFetchError(
-        `文件过大：${rel} (${Math.round(entry.header.size / 1024 / 1024)} MB > 5 MB)`,
+        `文件数过多 (${effectiveFileCount} > ${limits.maxFiles})`,
+        413,
+      );
+    }
+
+    // Per-file size limit
+    if (entry.header.size > limits.maxFileBytes) {
+      throw new TarballFetchError(
+        `文件过大：${rel} (${Math.round(entry.header.size / 1024 / 1024)} MB > ${maxFileMb} MB)`,
         413,
       );
     }
     const data = entry.getData();
-    if (data.length > SKILL_PACKAGE_LIMITS.maxFileBytes) {
+    if (data.length > limits.maxFileBytes) {
       throw new TarballFetchError(
-        `文件过大：${rel} (${Math.round(data.length / 1024 / 1024)} MB > 5 MB)`,
+        `文件过大：${rel} (${Math.round(data.length / 1024 / 1024)} MB > ${maxFileMb} MB)`,
         413,
       );
     }
     totalBytes += data.length;
-    if (totalBytes > SKILL_PACKAGE_LIMITS.maxTotalBytes) {
+    if (totalBytes > limits.maxTotalBytes) {
       throw new TarballFetchError(
-        `解压后总体积超限 (${Math.round(totalBytes / 1024 / 1024)} MB > 50 MB)`,
+        `解压后总体积超限 (${Math.round(totalBytes / 1024 / 1024)} MB > ${maxTotalMb} MB)`,
         413,
       );
     }
@@ -457,6 +514,7 @@ export const _internals = {
   MAX_TARBALL_BYTES: SKILL_PACKAGE_LIMITS.maxTotalBytes,
   MAX_FILES_PER_REPO: SKILL_PACKAGE_LIMITS.maxFiles,
   MAX_FILE_BYTES: SKILL_PACKAGE_LIMITS.maxFileBytes,
+  MAX_RAW_ZIP_ENTRIES: SKILL_PACKAGE_LIMITS.maxRawZipEntries,
   FETCH_TIMEOUT_MS,
   extractZipInMemory,
 };

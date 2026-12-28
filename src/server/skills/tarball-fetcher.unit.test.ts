@@ -15,6 +15,8 @@ vi.mock('undici', async (importOriginal) => {
 });
 
 import {
+  SKILL_PACKAGE_LIMITS,
+  TarballFetchError,
   fetchSkillZip,
   extractZipInMemory,
   isBlockedSkillPackageHost,
@@ -183,9 +185,98 @@ describe('skill zip extraction boundaries', () => {
     expect(() => extractZipInMemory(zip.toBuffer())).toThrow(/symlink/);
   });
 
+  it('exposes raised package limits and raw zip entry hard cap', () => {
+    expect(SKILL_PACKAGE_LIMITS).toEqual({
+      maxTotalBytes: 100 * 1024 * 1024,
+      maxFiles: 10_000,
+      maxFileBytes: 10 * 1024 * 1024,
+      maxRawZipEntries: 30_000,
+    });
+  });
+
+  it('skips __pycache__, node_modules, .git, __MACOSX, .DS_Store, and private hidden entries while keeping manifests', () => {
+    const zip = new AdmZip();
+    zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
+    zip.addFile('repo-main/.claude-plugin/plugin.json', Buffer.from('{}'));
+    zip.addFile('repo-main/.mcp.json', Buffer.from('{}'));
+    zip.addFile('repo-main/.lsp.json', Buffer.from('{}'));
+    zip.addFile('repo-main/scripts/__pycache__/run.cpython-312.pyc', Buffer.from('pyc'));
+    zip.addFile('repo-main/node_modules/pkg/index.js', Buffer.from('js'));
+    zip.addFile('repo-main/.git/config', Buffer.from('git'));
+    zip.addFile('repo-main/.env', Buffer.from('secret'));
+    zip.addFile('repo-main/.DS_Store', Buffer.from('ds'));
+    zip.addFile('__MACOSX/repo-main/._SKILL.md', Buffer.from('mac'));
+
+    expect([...extractZipInMemory(zip.toBuffer()).keys()].sort()).toEqual([
+      '.claude-plugin/plugin.json',
+      '.lsp.json',
+      '.mcp.json',
+      'SKILL.md',
+    ]);
+  });
+
+  it('counts effective files against maxFiles only after filtering directories and noise entries', () => {
+    const zip = new AdmZip();
+    zip.addFile('repo-main/', Buffer.alloc(0));
+    zip.addFile('repo-main/scripts/', Buffer.alloc(0));
+    zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
+    zip.addFile('repo-main/scripts/run.py', Buffer.from('print(1)'));
+    for (let index = 0; index < 5; index += 1) {
+      zip.addFile(`repo-main/scripts/__pycache__/mod-${index}.pyc`, Buffer.from('pyc'));
+    }
+    zip.addFile('repo-main/node_modules/a/index.js', Buffer.from('js'));
+    zip.addFile('repo-main/.git/HEAD', Buffer.from('ref: refs/heads/main'));
+    zip.addFile('repo-main/.DS_Store', Buffer.from('ds'));
+
+    const tightLimits = { ...SKILL_PACKAGE_LIMITS, maxFiles: 2, maxRawZipEntries: 50 };
+    expect([...extractZipInMemory(zip.toBuffer(), tightLimits).keys()].sort()).toEqual([
+      'SKILL.md',
+      'scripts/run.py',
+    ]);
+
+    zip.addFile('repo-main/scripts/extra.py', Buffer.from('print(2)'));
+    let caught: unknown;
+    try {
+      extractZipInMemory(zip.toBuffer(), tightLimits);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TarballFetchError);
+    expect(caught).toMatchObject({ statusCode: 413 });
+    expect((caught as Error).message).toMatch(/文件数过多/);
+  });
+
+  it('rejects zip-bomb archives exceeding maxRawZipEntries even when entries are directories or noise', () => {
+    const zip = new AdmZip();
+    zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
+    for (let index = 0; index < 10; index += 1) {
+      zip.addFile(`repo-main/__pycache__/junk-${index}.pyc`, Buffer.from('pyc'));
+    }
+
+    const tightLimits = { ...SKILL_PACKAGE_LIMITS, maxFiles: 10, maxRawZipEntries: 8 };
+    let caught: unknown;
+    try {
+      extractZipInMemory(zip.toBuffer(), tightLimits);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TarballFetchError);
+    expect(caught).toMatchObject({ statusCode: 413 });
+    expect((caught as Error).message).toMatch(/原始条目数过多/);
+  });
+
+  it('rejects symlinks even inside skipped directories such as __pycache__', () => {
+    const zip = new AdmZip();
+    zip.addFile('repo-main/SKILL.md', Buffer.from('skill'));
+    const entry = zip.addFile('repo-main/__pycache__/evil-link', Buffer.from('../outside'));
+    entry.attr = (0o120777 << 16) >>> 0;
+
+    expect(() => extractZipInMemory(zip.toBuffer())).toThrow(/symlink/);
+  });
+
   it('enforces total uncompressed bytes across individually valid files', () => {
     const zip = new AdmZip();
-    const chunk = Buffer.alloc(5 * 1024 * 1024);
+    const chunk = Buffer.alloc(10 * 1024 * 1024);
     for (let index = 0; index < 11; index += 1) {
       zip.addFile(`repo-main/file-${index}.bin`, chunk);
     }

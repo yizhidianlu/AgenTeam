@@ -23,7 +23,12 @@ import {
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { SKILL_PACKAGE_LIMITS, type ExtractedTree } from './tarball-fetcher';
+import {
+  SKILL_PACKAGE_LIMITS,
+  shouldSkipPackageEntryName,
+  type ExtractedTree,
+  type SkillPackageLimits,
+} from './tarball-fetcher';
 
 export class LocalTreeReadError extends Error {
   readonly statusCode: number;
@@ -38,6 +43,8 @@ export class LocalTreeReadError extends Error {
 export interface LocalTreeReadOptions {
   /** Skills fail closed; Plugins preserve their historical skip behavior. */
   symlinkPolicy?: 'reject' | 'skip';
+  /** Optional limit override (defaults to SKILL_PACKAGE_LIMITS). */
+  limits?: SkillPackageLimits;
 }
 
 function pathsEqual(left: string, right: string): boolean {
@@ -135,23 +142,6 @@ function canonicalizeRoot(absRootInput: string): { path: string; stat: Stats } {
   return { path: leafCanonical, stat: rootStat };
 }
 
-function shouldSkipEntry(entryName: string): boolean {
-  if (
-    entryName === 'node_modules'
-    || entryName === '.git'
-    || entryName === '__MACOSX'
-    || entryName === '.DS_Store'
-  ) {
-    return true;
-  }
-  // Preserve the manifests that have product meaning; omit other hidden
-  // files (especially .env/private editor state) from implicit directory copy.
-  return entryName.startsWith('.')
-    && entryName !== '.claude-plugin'
-    && entryName !== '.mcp.json'
-    && entryName !== '.lsp.json';
-}
-
 export function readLocalDirectoryTree(
   absRootInput: string,
   options: LocalTreeReadOptions = {},
@@ -162,6 +152,9 @@ export function readLocalDirectoryTree(
   }
 
   const symlinkPolicy = options.symlinkPolicy ?? 'reject';
+  const limits = options.limits ?? SKILL_PACKAGE_LIMITS;
+  const maxFileMb = Math.round(limits.maxFileBytes / 1024 / 1024);
+  const maxTotalMb = Math.round(limits.maxTotalBytes / 1024 / 1024);
   const files = new Map<string, Buffer>();
   let totalBytes = 0;
   let fileCount = 0;
@@ -198,7 +191,7 @@ export function readLocalDirectoryTree(
       // Skills promise fail-closed symlink admission even for entries whose
       // names are otherwise filtered as noise/private state. Plugins retain
       // their historical skip policy through the explicit option.
-      if (shouldSkipEntry(entry.name)) continue;
+      if (shouldSkipPackageEntryName(entry.name)) continue;
       if (before.isDirectory()) {
         walk(fullPath);
         continue;
@@ -206,27 +199,27 @@ export function readLocalDirectoryTree(
       if (!before.isFile()) continue;
 
       const rel = relative(absRoot, fullPath).split(sep).join('/');
-      if (before.size > SKILL_PACKAGE_LIMITS.maxFileBytes) {
+      if (before.size > limits.maxFileBytes) {
         throw new LocalTreeReadError(
-          `文件过大：${rel} (${Math.round(before.size / 1024 / 1024)} MB > 5 MB)`,
+          `文件过大：${rel} (${Math.round(before.size / 1024 / 1024)} MB > ${maxFileMb} MB)`,
           413,
         );
       }
       fileCount += 1;
-      if (fileCount > SKILL_PACKAGE_LIMITS.maxFiles) {
-        throw new LocalTreeReadError(`文件数过多 (>${SKILL_PACKAGE_LIMITS.maxFiles})`, 413);
+      if (fileCount > limits.maxFiles) {
+        throw new LocalTreeReadError(`文件数过多 (>${limits.maxFiles})`, 413);
       }
 
       const buffer = readStableRegularFile(
         fullPath,
         before,
         rel,
-        SKILL_PACKAGE_LIMITS.maxFileBytes,
+        limits.maxFileBytes,
       );
       totalBytes += buffer.length;
-      if (totalBytes > SKILL_PACKAGE_LIMITS.maxTotalBytes) {
+      if (totalBytes > limits.maxTotalBytes) {
         throw new LocalTreeReadError(
-          `目录总大小超限 (${Math.round(totalBytes / 1024 / 1024)} MB > 50 MB)`,
+          `目录总大小超限 (${Math.round(totalBytes / 1024 / 1024)} MB > ${maxTotalMb} MB)`,
           413,
         );
       }
@@ -265,14 +258,18 @@ export function readLocalDirectoryTree(
   };
 }
 
-export function readLocalRegularFile(absPathInput: string): { path: string; buffer: Buffer } {
+export function readLocalRegularFile(
+  absPathInput: string,
+  limits: SkillPackageLimits = SKILL_PACKAGE_LIMITS,
+): { path: string; buffer: Buffer } {
   const { path, stat: before } = canonicalizeRoot(absPathInput);
   if (!before.isFile()) {
     throw new LocalTreeReadError(`本地路径不是普通文件：${path}`, 400);
   }
-  if (before.size > SKILL_PACKAGE_LIMITS.maxTotalBytes) {
+  const maxTotalMb = Math.round(limits.maxTotalBytes / 1024 / 1024);
+  if (before.size > limits.maxTotalBytes) {
     throw new LocalTreeReadError(
-      `本地压缩包太大 (${Math.round(before.size / 1024 / 1024)} MB > 50 MB)`,
+      `本地压缩包太大 (${Math.round(before.size / 1024 / 1024)} MB > ${maxTotalMb} MB)`,
       413,
     );
   }
@@ -281,7 +278,7 @@ export function readLocalRegularFile(absPathInput: string): { path: string; buff
     path,
     before,
     path,
-    SKILL_PACKAGE_LIMITS.maxTotalBytes,
+    limits.maxTotalBytes,
   );
   return { path, buffer };
 }

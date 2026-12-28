@@ -12,7 +12,7 @@ vi.mock('node:fs', async (importOriginal) => {
     readSync: (...args: Parameters<typeof actual.readSync>) => {
       if (growthFault.armed) {
         growthFault.armed = false;
-        actual.appendFileSync(growthFault.path, Buffer.alloc(5 * 1024 * 1024 + 1));
+        actual.appendFileSync(growthFault.path, Buffer.alloc(SKILL_PACKAGE_LIMITS.maxFileBytes + 1));
       }
       return actual.readSync(...args);
     },
@@ -20,6 +20,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import { readLocalDirectoryTree } from './local-tree-reader';
+import { SKILL_PACKAGE_LIMITS } from './tarball-fetcher';
 
 describe('readLocalDirectoryTree bounded descriptor reads', () => {
   let root: string;
