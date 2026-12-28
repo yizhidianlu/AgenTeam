@@ -629,7 +629,7 @@ class AntigravitySession implements RuntimeProcess {
       connection.close();
       const result = await killWithEscalation({
         pid: child.pid, kill: signal => child.kill(signal), waitForExit: () => child.exited,
-      }, { gracefulMs: 500, hardMs: 500, killTree: true });
+      }, { gracefulMs: 1000, hardMs: 3000, killTree: true });
       if (!result.exited) throw new Error("Antigravity CLI 尚未退出");
     })().catch(error => {
       // A slow exit must not poison every later attempt with a cached rejection.
@@ -3021,8 +3021,8 @@ export class AntigravityRuntime implements AgentRuntime {
     await s.closeLoopbackGateway();
     if (s.pid <= 0) return;
     const result = await killWithEscalation(s, {
-      gracefulMs: 1000,
-      hardMs: 1000,
+      gracefulMs: 1500,
+      hardMs: 3000,
       killTree: true,
     });
     if (!result.exited) throw new Error("Antigravity CLI 尚未退出");
