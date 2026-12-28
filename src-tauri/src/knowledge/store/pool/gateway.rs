@@ -145,13 +145,25 @@ impl MemoryIngestGateway {
         if !scope.starts_with("project:") || !memory::valid_scope(&scope) || text.len() > 16384 {
             return Err(KbInvalidInput);
         }
+        Self::external(store, scope, text, &Uuid::new_v4().to_string())
+    }
+
+    pub(crate) fn external(
+        store: &KnowledgeStore,
+        scope: String,
+        text: &str,
+        id: &str,
+    ) -> StoreResult<KnowledgeSource> {
+        if !memory::valid_scope(&scope) || text.len() > 16384 {
+            return Err(KbInvalidInput);
+        }
         let gateway = Self {
             feeds: Vec::new(),
             connection: None,
         };
         let owner = SourceOwner {
             kind: "agent_note".into(),
-            id: Uuid::new_v4().to_string(),
+            id: id.trim_start_matches("ext:").into(),
             revision: 1,
         };
         let title: String = text

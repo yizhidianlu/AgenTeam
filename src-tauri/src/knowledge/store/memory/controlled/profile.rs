@@ -41,6 +41,8 @@ struct Profile {
     rolled_back: bool,
     #[serde(default)]
     accepted: BTreeMap<String, Proposal>,
+    #[serde(default)]
+    locks:BTreeSet<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -55,9 +57,10 @@ pub(crate) struct Review {
     text: Option<String>,
     section: Option<String>,
     operation_id: Option<String>,
+    locked:Option<bool>,
 }
 
-fn disk(f: &StoreFiles, path: &str) -> StoreResult<Option<String>> {
+pub(super) fn disk(f: &StoreFiles, path: &str) -> StoreResult<Option<String>> {
     match fs::symlink_metadata(storage_join(&f.app, path)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Ok(m) if m.is_file() && !metadata_is_link_like(&m) => {}
@@ -220,6 +223,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
     let mut global = String::new();
     let mut handled = false;
     let paths = targets(f)?;
+    let teams=team_files::teams(f)?;
     // GLOBAL sorts before projects/ and teams/.
     for (path, agents) in paths {
         let id = digest(&path);
@@ -249,7 +253,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
                     original,
                     body,
                     rolled_back: false,
-                    accepted: BTreeMap::new(),
+                    accepted: BTreeMap::new(),locks:Default::default(),
                 }
             }
         };
@@ -289,6 +293,12 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
                         doc.body.push_str(&format!("\n## {title}\n{text}\n"));
                     }
                     doc.accepted.remove(key);
+                    if request.locked.unwrap_or(true){doc.locks.insert(key.into());}else{doc.locks.remove(key);}
+                }
+                "lock" if path==GLOBAL && doc.conflict.is_none()=>{
+                    let key=request.section.as_deref().ok_or(KbInvalidInput)?;
+                    chapter(key).ok_or(KbInvalidInput)?;
+                    if request.locked.ok_or(KbInvalidInput)?{doc.locks.insert(key.into());}else{doc.locks.remove(key);}
                 }
                 "reject" if path==GLOBAL && doc.conflict.is_none() && !doc.rolled_back => {
                     let key=request.section.as_deref().ok_or(KbInvalidInput)?;
@@ -318,6 +328,7 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
                     doc.body = project(request.text.as_deref().ok_or(KbInvalidInput)?)
                 }
                 "approve" if path == GLOBAL && doc.conflict.is_none() && !doc.rolled_back => {
+                    if request.section.as_ref().is_some_and(|s|doc.locks.contains(s)){return Err(KbJobConflict)}
                     proposal(f, request, &mut doc, policy)?
                 }
                 "rollback" if doc.conflict.is_none() && !denied => {
@@ -402,7 +413,9 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
                 sections.insert(key,project(value));
             }
         }
+        let related:Vec<_>=teams.iter().filter(|t|path==format!("{}/{RULE}",t.root)).collect();
         views.push(json!({
+            "teamName":related.first().map(|t|&t.name),"workspaceIds":related.iter().map(|t|&t.id).collect::<Vec<_>>(),"lockedSections":doc.locks,
             "sections":sections,
             "identity": id, "version": doc.version,
             "expected": doc.conflict.as_ref().unwrap_or(&doc.sha256),
@@ -506,7 +519,9 @@ mod tests {
             section:Some(key.to_owned()), text:Some("tea".into()),..Default::default()
         });
         assert!(edit("unknown").is_err());
-        assert_eq!(edit("preferences").unwrap()["profiles"][0]["sections"]["preferences"],"tea");
+        let updated=edit("preferences").unwrap();
+        assert_eq!(updated["profiles"][0]["sections"]["preferences"],"tea");
+        assert_eq!(updated["profiles"][0]["lockedSections"],json!(["preferences"]));
         assert!(edit("preferences").is_err());
     }
     #[test]

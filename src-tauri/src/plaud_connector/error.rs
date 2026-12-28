@@ -24,6 +24,8 @@ pub enum PlaudErrorCode {
     ProtocolError,
     /// The OS keychain could not be used.
     KeychainUnavailable,
+    PluginDisabled,
+    FeedPaused,
     StateCorrupt,
     /// The user cancelled a sign-in before it finished.
     Cancelled,
@@ -44,6 +46,8 @@ impl PlaudErrorCode {
             Self::RateLimited => "rate_limited",
             Self::ProtocolError => "protocol_error",
             Self::KeychainUnavailable => "keychain_unavailable",
+            Self::PluginDisabled => "plugin_disabled",
+            Self::FeedPaused => "feed_paused",
             Self::StateCorrupt => "state_corrupt",
             Self::Cancelled => "cancelled",
             Self::Busy => "busy",

@@ -58,6 +58,10 @@ const FIRST_SYNC_DELAY: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaudStatus {
+    pub effective_state: String,
+    pub plugin_enabled: bool,
+    pub feed_paused: bool,
+    pub stopped_by_disabled_plugin: bool,
     pub connected: bool,
     pub region: Option<PlaudRegion>,
     pub connected_at_ms: Option<u64>,
@@ -81,13 +85,19 @@ pub struct StoreSink {
 }
 
 impl RecordSink for StoreSink {
-    fn import(&self, id: uuid::Uuid, content: &str, created_at_ms: i64) -> Result<(String, u64), String> {
-        let record = self
-            .runtime
-            .block_on(self.store.import_text(id, ImportedTextRecordInput {
+    fn import(
+        &self,
+        id: uuid::Uuid,
+        content: &str,
+        created_at_ms: i64,
+    ) -> Result<(String, u64), String> {
+        let record = self.runtime.block_on(self.store.import_text(
+            id,
+            ImportedTextRecordInput {
                 content: crate::privacy::hard(content),
                 created_at: created_at_ms,
-            }))?;
+            },
+        ))?;
         Ok((record.id, record.revision))
     }
 
@@ -171,7 +181,28 @@ impl PlaudConnector {
                 }
             }
         }
+        let (plugin_enabled, feed_paused) = gate::flags(&self.state)?;
+        let stopped_by_disabled_plugin =
+            !plugin_enabled && has_credential && state.region.is_some();
+        if state.stopped_by_disabled_plugin != stopped_by_disabled_plugin {
+            self.update_state(|s| s.stopped_by_disabled_plugin = stopped_by_disabled_plugin)?;
+        }
         Ok(PlaudStatus {
+            effective_state: if !plugin_enabled {
+                "plugin_disabled"
+            } else if !has_credential || state.region.is_none() {
+                "disconnected"
+            } else if state.reauthorization_required {
+                "reauthorize_required"
+            } else if feed_paused {
+                "paused"
+            } else {
+                "active"
+            }
+            .into(),
+            plugin_enabled,
+            feed_paused,
+            stopped_by_disabled_plugin,
             connected: has_credential && state.region.is_some(),
             region: state.region,
             connected_at_ms: state.connected_at_ms,
@@ -268,6 +299,7 @@ impl PlaudConnector {
 
     /// Run one sync now. Returns `busy` when one is already running.
     pub async fn sync_now(&self) -> PlaudResult<SyncReport> {
+        gate::check(&self.state)?;
         let Ok(_guard) = self.sync_lock.try_lock() else {
             return Err(err(PlaudErrorCode::Busy, "a Plaud sync is already running"));
         };
@@ -284,6 +316,11 @@ impl PlaudConnector {
                 state.last_sync_at_ms = Some(finished);
                 state.last_error = None;
             }
+            Err(error)
+                if matches!(
+                    error.code,
+                    PlaudErrorCode::PluginDisabled | PlaudErrorCode::FeedPaused
+                ) => {}
             Err(error) => {
                 state.last_error = Some(error.code.as_str().to_string());
                 if error.code == PlaudErrorCode::AuthRequired {
@@ -377,7 +414,10 @@ pub fn run_sync_blocking(
     region: PlaudRegion,
     labels: &Labels,
 ) -> PlaudResult<SyncReport> {
+    let guarded = gate::Transport(http, state_file);
+    let http = &guarded;
     let attempt = |force_refresh: bool| -> PlaudResult<SyncReport> {
+        gate::check(state_file)?;
         region.ensure_enabled()?;
         let mut state = state_file.lock().unwrap().load()?;
         let credential = fresh_credential(http, vault, region, force_refresh)?;
@@ -414,6 +454,7 @@ pub fn run_sync_blocking(
     }
 }
 
+mod gate;
 static CONNECTOR: OnceLock<Option<PlaudConnector>> = OnceLock::new();
 
 /// `None` only when the AgenTeam data directory cannot be determined.
@@ -442,9 +483,12 @@ pub fn start_background_sync(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_SYNC_DELAY).await;
         loop {
-            match connector.load_state() {
-                Ok(state) if !state.reauthorization_required
-                    && state.region.is_some_and(|region| region.ensure_enabled().is_ok()) =>
+            match gate::check(&connector.state).and_then(|_| connector.load_state()) {
+                Ok(state)
+                    if !state.reauthorization_required
+                        && state
+                            .region
+                            .is_some_and(|region| region.ensure_enabled().is_ok()) =>
                 {
                     let _ = connector.sync_now().await;
                 }

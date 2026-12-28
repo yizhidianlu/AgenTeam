@@ -48,6 +48,7 @@ impl Response {
 }
 
 pub trait PlaudHttp: Send + Sync {
+    fn before_write(&self) -> PlaudResult<()> { Ok(()) }
     fn send(&self, request: Request) -> PlaudResult<Response>;
 }
 
