@@ -1,0 +1,383 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { i18n } from '@/i18n';
+
+import {
+  LiteratureBatchProgressCard,
+  findForbiddenLiteratureTerms,
+} from './index';
+import type { LiteratureJobRecord, LiteratureLedgerEntry } from '../../../shared/literatureV2';
+import type { LiteratureAccessState, LiteratureZoteroStatus } from '../../../shared/literatureV3';
+
+const COMPLIANCE_FORBIDDEN_PATTERNS = [
+  /绕过/,
+  /破解/,
+  /打码/,
+  /自动过人机验证/,
+  /跳过\s*CAPTCHA/i,
+  /bypass\s*captcha/i,
+];
+
+function expectCompliantText(container: HTMLElement): void {
+  const text = container.textContent ?? '';
+  expect(findForbiddenLiteratureTerms(text)).toEqual([]);
+  for (const pattern of COMPLIANCE_FORBIDDEN_PATTERNS) {
+    expect(text).not.toMatch(pattern);
+  }
+}
+
+function makeBaseJob(items: LiteratureJobRecord['items'], status: LiteratureJobRecord['status'] = 'completed'): LiteratureJobRecord {
+  return {
+    jobId: 'job-v3-1',
+    kind: 'batch',
+    origin: 'user_specified',
+    workspaceDir: 'C:/ws',
+    papersDir: 'C:/ws/papers',
+    status,
+    requiresConfirmation: false,
+    createdAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-28T00:00:00.000Z',
+    items,
+  };
+}
+
+describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN');
+  });
+
+  it('renders all 9 access states with user-friendly Chinese copy and zero forbidden/non-compliant terms', () => {
+    const states: LiteratureAccessState[] = [
+      'AUTH_REQUIRED',
+      'AUTH_EXPIRED',
+      'NOT_ENTITLED',
+      'READ_ONLY',
+      'CHALLENGE_REQUIRED',
+      'POLICY_RESTRICTED',
+      'RATE_LIMITED',
+      'VERIFIED',
+      'NEEDS_REVIEW',
+    ];
+    const job = makeBaseJob(
+      states.map((accessState, idx) => ({
+        itemId: `st-${idx}`,
+        rawQuery: `10.1000/st-${idx}`,
+        title: `Paper ${accessState}`,
+        status:
+          accessState === 'VERIFIED'
+            ? 'completed'
+            : accessState === 'AUTH_REQUIRED' || accessState === 'AUTH_EXPIRED'
+              ? 'login_needed'
+              : accessState === 'RATE_LIMITED'
+                ? 'rate_limited'
+                : 'failed',
+        accessState,
+        quarantinePath:
+          accessState === 'NEEDS_REVIEW' ? 'C:/ws/papers/_quarantine/scan-uncertain.pdf' : undefined,
+        landingUrl: `https://publisher.example/paper-${idx}`,
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      })),
+      'completed',
+    );
+
+    const { container } = render(
+      <LiteratureBatchProgressCard
+        job={job}
+        onOpenSchoolLogin={vi.fn()}
+        onOpenExternalItem={vi.fn()}
+        onClaimLocalFile={vi.fn()}
+        onIssueAction={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('literature-access-state-AUTH_REQUIRED')).toHaveTextContent('需要学校登录');
+    expect(screen.getByTestId('literature-access-state-AUTH_EXPIRED')).toHaveTextContent('登录已过期');
+    expect(screen.getByTestId('literature-access-state-NOT_ENTITLED')).toHaveTextContent('本校未订购');
+    expect(screen.getByTestId('literature-access-state-READ_ONLY')).toHaveTextContent('仅可在线阅读');
+    expect(screen.getByTestId('literature-access-state-CHALLENGE_REQUIRED')).toHaveTextContent('遇到站点人机验证');
+    expect(screen.getByTestId('literature-access-state-POLICY_RESTRICTED')).toHaveTextContent('受平台批量下载政策限制');
+    expect(screen.getByTestId('literature-access-state-RATE_LIMITED')).toHaveTextContent('触发限流');
+    expect(screen.getByTestId('literature-access-state-NEEDS_REVIEW')).toHaveTextContent('文件校验证据不足');
+
+    // NEEDS_REVIEW quarantine basename shown without leaking "_quarantine"
+    expect(container.textContent).toContain('scan-uncertain.pdf');
+    expectCompliantText(container);
+  });
+
+  it('supports CHALLENGE_REQUIRED & POLICY_RESTRICTED external browser handoff and local file claim (200 & 422 quarantine)', async () => {
+    const onOpenExternalItem = vi.fn();
+    const onClaimLocalFile = vi
+      .fn()
+      .mockResolvedValueOnce({
+        success: false,
+        status: 422,
+        failureCode: 'content_mismatch',
+        quarantinePath: 'C:/ws/papers/_quarantine/bad-file.pdf',
+        error: 'DOI mismatch detected',
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        status: 200,
+      });
+
+    const job = makeBaseJob(
+      [
+        {
+          itemId: 'cf-1',
+          rawQuery: '10.1000/cf',
+          title: 'Cloudflare Paper',
+          status: 'failed',
+          accessState: 'CHALLENGE_REQUIRED',
+          landingUrl: 'https://cf.example/article/1',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        {
+          itemId: 'cnki-1',
+          rawQuery: 'CNKI:123',
+          title: '知网中文论文',
+          status: 'failed',
+          accessState: 'POLICY_RESTRICTED',
+          landingUrl: 'https://kns.cnki.net/kcms/detail/1',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+      ],
+      'completed',
+    );
+
+    const { container } = render(
+      <LiteratureBatchProgressCard
+        job={job}
+        onOpenExternalItem={onOpenExternalItem}
+        onClaimLocalFile={onClaimLocalFile}
+      />,
+    );
+
+    // Open in system browser
+    const openBtns = screen.getAllByRole('button', { name: '用系统浏览器打开' });
+    expect(openBtns).toHaveLength(2);
+    fireEvent.click(openBtns[0]);
+    expect(onOpenExternalItem).toHaveBeenCalledWith(job.items[0]);
+
+    // Open local file claim panel for cf-1
+    const claimBtns = screen.getAllByRole('button', { name: '认领本地文件' });
+    fireEvent.click(claimBtns[0]);
+
+    const pathInput = screen.getByTestId('literature-claim-path-input-cf-1');
+    fireEvent.change(pathInput, { target: { value: 'C:/Downloads/wrong.pdf' } });
+    fireEvent.click(screen.getByTestId('literature-claim-submit-cf-1'));
+
+    // 422 quarantine error MUST be displayed (never treated as success)
+    await waitFor(() => {
+      expect(screen.getByTestId('literature-claim-feedback-cf-1')).toHaveTextContent('DOI mismatch detected');
+    });
+    expect(screen.getByTestId('literature-claim-feedback-cf-1')).toHaveTextContent('bad-file.pdf');
+    expectCompliantText(container);
+
+    // Retry with valid file -> 200 success
+    fireEvent.change(pathInput, { target: { value: 'C:/Downloads/correct.pdf' } });
+    fireEvent.click(screen.getByTestId('literature-claim-submit-cf-1'));
+    await waitFor(() => {
+      expect(onClaimLocalFile).toHaveBeenCalledWith(job.items[0], 'C:/Downloads/correct.pdf');
+    });
+    expect(screen.getByTestId('literature-claim-feedback-cf-1')).toHaveTextContent('已认领并校验入库');
+  });
+
+  it('displays retraction/correction alerts, supplements & arXiv source counts, one-click retry missing, and Zotero/KB actions', () => {
+    const onRetryMissing = vi.fn();
+    const onSaveToZotero = vi.fn();
+    const onAddToKnowledgeBase = vi.fn();
+
+    const job = makeBaseJob(
+      [
+        {
+          itemId: 'ok-1',
+          rawQuery: '10.1000/ok1',
+          doi: '10.1000/ok1',
+          bibKey: 'ok1',
+          title: 'Verified Paper with Supplements',
+          status: 'completed',
+          accessState: 'VERIFIED',
+          supplementsCount: 2,
+          arxivId: '2401.00001',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        {
+          itemId: 'ok-2',
+          rawQuery: '10.1000/ret1',
+          doi: '10.1000/ret1',
+          bibKey: 'ret1',
+          title: 'Retracted Study',
+          status: 'completed',
+          accessState: 'VERIFIED',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        {
+          itemId: 'miss-1',
+          rawQuery: '10.1000/miss1',
+          title: 'Missing Paper',
+          status: 'failed',
+          failureCode: 'network_offline',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+      ],
+      'completed',
+    );
+
+    const ledgerEntries: LiteratureLedgerEntry[] = [
+      {
+        bibKey: 'ok1',
+        title: 'Verified Paper with Supplements',
+        year: 2024,
+        journal: 'Nature',
+        authors: ['Alice'],
+        doi: '10.1000/ok1',
+        pmid: '',
+        pmcid: '',
+        arxivId: '2401.00001',
+        sha256: 'aaa',
+        localPdfPath: 'C:/ws/papers/ok1.pdf',
+        localMdPath: '',
+        localSourcePath: 'C:/ws/papers/ok1/source.tar.gz',
+        sourceTier: 'oa',
+        sourceName: 'arXiv',
+        landingUrl: '',
+        bibtex: '@article{ok1}',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+        supplements: [
+          {
+            fileName: 'supp1.pdf',
+            relativePath: 'ok1/supplements/supp1.pdf',
+            sha256: 's1',
+            sizeBytes: 100,
+            addedAt: '2026-12-28T00:00:00.000Z',
+          },
+          {
+            fileName: 'supp2.xlsx',
+            relativePath: 'ok1/supplements/supp2.xlsx',
+            sha256: 's2',
+            sizeBytes: 200,
+            addedAt: '2026-12-28T00:00:00.000Z',
+          },
+        ],
+        retractionAlert: {
+          isRetracted: false,
+          hasCorrection: true,
+          updateTypes: ['correction'],
+          notices: [{ type: 'correction', label: 'Author Correction' }],
+        },
+      },
+      {
+        bibKey: 'ret1',
+        title: 'Retracted Study',
+        year: 2023,
+        journal: 'Science',
+        authors: ['Bob'],
+        doi: '10.1000/ret1',
+        pmid: '',
+        pmcid: '',
+        arxivId: '',
+        sha256: 'bbb',
+        localPdfPath: 'C:/ws/papers/ret1.pdf',
+        localMdPath: '',
+        localSourcePath: '',
+        sourceTier: 'oa',
+        sourceName: 'Crossref',
+        landingUrl: '',
+        bibtex: '@article{ret1}',
+        updatedAt: '2026-12-28T00:00:00.000Z',
+        retractionAlert: {
+          isRetracted: true,
+          hasCorrection: false,
+          updateTypes: ['retraction'],
+          notices: [{ type: 'retraction', label: 'Retraction Notice' }],
+        },
+      },
+    ];
+
+    const zoteroOffline: LiteratureZoteroStatus = {
+      running: false,
+      connectorAvailable: false,
+      localApiEnabled: false,
+    };
+    const zoteroOnline: LiteratureZoteroStatus = {
+      running: true,
+      connectorAvailable: true,
+      localApiEnabled: true,
+      version: '7.0.10',
+    };
+
+    const { container, rerender } = render(
+      <LiteratureBatchProgressCard
+        job={job}
+        ledgerEntries={ledgerEntries}
+        zoteroStatus={zoteroOffline}
+        onRetryMissing={onRetryMissing}
+        onSaveToZotero={onSaveToZotero}
+        onAddToKnowledgeBase={onAddToKnowledgeBase}
+      />,
+    );
+
+    // Supplements & arXiv source badges
+    expect(screen.getByTestId('literature-supplements-badge')).toHaveTextContent('补充材料 2 份');
+    expect(screen.getByTestId('literature-arxiv-source-badge')).toHaveTextContent('arXiv 源码 1 份');
+
+    // Retraction & correction alerts
+    expect(screen.getByTestId('literature-retraction-banner')).toHaveTextContent('撤稿警示');
+    expect(screen.getByTestId('literature-retraction-banner')).toHaveTextContent('Retracted Study');
+    expect(screen.getByTestId('literature-correction-banner')).toHaveTextContent('更正提示');
+
+    // Retry missing button
+    fireEvent.click(screen.getByTestId('literature-retry-missing-btn'));
+    expect(onRetryMissing).toHaveBeenCalledTimes(1);
+
+    // Zotero button disabled when offline
+    const zoteroBtnOffline = screen.getByTestId('literature-zotero-push-btn');
+    expect(zoteroBtnOffline).toBeDisabled();
+
+    // Zotero button enabled when online
+    rerender(
+      <LiteratureBatchProgressCard
+        job={job}
+        ledgerEntries={ledgerEntries}
+        zoteroStatus={zoteroOnline}
+        onRetryMissing={onRetryMissing}
+        onSaveToZotero={onSaveToZotero}
+        onAddToKnowledgeBase={onAddToKnowledgeBase}
+      />,
+    );
+    const zoteroBtnOnline = screen.getByTestId('literature-zotero-push-btn');
+    expect(zoteroBtnOnline).toBeEnabled();
+    fireEvent.click(zoteroBtnOnline);
+    expect(onSaveToZotero).toHaveBeenCalledTimes(1);
+
+    expectCompliantText(container);
+  });
+
+  it('surfaces open-login 503 kernel unavailable notice cleanly', () => {
+    const job = makeBaseJob(
+      [
+        {
+          itemId: 'auth-1',
+          rawQuery: '10.1000/auth1',
+          title: 'Auth Expired Paper',
+          status: 'login_needed',
+          accessState: 'AUTH_EXPIRED',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+      ],
+      'waiting_user',
+    );
+
+    const { container } = render(
+      <LiteratureBatchProgressCard
+        job={job}
+        loginNotice="未检测到可用浏览器内核，请安装 Chrome 或 Edge，或在设置中切换受管内核。"
+        onOpenSchoolLogin={vi.fn()}
+        onRecheckLogin={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('未检测到可用浏览器内核');
+    expectCompliantText(container);
+  });
+});

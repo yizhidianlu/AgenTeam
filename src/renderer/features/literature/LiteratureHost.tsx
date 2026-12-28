@@ -14,11 +14,14 @@ import {
   type ReactNode,
 } from 'react';
 import * as api from '@/api/literatureV2';
+import * as v3Api from '@/api/literatureV3';
 import type { Message } from '@/types/chat';
 import type {
+  LiteratureJobItem,
   LiteratureJobRecord as Job,
   LiteratureLedgerEntry as Entry,
 } from '../../../shared/literatureV2';
+import type { LiteratureZoteroStatus } from '../../../shared/literatureV3';
 import {
   literatureResults,
   normalize,
@@ -335,8 +338,40 @@ export function LiteratureCards() {
   );
 }
 function JobCard({ job }: { job: Job }) {
+  const { t } = useTranslation('chat', { keyPrefix: 'literatureCards' });
   const h = useLiterature()!;
   const { jobId: id, items } = job;
+  const [loginNotice, setLoginNotice] = useState<string>('');
+  const [zoteroStatus, setZoteroStatus] = useState<LiteratureZoteroStatus | null>(null);
+
+  useEffect(() => {
+    if (job.status !== 'completed') return;
+    let active = true;
+    void v3Api
+      .fetchZoteroStatus()
+      .then((res) => {
+        if (!active || !res.success) return;
+        setZoteroStatus({
+          running: Boolean(res.running),
+          connectorAvailable: Boolean(res.connectorAvailable),
+          localApiEnabled: Boolean(res.localApiEnabled),
+          ...(res.version ? { version: res.version } : {}),
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setZoteroStatus({
+            running: false,
+            connectorAvailable: false,
+            localApiEnabled: false,
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [job.status]);
+
   const { generation, ...claim } = useDownloadClaim(
     h.props.workspace,
     h.props.enabled &&
@@ -368,22 +403,135 @@ function JobCard({ job }: { job: Job }) {
       />
     );
   const login = items.find((i) => i.status === 'login_needed' && original(i));
-  const school = (url: string) =>
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) =>
-        invoke('cmd_literature_open_login_window', {
-          url,
-          targetDir: h.props.workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/papers',
-        }),
-      )
-      .catch(() => h.fail(true));
+  const openSchool = (url: string) => {
+    setLoginNotice('');
+    void v3Api
+      .openInstitutionLogin({ loginUrl: url })
+      .then((res) => {
+        if (res.success) return;
+        if (res.code === 'BROWSER_KERNEL_UNAVAILABLE' || res.status === 503) {
+          setLoginNotice(t('browserKernelUnavailable'));
+          return;
+        }
+        return import('@tauri-apps/api/core').then(({ invoke }) =>
+          invoke('cmd_literature_open_login_window', {
+            url,
+            targetDir: h.props.workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/papers',
+          }),
+        );
+      })
+      .catch(() =>
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) =>
+            invoke('cmd_literature_open_login_window', {
+              url,
+              targetDir: h.props.workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/papers',
+            }),
+          )
+          .catch(() => h.fail(true)),
+      );
+  };
   const launch = (url: string) => void openExternal(url).catch(() => h.fail(true));
+  const openExternalForItem = (item: LiteratureJobItem) => {
+    const url = original(item);
+    if (!url) {
+      h.fail(true);
+      return;
+    }
+    void v3Api
+      .openInstitutionExternal(url)
+      .then((res) => {
+        if (!res.success || !res.opened) {
+          launch(res.url || url);
+        }
+      })
+      .catch(() => launch(url));
+  };
+  const claimLocalFile = async (item: LiteratureJobItem, filePath: string) => {
+    const res = await v3Api.claimLiteratureJobFile(id, item.itemId, filePath);
+    if (res.success) {
+      h.retry();
+    }
+    return res;
+  };
+  const retryMissing = () => {
+    const hasLogin = items.some((i) => i.status === 'login_needed');
+    const hasRateLimited = items.some((i) => i.status === 'rate_limited');
+    const failedList = items.filter((i) => i.status === 'failed');
+    void (async () => {
+      try {
+        if (hasLogin || hasRateLimited) {
+          const resumed = await v3Api.resumeLiteratureJob(id, {
+            includeLoginNeeded: hasLogin,
+            includeRateLimited: hasRateLimited,
+          });
+          if (!resumed.success) throw Error();
+        }
+        for (const failedItem of failedList) {
+          const created = await api.createLiteratureJob({
+            workspaceDir: h.props.workspace,
+            sessionId: h.props.session,
+            kind: 'single',
+            origin: 'user_specified',
+            items: [
+              {
+                rawQuery: failedItem.rawQuery,
+                doi: failedItem.doi,
+                pmid: failedItem.pmid,
+                pmcid: failedItem.pmcid,
+                arxivId: failedItem.arxivId,
+                title: failedItem.title,
+              },
+            ],
+          });
+          if (!created.success) throw Error();
+        }
+        h.retry();
+      } catch {
+        h.fail(true);
+      }
+    })();
+  };
+  const saveToZotero = () => {
+    const identifiers = entries.map((x) => x.bibKey).filter(Boolean);
+    void v3Api
+      .saveLiteratureToZotero({
+        workspace: h.props.workspace,
+        ...(identifiers.length > 0 ? { identifiers } : {}),
+      })
+      .then((res) => {
+        if (!res.success) h.fail(true);
+      })
+      .catch(() => h.fail(true));
+  };
+  const addToKnowledgeBase = () => {
+    const identifiers = entries.map((x) => x.bibKey).filter(Boolean);
+    void v3Api
+      .prepareLiteratureKb({
+        workspace: h.props.workspace,
+        ...(identifiers.length > 0 ? { identifiers } : {}),
+        execute: true,
+      })
+      .then((res) => {
+        if (!res.success) h.fail(true);
+      })
+      .catch(() => h.fail(true));
+  };
+  const hasRetryableMissing = items.some(
+    (i) => i.status === 'login_needed' || i.status === 'rate_limited' || i.status === 'failed',
+  );
   return (
     <LiteratureBatchProgressCard
       key={generation}
       {...claim}
       job={job}
+      ledgerEntries={h.entries}
+      zoteroStatus={zoteroStatus}
+      loginNotice={loginNotice}
       onOpenInUserBrowser={h.props.enabled && login ? () => launch(original(login)!) : undefined}
+      onOpenExternalItem={openExternalForItem}
+      onClaimLocalFile={claimLocalFile}
+      onRetryMissing={hasRetryableMissing ? retryMissing : undefined}
       onResolveDisambiguation={(item, c) =>
         void h.run(() => api.resolveLiteratureDisambiguation(id, item, c))
       }
@@ -391,9 +539,11 @@ function JobCard({ job }: { job: Job }) {
         void h.run(() => api.resumeLiteratureJobLogin(id, { includeRateLimited: false }))
       }
       onSkipLoginItems={() => void h.run(() => api.skipLiteratureJobLogin(id))}
-      onOpenSchoolLogin={login ? () => school(original(login)!) : undefined}
+      onOpenSchoolLogin={login ? () => openSchool(original(login)!) : undefined}
       onOpenLibrary={h.available ? () => h.navigate({}) : undefined}
       onWriteReview={h.available ? () => h.navigate({ review: true }) : undefined}
+      onSaveToZotero={entries.length > 0 ? saveToZotero : undefined}
+      onAddToKnowledgeBase={entries.length > 0 ? addToKnowledgeBase : undefined}
       onExportBibtex={
         entries.some((x) => x.bibtex)
           ? () =>
@@ -429,8 +579,8 @@ function JobCard({ job }: { job: Job }) {
               ],
             }),
           );
-        else if (url && action === 'login_institution') school(url);
-        else if (url && action !== 'view_file') launch(url);
+        else if (url && action === 'login_institution') openSchool(url);
+        else if (url && action !== 'view_file') openExternalForItem(item);
         else h.fail(true);
       }}
     />

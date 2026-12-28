@@ -35,6 +35,7 @@ export interface LiteratureResumeJobOptions {
   publisher?: string;
   includeLoginNeeded?: boolean;
   includeRateLimited?: boolean;
+  skipLoginNeeded?: boolean;
 }
 
 export async function fetchLiteratureLedger(
@@ -102,6 +103,9 @@ export async function resumeLiteratureJobLogin(
     includeLoginNeeded: options?.includeLoginNeeded ?? true,
     ...(options?.includeRateLimited !== undefined
       ? { includeRateLimited: options.includeRateLimited }
+      : {}),
+    ...(options?.skipLoginNeeded !== undefined
+      ? { skipLoginNeeded: options.skipLoginNeeded }
       : {}),
   };
   return apiPostJson<LiteratureJobActionResponse>(

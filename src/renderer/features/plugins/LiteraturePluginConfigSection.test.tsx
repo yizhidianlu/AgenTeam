@@ -4,6 +4,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   fetchLiteratureConfig: vi.fn(),
   saveLiteratureConfig: vi.fn(),
+  fetchInstitutionSession: vi.fn(),
+  clearInstitutionSession: vi.fn(),
+  openInstitutionLogin: vi.fn(),
+  fetchZoteroStatus: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   shellOpen: vi.fn(),
@@ -21,6 +25,13 @@ vi.mock('@tauri-apps/plugin-shell', () => ({
 vi.mock('@/api/literatureConfig', () => ({
   fetchLiteratureConfig: (...args: unknown[]) => mocks.fetchLiteratureConfig(...args),
   saveLiteratureConfig: (...args: unknown[]) => mocks.saveLiteratureConfig(...args),
+}));
+
+vi.mock('@/api/literatureV3', () => ({
+  fetchInstitutionSession: (...args: unknown[]) => mocks.fetchInstitutionSession(...args),
+  clearInstitutionSession: (...args: unknown[]) => mocks.clearInstitutionSession(...args),
+  openInstitutionLogin: (...args: unknown[]) => mocks.openInstitutionLogin(...args),
+  fetchZoteroStatus: (...args: unknown[]) => mocks.fetchZoteroStatus(...args),
 }));
 
 vi.mock('@/components/Toast', () => ({
@@ -55,6 +66,34 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.tauri = false;
+    mocks.fetchInstitutionSession.mockResolvedValue({
+      success: true,
+      session: {
+        schoolId: 'default',
+        authEpoch: 1,
+        sessionReady: false,
+        activeContextOpen: false,
+        persistence: 'shared',
+        availableEngines: [
+          { engine: 'system_chrome', available: true, source: 'system', executablePath: 'C:/Chrome/chrome.exe' },
+          { engine: 'system_edge', available: true, source: 'system', executablePath: 'C:/Edge/msedge.exe' },
+          { engine: 'managed_chromium', available: false, source: 'managed', reason: '未安装' },
+        ],
+        legacyProfileDetected: false,
+      },
+    });
+    mocks.clearInstitutionSession.mockResolvedValue({
+      success: true,
+      clearedSchools: ['pku'],
+      authEpochs: { pku: 2 },
+    });
+    mocks.openInstitutionLogin.mockRejectedValue(new Error('fallback'));
+    mocks.fetchZoteroStatus.mockResolvedValue({
+      success: true,
+      running: false,
+      connectorAvailable: false,
+      localApiEnabled: false,
+    });
     mocks.fetchLiteratureConfig.mockResolvedValue({
       success: true,
       config: {
@@ -348,5 +387,175 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       );
     });
     expect(mocks.shellOpen).not.toHaveBeenCalled();
+  });
+
+  it('v3 Stage C: renders 1B engine probes, 2B session persistence/clear/legacy hint, 3A federation/WebVPN/EZProxy/OpenURL, Keychain storage label, and Zotero status', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: {
+        defaultDiscipline: 'all',
+        preferredBrowserEngine: 'auto',
+        institution: {
+          schoolId: 'pku',
+          schoolName: '北京大学',
+          federation: 'carsi',
+          ezproxyMode: 'prefix',
+          ezproxyPrefix: 'https://ezproxy.lib.pku.edu.cn/login?url=',
+          sessionPersistence: 'shared',
+        },
+      },
+      secrets: {
+        ncbiApiKey: { configured: false, storage: 'none' },
+        openAlexApiKey: { configured: true, last4: 'oa99', storage: 'keychain' },
+        elsevierApiKey: { configured: true, last4: '4f9a', storage: 'owner_only_file' },
+        wileyTdmToken: { configured: false, storage: 'none' },
+        springerApiKey: { configured: false, storage: 'none' },
+      },
+      configPath: '/home/user/.agenteam/plugins/literature/config.json',
+      browserSessionReady: true,
+    });
+
+    const { container } = render(<LiteraturePluginConfigSection />);
+
+    await waitFor(() => {
+      expect(screen.getByText('学校')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+
+    // Keychain redacted storage labels (without forbidden word "Keychain")
+    expect(screen.getByTestId('literature-key-storage-openAlexApiKey')).toHaveTextContent(
+      '已安全存入系统钥匙串',
+    );
+    expect(screen.getByTestId('literature-key-storage-elsevierApiKey')).toHaveTextContent(
+      '本机受限文件',
+    );
+
+    // 3A: Federation, WebVPN, EZProxy mode, OpenURL, campus proxy controls exist
+    expect(screen.getByTestId('literature-federation-select')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-webvpn-input')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-ezproxy-mode-select')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-openurl-input')).toBeInTheDocument();
+
+    // 1B: Browser engine selector & probe list
+    const engineSelect = screen.getByTestId('literature-engine-select');
+    expect(engineSelect).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '浏览器内核偏好' }));
+    fireEvent.click(screen.getByRole('button', { name: '本机 Edge' }));
+    await waitFor(() => {
+      expect(mocks.saveLiteratureConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preferredBrowserEngine: 'system_edge',
+        }),
+      );
+    });
+
+    // 2B: Session persistence toggle (shared vs ephemeral)
+    expect(screen.getByTestId('literature-persistence-select')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '登录态保存策略' }));
+    fireEvent.click(screen.getByRole('button', { name: '仅本批有效（不持久化登录态）' }));
+    await waitFor(() => {
+      expect(mocks.saveLiteratureConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          institution: expect.objectContaining({
+            sessionPersistence: 'ephemeral',
+          }),
+        }),
+      );
+    });
+
+    // Zotero status panel present
+    expect(screen.getByTestId('literature-zotero-status')).toBeInTheDocument();
+
+    // Engine probes rendered
+    expect(screen.getByTestId('literature-engine-probes')).toHaveTextContent('本机 Chrome');
+
+    // Zero forbidden terms
+    const renderedText = container.textContent ?? '';
+    for (const term of FORBIDDEN_TERMS) {
+      expect(renderedText).not.toContain(term);
+    }
+  });
+
+  it('v3 Stage C: handles open-login 503 BROWSER_KERNEL_UNAVAILABLE, legacy session hint, single-school clear, and Zotero online status', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: {
+        defaultDiscipline: 'all',
+        institution: {
+          schoolId: 'pku',
+          schoolName: '北京大学',
+          webvpnUrl: 'https://webvpn.pku.edu.cn',
+          sessionPersistence: 'shared',
+        },
+      },
+      secrets: {
+        ncbiApiKey: { configured: false },
+        openAlexApiKey: { configured: false },
+        elsevierApiKey: { configured: false },
+        wileyTdmToken: { configured: false },
+        springerApiKey: { configured: false },
+      },
+      configPath: '/home/user/.agenteam/plugins/literature/config.json',
+      browserSessionReady: true,
+    });
+    mocks.fetchInstitutionSession.mockResolvedValueOnce({
+      success: true,
+      session: {
+        schoolId: 'pku',
+        authEpoch: 3,
+        sessionReady: true,
+        activeContextOpen: false,
+        persistence: 'shared',
+        activeEngine: 'system_chrome',
+        availableEngines: [
+          { engine: 'system_chrome', available: true, source: 'system' },
+        ],
+        legacyProfileDetected: true,
+      },
+    });
+    mocks.fetchZoteroStatus.mockResolvedValueOnce({
+      success: true,
+      running: true,
+      connectorAvailable: true,
+      localApiEnabled: true,
+      version: '7.0.10',
+    });
+    mocks.openInstitutionLogin.mockResolvedValueOnce({
+      success: false,
+      status: 503,
+      code: 'BROWSER_KERNEL_UNAVAILABLE',
+      error: 'No browser found',
+    });
+
+    const { container } = render(<LiteraturePluginConfigSection />);
+
+    await waitFor(() => {
+      expect(screen.getByText('北京大学')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+
+    expect(screen.getByTestId('literature-legacy-session-hint')).toHaveTextContent('检测到旧版登录目录');
+    expect(screen.getByTestId('literature-zotero-status')).toHaveTextContent('7.0.10');
+
+    // Trigger open-login 503
+    fireEvent.click(screen.getByTestId('literature-open-login-window-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('literature-config-login-error')).toHaveTextContent(
+        '未检测到可用浏览器内核',
+      );
+    });
+
+    // Clear single-school session
+    fireEvent.click(screen.getByTestId('literature-clear-login-btn'));
+    await waitFor(() => {
+      expect(mocks.clearInstitutionSession).toHaveBeenCalledWith('pku');
+    });
+
+    const renderedText = container.textContent ?? '';
+    for (const term of FORBIDDEN_TERMS) {
+      expect(renderedText).not.toContain(term);
+    }
   });
 });

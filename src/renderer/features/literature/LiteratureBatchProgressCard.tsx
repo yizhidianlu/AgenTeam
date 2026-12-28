@@ -3,17 +3,29 @@ import { useTranslation } from 'react-i18next';
 import { useMemo, useState } from 'react';
 
 import { DownloadIcon, EditIcon, FolderIcon, MoreIcon } from '@/components/icons';
+import type { ClaimLiteratureJobFileResponse } from '@/api/literatureV3';
 import {
   getLiteratureFailureDisplay,
   summarizeLiteratureJobCounts,
   type LiteratureJobItem,
   type LiteratureJobRecord,
+  type LiteratureLedgerEntry,
 } from '../../../shared/literatureV2';
+import type {
+  LiteratureAccessState,
+  LiteratureZoteroStatus,
+} from '../../../shared/literatureV3';
 
 export type LiteratureBrowserClaimPhase = 'idle' | 'ask_consent' | 'watching' | 'manual';
 
 export interface LiteratureBatchProgressCardProps {
   job: LiteratureJobRecord;
+  /** Optional ledger entries for retraction/correction alerts, supplements, and arXiv source counts. */
+  ledgerEntries?: readonly LiteratureLedgerEntry[];
+  /** Local Zotero connectivity probe status (127.0.0.1:23119). */
+  zoteroStatus?: LiteratureZoteroStatus | null;
+  /** Optional non-blocking notice for login / browser kernel errors (e.g. 503). */
+  loginNotice?: string;
   /** Whether the user has already granted one-time Downloads auto-claim consent. */
   hasDownloadsClaimConsent?: boolean;
   /** Count of papers automatically claimed from the Downloads folder so far. */
@@ -23,6 +35,12 @@ export interface LiteratureBatchProgressCardProps {
   onResolveDisambiguation?: (itemId: string, candidateId: string | 'none') => void;
   onOpenSchoolLogin?: () => void;
   onOpenInUserBrowser?: () => void;
+  onOpenExternalItem?: (item: LiteratureJobItem) => void;
+  onClaimLocalFile?: (
+    item: LiteratureJobItem,
+    filePath: string,
+  ) => Promise<ClaimLiteratureJobFileResponse | void> | void;
+  onRetryMissing?: () => void;
   onStopClaim?: () => void;
   onConfirmDownloadsClaim?: (allowAutoClaim: boolean) => void;
   onSkipLoginItems?: () => void;
@@ -31,12 +49,18 @@ export interface LiteratureBatchProgressCardProps {
   onOpenLibrary?: () => void;
   onExportBibtex?: () => void;
   onExportRis?: () => void;
+  onSaveToZotero?: () => void;
   onAddToKnowledgeBase?: () => void;
   onIssueAction?: (
     item: LiteratureJobItem,
     action: 'retry' | 'login_institution' | 'open_original' | 'view_file',
   ) => void;
   className?: string;
+}
+
+interface LocalClaimFeedback {
+  ok: boolean;
+  message: string;
 }
 
 function formatItemTitle(item: LiteratureJobItem): string {
@@ -65,14 +89,74 @@ function resolveFailureActions(
   }).suggestedActions.slice(0, 2);
 }
 
+export function resolveItemAccessState(item: LiteratureJobItem): LiteratureAccessState | null {
+  if (item.accessState) return item.accessState;
+  if (item.reviewRequired || item.verificationStatus === 'unconfirmed') return 'NEEDS_REVIEW';
+  if (item.status === 'login_needed' || item.failureCode === 'institution_login_needed') {
+    return 'AUTH_REQUIRED';
+  }
+  if (item.status === 'rate_limited' || item.failureCode === 'publisher_rate_limited') {
+    return 'RATE_LIMITED';
+  }
+  if (item.status === 'failed' && item.failureCode === 'institution_not_subscribed') {
+    return 'NOT_ENTITLED';
+  }
+  if (item.status === 'completed') return 'VERIFIED';
+  return null;
+}
+
+function extractSafeFileName(filePath: string | undefined): string | null {
+  if (!filePath?.trim()) return null;
+  const parts = filePath.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? null;
+}
+
+function matchLedgerEntry(
+  entries: readonly LiteratureLedgerEntry[] | undefined,
+  item: LiteratureJobItem,
+): LiteratureLedgerEntry | undefined {
+  if (!entries?.length) return undefined;
+  return entries.find(
+    (e) =>
+      (e.bibKey && e.bibKey === item.bibKey) ||
+      (e.doi && item.doi && e.doi.toLowerCase() === item.doi.toLowerCase()) ||
+      (e.pmid && item.pmid && e.pmid === item.pmid) ||
+      (e.arxivId && item.arxivId && e.arxivId === item.arxivId) ||
+      (e.pmcid && item.pmcid && e.pmcid === item.pmcid),
+  );
+}
+
+function accessStateBadgeClass(state: LiteratureAccessState): string {
+  switch (state) {
+    case 'VERIFIED':
+      return 'border-[var(--line)] bg-[var(--paper-inset)] text-[var(--success)]';
+    case 'AUTH_REQUIRED':
+    case 'AUTH_EXPIRED':
+    case 'CHALLENGE_REQUIRED':
+    case 'POLICY_RESTRICTED':
+    case 'RATE_LIMITED':
+    case 'NEEDS_REVIEW':
+      return 'border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] text-[var(--ink)]';
+    case 'NOT_ENTITLED':
+    case 'READ_ONLY':
+      return 'border-[var(--line)] bg-[var(--paper-inset)] text-[var(--ink-secondary)]';
+  }
+}
+
 export function LiteratureBatchProgressCard({
   job,
+  ledgerEntries,
+  zoteroStatus,
+  loginNotice,
   hasDownloadsClaimConsent = false,
   claimedCount = 0,
   lastClaimedFileName,
   onResolveDisambiguation,
   onOpenSchoolLogin,
   onOpenInUserBrowser,
+  onOpenExternalItem,
+  onClaimLocalFile,
+  onRetryMissing,
   onStopClaim,
   onConfirmDownloadsClaim,
   onSkipLoginItems,
@@ -81,6 +165,7 @@ export function LiteratureBatchProgressCard({
   onOpenLibrary,
   onExportBibtex,
   onExportRis,
+  onSaveToZotero,
   onAddToKnowledgeBase,
   onIssueAction,
   className,
@@ -90,6 +175,12 @@ export function LiteratureBatchProgressCard({
   const [loginListExpanded, setLoginListExpanded] = useState(false);
   const [browserClaimPhase, setBrowserClaimPhase] = useState<LiteratureBrowserClaimPhase>('idle');
   const [openMenu, setOpenMenu] = useState<'wait' | 'done' | null>(null);
+  const [claimingItemId, setClaimingItemId] = useState<string | null>(null);
+  const [claimPathDraft, setClaimPathDraft] = useState('');
+  const [claimSubmitting, setClaimSubmitting] = useState(false);
+  const [claimFeedbackByItem, setClaimFeedbackByItem] = useState<
+    Record<string, LocalClaimFeedback>
+  >({});
 
   function menuKeys(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.key === 'Escape') {
@@ -118,6 +209,17 @@ export function LiteratureBatchProgressCard({
 
   const counts = useMemo(() => summarizeLiteratureJobCounts(job.items), [job.items]);
 
+  const verifiedCount = useMemo(
+    () =>
+      job.items.filter(
+        (it) =>
+          it.status === 'completed' &&
+          it.accessState !== 'NEEDS_REVIEW' &&
+          !it.reviewRequired,
+      ).length,
+    [job.items],
+  );
+
   const disambiguationItems = useMemo(
     () => job.items.filter((it) => it.status === 'disambiguation_needed'),
     [job.items],
@@ -132,6 +234,54 @@ export function LiteratureBatchProgressCard({
   );
   const failedItems = useMemo(() => job.items.filter((it) => it.status === 'failed'), [job.items]);
 
+  const attentionItems = useMemo(
+    () =>
+      job.items.filter(
+        (it) =>
+          (it.status !== 'completed' && it.status !== 'skipped') ||
+          it.accessState === 'NEEDS_REVIEW' ||
+          Boolean(it.reviewRequired),
+      ),
+    [job.items],
+  );
+
+  const { supplementsTotal, arxivSourceCount, retractedTitles, correctedTitles } = useMemo(() => {
+    let supp = 0;
+    let arxivSrc = 0;
+    const retracted: string[] = [];
+    const corrected: string[] = [];
+    const seenEntries = new Set<string>();
+
+    for (const item of job.items) {
+      const entry = matchLedgerEntry(ledgerEntries, item);
+      const entrySupp = entry?.supplements?.length ?? 0;
+      supp += Math.max(item.supplementsCount ?? 0, entrySupp);
+
+      if (
+        (entry?.localSourcePath && entry.localSourcePath.trim().length > 0) ||
+        (item.includeSource && item.arxivId && item.status === 'completed')
+      ) {
+        arxivSrc += 1;
+      }
+
+      if (entry && !seenEntries.has(entry.bibKey)) {
+        seenEntries.add(entry.bibKey);
+        if (entry.retractionAlert?.isRetracted) {
+          retracted.push(entry.title || item.title || entry.bibKey);
+        } else if (entry.retractionAlert?.hasCorrection) {
+          corrected.push(entry.title || item.title || entry.bibKey);
+        }
+      }
+    }
+
+    return {
+      supplementsTotal: supp,
+      arxivSourceCount: arxivSrc,
+      retractedTitles: retracted,
+      correctedTitles: corrected,
+    };
+  }, [job.items, ledgerEntries]);
+
   const directActiveCount = counts.downloading + counts.queued;
   const directTotal = counts.completed + directActiveCount;
   const progressPct = counts.total > 0 ? Math.round((counts.completed / counts.total) * 100) : 0;
@@ -142,6 +292,9 @@ export function LiteratureBatchProgressCard({
     (job.status === 'waiting_user' ||
       (directActiveCount === 0 && (counts.loginNeeded > 0 || counts.disambiguationNeeded > 0)));
 
+  const zoteroAvailable = Boolean(zoteroStatus?.connectorAvailable || zoteroStatus?.running);
+  const showZoteroButton = zoteroStatus !== undefined || Boolean(onSaveToZotero);
+
   const handleUseMyBrowser = () => {
     onOpenInUserBrowser?.();
     setBrowserClaimPhase(hasDownloadsClaimConsent ? 'watching' : 'ask_consent');
@@ -150,6 +303,330 @@ export function LiteratureBatchProgressCard({
   const handleConsentChoice = (allow: boolean) => {
     onConfirmDownloadsClaim?.(allow);
     setBrowserClaimPhase(allow ? 'watching' : 'manual');
+  };
+
+  const handleSubmitLocalClaim = async (item: LiteratureJobItem) => {
+    const trimmed = claimPathDraft.trim();
+    if (!trimmed || !onClaimLocalFile || claimSubmitting) return;
+    setClaimSubmitting(true);
+    try {
+      const res = await onClaimLocalFile(item, trimmed);
+      if (res && !res.success) {
+        const qName = extractSafeFileName(res.quarantinePath);
+        const detail = [
+          res.error || (res.failureCode ? t(res.failureCode) : ''),
+          qName ? t('claimFileQuarantined', { fileName: qName }) : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        setClaimFeedbackByItem((prev) => ({
+          ...prev,
+          [item.itemId]: { ok: false, message: detail || t('content_mismatch') },
+        }));
+      } else {
+        setClaimFeedbackByItem((prev) => ({
+          ...prev,
+          [item.itemId]: { ok: true, message: t('claimFileSuccess') },
+        }));
+        setClaimPathDraft('');
+      }
+    } finally {
+      setClaimSubmitting(false);
+    }
+  };
+
+  const renderMetadataBadges = () => {
+    if (supplementsTotal <= 0 && arxivSourceCount <= 0) return null;
+    return (
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line-subtle)] px-4 py-2 text-xs text-[var(--ink-secondary)]">
+        {supplementsTotal > 0 && (
+          <span
+            data-testid="literature-supplements-badge"
+            className="inline-flex items-center rounded-md border border-[var(--line)] bg-[var(--paper-inset)] px-2 py-0.5 tabular-nums"
+          >
+            {t('supplementsCount', { n: supplementsTotal })}
+          </span>
+        )}
+        {arxivSourceCount > 0 && (
+          <span
+            data-testid="literature-arxiv-source-badge"
+            className="inline-flex items-center rounded-md border border-[var(--line)] bg-[var(--paper-inset)] px-2 py-0.5 tabular-nums"
+          >
+            {t('arxivSourceCount', { n: arxivSourceCount })}
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  const renderRetractionBanners = () => {
+    if (retractedTitles.length === 0 && correctedTitles.length === 0) return null;
+    return (
+      <div className="space-y-1.5 border-b border-[var(--line-subtle)] px-4 py-2.5">
+        {retractedTitles.length > 0 && (
+          <div
+            data-testid="literature-retraction-banner"
+            className="rounded-lg border border-[var(--danger)] bg-[var(--paper-inset)] px-3 py-2 text-xs text-[var(--ink)]"
+          >
+            <span className="font-semibold text-[var(--danger)]">{t('retractionAlert')}</span>
+            <span className="ml-1.5 text-[var(--ink-secondary)]">
+              {retractedTitles.join(' · ')}
+            </span>
+          </div>
+        )}
+        {correctedTitles.length > 0 && (
+          <div
+            data-testid="literature-correction-banner"
+            className="rounded-lg border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3 py-2 text-xs text-[var(--ink)]"
+          >
+            <span className="font-semibold text-[var(--ink)]">{t('correctionAlert')}</span>
+            <span className="ml-1.5 text-[var(--ink-secondary)]">
+              {correctedTitles.join(' · ')}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderAttentionItemRow = (item: LiteratureJobItem) => {
+    const explicitState = item.accessState;
+    const resolvedState = resolveItemAccessState(item);
+    const quarantineName = extractSafeFileName(item.quarantinePath);
+    const isClaimOpen = claimingItemId === item.itemId;
+    const claimFeedback = claimFeedbackByItem[item.itemId];
+
+    const needsExternalHandoff =
+      explicitState === 'CHALLENGE_REQUIRED' || explicitState === 'POLICY_RESTRICTED';
+    const needsAuthHandoff =
+      explicitState === 'AUTH_REQUIRED' || explicitState === 'AUTH_EXPIRED';
+    const isReadOnlyOrNotEntitled =
+      explicitState === 'READ_ONLY' || explicitState === 'NOT_ENTITLED';
+    const isNeedsReview = explicitState === 'NEEDS_REVIEW' || Boolean(item.reviewRequired);
+
+    const legacyActions = !explicitState ? resolveFailureActions(item) : [];
+
+    return (
+      <div
+        key={item.itemId}
+        data-testid={`literature-issue-row-${item.itemId}`}
+        className="space-y-2 py-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-1 basis-44 flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-sm leading-[1.55] font-medium text-[var(--ink)]">
+                {formatItemTitle(item)}
+              </span>
+              {explicitState && (
+                <span
+                  data-testid={`literature-access-state-${explicitState}`}
+                  className={`inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-medium ${accessStateBadgeClass(explicitState)}`}
+                >
+                  {t(`accessStates.${explicitState}`)}
+                </span>
+              )}
+            </div>
+
+            {!explicitState && (
+              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {item.failureMessage?.trim() ||
+                  t(item.failureCode ?? 'no_legal_free_fulltext') +
+                    (item.retryAfterIso ? ' · ' + item.retryAfterIso : '')}
+              </span>
+            )}
+
+            {explicitState === 'CHALLENGE_REQUIRED' && (
+              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {t('challengeHint')}
+              </span>
+            )}
+            {explicitState === 'POLICY_RESTRICTED' && (
+              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {t('policyHint')}
+              </span>
+            )}
+            {explicitState === 'RATE_LIMITED' && item.retryAfterIso && (
+              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {item.retryAfterIso}
+              </span>
+            )}
+            {isNeedsReview && quarantineName && (
+              <span className="font-mono text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {t('needsReviewFile', { fileName: quarantineName })}
+              </span>
+            )}
+            {explicitState && item.failureMessage?.trim() && (
+              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
+                {item.failureMessage.trim()}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {needsAuthHandoff && (
+              <>
+                <button
+                  type="button"
+                  disabled={!onOpenSchoolLogin}
+                  onClick={() => onOpenSchoolLogin?.()}
+                  className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)]"
+                >
+                  {t('openLoginWindow')}
+                </button>
+                {onRecheckLogin && (
+                  <button
+                    type="button"
+                    onClick={() => onRecheckLogin()}
+                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                  >
+                    {t('resumeAfterLogin')}
+                  </button>
+                )}
+              </>
+            )}
+
+            {needsExternalHandoff && (
+              <>
+                <button
+                  type="button"
+                  disabled={!onOpenExternalItem && !onIssueAction}
+                  onClick={() => {
+                    if (onOpenExternalItem) onOpenExternalItem(item);
+                    else onIssueAction?.(item, 'open_original');
+                  }}
+                  className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                >
+                  {t('openSystemBrowser')}
+                </button>
+                <button
+                  type="button"
+                  disabled={!onClaimLocalFile}
+                  onClick={() => {
+                    setClaimingItemId((prev) => (prev === item.itemId ? null : item.itemId));
+                    setClaimPathDraft('');
+                  }}
+                  className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--button-primary-bg)] px-2.5 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)]"
+                >
+                  {t('claimLocalFile')}
+                </button>
+              </>
+            )}
+
+            {isReadOnlyOrNotEntitled && (
+              <button
+                type="button"
+                disabled={!onOpenExternalItem && !onIssueAction}
+                onClick={() => {
+                  if (onOpenExternalItem) onOpenExternalItem(item);
+                  else onIssueAction?.(item, 'open_original');
+                }}
+                className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+              >
+                {t('open_original')}
+              </button>
+            )}
+
+            {isNeedsReview && explicitState === 'NEEDS_REVIEW' && (
+              <>
+                {onIssueAction && (
+                  <button
+                    type="button"
+                    onClick={() => onIssueAction(item, 'view_file')}
+                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                  >
+                    {t('view_file')}
+                  </button>
+                )}
+                {onClaimLocalFile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setClaimingItemId((prev) => (prev === item.itemId ? null : item.itemId));
+                      setClaimPathDraft('');
+                    }}
+                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                  >
+                    {t('claimLocalFile')}
+                  </button>
+                )}
+              </>
+            )}
+
+            {!explicitState &&
+              legacyActions.map((act) => (
+                <button
+                  key={act}
+                  type="button"
+                  onClick={() => onIssueAction?.(item, act)}
+                  className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                >
+                  {t(act)}
+                </button>
+              ))}
+
+            {explicitState === 'RATE_LIMITED' && resolvedState === 'RATE_LIMITED' && onRecheckLogin && (
+              <button
+                type="button"
+                onClick={() => onRecheckLogin()}
+                className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+              >
+                {t('retry')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isClaimOpen && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--paper-inset)] p-2">
+            <input
+              type="text"
+              data-testid={`literature-claim-path-input-${item.itemId}`}
+              value={claimPathDraft}
+              onChange={(e) => setClaimPathDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleSubmitLocalClaim(item);
+              }}
+              placeholder={t('claimFilePlaceholder')}
+              aria-label={t('claimFilePlaceholder')}
+              className="h-7 min-w-0 flex-1 rounded-md border border-[var(--line-strong)] bg-[var(--paper)] px-2 font-mono text-xs text-[var(--ink)] placeholder:text-[var(--ink-subtle)] focus:border-[var(--focus-border)] focus:outline-none"
+            />
+            <button
+              type="button"
+              data-testid={`literature-claim-submit-${item.itemId}`}
+              disabled={claimSubmitting || !claimPathDraft.trim()}
+              onClick={() => void handleSubmitLocalClaim(item)}
+              className="inline-flex h-7 shrink-0 items-center rounded-md bg-[var(--button-primary-bg)] px-2.5 text-xs font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:opacity-45"
+            >
+              {t('claimFileSubmit')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setClaimingItemId(null);
+                setClaimPathDraft('');
+              }}
+              className="inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2 text-xs text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+            >
+              {t('claimFileCancel')}
+            </button>
+          </div>
+        )}
+
+        {claimFeedback && (
+          <div
+            data-testid={`literature-claim-feedback-${item.itemId}`}
+            className={`rounded-md border px-2.5 py-1.5 text-xs ${
+              claimFeedback.ok
+                ? 'border-[var(--line)] bg-[var(--paper-inset)] text-[var(--success)]'
+                : 'border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] text-[var(--ink)]'
+            }`}
+          >
+            {claimFeedback.message}
+          </div>
+        )}
+      </div>
+    );
   };
 
   if (isCompleted) {
@@ -166,7 +643,7 @@ export function LiteratureBatchProgressCard({
               aria-hidden="true"
               className="h-2 w-2 shrink-0 rounded-full bg-[var(--success)]"
             />
-            <span className="tabular-nums">{t('stored', { n: counts.completed })}</span>
+            <span className="tabular-nums">{t('stored', { n: verifiedCount })}</span>
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -190,6 +667,19 @@ export function LiteratureBatchProgressCard({
             >
               {t('library')}
             </button>
+
+            {showZoteroButton && (
+              <button
+                type="button"
+                data-testid="literature-zotero-push-btn"
+                disabled={!zoteroAvailable || !onSaveToZotero}
+                title={zoteroAvailable ? t('pushZotero') : t('zoteroOffline')}
+                onClick={() => onSaveToZotero?.()}
+                className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+              >
+                {t('pushZotero')}
+              </button>
+            )}
 
             <div
               className="relative inline-flex"
@@ -258,45 +748,37 @@ export function LiteratureBatchProgressCard({
           </div>
         </div>
 
-        {failedItems.length > 0 && (
+        {renderMetadataBadges()}
+        {renderRetractionBanners()}
+
+        {loginNotice && (
+          <div
+            data-testid="literature-login-notice"
+            className="border-b border-[var(--line-subtle)] bg-[var(--accent-warm-subtle)] px-4 py-2 text-xs text-[var(--ink)]"
+          >
+            {loginNotice}
+          </div>
+        )}
+
+        {attentionItems.length > 0 && (
           <div className="space-y-2.5 px-4 py-3">
-            <div className="text-xs leading-[1.55] font-semibold text-[var(--ink-secondary)] tabular-nums">
-              {t('issues', { n: failedItems.length })}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs leading-[1.55] font-semibold text-[var(--ink-secondary)] tabular-nums">
+                {t('issues', { n: attentionItems.length })}
+              </div>
+              {onRetryMissing && (
+                <button
+                  type="button"
+                  data-testid="literature-retry-missing-btn"
+                  onClick={() => onRetryMissing()}
+                  className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                >
+                  {t('retryMissing')}
+                </button>
+              )}
             </div>
             <div className="divide-y divide-[var(--line-subtle)]">
-              {failedItems.map((item) => {
-                const actions = resolveFailureActions(item);
-                return (
-                  <div
-                    key={item.itemId}
-                    data-testid={`literature-issue-row-${item.itemId}`}
-                    className="flex flex-wrap items-center justify-between gap-3 py-2"
-                  >
-                    <div className="flex min-w-0 flex-1 basis-40 flex-col gap-0.5">
-                      <span className="truncate text-sm leading-[1.55] font-medium text-[var(--ink)]">
-                        {formatItemTitle(item)}
-                      </span>
-                      <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
-                        {item.failureMessage?.trim() ||
-                          t(item.failureCode ?? 'no_legal_free_fulltext') +
-                            (item.retryAfterIso ? ' · ' + item.retryAfterIso : '')}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {actions.map((act) => (
-                        <button
-                          key={act}
-                          type="button"
-                          onClick={() => onIssueAction?.(item, act)}
-                          className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
-                        >
-                          {t(act)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
+              {attentionItems.map((item) => renderAttentionItemRow(item))}
             </div>
           </div>
         )}
@@ -360,6 +842,18 @@ export function LiteratureBatchProgressCard({
           />
         </div>
       </div>
+
+      {renderMetadataBadges()}
+      {renderRetractionBanners()}
+
+      {loginNotice && (
+        <div
+          data-testid="literature-login-notice"
+          className="border-b border-[var(--line-subtle)] bg-[var(--accent-warm-subtle)] px-4 py-2 text-xs text-[var(--ink)]"
+        >
+          {loginNotice}
+        </div>
+      )}
 
       <div className="divide-y divide-[var(--line-subtle)]">
         {/* Direct downloads summary */}
@@ -616,7 +1110,8 @@ export function LiteratureBatchProgressCard({
                             >
                               <button
                                 type="button"
-                                disabled={!onSkipLoginItems} role="menuitem"
+                                disabled={!onSkipLoginItems}
+                                role="menuitem"
                                 onClick={() => {
                                   setOpenMenu(null);
                                   onSkipLoginItems?.();
@@ -627,7 +1122,8 @@ export function LiteratureBatchProgressCard({
                               </button>
                               <button
                                 type="button"
-                                disabled={!onRecheckLogin} role="menuitem"
+                                disabled={!onRecheckLogin}
+                                role="menuitem"
                                 onClick={() => {
                                   setOpenMenu(null);
                                   onRecheckLogin?.();
