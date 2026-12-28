@@ -596,21 +596,16 @@ impl MatterStore {
         }
         if action == "list" {
             if state.mode == trace::MatterEngineMode::V2Active {
-                let history = input["includeHistory"] == true || input["includeArchived"] == true;
                 let rows = state
                     .ledger
                     .as_ref()
                     .ok_or("Trace unavailable")?
-                    .list(live)
-                    .into_iter()
-                    .filter(|v| {
-                        (history || v["status"] != "archived")
-                            && v["id"]
-                                .as_str()
-                                .and_then(|id| state.snapshot.records.get(id))
-                                .is_some_and(|r| r.visible(caller))
-                    })
-                    .collect();
+                    .visible_list(
+                        live,
+                        caller,
+                        input["includeHistory"] == true,
+                        input["includeArchived"] == true,
+                    );
                 return Ok(Value::Array(rows));
             }
             let mut rows = Vec::new();
@@ -654,14 +649,12 @@ impl MatterStore {
         if !row.visible(caller) {
             return Err("Matter not found".into());
         }
-        if state.legacy_history_ids.contains(&row.id) {
-            return if action == "get" {
-                row.project(&self.root, true, true, live)
-            } else {
-                Err("Read-only matter".into())
-            };
+        let legacy = state.legacy_history_ids.contains(&row.id);
+        if legacy && action != "get" {
+            return Err("Read-only matter".into());
         }
-        if matches!(action, "get" | "deliver" | "accept")
+        if !legacy
+            && matches!(action, "get" | "deliver" | "accept")
             && !matches!(row.status, Status::Delivered | Status::Archived)
             && row.invalidate()
         {
@@ -674,7 +667,7 @@ impl MatterStore {
         }
         if action == "get" {
             // Report drift without modifying sealed evidence or reviving any watchers.
-            let mut out = row.project(&self.root, true, false, live)?;
+            let mut out = row.project(&self.root, true, legacy, live)?;
             for (i, d) in row.deliverables.iter().enumerate() {
                 if d.sha256.is_some()
                     && (matches!(row.status, Status::Delivered | Status::Archived)

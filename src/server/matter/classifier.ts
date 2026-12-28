@@ -3,7 +3,7 @@ export type MatterLightweightClassifier = (input: {
   quote: string;
   titles: string[];
   phase: 'dispatch' | 'question';
-}, signal: AbortSignal) => Promise<{ intent?: 'new' | 'continue' | 'query'; title?: string; asks?: boolean }>;
+}, signal: AbortSignal) => Promise<{ intent?: 'new' | 'continue' | 'query' | 'confirmation'; title?: string; asks?: boolean }>;
 
 function excerpt(value: string) {
   return /secret|credential|password|token|key|\.env|https?:|@|[\\/]|[a-z0-9_-]{24}/i.test(value)

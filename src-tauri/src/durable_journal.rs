@@ -77,6 +77,40 @@ where
         })
     }
 
+    /// Fail closed without ever opening the repair path. The owner must hold
+    /// its writer lock across validation and all subsequent appends.
+    pub(crate) fn open_strict(
+        path: PathBuf,
+        record_id: &str,
+        schema_version: u32,
+        max_line_bytes: usize,
+    ) -> Result<(Self, Vec<DurableJournalEntry<Event>>), String> {
+        validate_configuration(record_id, schema_version, max_line_bytes)?;
+        ensure_regular_or_missing(&path)?;
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            File::create_new(&path)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        let (entries, end) =
+            read_valid_prefix::<Event>(&path, record_id, schema_version, max_line_bytes)?;
+        if end != path.metadata().map_err(|e| e.to_string())?.len() {
+            return Err("Incomplete or oversized journal record".into());
+        }
+        let next_seq = entries.last().map_or(1, |e| e.seq.saturating_add(1));
+        Ok((
+            Self {
+                path,
+                record_id: record_id.into(),
+                schema_version,
+                max_line_bytes,
+                next_seq,
+                event: PhantomData,
+            },
+            entries,
+        ))
+    }
+
     pub fn append(
         &mut self,
         wall_time_ms: i64,

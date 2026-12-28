@@ -5326,6 +5326,26 @@ describe('QA CLI P1/P2 server contracts', () => {
     }
   });
 
+  it.each(['query', 'confirmation'] as const)('respects %s classification unless explicitly a task', async (intent) => {
+    sessionEngineMocks.state.context = { sessionId: 's', workspacePath: '/workspace' };
+    const reporter = await import('./session-engine/activity-reporter');
+    const token = vi.spyOn(reporter, 'currentSessionActivityToken').mockReturnValue('host-token');
+    const { setMatterClassifier } = await import('./matter/classifier');
+    setMatterClassifier(async () => ({ intent, title: 'Fresh' }));
+    try {
+      mockMatterCreateStore([], { id: 'matter-new', title: 'Fresh', progressSummary: '' });
+      const { handleMatter } = await import('./admin-api');
+      const sourceAnchor = { quote: 'Progress?' };
+      expect(await handleMatter('create', { sourceAnchor })).toMatchObject({ created: false, data: { skipped: true, intent } });
+      expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/matter/create')).toBe(false);
+      await handleMatter('create', { sourceAnchor, matterDeclaration: { intent: 'task' } });
+      expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/matter/create')).toBe(true);
+    } finally {
+      setMatterClassifier();
+      token.mockRestore();
+    }
+  });
+
   it('creates a new Matter normally when the current turn has no existing candidate (BUG-002)', async () => {
     sessionEngineMocks.state.context = { sessionId: 's', workspacePath: '/workspace' };
     const reporter = await import('./session-engine/activity-reporter');

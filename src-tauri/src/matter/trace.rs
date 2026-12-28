@@ -1,6 +1,6 @@
 //! Host-only execution facts. The legacy writer owns the lock and authorization.
 use super::*;
-use crate::durable_journal::{recover_and_read, DurableRecordJournal};
+use crate::durable_journal::DurableRecordJournal;
 use crate::task::write_atomic_text;
 use collector::ArtifactRef;
 use std::{collections::BTreeSet, fs};
@@ -57,6 +57,15 @@ struct Matter {
     team_id: String,
     workspace_id: String,
     owner_employee_id: String,
+    // Keep absent defaults out of old journal checksums.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    participant_employee_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    watcher_generations: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppressed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_history: bool,
     revision: u64,
     title: String,
     source_anchor: SourceAnchor,
@@ -74,6 +83,56 @@ struct Matter {
 pub(crate) fn title(s: &str) -> Option<String> {
     let t = excerpt(s);
     (!t.is_empty()).then_some(t)
+}
+fn asks_user(text: &str) -> bool {
+    let text = text.trim_end();
+    if !text.ends_with(['?', '？']) || text.matches("\x60\x60\x60").count() % 2 == 1 {
+        return false;
+    }
+    let line = text
+        .lines()
+        .next_back()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if line.starts_with(['>', '"', '“', '「', '\x60'])
+        || line.contains("://")
+        || line.contains("难道")
+    {
+        return false;
+    }
+    let last = line
+        .rsplit(['。', '！', '!', '；'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    [
+        "请确认",
+        "需要你",
+        "需要您",
+        "是否",
+        "你希望",
+        "您希望",
+        "你想",
+        "您想",
+        "请问",
+        "要不要",
+        "可以吗",
+        "还是",
+        "继续吗",
+        "同意吗",
+        "确认吗",
+        "选哪个",
+        "would you",
+        "do you",
+        "should i",
+        "shall i",
+        "please confirm",
+        "which option",
+        "can you",
+    ]
+    .iter()
+    .any(|prompt| last.contains(prompt))
 }
 fn excerpt(s: &str) -> String {
     if collector::sensitive(s) {
@@ -126,7 +185,8 @@ impl Ledger {
             Err(e) => return Err(err(e)),
         };
         let path = dir.join("wal.jsonl");
-        for entry in recover_and_read::<Event>(&path, ID, 1, LIMIT)? {
+        let (writer, entries) = DurableRecordJournal::<Event>::open_strict(path, ID, 1, LIMIT)?;
+        for entry in entries {
             if entry.event.seq <= data.seq {
                 continue;
             }
@@ -138,7 +198,7 @@ impl Ledger {
         Ok(Self {
             dir,
             data,
-            writer: Some(DurableRecordJournal::open(path, ID, 1, LIMIT)?),
+            writer: Some(writer),
             comparisons: Default::default(),
         })
     }
@@ -170,13 +230,57 @@ impl Ledger {
             let path = self.dir.join("wal.jsonl");
             self.writer = None;
             write_atomic_text(&path, "")?;
-            self.writer = Some(DurableRecordJournal::open(path, ID, 1, LIMIT)?);
+            self.writer = Some(DurableRecordJournal::open_strict(path, ID, 1, LIMIT)?.0);
         }
         Ok(())
     }
     pub fn observe(&mut self, r: &MatterRecord) -> Result<(), String> {
+        self.sync(r, false)
+    }
+    pub fn has_archive(&self, id: &str, legacy: bool) -> bool {
+        self.data
+            .rows
+            .get(id)
+            .is_some_and(|r| r.archived && r.legacy_history == legacy)
+    }
+    pub fn suppress(&mut self, id: &str) -> Result<(), String> {
+        let Some(mut r) = self.data.rows.get(id).filter(|r| !r.suppressed).cloned() else {
+            return Ok(());
+        };
+        r.suppressed = true;
+        r.trace.actions.push(json!({"kind":"remove","atMs":now()}));
+        self.commit(format!("suppress:{id}"), r)
+    }
+    pub fn reconcile_removed(
+        &mut self,
+        snapshot: &storage::Snapshot,
+        history: &BTreeMap<String, MatterRecord>,
+    ) -> Result<(), String> {
+        let ids: Vec<_> = self
+            .data
+            .rows
+            .keys()
+            .filter(|id| {
+                !snapshot.records.contains_key(*id)
+                    && !snapshot.archived.contains(*id)
+                    && !history.contains_key(*id)
+            })
+            .cloned()
+            .collect();
+        for id in ids {
+            self.suppress(&id)?;
+        }
+        Ok(())
+    }
+    pub fn sync(&mut self, r: &MatterRecord, legacy_history: bool) -> Result<(), String> {
         let prior = self.data.rows.get(&r.id);
-        if prior.is_some_and(|p| p.revision >= r.revision) {
+        if prior.is_some_and(|p| {
+            p.revision >= r.revision
+                && p.legacy_history == legacy_history
+                && p.participant_employee_ids == r.participant_employee_ids
+                && p.watcher_generations == r.watcher_generations
+                && p.archived == (r.status == Status::Archived)
+        }) {
             return Ok(());
         }
         let mut trace = prior.map(|p| p.trace.clone()).unwrap_or_default();
@@ -248,12 +352,16 @@ impl Ledger {
             }
         }
         self.commit(
-            format!("row:{}:{}", r.id, r.revision),
+            format!("sync:{}:{}:{legacy_history}", r.id, r.revision),
             Matter {
                 id: r.id.clone(),
                 team_id: r.team_id.clone(),
                 workspace_id: r.workspace_id.clone(),
                 owner_employee_id: r.owner_employee_id.clone(),
+                participant_employee_ids: r.participant_employee_ids.clone(),
+                watcher_generations: r.watcher_generations.clone(),
+                suppressed: false,
+                legacy_history,
                 revision: r.revision,
                 title,
                 source_anchor: anchor,
@@ -362,19 +470,45 @@ impl Ledger {
         }
         r.updated_at_ms = now();
         r.trace.final_reply = Some(
-            json!({"messageId":message,"atMs":r.updated_at_ms,"asksUserQuestion":text.trim_end().ends_with(['?','？'])}),
+            json!({"messageId":message,"atMs":r.updated_at_ms,"asksUserQuestion":r.blocked || asks_user(text)}),
         );
         self.commit(key, r)
     }
-    pub fn list(&self, live: &LiveActivityEvidence) -> Vec<Value> {
+    #[cfg(test)]
+    fn list(&self, live: &LiveActivityEvidence) -> Vec<Value> {
+        self.visible_list(live, None, false, false)
+    }
+    pub fn visible_list(
+        &self,
+        live: &LiveActivityEvidence,
+        caller: Option<&Caller>,
+        history: bool,
+        archived: bool,
+    ) -> Vec<Value> {
         self.data
             .rows
             .values()
+            .filter(|r| {
+                r.visible(caller)
+                    && (archived
+                        || if history {
+                            !r.archived || r.legacy_history
+                        } else {
+                            !r.legacy_history
+                        })
+            })
             .map(|r| r.project(live, false))
+            .filter(|v| history || archived || v["status"] != "archived")
             .collect()
     }
     pub fn detail(&self, id: &str, live: &LiveActivityEvidence) -> Option<Value> {
-        Some(self.data.rows.get(id)?.project(live, true))
+        Some(
+            self.data
+                .rows
+                .get(id)
+                .filter(|r| !r.suppressed)?
+                .project(live, true),
+        )
     }
     pub fn stats(&self, team: &str, records: &BTreeMap<String, MatterRecord>) -> Value {
         let own = || self.data.rows.values().filter(|r| r.team_id == team);
@@ -385,6 +519,33 @@ impl Ledger {
     }
 }
 impl Matter {
+    fn visible(&self, caller: Option<&Caller>) -> bool {
+        !self.suppressed
+            && caller.is_none_or(|c| {
+                if self.team_id != c.team_id || self.source_anchor.channel_kind == "im_group" {
+                    return false;
+                }
+                if (!c.bound_only || c.delegated)
+                    && self.source_anchor.session_id == c.session_id
+                    && self.source_anchor.channel_kind == c.channel_kind
+                {
+                    return true;
+                }
+                if self.confidence_tier != Confidence::Confirmed {
+                    return false;
+                }
+                if let Some(w) = &c.watcher {
+                    return self.workspace_id == w.workspace
+                        && w.parents.contains(&self.id)
+                        && self.watcher_generations.get(&w.task_id) == Some(&w.generation);
+                }
+                c.bound_only
+                    && c.employee_ids.iter().any(|id| {
+                        id == &self.owner_employee_id || self.participant_employee_ids.contains(id)
+                    })
+            })
+    }
+
     fn project(&self, live: &LiveActivityEvidence, detail: bool) -> Value {
         let ts = now();
         let age = ts.saturating_sub(self.updated_at_ms);
@@ -422,20 +583,21 @@ impl Matter {
             }
         }
         let reply = self.trace.final_reply.as_ref();
-        let needs = self.blocked || reply.is_some_and(|v| v["asksUserQuestion"] == true);
-        let done = reply.is_some() || self.delivered;
-        if !self.trace.interrupted && !done && !needs && evidence.is_empty() && age < hour / 2 {
-            evidence.push(json!({"kind":"confirming_result","until":self.updated_at_ms+hour/2}));
-        }
+        let needs = !self.legacy_history
+            && (self.blocked || reply.is_some_and(|v| v["asksUserQuestion"] == true));
+        let done = !self.legacy_history && (reply.is_some() || self.delivered);
         let primary = || {
             self.trace
                 .artifacts
                 .values()
                 .filter(|a| a.role == "primary")
         };
-        let awaiting = primary().any(|a| a.pr_state == "open");
+        let awaiting = !self.legacy_history && primary().any(|a| a.pr_state == "open");
         if awaiting {
             evidence.push(json!({"kind":"awaiting_merge"}));
+        }
+        if self.legacy_history || self.archived {
+            evidence.clear();
         }
         let muted = needs && age >= 72 * hour;
         let (status, section) = if self.archived
@@ -463,6 +625,9 @@ impl Matter {
         };
         let mut out = json!({
             "id":self.id,
+            "legacyHistory":self.legacy_history,
+            "confirmingResult":status=="dormant"&&!self.legacy_history&&!self.trace.interrupted&&age<hour/2,
+            "dormantGraceElapsed":status=="dormant"&&age>=hour/2,
             "executor":self.owner_employee_id,
             "activity":evidence.first(),
             "title":self.title,
@@ -615,7 +780,32 @@ pub(crate) fn settled(
     hint: Option<&Value>,
     source: &crate::sidecar::SessionProcessSource,
 ) -> Result<(), String> {
-    let store = ipc::store()?;
+    let eligible = matches!(
+        source.active_turn_origin,
+        Some(
+            crate::session_activity::TurnOriginKind::Desktop
+                | crate::session_activity::TurnOriginKind::ImPrivate
+        )
+    );
+    settle_in(
+        ipc::store()?,
+        session,
+        turn,
+        workspace,
+        chain,
+        hint,
+        eligible.then_some(|| crate::management_api::matter::direct_input(source)),
+    )
+}
+fn settle_in(
+    store: &MatterStore,
+    session: &str,
+    turn: &str,
+    workspace: &Path,
+    chain: Option<&lifecycle::Chain>,
+    hint: Option<&Value>,
+    direct: Option<impl FnOnce() -> Option<Value>>,
+) -> Result<(), String> {
     if !crate::session_transcript::is_valid_session_id(session) {
         return Ok(());
     }
@@ -654,15 +844,7 @@ pub(crate) fn settled(
                 return Ok(());
             }
             Some((r.id.clone(), r.revision, r.created_at_ms))
-        } else if chain.is_some()
-            || !matches!(
-                source.active_turn_origin,
-                Some(
-                    crate::session_activity::TurnOriginKind::Desktop
-                        | crate::session_activity::TurnOriginKind::ImPrivate
-                )
-            )
-        {
+        } else if state.mode != MatterEngineMode::V2Active || chain.is_some() || direct.is_none() {
             return Ok(());
         } else {
             None
@@ -697,17 +879,7 @@ pub(crate) fn settled(
                 && block["name"].as_str().is_some_and(|n| {
                     matches!(
                         n,
-                        "Write"
-                            | "Edit"
-                            | "MultiEdit"
-                            | "Bash"
-                            | "Read"
-                            | "WebSearch"
-                            | "WebFetch"
-                            | "Grep"
-                            | "Glob"
-                            | "apply_patch"
-                            | "exec_command"
+                        "Write" | "Edit" | "MultiEdit" | "Bash" | "apply_patch" | "exec_command"
                     )
                 })
             {
@@ -733,23 +905,21 @@ pub(crate) fn settled(
         if text.trim().is_empty() {
             return Ok(());
         }
-        let (id, revision, created) = if let Some(existing) = identity {
-            existing
-        } else {
-            // A terminal event alone is insufficient to promote a conversation.
-            if !action {
-                return Ok(());
+        let mut seen = BTreeSet::new();
+        edits.retain(|v| seen.insert(v.clone()));
+        for path in hint
+            .and_then(|v| v["editPaths"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 2048)
+            .take(64)
+        {
+            if seen.insert(path.to_owned()) {
+                edits.push(path.to_owned());
             }
-            let Some(input) = crate::management_api::matter::direct_input(source) else {
-                return Ok(());
-            };
-            let file = format!("file:{turn}");
-            let mut proof = ownership::Evidence::default();
-            let (r, _, _) = store.dispatch_with_keys(input, &file, session, &mut proof)?;
-            store.finish_with_keys(&file, session, false, now(), &[])?;
-            let r = store.lock()?.get(required(&r, "id")?)?;
-            (r.id, r.revision, r.created_at_ms)
-        };
+        }
+        let created = identity.as_ref().map_or_else(now, |v| v.2);
         let start = p
             .turns
             .get(turn)
@@ -760,6 +930,27 @@ pub(crate) fn settled(
             .map_or(created, |t| created.min(t.timestamp_millis()));
         // Never hash user files or read transcripts under the single-writer lock.
         let items = collector::collect(&text, &edits, workspace, start);
+        let (id, revision, _) = if let Some(existing) = identity {
+            existing
+        } else {
+            // A terminal event alone is insufficient to promote a conversation.
+            if !action
+                && !items
+                    .values()
+                    .any(|a| a.role == "primary" && (a.evidence == "verified" || a.kind == "pr"))
+            {
+                return Ok(());
+            }
+            let Some(input) = direct.and_then(|f| f()) else {
+                return Ok(());
+            };
+            let file = format!("file:{turn}");
+            let mut proof = ownership::Evidence::default();
+            let (r, _, _) = store.dispatch_with_keys(input, &file, session, &mut proof)?;
+            store.finish_with_keys(&file, session, false, now(), &[])?;
+            let r = store.lock()?.get(required(&r, "id")?)?;
+            (r.id, r.revision, r.created_at_ms)
+        };
         let mut state = store.lock()?;
         if let Some(l) = state.ledger.as_mut() {
             if let Some(row) = l
