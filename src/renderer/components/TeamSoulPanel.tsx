@@ -1,3 +1,4 @@
+import { openTeamMemory } from '@/features/knowledge/memoryNavigation';
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { join } from '@tauri-apps/api/path';
@@ -423,7 +424,17 @@ const TeamSoulPanel = forwardRef<TeamSoulPanelRef, TeamSoulPanelProps>(
           </div>
         </div>
 
-        {ownerProfileOpen ? (
+        {!ownerProfileOpen && activeDoc === 'memory' ? (
+          <button
+            className="m-auto rounded-lg border border-[var(--line)] px-4 py-2 text-sm"
+            onClick={async () => {
+              const project = projectProp ?? (await loadProjects()).find(p => workspacePathsEqual(p.path, agentDir));
+              openTeamMemory(project?.id);
+            }}
+          >
+            记忆管理
+          </button>
+        ) : ownerProfileOpen ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--line)] px-6 py-2.5">
               <div className="flex min-w-0 items-center gap-2">

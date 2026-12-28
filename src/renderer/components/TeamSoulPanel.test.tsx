@@ -127,7 +127,11 @@ describe('TeamSoulPanel', () => {
     expect(await screen.findByText('# Content of .claude/rules/02-SOUL.md')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: 'MEMORY.md' }));
-    expect(await screen.findByText('# Content of .claude/rules/04-MEMORY.md')).toBeInTheDocument();
+    const jump = vi.fn();
+    window.addEventListener('open-team-memory', jump);
+    fireEvent.click(await screen.findByText('记忆管理'));
+    await waitFor(() => expect(jump).toHaveBeenCalled());
+    window.removeEventListener('open-team-memory', jump);
   });
 
   it('opens the L0 global user profile USER.md from the top bar', async () => {

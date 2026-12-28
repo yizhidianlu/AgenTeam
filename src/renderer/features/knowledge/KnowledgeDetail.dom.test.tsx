@@ -347,8 +347,9 @@ describe('KnowledgeDetail', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: tl('knowledge.search.run') }));
 
-    expect(await screen.findByTestId('kb-search-mode')).toHaveTextContent('BM25');
-    expect(screen.getByText('Core owner boundary details.')).toBeInTheDocument();
+    expect((await screen.findByText('owner boundary', { selector:'mark' })).closest('p')).toHaveTextContent('Core owner boundary details.');
+    expect(screen.queryByTestId('kb-search-mode')).toBeNull();
+
     expect(screen.queryByText('第页')).not.toBeInTheDocument();
 
     const openButtons = screen.getAllByRole('button', { name: tl('knowledge.search.openSource') });

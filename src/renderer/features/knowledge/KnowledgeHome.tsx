@@ -1,3 +1,5 @@
+import { patchAgentConfig } from '@/config/services/agentConfigService';
+import { curatorAgentOptions } from './curatorAgentOptions';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -13,22 +15,29 @@ import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 interface KnowledgeHomeProps {
   isActive?: boolean;
+  embedded?: boolean;
+  selected?: string | null;
+  onSelect?: (id: string | null) => void;
+  sheet?: boolean;
+  closeSheet?: () => void;
 }
 
 /**
  * Knowledge landing (the knowledge stream) & in-page detail host. The Rust Store is the only authority:
  * every mutation or `knowledge:changed` event refetches instead of patching a local copy.
  */
-export default function KnowledgeHome({ isActive = true }: KnowledgeHomeProps) {
+export default function KnowledgeHome({ isActive = true, embedded, selected, onSelect, sheet, closeSheet }: KnowledgeHomeProps) {
   const { t, i18n } = useTranslation('launcher');
-  const { config, projects } = useConfig();
+  const { config, projects, refreshConfig } = useConfig();
   const toast = useToast();
   const toastRef = useRef(toast);
   useLayoutEffect(() => {
     toastRef.current = toast;
   }, [toast]);
 
-  const [selectedKbId, setSelectedKbId] = useState<string | null>(null);
+  const [localId, setLocalId] = useState<string | null>(null);
+  const selectedKbId = embedded ? selected : localId;
+  const setSelectedKbId = onSelect ?? setLocalId;
   const [bases, setBases] = useState<KnowledgeBaseRecord[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -110,11 +119,11 @@ export default function KnowledgeHome({ isActive = true }: KnowledgeHomeProps) {
     }
   };
 
-  if (selectedKbId) {
-    const initialBase = bases?.find((base) => base.id === selectedKbId);
+  function detail(id: string) {
+    const initialBase = bases?.find((base) => base.id === id);
     return (
       <KnowledgeDetail
-        kbId={selectedKbId}
+        key={id} kbId={id}
         initialBase={initialBase}
         isActive={isActive}
         onBack={() => {
@@ -128,6 +137,8 @@ export default function KnowledgeHome({ isActive = true }: KnowledgeHomeProps) {
       />
     );
   }
+
+  if (!embedded && selectedKbId) return detail(selectedKbId);
 
   const createForm = creating ? (
     <form
@@ -176,6 +187,46 @@ export default function KnowledgeHome({ isActive = true }: KnowledgeHomeProps) {
       </div>
     </form>
   ) : undefined;
+
+  if (embedded) {
+    const current = bases?.find(b => b.id === selectedKbId) ?? bases?.[0];
+    const agents = config.agents ?? [];
+    const available = curatorAgentOptions(projects, agents, '');
+    return <>
+      <aside className={sheet ? 'is-open' : ''}>
+        <h3>用户知识库</h3>
+        {bases?.map(base => (
+          <button key={base.id} aria-pressed={!creating && current?.id === base.id}
+            onClick={() => { setCreating(false); setSelectedKbId(base.id); closeSheet?.(); }}>
+            <span className="truncate">{base.name}</span>
+          </button>
+        ))}
+        <button onClick={() => { setCreating(true); closeSheet?.(); }}>＋ {t('knowledge.create')}</button>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col">
+        {creating ? <div className="mem-reader w-full">{createForm}</div> : loadFailed ?
+          <button onClick={() => void reload()}>{t('knowledge.retry')}</button> : current ? <>
+          <div className="flex flex-wrap items-center gap-2 px-6 pt-3">
+            使用团队
+            {available.map(team => {
+              const ids = agents.find(agent => agent.id === team.id)?.knowledgeBaseIds ?? [];
+              const bound = ids.includes(current.id);
+              return <button key={team.id} aria-pressed={bound} disabled={busy} onClick={async () => {
+                setBusy(true);
+                try {
+                  await patchAgentConfig(team.id, { knowledgeBaseIds: bound ? ids.filter(id => id !== current.id) : [...ids, current.id] });
+                  await refreshConfig();
+                } catch { toast.error(t('knowledge.errors.unknown')); }
+                finally { setBusy(false); }
+              }}>{team.name}</button>;
+            })}
+            <small>新会话生效</small>
+          </div>
+          <div className="min-h-0 flex-1">{detail(current.id)}</div>
+        </> : bases && <button onClick={() => setCreating(true)}>{t('knowledge.create')}</button>}
+      </main>
+    </>;
+  }
 
   return (
     <div className="h-full min-h-0 w-full" data-testid="knowledge-libraries">

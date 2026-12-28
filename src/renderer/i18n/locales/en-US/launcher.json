@@ -1,7 +1,7 @@
 {
   "memory": {
     "chat": "Chat",
-    "title": "Agent Memory",
+    "title": "Memory Management",
     "stream": "Memory Stream",
     "activity": "Curation Activity",
     "profile": "Profile",
@@ -757,6 +757,7 @@
       "feeds": "Sources",
       "bases": "Knowledge bases",
       "feed": {
+        "plaud": "Plaud",
         "all": "All",
         "record": "Recordings & records",
         "imported": "Imported"

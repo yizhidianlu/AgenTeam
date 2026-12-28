@@ -92,6 +92,14 @@ describe('KnowledgeHome', () => {
     await i18n.changeLanguage('zh-CN');
   });
 
+  it('embeds only the library rail without requesting a second stream', async () => {
+    backend({ bases: [] });
+    const { container } = render(<ToastProvider><KnowledgeHome embedded /></ToastProvider>);
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_list', undefined));
+    expect(container.querySelectorAll('aside')).toHaveLength(1);
+    expect(mocks.invoke.mock.calls.some(([name]) => name === 'cmd_kb_stream')).toBe(false);
+  });
+
   it('shows the empty state with a create entry when there is no library', async () => {
     backend({ bases: [] });
     renderHome();

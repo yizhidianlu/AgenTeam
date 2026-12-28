@@ -1,7 +1,7 @@
 {
   "memory": {
     "chat": "对话",
-    "title": "智能体记忆",
+    "title": "记忆管理",
     "stream": "记忆流",
     "activity": "整理动态",
     "profile": "我",
@@ -445,7 +445,7 @@
       "tabsLabel": "知识库详情标签",
       "tabs": {
         "sources": "资料",
-        "search": "检索",
+        "search": "试搜",
         "wiki": "Wiki",
         "organize": "整理",
         "settings": "设置"
@@ -757,6 +757,7 @@
       "feeds": "数据源",
       "bases": "知识库",
       "feed": {
+        "plaud": "Plaud",
         "all": "全部",
         "record": "录音与记录",
         "imported": "导入的资料"
