@@ -21,11 +21,12 @@ import { isLiteratureDiscipline } from '../../shared/literatureConfig';
 import { getAgenTeamUserDir } from '../utils/project-user-config-sync';
 import {
   getGlobalLiteratureBrowserManager,
-  validateExternalBrowserUrl,
+  validateExternalBrowserUrlAsync,
   type LiteratureBrowserEngineManager,
 } from './literature-browser';
 import {
   collectLiteratureSecrets,
+  ensureLiteratureSecretsHydrated,
   readLiteratureConfigAsync,
   readLiteratureConfigInternal,
   testLiteratureConnectivity,
@@ -63,6 +64,8 @@ import { archivePaperSupplement } from './literature-supplements';
 import { verifyPdfContent, type ExpectedPaperIdentity } from './literature-verifier';
 
 const FORWARD_LOOP_HEADER = 'x-agenteam-literature-forwarded';
+const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB cap
+const FORWARD_TIMEOUT_MS = 30_000;
 
 export interface LiteratureRouteDeps {
   broadcast?: (event: string, data: unknown) => void;
@@ -172,13 +175,40 @@ async function forwardToGlobalSidecar(
 
   const method = request.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
-  const bodyBuffer = hasBody ? await request.arrayBuffer() : undefined;
-
   const fetchImpl = deps.fetchImpl ?? fetch;
+
   try {
+    const contentLengthRaw = request.headers.get('content-length');
+    if (contentLengthRaw) {
+      const declared = Number(contentLengthRaw);
+      if (Number.isFinite(declared) && declared > MAX_FORWARD_BODY_BYTES) {
+        return json(
+          {
+            success: false,
+            code: 'PAYLOAD_TOO_LARGE',
+            error: 'Literature forwarded request body exceeds 32 MiB limit',
+          },
+          413,
+        );
+      }
+    }
+
+    const bodyBuffer = hasBody ? await request.arrayBuffer() : undefined;
+    if (bodyBuffer && bodyBuffer.byteLength > MAX_FORWARD_BODY_BYTES) {
+      return json(
+        {
+          success: false,
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Literature forwarded request body exceeds 32 MiB limit',
+        },
+        413,
+      );
+    }
+
     const upstream = await fetchImpl(targetUrl, {
       method,
       headers: forwardHeaders,
+      signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
       ...(hasBody && bodyBuffer ? { body: bodyBuffer } : {}),
     });
     const respBytes = await upstream.arrayBuffer();
@@ -282,6 +312,9 @@ export async function handleLiteratureRoutes(
   }
 
   const userDir = deps.userDir;
+  if (!deps.secretVault) {
+    await ensureLiteratureSecretsHydrated(userDir);
+  }
   const ledger = deps.ledger ?? getGlobalLiteratureLedger();
   const rateLimiter = deps.rateLimiter ?? getGlobalLiteratureRateLimiter();
   const getJobQueue = () => resolveRouteJobQueue(deps, ledger, rateLimiter);
@@ -357,8 +390,11 @@ export async function handleLiteratureRoutes(
         email: internal.email,
         openAlexApiKey: internal.openAlexApiKey,
         fetchImpl: deps.fetchImpl,
+        rateLimiter,
       });
-      return json({ success: true, ...result });
+      const status =
+        result.rateLimited && result.resolved.length === 0 ? 429 : 200;
+      return json({ success: !result.rateLimited || result.resolved.length > 0, ...result }, status);
     } catch (error) {
       return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
     }
@@ -402,7 +438,59 @@ export async function handleLiteratureRoutes(
     }
   }
 
-  // POST /api/plugins/literature/institution/open-external — Cloudflare fallback external browser URL validation
+  // POST /api/plugins/literature/institution/open-login — open visible persistent browser for school login (P2-7)
+  if (
+    pathname === '/api/plugins/literature/institution/open-login' &&
+    request.method === 'POST'
+  ) {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        schoolId?: string;
+        persistence?: 'shared' | 'ephemeral';
+        batchSessionId?: string;
+        loginUrl?: string;
+      };
+      const internal = readLiteratureConfigInternal(userDir, {
+        secretVault: deps.secretVault,
+      }).config;
+      const schoolId =
+        body.schoolId?.trim() ||
+        internal.institution?.schoolId ||
+        internal.institution?.schoolName ||
+        'default';
+      const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      const opened = await mgr.openVisibleContext({
+        schoolId,
+        preferredEngine: internal.preferredBrowserEngine,
+        persistence: body.persistence ?? internal.institution?.sessionPersistence ?? 'shared',
+        batchSessionId: body.batchSessionId,
+      });
+      if (body.loginUrl) {
+        const validated = await validateExternalBrowserUrlAsync(body.loginUrl);
+        const page = await opened.context.newPage();
+        await page.goto(validated.toString(), { waitUntil: 'domcontentloaded' });
+      }
+      return json({
+        success: true,
+        schoolId,
+        engine: opened.engine,
+        profileDir: opened.profileDir,
+      });
+    } catch (error) {
+      const message = safeErrorMessage(error, userDir);
+      const unavailable = message.includes('BROWSER_KERNEL_UNAVAILABLE');
+      return json(
+        {
+          success: false,
+          ...(unavailable ? { code: 'BROWSER_KERNEL_UNAVAILABLE' } : {}),
+          error: message,
+        },
+        unavailable ? 503 : 400,
+      );
+    }
+  }
+
+  // POST /api/plugins/literature/institution/open-external — Cloudflare fallback external browser URL validation (with DNS private IP guard)
   if (
     pathname === '/api/plugins/literature/institution/open-external' &&
     request.method === 'POST'
@@ -412,7 +500,7 @@ export async function handleLiteratureRoutes(
       if (!body?.url || typeof body.url !== 'string') {
         return json({ success: false, error: 'url is required' }, 400);
       }
-      const validated = validateExternalBrowserUrl(body.url);
+      const validated = await validateExternalBrowserUrlAsync(body.url);
       if (deps.openExternalImpl) {
         await deps.openExternalImpl(validated.toString());
       }

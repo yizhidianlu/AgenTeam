@@ -930,3 +930,30 @@ export function getGlobalLiteratureJobQueue(options?: {
   }
   return sharedJobQueue;
 }
+
+/**
+ * Single authoritative startup entry for Global Sidecar crash recovery (P1-1).
+ * Initializes the job queue (which runs `reconcileOnStartup` WITH the ledger
+ * `onVerifiedOnDisk` backfill callback) and awaits completion of all ledger
+ * upserts so `papers/index.json`, `papers/library.bib`, and SQLite stay in sync.
+ */
+export async function initializeGlobalLiteratureQueueOnStartup(options?: {
+  onBroadcast?: LiteratureJobBroadcast;
+  userDir?: string;
+  ledger?: LiteratureLedgerService;
+  rateLimiter?: GlobalLiteratureRateLimiter;
+  fetchImpl?: typeof fetch;
+  executor?: LiteratureItemExecutor;
+}): Promise<LiteratureJobQueueService> {
+  const queue = options?.userDir
+    ? new LiteratureJobQueueService({
+        userDir: options.userDir,
+        ledger: options.ledger,
+        rateLimiter: options.rateLimiter,
+        executor: options.executor,
+        onBroadcast: options.onBroadcast,
+      })
+    : getGlobalLiteratureJobQueue(options);
+  await queue.flushPersistence();
+  return queue;
+}

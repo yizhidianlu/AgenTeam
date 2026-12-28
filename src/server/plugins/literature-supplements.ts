@@ -18,7 +18,8 @@ import type {
 } from '../../shared/literatureV3';
 
 const MAX_SUPPLEMENT_BYTES = 100 * 1024 * 1024; // 100 MiB safety cap
-const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const WINDOWS_RESERVED_NAME_RE =
+  /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
@@ -52,7 +53,8 @@ function validateSafeSegment(segment: string, label: string): string {
   ) {
     throw new Error(`Unsafe ${label} rejected: "${segment}"`);
   }
-  if (WINDOWS_RESERVED_NAME_RE.test(trimmed)) {
+  const strippedForDeviceCheck = trimmed.replace(/[. ]+$/, '');
+  if (WINDOWS_RESERVED_NAME_RE.test(strippedForDeviceCheck)) {
     throw new Error(`Windows reserved device name rejected for ${label}: "${segment}"`);
   }
   if (trimmed.endsWith('.') || trimmed.endsWith(' ')) {

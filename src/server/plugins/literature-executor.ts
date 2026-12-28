@@ -30,11 +30,13 @@ import {
 import type {
   LiteratureAccessState,
   LiteratureBatchResolvedWork,
+  LiteratureBatchResolveFailure,
   LiteratureBatchResolveResult,
 } from '../../shared/literatureV3';
 import { isValidLiteratureContactEmail, type LiteratureConfig } from '../../shared/literatureConfig';
 import {
   collectLiteratureSecrets,
+  ensureLiteratureSecretsHydrated,
   readLiteratureConfigInternal,
 } from './literature-config';
 import {
@@ -51,7 +53,10 @@ import {
   type GlobalLiteratureRateLimiter,
 } from './literature-rate-limiter';
 import { scrubSecretsFromText } from './literature-security';
-import type { LiteratureSqliteStore } from './literature-sqlite';
+import {
+  getLiteratureSqliteStore,
+  type LiteratureSqliteStore,
+} from './literature-sqlite';
 import {
   classifyLiteratureFailure,
   normalizeDoiForCompare,
@@ -99,10 +104,24 @@ export interface ProductionLiteratureExecutorOptions {
 
 const OPENALEX_MAX_DOI_BATCH_SIZE = 50;
 
+function parseRetryAfterSeconds(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+  }
+  return undefined;
+}
+
 /**
  * Resolve arbitrarily large DOI lists via OpenAlex in chunks of `<= 50` DOIs
- * per request, preserving deduplicated matches and unresolved inputs with zero
- * truncation (v3 Stage A fix for v2 50-DOI cap).
+ * per request, preserving deduplicated matches, explicit HTTP 429/5xx failure
+ * reporting (NEVER swallowing 429 as normal unresolved), and resumable offsets.
  */
 export async function batchResolveDoisWithOpenAlex(
   rawDois: readonly string[],
@@ -110,6 +129,7 @@ export async function batchResolveDoisWithOpenAlex(
     email?: string;
     openAlexApiKey?: string;
     fetchImpl?: typeof fetch;
+    rateLimiter?: GlobalLiteratureRateLimiter;
     timeoutMs?: number;
   },
 ): Promise<LiteratureBatchResolveResult> {
@@ -129,7 +149,16 @@ export async function batchResolveDoisWithOpenAlex(
   }
 
   const resolvedByNorm = new Map<string, LiteratureBatchResolvedWork>();
+  const queriedNorm = new Set<string>();
+  const unqueriedDois: string[] = [];
+  const failedBatches: LiteratureBatchResolveFailure[] = [];
   let batchCount = 0;
+  let partial = false;
+  let rateLimited = false;
+  let retryAfterSeconds: number | undefined;
+  let retryAfterIso: string | undefined;
+  let resumeFromOffset: number | undefined;
+  let warningMessage: string | undefined;
 
   for (let offset = 0; offset < normalizedInputs.length; offset += OPENALEX_MAX_DOI_BATCH_SIZE) {
     const chunk = normalizedInputs.slice(offset, offset + OPENALEX_MAX_DOI_BATCH_SIZE);
@@ -155,7 +184,61 @@ export async function batchResolveDoisWithOpenAlex(
         },
         signal: controller.signal,
       });
-      if (!resp.ok) continue;
+
+      if (resp.status === 429) {
+        const parsedRetryAfter = parseRetryAfterSeconds(resp.headers.get('retry-after'));
+        const cooldown = options?.rateLimiter?.recordRateLimitHit('openalex', {
+          retryAfterSeconds: parsedRetryAfter,
+        });
+        rateLimited = true;
+        partial = true;
+        retryAfterSeconds = parsedRetryAfter;
+        retryAfterIso =
+          cooldown?.resumeAtIso ??
+          (parsedRetryAfter !== undefined
+            ? new Date(Date.now() + parsedRetryAfter * 1000).toISOString()
+            : undefined);
+        resumeFromOffset = offset;
+        failedBatches.push({
+          batchIndex: batchCount - 1,
+          offset,
+          count: chunk.length,
+          status: 429,
+          ...(parsedRetryAfter !== undefined ? { retryAfterSeconds: parsedRetryAfter } : {}),
+          error: 'OpenAlex rate limit (HTTP 429)',
+        });
+        for (let rem = offset; rem < normalizedInputs.length; rem += 1) {
+          unqueriedDois.push(normalizedInputs[rem].raw);
+        }
+        warningMessage =
+          parsedRetryAfter !== undefined
+            ? `OpenAlex 触发限流（HTTP 429），建议 ${parsedRetryAfter} 秒后从第 ${offset + 1} 条继续`
+            : `OpenAlex 触发限流（HTTP 429），可稍后从第 ${offset + 1} 条继续`;
+        break;
+      }
+
+      if (!resp.ok) {
+        partial = true;
+        if (resumeFromOffset === undefined) resumeFromOffset = offset;
+        failedBatches.push({
+          batchIndex: batchCount - 1,
+          offset,
+          count: chunk.length,
+          status: resp.status,
+          error: `OpenAlex upstream error (HTTP ${resp.status})`,
+        });
+        for (const c of chunk) {
+          unqueriedDois.push(c.raw);
+        }
+        warningMessage =
+          warningMessage ?? `部分 OpenAlex 分批查询失败（HTTP ${resp.status}），已保留未查询 DOI 供重试`;
+        continue;
+      }
+
+      for (const c of chunk) {
+        queriedNorm.add(c.normalized);
+      }
+
       const data = (await resp.json()) as {
         results?: Array<{
           doi?: string;
@@ -211,6 +294,20 @@ export async function batchResolveDoisWithOpenAlex(
           oaPdfUrls,
         });
       }
+    } catch (error) {
+      partial = true;
+      if (resumeFromOffset === undefined) resumeFromOffset = offset;
+      failedBatches.push({
+        batchIndex: batchCount - 1,
+        offset,
+        count: chunk.length,
+        status: 0,
+        error: scrubSecretsFromText(error instanceof Error ? error.message : String(error)),
+      });
+      for (const c of chunk) {
+        unqueriedDois.push(c.raw);
+      }
+      warningMessage = warningMessage ?? '部分 OpenAlex 分批查询发生网络错误，已保留未查询 DOI 供重试';
     } finally {
       clearTimeout(timer);
     }
@@ -222,7 +319,7 @@ export async function batchResolveDoisWithOpenAlex(
     const hit = resolvedByNorm.get(item.normalized);
     if (hit) {
       resolved.push(hit);
-    } else {
+    } else if (queriedNorm.has(item.normalized)) {
       unresolved.push(item.raw);
     }
   }
@@ -230,8 +327,16 @@ export async function batchResolveDoisWithOpenAlex(
   return {
     totalRequested: normalizedInputs.length,
     batchCount,
+    partial,
+    rateLimited,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    ...(retryAfterIso ? { retryAfterIso } : {}),
+    ...(resumeFromOffset !== undefined ? { resumeFromOffset } : {}),
     resolved,
     unresolved,
+    unqueriedDois,
+    failedBatches,
+    ...(warningMessage ? { warningMessage } : {}),
   };
 }
 
@@ -965,7 +1070,16 @@ export function createProductionLiteratureItemExecutor(
   }
 
   return async (job: LiteratureJobRecord, item: LiteratureJobItem): Promise<LiteratureItemExecutionOutcome> => {
+    await ensureLiteratureSecretsHydrated(userDir);
     const { config, browserSessionReady } = readLiteratureConfigInternal(userDir);
+    const sqliteStore = options?.sqlite ?? (userDir ? getLiteratureSqliteStore(userDir) : undefined);
+    const schoolEntityId =
+      config.institution?.schoolId?.trim() ||
+      config.institution?.schoolName?.trim() ||
+      'default';
+    const currentAuthEpoch = sqliteStore
+      ? sqliteStore.getInstitutionAuthEpoch(schoolEntityId)
+      : 1;
     const secrets = collectLiteratureSecrets(config);
     const scrub = (msg: string): string => scrubSecretsFromText(msg, secrets);
     const sourcesPlan = resolveLiteratureSourcesPlan(config);
@@ -1157,6 +1271,7 @@ export function createProductionLiteratureItemExecutor(
       status: number,
       contentType: string | undefined,
       originLabel: { tier: string; name: string },
+      contentRange?: string,
     ):
       | { kind: 'accepted' }
       | { kind: 'mismatch'; outcome: LiteratureItemExecutionOutcome }
@@ -1169,10 +1284,13 @@ export function createProductionLiteratureItemExecutor(
           pmid: meta.pmid,
           pmcid: meta.pmcid,
           arxivId: meta.arxivId,
+          authors: meta.authors,
+          year: meta.year,
         },
         {
           status,
           contentType,
+          contentRange,
           quarantineDir: path.join(job.papersDir, '_quarantine'),
           quarantineFileName: `${safeStem}.pdf`,
         },
@@ -1359,10 +1477,17 @@ export function createProductionLiteratureItemExecutor(
         const buf = await readResponseBytesLimited(resp, MAX_DOWNLOAD_BYTES);
         if (!buf) continue;
         const contentType = resp.headers.get('content-type') ?? undefined;
-        const handled = handleDownloadedPdf(buf, resp.status, contentType, {
-          tier: 'open_access',
-          name: candidate.sourceName,
-        });
+        const contentRange = resp.headers.get('content-range') ?? undefined;
+        const handled = handleDownloadedPdf(
+          buf,
+          resp.status,
+          contentType,
+          {
+            tier: 'open_access',
+            name: candidate.sourceName,
+          },
+          contentRange,
+        );
         if (handled.kind === 'mismatch') {
           return handled.outcome;
         }
@@ -1517,6 +1642,45 @@ export function createProductionLiteratureItemExecutor(
       };
     }
 
+    // P2-1: Fine-grained (recordKey, entitlementScope, institutionIdentity, authEpoch)
+    // negative cache lookup before landing-page probe so already-known unsubscribed
+    // articles do not re-hit upstream within the same authEpoch (while other journals
+    // of the same publisher remain completely unaffected!).
+    const negRecordKey =
+      (meta.doi ? `doi:${meta.doi}` : '') ||
+      (meta.pmcid ? `pmc:${meta.pmcid}` : '') ||
+      (meta.pmid ? `pmid:${meta.pmid}` : '') ||
+      (meta.arxivId ? `arxiv:${meta.arxivId}` : '') ||
+      (meta.landingUrl ? `url:${meta.landingUrl}` : '');
+    const negScope = `${meta.publisher || 'unknown'}:${(meta.journal || meta.doi || 'default').toLowerCase()}`;
+    const hasInstitutionConfig = Boolean(
+      config.institution?.schoolName
+      || config.institution?.libraryUrl
+      || config.institution?.webvpnUrl
+      || config.institution?.portalUrl
+      || config.institution?.ezproxyPrefix
+      || config.institution?.openUrlResolver,
+    );
+
+    if (sqliteStore && hasInstitutionConfig && negRecordKey) {
+      const cachedNeg = sqliteStore.getNegativeCache({
+        recordKey: negRecordKey,
+        entitlementScope: negScope,
+        institutionIdentity: schoolEntityId,
+        authEpoch: currentAuthEpoch,
+      });
+      if (cachedNeg?.accessState === 'NOT_ENTITLED') {
+        const disp = getLiteratureFailureDisplay('institution_not_subscribed');
+        return {
+          status: 'failed',
+          accessState: 'NOT_ENTITLED',
+          failureCode: disp.code,
+          failureMessage: scrub(disp.message),
+          ...pickMetadataFields(meta),
+        };
+      }
+    }
+
     // Step 5: If no fulltext acquired yet and landingUrl exists, probe landingUrl once to distinguish paywall/login vs 429 vs offline
     if (meta.landingUrl && lastHttpStatus === undefined && !sawNetworkError) {
       try {
@@ -1550,12 +1714,6 @@ export function createProductionLiteratureItemExecutor(
     }
 
     // Step 6: Six-category failure / login_needed classification (offline NEVER misclassified as paywall)
-    const hasInstitutionConfig = Boolean(
-      config.institution?.schoolName
-      || config.institution?.libraryUrl
-      || config.institution?.ezproxyPrefix
-      || config.institution?.openUrlResolver,
-    );
     const classified = classifyLiteratureFailure({
       error: sawNetworkError ? lastNetworkError : undefined,
       httpStatus: lastHttpStatus,
@@ -1563,6 +1721,22 @@ export function createProductionLiteratureItemExecutor(
       institutionConfigured: hasInstitutionConfig,
       institutionLoggedIn: hasInstitutionConfig && browserSessionReady,
     });
+
+    if (
+      sqliteStore &&
+      hasInstitutionConfig &&
+      negRecordKey &&
+      classified.code === 'institution_not_subscribed'
+    ) {
+      sqliteStore.recordNegativeCache({
+        recordKey: negRecordKey,
+        entitlementScope: negScope,
+        institutionIdentity: schoolEntityId,
+        authEpoch: currentAuthEpoch,
+        accessState: 'NOT_ENTITLED',
+        reason: classified.message,
+      });
+    }
 
     if (classified.code === 'institution_login_needed') {
       return {

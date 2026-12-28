@@ -187,8 +187,9 @@ import {
 } from './plugins/session-plugin-selection';
 import { handleLiteratureRoutes } from './plugins/literature-routes';
 import { shutdownAllLiteratureBrowserManagers } from './plugins/literature-browser';
-import { hydrateLiteratureSecretsFromRustKeychain } from './plugins/literature-config';
-import { closeAllLiteratureSqliteStores, getLiteratureSqliteStore } from './plugins/literature-sqlite';
+import { ensureLiteratureSecretsHydrated } from './plugins/literature-config';
+import { initializeGlobalLiteratureQueueOnStartup } from './plugins/literature-queue';
+import { closeAllLiteratureSqliteStores } from './plugins/literature-sqlite';
 import { buildCorsPreflightResponse } from './plugins/literature-security';
 import { shouldLogHttpRequest } from './http-log-policy';
 
@@ -12268,13 +12269,18 @@ description: >
             runLogRetentionSweep({ activeFilePaths: collectActivePaths() });
             startPeriodicSweep(collectActivePaths);
             // Literature v3 Stage A: Global Sidecar only — hydrate keychain secrets
-            // and reconcile any crashed downloads/staging files on startup.
-            void hydrateLiteratureSecretsFromRustKeychain().catch(() => undefined);
+            // (with Single-Flight barrier) and run unified startup crash recovery
+            // so on-disk verified PDFs backfill index.json, library.bib & SQLite ledger.
             try {
-              getLiteratureSqliteStore().reconcileOnStartup();
+              await ensureLiteratureSecretsHydrated();
+            } catch {
+              // Non-fatal; next Literature request will retry hydration.
+            }
+            try {
+              await initializeGlobalLiteratureQueueOnStartup({ onBroadcast: broadcast });
             } catch (err) {
               console.warn(
-                '[literature] startup SQLite reconciliation failed (non-fatal):',
+                '[literature] startup queue reconciliation failed (non-fatal):',
                 err instanceof Error ? err.message : String(err),
               );
             }

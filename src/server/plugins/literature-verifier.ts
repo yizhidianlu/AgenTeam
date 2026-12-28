@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { inflateRawSync, inflateSync } from 'node:zlib';
 import {
   getLiteratureFailureDisplay,
   type LiteratureFailureCode,
@@ -131,7 +132,14 @@ export function validatePdfBinaryBuffer(
   if (status !== 200 && status !== 206) {
     return { valid: false, code: 'HTTP_NON_200', reason: `Unexpected HTTP status ${status}` };
   }
-  if (status === 206 && options?.contentRange) {
+  if (status === 206) {
+    if (!options?.contentRange) {
+      return {
+        valid: false,
+        code: 'PARTIAL_CONTENT_INCOMPLETE',
+        reason: 'HTTP 206 response missing required Content-Range header (partial PDF fragment rejected)',
+      };
+    }
     const m = options.contentRange.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
     if (!m || m[3] === '*') {
       return {
@@ -143,7 +151,7 @@ export function validatePdfBinaryBuffer(
     const start = Number(m[1]);
     const end = Number(m[2]);
     const total = Number(m[3]);
-    if (start !== 0 || end !== total - 1 || (Buffer.isBuffer(buffer) && buffer.length < total)) {
+    if (start !== 0 || end !== total - 1 || (Buffer.isBuffer(buffer) && buffer.length !== total)) {
       return {
         valid: false,
         code: 'PARTIAL_CONTENT_INCOMPLETE',
@@ -202,48 +210,197 @@ export function estimatePdfPageCount(buffer: Buffer): number {
   return matches ? matches.length : 0;
 }
 
-/**
- * Extract readable ASCII/UTF-8 text snippets from PDF metadata and uncompressed
- * literal text operators (`(...) Tj` / `TJ` / `/Title (...)` / XMP).
- * Callers that already ran an external PDF text extractor can pass `extractedText`.
- */
-export function extractTextFromPdfBuffer(buffer: Buffer): string {
-  const raw = buffer.toString('latin1');
-  const chunks: string[] = [];
+const MAX_SINGLE_STREAM_INFLATE_BYTES = 1024 * 1024; // 1 MiB per stream
+const MAX_TOTAL_INFLATE_BYTES = 4 * 1024 * 1024; // 4 MiB total cap (zip-bomb defense)
 
-  // 1. Metadata fields like /Title (...), /Subject (...), /Keywords (...)
+function unescapePdfLiteralString(raw: string): string {
+  return raw
+    .replace(/\\([0-7]{1,3})/g, (_m, oct) => String.fromCharCode(parseInt(oct, 8)))
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\([()\\])/g, '$1');
+}
+
+function decodePdfHexString(hex: string): string {
+  const cleaned = hex.replace(/\s+/g, '');
+  if (!cleaned || cleaned.length % 2 !== 0) return '';
+  try {
+    const buf = Buffer.from(cleaned, 'hex');
+    if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+      let out = '';
+      for (let i = 2; i + 1 < buf.length; i += 2) {
+        out += String.fromCharCode((buf[i] << 8) | buf[i + 1]);
+      }
+      return out;
+    }
+    return buf.toString('latin1');
+  } catch {
+    return '';
+  }
+}
+
+function extractTextOperatorsFromStream(streamText: string): string {
+  const lines: string[] = [];
+  let currentLine = '';
+
+  const flushLine = () => {
+    const trimmed = currentLine.replace(/\s+/g, ' ').trim();
+    if (trimmed) lines.push(trimmed);
+    currentLine = '';
+  };
+
+  // Tokenize PDF text operators: (lit) Tj, [ ... ] TJ, <hex> Tj, and line-break ops Td/TD/T*/ET/'/"
+  const tokenRe =
+    /\(((?:\\.|[^\\()])*)\)\s*Tj|\[((?:\\.|[^\]])*?)\]\s*TJ|<([0-9A-Fa-f\s]+)>\s*Tj|\b(?:Td|TD|ET)\b|\bT\*(?!\w)|(?:\)|>)\s*['"]/g;
+  let opCount = 0;
+  for (const m of streamText.matchAll(tokenRe)) {
+    opCount += 1;
+    if (opCount > 4000) break;
+    if (m[1] !== undefined) {
+      currentLine += ` ${unescapePdfLiteralString(m[1])}`;
+    } else if (m[2] !== undefined) {
+      const innerRe = /\(((?:\\.|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>/g;
+      for (const inner of m[2].matchAll(innerRe)) {
+        if (inner[1] !== undefined) {
+          currentLine += unescapePdfLiteralString(inner[1]);
+        } else if (inner[2] !== undefined) {
+          currentLine += decodePdfHexString(inner[2]);
+        }
+      }
+      currentLine += ' ';
+    } else if (m[3] !== undefined) {
+      currentLine += ` ${decodePdfHexString(m[3])}`;
+    } else {
+      flushLine();
+    }
+  }
+  flushLine();
+  return lines.join('\n');
+}
+
+function inflateFlateDecodeStreams(buffer: Buffer): string[] {
+  const streamTexts: string[] = [];
+  let totalInflated = 0;
+  const streamToken = Buffer.from('stream');
+  const endstreamToken = Buffer.from('endstream');
+
+  let pos = 0;
+  while (pos < buffer.length && totalInflated < MAX_TOTAL_INFLATE_BYTES) {
+    const streamIdx = buffer.indexOf(streamToken, pos);
+    if (streamIdx < 0) break;
+    // Check dict immediately preceding `stream` (up to 512 bytes back)
+    const dictStart = Math.max(0, streamIdx - 512);
+    const dictText = buffer.subarray(dictStart, streamIdx).toString('latin1');
+    const isFlate = /\/FlateDecode\b/.test(dictText);
+
+    let dataStart = streamIdx + streamToken.length;
+    if (buffer[dataStart] === 0x0d && buffer[dataStart + 1] === 0x0a) {
+      dataStart += 2;
+    } else if (buffer[dataStart] === 0x0a || buffer[dataStart] === 0x0d) {
+      dataStart += 1;
+    } else {
+      pos = streamIdx + streamToken.length;
+      continue;
+    }
+
+    const endIdx = buffer.indexOf(endstreamToken, dataStart);
+    if (endIdx < 0) break;
+    pos = endIdx + endstreamToken.length;
+
+    if (!isFlate) continue;
+
+    let dataEnd = endIdx;
+    while (dataEnd > dataStart && (buffer[dataEnd - 1] === 0x0a || buffer[dataEnd - 1] === 0x0d)) {
+      dataEnd -= 1;
+    }
+    const compressed = buffer.subarray(dataStart, dataEnd);
+    if (compressed.length === 0 || compressed.length > MAX_SINGLE_STREAM_INFLATE_BYTES) {
+      continue;
+    }
+
+    let inflated: Buffer | null = null;
+    try {
+      inflated = inflateSync(compressed, { maxOutputLength: MAX_SINGLE_STREAM_INFLATE_BYTES });
+    } catch {
+      try {
+        inflated = inflateRawSync(compressed, { maxOutputLength: MAX_SINGLE_STREAM_INFLATE_BYTES });
+      } catch {
+        inflated = null;
+      }
+    }
+    if (!inflated || inflated.length === 0) continue;
+    totalInflated += inflated.length;
+    const extracted = extractTextOperatorsFromStream(inflated.toString('latin1'));
+    if (extracted) {
+      streamTexts.push(extracted);
+    }
+  }
+
+  return streamTexts;
+}
+
+interface ExtractedPdfSegments {
+  /** Trusted document-level Info/XMP metadata + extracted content streams (with line breaks preserved). */
+  trustedText: string;
+  /** XMP / PDF Info metadata-only DOIs (highest trust). */
+  metadataDois: string[];
+  /** Raw uncompressed byte-scan DOIs (including /URI annotations) — NEVER promoted to verified alone! */
+  rawByteScanDois: string[];
+}
+
+function extractStructuredPdfSegments(buffer: Buffer): ExtractedPdfSegments {
+  const raw = buffer.toString('latin1');
+  const metaChunks: string[] = [];
+
+  // 1. Metadata fields like /Title (...), /Subject (...), /Keywords (...), /Author (...)
   const metaRe = /\/(?:Title|Subject|Keywords|Author)\s*\(([^()]{2,500})\)/g;
   for (const m of raw.matchAll(metaRe)) {
-    if (m[1]) chunks.push(m[1]);
+    if (m[1]) metaChunks.push(unescapePdfLiteralString(m[1]));
   }
 
   // 2. XMP / XML embedded DOI & dc:title tags
-  const xmpTitleRe = /<(?:dc:title|prism:doi|pdfx:doi)[^>]*>([\s\S]{2,500}?)<\/(?:dc:title|prism:doi|pdfx:doi)>/gi;
+  const xmpTitleRe = /<(?:dc:title|prism:doi|pdfx:doi|dc:identifier)[^>]*>([\s\S]{2,500}?)<\/(?:dc:title|prism:doi|pdfx:doi|dc:identifier)>/gi;
   for (const m of raw.matchAll(xmpTitleRe)) {
-    if (m[1]) chunks.push(m[1].replace(/<[^>]+>/g, ' '));
+    if (m[1]) metaChunks.push(m[1].replace(/<[^>]+>/g, ' ').trim());
   }
 
-  // 3. Uncompressed PDF text operators (...) Tj
-  const tjRe = /\(([^()\\]{3,300})\)\s*Tj/g;
-  let tjCount = 0;
-  for (const m of raw.matchAll(tjRe)) {
-    if (m[1]) chunks.push(m[1]);
-    tjCount += 1;
-    if (tjCount > 400) break;
-  }
+  const metadataText = metaChunks.join('\n').trim();
+  const metadataDois = extractDoisFromText(metadataText);
 
-  // 4. Direct DOI literals anywhere in header / metadata / uncompressed text
-  const rawDois = raw.match(DOI_EXTRACT_RE);
-  if (rawDois) {
-    chunks.push(rawDois.slice(0, 12).join(' '));
-  }
+  // 3. Inflated /FlateDecode content streams (preserves document order & line breaks)
+  const inflatedStreams = inflateFlateDecodeStreams(buffer);
 
-  return chunks
-    .join(' ')
-    .replace(/\\[nrt]/g, ' ')
-    .replace(/[^\x20-\x7E\u4E00-\u9FFF]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  // 4. Uncompressed PDF text operators (...) Tj / [...] TJ
+  const uncompressedOps = extractTextOperatorsFromStream(raw);
+
+  const trustedParts = [metadataText, ...inflatedStreams, uncompressedOps]
+    .map((s) =>
+      s
+        .replace(/[^\n\x20-\x7E\u4E00-\u9FFF]+/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+        .trim(),
+    )
+    .filter(Boolean);
+
+  // 5. Raw byte-scan DOIs (e.g. uncompressed /URI annotations) kept strictly separate!
+  const rawMatches = raw.match(DOI_EXTRACT_RE) ?? [];
+  const rawByteScanDois = [...new Set(rawMatches.slice(0, 24).map((d) => normalizeDoiForCompare(d)).filter(Boolean))];
+
+  return {
+    trustedText: trustedParts.join('\n').trim(),
+    metadataDois,
+    rawByteScanDois,
+  };
+}
+
+/**
+ * Extract readable ASCII/UTF-8 text snippets from PDF metadata, inflated
+ * `/FlateDecode` streams, and uncompressed literal text operators (`Tj`/`TJ`).
+ * Callers that already ran an external PDF text extractor can pass `extractedText`.
+ */
+export function extractTextFromPdfBuffer(buffer: Buffer): string {
+  return extractStructuredPdfSegments(buffer).trustedText;
 }
 
 export function extractDoisFromText(text: string): string[] {
@@ -373,7 +530,8 @@ export function verifyPdfContent(
   }
 
   const structuredText = options?.extractedText?.trim() ?? '';
-  const bufferExtractedText = extractTextFromPdfBuffer(buffer);
+  const extractedSegments = extractStructuredPdfSegments(buffer);
+  const bufferExtractedText = extractedSegments.trustedText;
   const combinedText = [structuredText, bufferExtractedText].filter(Boolean).join('\n').trim();
   const estimatedPageCount = options?.pageCount ?? estimatePdfPageCount(buffer);
 
@@ -392,28 +550,39 @@ export function verifyPdfContent(
     };
   }
 
-  // Tier 2: Isolate Front-Matter vs References section
+  // Tier 2: Isolate Front-Matter vs References section (strictly from trusted extracted text;
+  // raw byte-scan / /URI annotations are NEVER promoted to front-matter DOIs!)
   const primarySourceText = structuredText || bufferExtractedText;
   const { frontMatter, references } = splitFrontMatterAndReferences(primarySourceText);
   const frontMatterSample = frontMatter.slice(0, 6000);
-  const frontMatterDois = extractDoisFromText(frontMatterSample);
+  const frontMatterDois = [
+    ...new Set([
+      ...extractedSegments.metadataDois,
+      ...extractDoisFromText(frontMatterSample),
+    ]),
+  ];
   const referencesDois = extractDoisFromText(references);
-  const detectedDois = extractDoisFromText(combinedText);
+  const detectedDois = [
+    ...new Set([
+      ...extractDoisFromText(combinedText),
+      ...extractedSegments.rawByteScanDois,
+    ]),
+  ];
 
   const expectedDoi = normalizeDoiForCompare(expected.doi);
   const titleOverlap = expected.title
     ? computeTitleOverlap(expected.title, frontMatterSample || combinedText)
     : undefined;
 
-  // Tier 2 Guard: If expected DOI ONLY appears in References tail while front-matter
-  // has another DOI or low title overlap, this is a citing/review paper -> MISMATCH!
+  // Tier 2 Guard: If expected DOI ONLY appears in References tail or raw byte-scan
+  // while front-matter has another DOI or low title overlap -> MISMATCH!
   const doiInFrontMatter = Boolean(expectedDoi && frontMatterDois.includes(expectedDoi));
-  const doiOnlyInReferences =
+  const doiOnlyInReferencesOrRaw =
     Boolean(expectedDoi) &&
     !doiInFrontMatter &&
-    referencesDois.includes(expectedDoi);
+    (referencesDois.includes(expectedDoi) || extractedSegments.rawByteScanDois.includes(expectedDoi));
   if (
-    doiOnlyInReferences &&
+    doiOnlyInReferencesOrRaw &&
     (frontMatterDois.length > 0 || (titleOverlap !== undefined && titleOverlap < 0.6))
   ) {
     const quarantinePath = writeQuarantineCopy(buffer, binary.sha256, options);
@@ -423,7 +592,7 @@ export function verifyPdfContent(
       verificationState: 'mismatch',
       failureCode: 'content_mismatch',
       failureDisplay: getLiteratureFailureDisplay('content_mismatch'),
-      reason: `Expected DOI ${expectedDoi} appeared only in References section (front-matter DOI: ${frontMatterDois[0] ?? 'none'})`,
+      reason: `Expected DOI ${expectedDoi} appeared only in References/annotations (front-matter DOI: ${frontMatterDois[0] ?? 'none'})`,
       sizeBytes: binary.sizeBytes,
       sha256: binary.sha256,
       detectedDois,

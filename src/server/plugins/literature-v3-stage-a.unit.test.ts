@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -148,7 +149,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
       }
     });
 
-    it('migrates legacy plaintext config.json into vault and fails closed when vault is unavailable on secret write', async () => {
+    it('migrates legacy plaintext config.json only via durable vault/Rust keychain and never deletes disk plaintext on ephemeral memory read', async () => {
       const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-keychain-mig-'));
       try {
         const cfgPath = getLiteratureConfigPath(userDir);
@@ -162,14 +163,57 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           'utf8',
         );
 
-        // Reading triggers migration into vault and scrubs disk plaintext
-        const loaded = readLiteratureConfig(userDir);
-        expect(loaded.secrets.ncbiApiKey).toMatchObject({ configured: true, last4: '7788' });
+        // P0-1 regression: sync read with default ephemeral memory cache MUST NOT wipe disk plaintext!
+        const loadedSync = readLiteratureConfig(userDir);
+        expect(loadedSync.secrets.ncbiApiKey).toMatchObject({ configured: true, last4: '7788' });
+        expect(readFileSync(cfgPath, 'utf8')).toContain('legacy-ncbi-7788');
+
+        // Durable Rust Keychain bridge migrates, verifies, and only then purges disk plaintext
+        const rustStore: Record<string, string> = {};
+        const mockMgmtApi = vi.fn(async (apiPath: string, method?: string, body?: Record<string, unknown>) => {
+          if (apiPath === '/api/internal/literature/secrets/migrate' && method === 'POST') {
+            const raw = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+            if (typeof raw.ncbiApiKey === 'string') {
+              rustStore.ncbiApiKey = raw.ncbiApiKey;
+              delete raw.ncbiApiKey;
+              writeFileSync(cfgPath, JSON.stringify(raw, null, 2), 'utf8');
+            }
+            return { ok: true, report: { keychainAvailable: true, migratedFields: ['ncbiApiKey'], failedFields: [], purgedPlaintext: true } };
+          }
+          if (apiPath === '/api/internal/literature/secrets/update' && method === 'POST') {
+            const setObj = (body?.set ?? {}) as Record<string, string>;
+            for (const [k, v] of Object.entries(setObj)) rustStore[k] = v;
+            const delArr = (body?.delete ?? []) as string[];
+            for (const k of delArr) delete rustStore[k];
+            return { ok: true, keychainAvailable: true, secrets: {} };
+          }
+          if (apiPath === '/api/internal/literature/secrets' && method === 'GET') {
+            return { ok: true, secrets: { ...rustStore } };
+          }
+          return { ok: false, error: 'unexpected' };
+        });
+
+        const cfgMod = (await import('./literature-config')) as Record<string, unknown>;
+        expect(typeof cfgMod.ensureLiteratureSecretsHydrated).toBe('function');
+        const ensureHydrated = cfgMod.ensureLiteratureSecretsHydrated as (
+          u: string,
+          o?: { managementApiFn?: typeof mockMgmtApi; force?: boolean },
+        ) => Promise<boolean>;
+        const resetCache = cfgMod.resetLiteratureMemorySecretCacheForTest as (u: string) => void;
+
+        await ensureHydrated(userDir, { managementApiFn: mockMgmtApi, force: true });
         expect(readFileSync(cfgPath, 'utf8')).not.toContain('legacy-ncbi-7788');
+        expect(rustStore.ncbiApiKey).toBe('legacy-ncbi-7788');
+
+        // Simulate process restart (wipe in-memory cache) and re-hydrate from Rust vault
+        resetCache(userDir);
+        await ensureHydrated(userDir, { managementApiFn: mockMgmtApi, force: true });
+        expect(readLiteratureConfigInternal(userDir).config.ncbiApiKey).toBe('legacy-ncbi-7788');
 
         // When vault fails on write, fail closed without writing plaintext to config.json
         const failingVault = {
           isAvailable: () => false,
+          isDurable: () => true,
           getSecrets: () => ({ ok: false, secrets: {} }),
           updateSecrets: () => ({ ok: false, secrets: {}, error: 'KEYCHAIN_UNAVAILABLE' }),
         };
@@ -604,21 +648,38 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
       }
     });
 
-    it('probes 1B browser engines in Chrome -> Edge -> Managed Chromium order and fails structured when all missing', async () => {
+    it('probes 1B browser engines in Chrome -> Edge -> Managed Chromium order across win32/darwin/linux and fails structured when all missing', async () => {
       const { probeAvailableBrowserEngines } = (await import('./literature-browser')) as {
         probeAvailableBrowserEngines: (opts?: {
+          platform?: NodeJS.Platform;
           fileExists?: (p: string) => boolean;
           managedChromiumPath?: string | null;
         }) => { selected: { engine: string } | null; errorCode?: string; probes: Array<{ engine: string; available: boolean }> };
       };
 
-      const onlyEdge = probeAvailableBrowserEngines({
-        fileExists: (p) => p.toLowerCase().includes('msedge'),
+      const winEdge = probeAvailableBrowserEngines({
+        platform: 'win32',
+        fileExists: (p) => p.toLowerCase().includes('msedge.exe'),
         managedChromiumPath: '/managed/chrome',
       });
-      expect(onlyEdge.selected?.engine).toBe('system_edge');
+      expect(winEdge.selected?.engine).toBe('system_edge');
+
+      const macEdge = probeAvailableBrowserEngines({
+        platform: 'darwin',
+        fileExists: (p) => p.includes('Microsoft Edge'),
+        managedChromiumPath: '/managed/chrome',
+      });
+      expect(macEdge.selected?.engine).toBe('system_edge');
+
+      const linuxEdge = probeAvailableBrowserEngines({
+        platform: 'linux',
+        fileExists: (p) => p.includes('microsoft-edge'),
+        managedChromiumPath: '/managed/chrome',
+      });
+      expect(linuxEdge.selected?.engine).toBe('system_edge');
 
       const none = probeAvailableBrowserEngines({
+        platform: 'linux',
         fileExists: () => false,
         managedChromiumPath: null,
       });
@@ -768,6 +829,393 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         rmSync(userDir, { recursive: true, force: true });
         rmSync(workspaceDir, { recursive: true, force: true });
         rmSync(downloadDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('6. Targeted rework regressions (P1-1, P1-2, P1-3, P2-1/2/5/6/7)', () => {
+    it('P1-1: unified startup reconciliation backfills papers/index.json, library.bib, and SQLite ledger', async () => {
+      const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p11-u-'));
+      const workspaceDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p11-w-'));
+      try {
+        const papersDir = join(workspaceDir, 'papers');
+        mkdirSync(papersDir, { recursive: true });
+        const pdfPath = join(papersDir, '2025_Lee_10.1038_reconcile.2025.777.pdf');
+        writeFileSync(
+          pdfPath,
+          buildSyntheticPdfBuffer('Reconciled Breakthrough Study DOI: 10.1038/reconcile.2025.777'),
+        );
+
+        const { LiteratureSqliteStore } = await import('./literature-sqlite');
+        const store = new LiteratureSqliteStore(userDir);
+        const nowIso = new Date().toISOString();
+        store.saveJob({
+          jobId: 'litjob_p11',
+          kind: 'single',
+          origin: 'user_specified',
+          workspaceDir,
+          papersDir,
+          status: 'running',
+          requiresConfirmation: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          items: [
+            {
+              itemId: 'item_p11',
+              rawQuery: '10.1038/reconcile.2025.777',
+              doi: '10.1038/reconcile.2025.777',
+              title: 'Reconciled Breakthrough Study',
+              status: 'downloading',
+              updatedAt: nowIso,
+            },
+          ],
+        });
+
+        const queueMod = (await import('./literature-queue')) as Record<string, unknown>;
+        expect(typeof queueMod.initializeGlobalLiteratureQueueOnStartup).toBe('function');
+        const initFn = queueMod.initializeGlobalLiteratureQueueOnStartup as (opts: {
+          userDir: string;
+          ledger: LiteratureLedgerService;
+        }) => Promise<LiteratureJobQueueService>;
+
+        const ledger = new LiteratureLedgerService();
+        const queue = await initFn({ userDir, ledger });
+        expect(queue.getJob('litjob_p11')?.job.items[0].status).toBe('completed');
+        expect(existsSync(join(papersDir, 'index.json'))).toBe(true);
+        expect(existsSync(join(papersDir, 'library.bib'))).toBe(true);
+        const loaded = await ledger.load(papersDir);
+        expect(loaded.index.entries.some((e) => e.doi === '10.1038/reconcile.2025.777')).toBe(true);
+        expect(store.loadLedgerEntries(papersDir).some((e) => e.doi === '10.1038/reconcile.2025.777')).toBe(true);
+      } finally {
+        rmSync(userDir, { recursive: true, force: true });
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
+    });
+
+    it('P1-2: OpenAlex batch resolve surfaces HTTP 429 with partial/rateLimited/retryAfter/resumeFromOffset/unqueriedDois instead of swallowing', async () => {
+      const dois = Array.from({ length: 120 }, (_, i) => `10.5555/rate.${i + 1}`);
+      let callCount = 0;
+      const mockFetch = vi.fn(async (input: string | URL | Request) => {
+        callCount += 1;
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+        const filter = url.searchParams.get('filter') ?? '';
+        const rawList = filter.replace(/^doi:/, '').split('|').filter(Boolean);
+        if (callCount === 2) {
+          return new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'Retry-After': '60' },
+          });
+        }
+        const results = rawList.map((d) => ({
+          doi: `https://doi.org/${d.replace(/^https?:\/\/doi\.org\//i, '')}`,
+          title: `Paper ${d}`,
+          publication_year: 2025,
+        }));
+        return new Response(JSON.stringify({ results }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      });
+
+      const req = new Request('http://127.0.0.1:45678/api/plugins/literature/resolve-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dois }),
+      });
+      const resp = await handleLiteratureRoutes(req, new URL(req.url), {
+        fetchImpl: mockFetch as typeof fetch,
+      });
+      expect(resp!.status).toBe(200);
+      const data = (await resp!.json()) as {
+        partial?: boolean;
+        rateLimited?: boolean;
+        retryAfterSeconds?: number;
+        resumeFromOffset?: number;
+        resolved: unknown[];
+        unresolved: string[];
+        unqueriedDois?: string[];
+        failedBatches?: Array<{ status: number }>;
+      };
+      expect(data.partial).toBe(true);
+      expect(data.rateLimited).toBe(true);
+      expect(data.retryAfterSeconds).toBe(60);
+      expect(data.resumeFromOffset).toBe(50);
+      expect(data.resolved).toHaveLength(50);
+      expect(data.unqueriedDois).toHaveLength(70);
+      expect(data.unresolved).toHaveLength(0);
+      expect(data.failedBatches?.[0]?.status).toBe(429);
+      // Must stop after 429 rather than hammering batch 3
+      expect(callCount).toBe(2);
+    });
+
+    it('P1-3 + P2-2: inflates real /FlateDecode PDF streams to catch References-only DOI mismatch without extractedText and rejects HTTP 206 without Content-Range', () => {
+      const page1Stream = deflateSync(
+        Buffer.from(
+          'BT (A Comprehensive Survey of Neural Decoding Methods) Tj T* (DOI: 10.1016/j.review.2026.999) Tj ET',
+          'latin1',
+        ),
+      );
+      const page2Stream = deflateSync(
+        Buffer.from(
+          'BT (References) Tj T* ([1] Smith et al. Target Deep Learning Paper. DOI: 10.1038/target.2025.001) Tj ET',
+          'latin1',
+        ),
+      );
+      const header = Buffer.from(
+        `%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n2 0 obj\n<< /Type /Page >>\nendobj\n3 0 obj\n<< /Filter /FlateDecode /Length ${page1Stream.length} >>\nstream\n`,
+        'latin1',
+      );
+      const mid = Buffer.from(
+        `\nendstream\nendobj\n4 0 obj\n<< /Filter /FlateDecode /Length ${page2Stream.length} >>\nstream\n`,
+        'latin1',
+      );
+      const uriAnnot = Buffer.from(
+        `\nendstream\nendobj\n5 0 obj\n<< /S /URI /URI (https://doi.org/10.1038/target.2025.001) >>\nendobj\n`,
+        'latin1',
+      );
+      const pad = Buffer.from(' '.repeat(9000) + '\n%%EOF\n', 'latin1');
+      const flatePdf = Buffer.concat([header, page1Stream, mid, page2Stream, uriAnnot, pad]);
+
+      // Do NOT pass extractedText — production path must inflate /FlateDecode streams!
+      const verdict = verifyPdfContent(flatePdf, {
+        doi: '10.1038/target.2025.001',
+        title: 'Target Deep Learning Paper',
+      });
+      expect(verdict.verificationState).toBe('mismatch');
+      expect(verdict.archivable).toBe(false);
+
+      // P2-2: HTTP 206 without Content-Range MUST be rejected!
+      const noRange206 = verifyPdfContent(
+        buildSyntheticPdfBuffer('Target Deep Learning Paper DOI: 10.1038/target.2025.001', 2),
+        { doi: '10.1038/target.2025.001' },
+        { status: 206 },
+      );
+      expect(noRange206.binaryValid).toBe(false);
+    });
+
+    it('P2-5 + P2-6 + P2-7: rejects CONIN$/CONOUT$ supplements, private DNS in open-external, and workspaceDir playwright-core resolution', async () => {
+      const papersDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p25-'));
+      try {
+        const { archivePaperSupplement } = await import('./literature-supplements');
+        expect(() =>
+          archivePaperSupplement(papersDir, '2025_Doe_paper', 'CONIN$', Buffer.from('x')),
+        ).toThrow();
+        expect(() =>
+          archivePaperSupplement(papersDir, '2025_Doe_paper', 'CONOUT$.txt', Buffer.from('x')),
+        ).toThrow();
+
+        const browserMod = (await import('./literature-browser')) as Record<string, unknown>;
+        expect(typeof browserMod.validateExternalBrowserUrlAsync).toBe('function');
+        const validateAsync = browserMod.validateExternalBrowserUrlAsync as (
+          rawUrl: string,
+          opts?: { lookupImpl?: (host: string) => Promise<Array<{ address: string }>> },
+        ) => Promise<URL>;
+
+        await expect(
+          validateAsync('https://rebind.example.edu/paper', {
+            lookupImpl: async () => [{ address: '127.0.0.1' }],
+          }),
+        ).rejects.toThrow(/private|reserved/i);
+
+        await expect(
+          validateAsync('https://www.nature.com/articles/s41586-025-00001-1', {
+            lookupImpl: async () => [{ address: '151.101.1.69' }],
+          }),
+        ).resolves.toBeInstanceOf(URL);
+
+        // P2-7: workspaceDir/node_modules/playwright-core must be explicitly rejected
+        const { loadBundledPlaywrightChromium, LiteratureBrowserEngineManager } = await import(
+          './literature-browser'
+        );
+        const fakeWorkspace = join(papersDir, 'user-workspace');
+        await expect(
+          loadBundledPlaywrightChromium({
+            workspaceDir: fakeWorkspace,
+            resolveFn: () => join(fakeWorkspace, 'node_modules', 'playwright-core', 'index.js'),
+          }),
+        ).rejects.toThrow(/PLAYWRIGHT_CORE_WORKSPACE_FORBIDDEN/);
+
+        // P2-7: POST /api/plugins/literature/institution/open-login production route wiring
+        const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-openlogin-'));
+        try {
+          const fakeContext = { close: vi.fn(async () => undefined) };
+          const mgr = new LiteratureBrowserEngineManager({
+            userDir,
+            probeOptions: {
+              platform: 'linux',
+              fileExists: (p) => p.includes('google-chrome'),
+              managedChromiumPath: null,
+            },
+            browserTypeLoader: async () => ({
+              chromium: { launchPersistentContext: vi.fn(async () => fakeContext) } as never,
+            }),
+          });
+          const loginReq = new Request(
+            'http://127.0.0.1:45678/api/plugins/literature/institution/open-login',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ schoolId: 'pku' }),
+            },
+          );
+          const loginResp = await handleLiteratureRoutes(loginReq, new URL(loginReq.url), {
+            userDir,
+            browserManager: mgr,
+          });
+          expect(loginResp!.status).toBe(200);
+          const loginBody = (await loginResp!.json()) as { success: boolean; schoolId: string; engine: string };
+          expect(loginBody.success).toBe(true);
+          expect(loginBody.schoolId).toBe('pku');
+          expect(loginBody.engine).toBe('system_chrome');
+          await mgr.shutdown();
+        } finally {
+          rmSync(userDir, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(papersDir, { recursive: true, force: true });
+      }
+    });
+
+    it('P2-1: executor isolates NOT_ENTITLED negative cache per journal and invalidates on authEpoch bump', async () => {
+      const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p21-u-'));
+      const workspaceDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p21-w-'));
+      try {
+        const { createProductionLiteratureItemExecutor } = await import('./literature-executor');
+        const { LiteratureSqliteStore } = await import('./literature-sqlite');
+        const { LiteratureBrowserEngineManager } = await import('./literature-browser');
+
+        // Configure school + active session cookie artifact
+        writeLiteratureConfig(
+          {
+            institution: {
+              schoolId: 'fudan',
+              schoolName: 'Fudan University',
+              ezproxyPrefix: 'https://ezproxy.fudan.edu.cn/login?url=',
+            },
+          },
+          userDir,
+        );
+        const profDir = join(userDir, 'plugins', 'literature', 'profiles', 'fudan', 'system_chrome');
+        mkdirSync(profDir, { recursive: true });
+        writeFileSync(join(profDir, 'Cookies'), 'active-session', 'utf8');
+
+        let paperAProbeCount = 0;
+        const mockFetch = vi.fn(async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes('api.openalex.org/works/https://doi.org/10.1016%2Fj.journal-a.2025.001')) {
+            return new Response(
+              JSON.stringify({
+                title: 'Unsubscribed Journal A Paper',
+                publication_year: 2025,
+                primary_location: {
+                  landing_page_url: 'https://www.sciencedirect.com/science/article/pii/A001',
+                  source: { display_name: 'Journal A', host_organization_name: 'Elsevier' },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('sciencedirect.com/science/article/pii/A001')) {
+            paperAProbeCount += 1;
+            return new Response('Your institution does not have access. Purchase this article.', {
+              status: 403,
+              headers: { 'Content-Type': 'text/html' },
+            });
+          }
+          if (url.includes('api.openalex.org/works/https://doi.org/10.1016%2Fj.journal-b.2025.002')) {
+            return new Response(
+              JSON.stringify({
+                title: 'Subscribed Journal B Paper',
+                publication_year: 2025,
+                best_oa_location: { pdf_url: 'https://www.sciencedirect.com/pdf/B002.pdf' },
+                primary_location: {
+                  landing_page_url: 'https://www.sciencedirect.com/science/article/pii/B002',
+                  source: { display_name: 'Journal B', host_organization_name: 'Elsevier' },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('sciencedirect.com/pdf/B002.pdf')) {
+            return new Response(
+              new Uint8Array(
+                buildSyntheticPdfBuffer('Subscribed Journal B Paper DOI: 10.1016/j.journal-b.2025.002'),
+              ),
+              { status: 200, headers: { 'Content-Type': 'application/pdf' } },
+            );
+          }
+          return new Response('Not Found', { status: 404 });
+        });
+
+        const sqlite = new LiteratureSqliteStore(userDir);
+        const ledger = new LiteratureLedgerService({ sqlite });
+        const executor = createProductionLiteratureItemExecutor({
+          userDir,
+          ledger,
+          sqlite,
+          fetchImpl: mockFetch as typeof fetch,
+        });
+        const papersDir = join(workspaceDir, 'papers');
+        const baseJob = {
+          jobId: 'litjob_p21',
+          kind: 'batch' as const,
+          origin: 'user_specified' as const,
+          workspaceDir,
+          papersDir,
+          status: 'running' as const,
+          requiresConfirmation: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          items: [],
+        };
+
+        // 1. Paper A hits 403 NOT_ENTITLED and records fine-grained negative cache
+        const resA1 = await executor(baseJob, {
+          itemId: 'a1',
+          rawQuery: '10.1016/j.journal-a.2025.001',
+          doi: '10.1016/j.journal-a.2025.001',
+          status: 'downloading',
+          updatedAt: new Date().toISOString(),
+        });
+        expect(resA1.failureCode).toBe('institution_not_subscribed');
+        expect(paperAProbeCount).toBe(1);
+
+        // 2. Second request for Paper A in same authEpoch hits negative cache (no upstream probe!)
+        const resA2 = await executor(baseJob, {
+          itemId: 'a2',
+          rawQuery: '10.1016/j.journal-a.2025.001',
+          doi: '10.1016/j.journal-a.2025.001',
+          status: 'downloading',
+          updatedAt: new Date().toISOString(),
+        });
+        expect(resA2.failureCode).toBe('institution_not_subscribed');
+        expect(paperAProbeCount).toBe(1);
+
+        // 3. Same publisher Elsevier, different Journal B succeeds cleanly!
+        const resB = await executor(baseJob, {
+          itemId: 'b1',
+          rawQuery: '10.1016/j.journal-b.2025.002',
+          doi: '10.1016/j.journal-b.2025.002',
+          status: 'downloading',
+          updatedAt: new Date().toISOString(),
+        });
+        expect(resB.status).toBe('completed');
+
+        // 4. Clearing institution session bumps authEpoch -> Paper A re-probes upstream!
+        const mgr = new LiteratureBrowserEngineManager({ userDir, sqlite });
+        await mgr.clearInstitutionSession('fudan');
+        const resA3 = await executor(baseJob, {
+          itemId: 'a3',
+          rawQuery: '10.1016/j.journal-a.2025.001',
+          doi: '10.1016/j.journal-a.2025.001',
+          status: 'downloading',
+          updatedAt: new Date().toISOString(),
+        });
+        expect(resA3.status).not.toBe('completed');
+        expect(paperAProbeCount).toBe(2);
+      } finally {
+        rmSync(userDir, { recursive: true, force: true });
+        rmSync(workspaceDir, { recursive: true, force: true });
       }
     });
   });

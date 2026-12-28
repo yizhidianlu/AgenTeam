@@ -122,9 +122,26 @@ export interface LiteratureBatchResolvedWork {
   oaPdfUrls: string[];
 }
 
+export interface LiteratureBatchResolveFailure {
+  batchIndex: number;
+  offset: number;
+  count: number;
+  status: number;
+  retryAfterSeconds?: number;
+  error: string;
+}
+
 export interface LiteratureBatchResolveResult {
   totalRequested: number;
   batchCount: number;
+  partial: boolean;
+  rateLimited: boolean;
+  retryAfterSeconds?: number;
+  retryAfterIso?: string;
+  resumeFromOffset?: number;
   resolved: LiteratureBatchResolvedWork[];
   unresolved: string[];
+  unqueriedDois: string[];
+  failedBatches: LiteratureBatchResolveFailure[];
+  warningMessage?: string;
 }

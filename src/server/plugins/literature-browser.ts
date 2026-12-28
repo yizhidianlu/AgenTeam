@@ -22,6 +22,7 @@
  */
 
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
@@ -73,17 +74,25 @@ export type PlaywrightCoreLoader = () => Promise<PlaywrightCoreLoaderResult>;
  */
 export async function loadBundledPlaywrightChromium(options?: {
   forbiddenRoots?: readonly string[];
+  workspaceDir?: string;
+  resolveFn?: (specifier: string) => string;
 }): Promise<PlaywrightCoreLoaderResult> {
   const req = createRequire(import.meta.url);
   let resolvedPath: string | undefined;
   try {
-    resolvedPath = req.resolve('playwright-core');
+    resolvedPath = options?.resolveFn
+      ? options.resolveFn('playwright-core')
+      : req.resolve('playwright-core');
   } catch {
     throw new Error('PLAYWRIGHT_CORE_UNAVAILABLE: bundled playwright-core could not be resolved');
   }
 
+  const forbiddenList = [
+    ...(options?.forbiddenRoots ?? []),
+    ...(options?.workspaceDir ? [options.workspaceDir] : []),
+  ];
   const normalizedResolved = path.resolve(resolvedPath).toLowerCase();
-  for (const forbidden of options?.forbiddenRoots ?? []) {
+  for (const forbidden of forbiddenList) {
     const normalizedRoot = path.resolve(forbidden).toLowerCase();
     if (normalizedResolved.startsWith(`${normalizedRoot}${path.sep}`)) {
       throw new Error(
@@ -109,18 +118,18 @@ function getSystemBrowserCandidates(
   if (platform === 'win32') {
     const pf = env.ProgramFiles || 'C:\\Program Files';
     const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const localAppData = env.LOCALAPPDATA || path.win32.join(os.homedir(), 'AppData', 'Local');
     if (engine === 'system_chrome') {
       return [
-        path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.win32.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.win32.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
       ];
     }
     return [
-      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.win32.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.win32.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.win32.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     ];
   }
 
@@ -128,12 +137,12 @@ function getSystemBrowserCandidates(
     if (engine === 'system_chrome') {
       return [
         '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        path.join(os.homedir(), 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+        path.posix.join(os.homedir(), 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
       ];
     }
     return [
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-      path.join(os.homedir(), 'Applications', 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'),
+      path.posix.join(os.homedir(), 'Applications', 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'),
     ];
   }
 
@@ -535,6 +544,57 @@ export function validateExternalBrowserUrl(rawUrl: string): URL {
     net.isIP(host.replace(/^\[|\]$/g, '')) !== 0
   ) {
     throw new Error(`INVALID_EXTERNAL_URL: host "${host}" is not a public domain`);
+  }
+  return parsed;
+}
+
+function isPrivateOrReservedIpAddress(ip: string): boolean {
+  const cleaned = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIPv4(cleaned)) {
+    const parts = cleaned.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(cleaned)) {
+    if (cleaned === '::1' || cleaned === '::') return true;
+    const mappedV4 = cleaned.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (mappedV4) return isPrivateOrReservedIpAddress(mappedV4[1]);
+    if (/^(?:fc|fd)[0-9a-f]{2}:/.test(cleaned)) return true;
+    if (/^fe[89ab][0-9a-f]:/.test(cleaned)) return true;
+    return false;
+  }
+  return true;
+}
+
+export async function validateExternalBrowserUrlAsync(
+  rawUrl: string,
+  options?: {
+    lookupImpl?: (hostname: string) => Promise<Array<{ address: string }>>;
+  },
+): Promise<URL> {
+  const parsed = validateExternalBrowserUrl(rawUrl);
+  const lookup =
+    options?.lookupImpl ??
+    ((hostname: string) => dns.lookup(hostname, { all: true }));
+  const resolved = await lookup(parsed.hostname);
+  if (!resolved || resolved.length === 0) {
+    throw new Error(`INVALID_EXTERNAL_URL: DNS lookup returned no addresses for "${parsed.hostname}"`);
+  }
+  for (const entry of resolved) {
+    if (isPrivateOrReservedIpAddress(entry.address)) {
+      throw new Error(
+        `INVALID_EXTERNAL_URL: host "${parsed.hostname}" resolves to private or reserved IP (${entry.address})`,
+      );
+    }
   }
   return parsed;
 }

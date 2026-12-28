@@ -58,20 +58,39 @@ export interface LiteratureSecretVaultResult {
 
 export interface LiteratureSecretVaultAdapter {
   isAvailable(): boolean;
+  /**
+   * True only for durable backing vaults (e.g. OS Keychain or an explicitly
+   * injected durable test vault). Ephemeral in-process memory caches MUST
+   * return `false` so sync reads NEVER delete legacy plaintext from disk!
+   */
+  isDurable?(): boolean;
   getSecrets(): LiteratureSecretVaultResult;
   updateSecrets(req: LiteratureSecretVaultUpdateRequest): LiteratureSecretVaultResult;
 }
 
 /**
- * In-memory vault scoped per `userDir` for isolated unit tests and non-Rust
- * standalone runs. In production Rust-hosted Sidecar mode, secrets are hydrated
- * and updated through the Rust OS Keychain Management API.
+ * In-memory vault scoped per `userDir`. Defaults to `durable: false` so sync
+ * reads never wipe legacy plaintext keys from `config.json` before Rust OS
+ * Keychain migration succeeds.
  */
 export class MemoryLiteratureSecretVault implements LiteratureSecretVaultAdapter {
   private readonly store = new Map<LiteratureSecretFieldName, string>();
+  private readonly durable: boolean;
+
+  constructor(options?: { durable?: boolean }) {
+    this.durable = options?.durable ?? false;
+  }
 
   isAvailable(): boolean {
     return true;
+  }
+
+  isDurable(): boolean {
+    return this.durable;
+  }
+
+  clear(): void {
+    this.store.clear();
   }
 
   getSecrets(): LiteratureSecretVaultResult {
@@ -100,47 +119,115 @@ export class MemoryLiteratureSecretVault implements LiteratureSecretVaultAdapter
 }
 
 const memoryVaultByUserDir = new Map<string, MemoryLiteratureSecretVault>();
+const hydratedUserDirs = new Set<string>();
+const hydrationInFlight = new Map<string, Promise<boolean>>();
 
 export function getDefaultMemorySecretVault(userDir: string): MemoryLiteratureSecretVault {
   const key = resolve(userDir).toLowerCase();
   let vault = memoryVaultByUserDir.get(key);
   if (!vault) {
-    vault = new MemoryLiteratureSecretVault();
+    vault = new MemoryLiteratureSecretVault({ durable: false });
     memoryVaultByUserDir.set(key, vault);
   }
   return vault;
 }
 
+/** Test helper to simulate a process restart wiping in-memory secret cache. */
+export function resetLiteratureMemorySecretCacheForTest(userDir: string): void {
+  const key = resolve(userDir).toLowerCase();
+  memoryVaultByUserDir.get(key)?.clear();
+  hydratedUserDirs.delete(key);
+  hydrationInFlight.delete(key);
+}
+
+export interface HydrateSecretsOptions {
+  managementApiFn?: typeof managementApi;
+  force?: boolean;
+}
+
+/**
+ * Single-Flight hydration & durable Rust OS Keychain migration barrier (P0-1 + P2-3).
+ *
+ * When running under the Rust host (or with an injected `managementApiFn`):
+ * 1. If legacy plaintext secrets still exist in `config.json`, triggers
+ *    `POST /api/internal/literature/secrets/migrate` so Rust writes to the real
+ *    OS Keychain, verifies read-back equality, and atomically purges plaintext.
+ *    If Rust returns failure, disk plaintext is preserved untouched.
+ * 2. Hydrates the in-process secret cache via `GET /api/internal/literature/secrets`.
+ */
+export async function ensureLiteratureSecretsHydrated(
+  userDir = getAgenTeamUserDir(),
+  options?: HydrateSecretsOptions,
+): Promise<boolean> {
+  const apiFn = options?.managementApiFn ?? managementApi;
+  const hostReady = Boolean(options?.managementApiFn) || isManagementHostAvailable();
+  if (!hostReady) return false;
+
+  const key = resolve(userDir).toLowerCase();
+  if (!options?.force && hydratedUserDirs.has(key)) {
+    return true;
+  }
+
+  const existingFlight = hydrationInFlight.get(key);
+  if (existingFlight && !options?.force) {
+    return existingFlight;
+  }
+
+  const run = (async (): Promise<boolean> => {
+    try {
+      const configPath = getLiteratureConfigPath(userDir);
+      if (existsSync(configPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+          const legacySecrets = extractSecretsMapFromConfig(normalizeLiteratureConfig(raw));
+          if (Object.keys(legacySecrets).length > 0) {
+            await apiFn('/api/internal/literature/secrets/migrate', 'POST');
+          }
+        } catch {
+          // Non-fatal: proceed to hydrate whatever Rust Keychain holds.
+        }
+      }
+
+      const resp = await apiFn('/api/internal/literature/secrets', 'GET');
+      if (resp.ok !== true || !resp.secrets || typeof resp.secrets !== 'object') {
+        return false;
+      }
+      const cache = getDefaultMemorySecretVault(userDir);
+      const incoming = resp.secrets as Record<string, unknown>;
+      const toSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
+      const toDelete: LiteratureSecretFieldName[] = [];
+      for (const field of ALL_LITERATURE_SECRET_FIELDS) {
+        const val = incoming[field];
+        if (typeof val === 'string' && val.trim()) {
+          toSet[field] = val.trim();
+        } else {
+          toDelete.push(field);
+        }
+      }
+      cache.updateSecrets({ set: toSet, delete: toDelete });
+      hydratedUserDirs.add(key);
+      return true;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    if (hydrationInFlight.get(key) === run) {
+      hydrationInFlight.delete(key);
+    }
+  });
+
+  hydrationInFlight.set(key, run);
+  return run;
+}
+
 /**
  * Hydrate the in-process secret cache from Rust Keychain via Management API.
- * Called on Global Sidecar startup and before async config reads/writes.
+ * Alias preserved for startup callers.
  */
 export async function hydrateLiteratureSecretsFromRustKeychain(
   userDir = getAgenTeamUserDir(),
 ): Promise<boolean> {
-  if (!isManagementHostAvailable()) return false;
-  try {
-    const resp = await managementApi('/api/internal/literature/secrets', 'GET');
-    if (resp.ok !== true || !resp.secrets || typeof resp.secrets !== 'object') {
-      return false;
-    }
-    const cache = getDefaultMemorySecretVault(userDir);
-    const incoming = resp.secrets as Record<string, unknown>;
-    const toSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
-    const toDelete: LiteratureSecretFieldName[] = [];
-    for (const field of ALL_LITERATURE_SECRET_FIELDS) {
-      const val = incoming[field];
-      if (typeof val === 'string' && val.trim()) {
-        toSet[field] = val.trim();
-      } else {
-        toDelete.push(field);
-      }
-    }
-    cache.updateSecrets({ set: toSet, delete: toDelete });
-    return true;
-  } catch {
-    return false;
-  }
+  return ensureLiteratureSecretsHydrated(userDir);
 }
 
 export function getLiteratureConfigPath(userDir = getAgenTeamUserDir()): string {
@@ -330,8 +417,14 @@ export function readLiteratureConfigInternal(
   const legacySecrets = extractSecretsMapFromConfig(diskConfig);
   const legacyKeys = Object.keys(legacySecrets) as LiteratureSecretFieldName[];
 
-  // Auto-migrate legacy plaintext secrets out of config.json when vault is available
-  if (legacyKeys.length > 0 && vault.isAvailable()) {
+  // P0-1 guard: NEVER wipe legacy plaintext from disk unless an explicitly
+  // injected DURABLE vault (`isDurable() === true`) confirmed write + read-back!
+  // Default ephemeral in-process memory cache is 100% read-only on disk.
+  const canDurableMigrateSync =
+    Boolean(options?.secretVault) &&
+    vault.isAvailable() &&
+    vault.isDurable?.() === true;
+  if (legacyKeys.length > 0 && canDurableMigrateSync) {
     const migrated = vault.updateSecrets({ set: legacySecrets, migrateLegacy: true });
     if (migrated.ok) {
       const verified = vault.getSecrets();
@@ -386,15 +479,17 @@ export function readLiteratureConfig(
 
 export async function readLiteratureConfigAsync(
   userDir = getAgenTeamUserDir(),
-  options?: { secretVault?: LiteratureSecretVaultAdapter },
+  options?: { secretVault?: LiteratureSecretVaultAdapter; managementApiFn?: typeof managementApi },
 ): Promise<{
   config: LiteratureConfig;
   secrets: LiteratureRedactedSecrets;
   configPath: string;
   browserSessionReady: boolean;
 }> {
-  if (!options?.secretVault && isManagementHostAvailable()) {
-    await hydrateLiteratureSecretsFromRustKeychain(userDir);
+  if (!options?.secretVault) {
+    await ensureLiteratureSecretsHydrated(userDir, {
+      managementApiFn: options?.managementApiFn,
+    });
   }
   return readLiteratureConfig(userDir, options);
 }
@@ -407,6 +502,7 @@ export interface WriteLiteratureConfigOptions {
    */
   preserveOmittedSecrets?: boolean;
   secretVault?: LiteratureSecretVaultAdapter;
+  managementApiFn?: typeof managementApi;
 }
 
 function mergeSecretsOnWrite(
@@ -631,8 +727,22 @@ export async function writeLiteratureConfigAsync(
   configPath: string;
   browserSessionReady: boolean;
 }> {
-  if (!options?.secretVault && isManagementHostAvailable()) {
-    await hydrateLiteratureSecretsFromRustKeychain(userDir);
+  const apiFn = options?.managementApiFn ?? managementApi;
+  const useRustHost = !options?.secretVault && (Boolean(options?.managementApiFn) || isManagementHostAvailable());
+
+  if (useRustHost) {
+    await ensureLiteratureSecretsHydrated(userDir, { managementApiFn: options?.managementApiFn });
+    const configPath = getLiteratureConfigPath(userDir);
+    let diskLegacySecrets: Partial<Record<LiteratureSecretFieldName, string>> = {};
+    if (existsSync(configPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+        diskLegacySecrets = extractSecretsMapFromConfig(normalizeLiteratureConfig(raw));
+      } catch {
+        diskLegacySecrets = {};
+      }
+    }
+
     const existing = readLiteratureConfigInternal(userDir).config;
     const preserveOmittedSecrets = options?.preserveOmittedSecrets ?? true;
     const { secretSet, secretDelete, touchedSecrets } = mergeSecretsOnWrite(
@@ -640,9 +750,23 @@ export async function writeLiteratureConfigAsync(
       existing,
       preserveOmittedSecrets,
     );
-    if (touchedSecrets) {
-      const resp = await managementApi('/api/internal/literature/secrets/update', 'POST', {
-        set: secretSet,
+
+    const deleteSet = new Set(secretDelete);
+    const combinedSet: Partial<Record<LiteratureSecretFieldName, string>> = {};
+    for (const [k, v] of Object.entries(diskLegacySecrets)) {
+      const field = k as LiteratureSecretFieldName;
+      if (!deleteSet.has(field) && v) {
+        combinedSet[field] = v;
+      }
+    }
+    for (const [k, v] of Object.entries(secretSet)) {
+      const field = k as LiteratureSecretFieldName;
+      if (v) combinedSet[field] = v;
+    }
+
+    if (touchedSecrets || Object.keys(combinedSet).length > 0) {
+      const resp = await apiFn('/api/internal/literature/secrets/update', 'POST', {
+        set: combinedSet,
         delete: secretDelete,
         migrateLegacy: true,
       });
@@ -951,6 +1075,7 @@ export async function testLiteratureConnectivity(
   checkedAt: string;
 }> {
   const userDir = options?.userDir ?? getAgenTeamUserDir();
+  await ensureLiteratureSecretsHydrated(userDir);
   const fetchImpl = options?.fetchImpl ?? fetch;
   let config: LiteratureConfig;
   if (configOverride !== undefined) {
