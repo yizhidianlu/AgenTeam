@@ -83,13 +83,31 @@ describe('ContextUsageIndicator (unified single ring + white card)', () => {
     };
   });
 
+  it.each([
+    ['zh-CN', '海外模型 · 今日', '国产模型 · 今日'],
+    ['en-US', 'Global models · Today', 'Domestic models · Today'],
+  ])('localizes unlabeled point buckets in the %s panel', async (language, overseas, domestic) => {
+    await i18n.changeLanguage(language);
+    const provider = {
+      id: 'org:test', name: 'Test', models: [{ model: 'a', quotaGroupKey: 'overseas_premium' }],
+      orgQuota: { pointsPerCny: 100, buckets: ['overseas_premium', '__other__'].map(groupKey => ({
+        groupKey, period: 'day', usedPoints: 20, capPoints: 100, remainingPoints: 80,
+      })) },
+    } as Provider;
+    render(<LauncherQuotaRingIndicator points={orgPoints(provider)} onSwitchModel={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button'));
+    const panel = within(await screen.findByRole('region'));
+    expect(panel.getByText(overseas)).toBeVisible();
+    expect(panel.getByText(domestic)).toBeVisible();
+  });
+
   it('follows the model in a fresh session, refreshes, and protects private details', async () => {
     const provider = {
       id: 'org:test', name: 'Test',
       models: [{ model: 'a', quotaGroupKey: 'overseas_premium' },
         { model: 'b', modelName: 'DeepSeek', quotaGroupKey: '__other__' }],
       orgQuota: { pointsPerCny: 100, observedAt: NOW - 180000, buckets: [
-        { groupKey: 'overseas_premium', period: 'day', label: '海外旗舰 (ZenMux)', usedPoints: 100, capPoints: 100, remainingPoints: 0 },
+        { groupKey: 'overseas_premium', period: 'day', label: '服务端名称 (ZenMux)', usedPoints: 100, capPoints: 100, remainingPoints: 0 },
         { groupKey: '__other__', period: 'day', usedPoints: 80, capPoints: 100, remainingPoints: 20 },
       ] },
     } as Provider;
@@ -99,13 +117,13 @@ describe('ContextUsageIndicator (unified single ring + white card)', () => {
     expect(container.querySelector('[data-gauge-dot]')).toBeTruthy();
     fireEvent.click(trigger);
     const panel = await screen.findByRole('region', { name: '组织积分余额' });
-    expect(panel).toHaveTextContent('海外旗舰今日积分已用完，可切换 DeepSeek 等其他模型');
+    expect(panel).toHaveTextContent('海外模型今日积分已用完，可切换 DeepSeek 等其他模型');
     expect(panel.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);
     await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('cmd_hub_llm_catalog_sync', { force: false }));
     rerender(view('b'));
     expect(trigger).toHaveAttribute('data-high', 'true');
     expect(container.querySelector('[data-gauge-dot]')).toBeNull();
-    expect(panel.querySelector('[aria-current]')).toHaveTextContent('其余上游 · 今日');
+    expect(panel.querySelector('[aria-current]')).toHaveTextContent('国产模型 · 今日');
     expect(panel).not.toHaveTextContent('换模型');
     mocks.invoke.mockRejectedValueOnce(new Error('ZenMux'));
     fireEvent.click(within(panel).getByRole('button', { name: '刷新积分' }));
