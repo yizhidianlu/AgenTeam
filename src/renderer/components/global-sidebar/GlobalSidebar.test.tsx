@@ -2411,7 +2411,7 @@ describe('GlobalSidebar rail flyout', () => {
 
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).toHaveClass('text-sm');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-title]')).not.toHaveClass('text-xs');
-    expect(screen.getByRole('img', { name: 'Telegram' })).toHaveClass('h-5', 'w-5', 'rounded-md');
+    expect(screen.getByRole('img', { name: 'Telegram' })).toHaveClass('h-4', 'w-4', 'rounded-[5px]');
     expect(firstSession).toHaveClass('w-full', 'gap-1.5');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-date]')).toHaveClass('sidebar-value');
     const dateText = firstSessionRow?.querySelector('[data-global-sidebar-session-date-text]');
@@ -2711,8 +2711,8 @@ describe('GlobalSidebar rail flyout', () => {
     expect(runningSpinner).toBeInTheDocument();
     const progress = runningSpinner?.querySelector('svg.app-icon-background-progress');
     expect(progress).toHaveClass('animate-spin', 'motion-reduce:animate-none');
-    expect(progress).toHaveAttribute('width', '13');
-    expect(runningSpinner).toHaveClass('h-5', 'w-5', 'shrink-0', 'items-center', 'justify-center', 'bg-[var(--paper-elevated)]');
+    expect(progress).toHaveAttribute('width', '11');
+    expect(runningSpinner).toHaveClass('h-4', 'w-4', 'rounded-[5px]', 'shrink-0', 'items-center', 'justify-center', 'bg-[var(--paper-elevated)]');
     expect(runningSpinner).toHaveAttribute('aria-hidden', 'true');
     const waitRow = rowByActivity('waiting_for_user');
 
@@ -5338,22 +5338,31 @@ describe('Symmetric footer toolbar (Plan D, #57) and retired primary nav entries
 it('aligns session, team and paging tails without moving titles on hover', () => {
   const styles = readFileSync('src/renderer/index.css', 'utf8');
   const source = readFileSync('src/renderer/components/global-sidebar/GlobalSidebar.tsx', 'utf8');
+  const capsuleSource = readFileSync('src/renderer/components/global-sidebar/EmployeeCapsule.tsx', 'utf8');
   const narrow = styles.split('@container sidebar-list (max-width: 240px) {')[1].split('\n}')[0];
   expect(narrow).toContain('[data-global-sidebar-session-row][data-priority] > [data-global-sidebar-session-action-overlay] > :not(:first-child) { display: none; }');
   const tail = styles.slice(styles.indexOf('/* Pagination has no badges'), styles.indexOf('@container sidebar-list (max-width: 240px)')).replace(/\s+/g, ' ');
-  expect(tail).toMatch(/\.sidebar-tail \{[^}]*display: flex; gap: 4px;/);
+  expect(tail).toMatch(/\.sidebar-tail \{[^}]*display: flex; gap: 2px;/);
   expect(tail).toContain(':is(.sidebar-badges, .sidebar-dot):empty { display: none; }');
-  expect(tail).toMatch(/\.sidebar-badges \{[^}]*gap: 4px;/);
+  expect(tail).toMatch(/\.sidebar-badges \{[^}]*gap: 3px;/);
   const dotRule = tail.match(/\.sidebar-dot \{[^}]*\}/)?.[0];
-  expect(dotRule).toContain('width: 20px;');
+  expect(dotRule).toContain('width: 16px;');
   expect(dotRule).not.toMatch(/\bmargin(?:-[\w-]+)?:/);
-  expect(tail).toContain('.sidebar-value { flex: none; width: var(--tail-w); margin-left: 2px; text-align: right; white-space: nowrap; }');
+  const pinRule = tail.match(/\.sidebar-pin \{[^}]*\}/)?.[0];
+  expect(pinRule).toContain('width: 16px;');
+  expect(pinRule).toContain('height: 16px;');
+  expect(pinRule).toContain('border-radius: 5px;');
+  expect(tail).toContain('.sidebar-badges > span > svg { width: 11px; height: 11px; }');
+  expect(tail).toContain('.sidebar-value { flex: none; width: var(--tail-w); margin-left: 0; text-align: right; white-space: nowrap; }');
   expect(tail).toContain('[data-global-sidebar-load-more] .sidebar-value { width: auto; margin-left: 0; }');
   expect(tail).toContain('&[data-priority] > .sidebar-tail { order: 1; }');
   expect(tail).toContain('&[data-priority] .sidebar-value { margin-left: 0; }');
   expect(styles).not.toContain('auto 6px var(--tail-w)');
   expect(styles).not.toContain('column-gap: 6px');
-  for (const rule of ['--tail-w: 3.4em', '--tail-w: 5em', 'gap: 4px', 'visibility: hidden', 'max-width: 240px', 'nth-last-child(n + 2)', 'nth-last-child(n + 3)']) expect(styles).toContain(rule);
+  for (const rule of ['--tail-w: 3.05em', '--tail-w: 4.6em', 'gap: 2px', 'visibility: hidden', 'max-width: 240px', 'nth-last-child(n + 2)', 'nth-last-child(n + 3)']) expect(styles).toContain(rule);
+  expect(capsuleSource).toContain('h-4 w-4');
+  expect(capsuleSource).toContain('rounded-[5px]');
+  expect(capsuleSource).toContain('<BackgroundProgressIcon size={11}');
   expect(source).toContain('${pagingInset} pr-2');
   expect(source).toContain('pl-4 pr-2');
   expect(source).toContain('pl-2.5 pr-2');
