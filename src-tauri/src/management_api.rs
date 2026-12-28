@@ -171,6 +171,8 @@ struct SessionActivityRequest {
     busy_reasons: Vec<crate::session_activity::BusyReason>,
     #[serde(default, rename = "matterGrant")]
     matter_grant: Option<String>,
+    #[serde(default, rename = "matterResult")]
+    matter_result: Option<serde_json::Value>,
     activity: crate::session_activity::ActivityReport,
     #[serde(default, rename = "turnOrigin")]
     turn_origin: Option<crate::session_activity::TurnOriginKind>,
@@ -328,6 +330,10 @@ async fn session_activity_handler(
                 return None;
             }
         }
+        let settled = request.turn_id.as_ref()
+            .filter(|_| matches!(request.activity, crate::session_activity::ActivityReport::Complete))
+            .and_then(|_| manager.matter_session_source(&session_id, manager.generation_for(&session_id)?))
+            .filter(|s| s.active_turn_id == request.turn_id);
         // The terminal report clears the active binding. Capture its proof first.
         let receipt = request.turn_id.as_deref().filter(|_| matches!(request.activity,
             crate::session_activity::ActivityReport::Complete
@@ -354,16 +360,16 @@ async fn session_activity_handler(
             .session_owners_and_workspace(&session_id)
             .map(|(_, ws)| ws.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Some((session_id, workspace, sidecar_generation, receipt))
+        Some((session_id, workspace, sidecar_generation, receipt, settled))
     });
-    let Some((session_id, workspace, sidecar_generation, receipt)) = resolved else {
+    let Some((session_id, workspace, sidecar_generation, receipt, settled)) = resolved else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false})));
     };
 
     if let Some(turn) = request.turn_id.as_deref() {
         use crate::session_activity::ActivityReport;
-        if let Some(chain) = receipt {
-            crate::matter::lifecycle::settle(&chain);
+        if let Some(chain) = &receipt {
+            crate::matter::lifecycle::settle(chain);
         }
         match request.activity {
             ActivityReport::WaitingForUser
@@ -380,6 +386,18 @@ async fn session_activity_handler(
                 ),
             ),
             _ => (),
+        }
+        if let Some(source) = settled {
+            let result_hint = request.matter_result.clone();
+            let (session, turn, base) = (session_id.clone(), turn.to_owned(), workspace.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                if crate::matter::trace::settled(
+                    &session, &turn, std::path::Path::new(&base), receipt.as_ref(),
+                    result_hint.as_ref(), &source,
+                ).is_err() {
+                    crate::ulog_warn!("[matter] terminal evidence unavailable");
+                }
+            });
         }
     }
     if matches!(
@@ -6970,6 +6988,8 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InboxDeliverRequest {
+    #[serde(default)]
+    matter_declaration: Option<serde_json::Value>,
     message: crate::inbox::PendingInboxMessage,
     /// Optional workspace path (absolute) — when provided AND target session
     /// has no live sidecar, the target sidecar will be spawned with
@@ -7133,7 +7153,7 @@ async fn inbox_deliver_handler(
     let receipt = caller_source
         .as_ref()
         .and_then(|source| matter::active_receipt(manager, &headers, source));
-    let candidate = matter::dispatch(
+    let mut candidate = matter::dispatch(
         &req.message,
         caller_source.as_ref(),
         delegation.as_mut(),
@@ -7148,6 +7168,35 @@ async fn inbox_deliver_handler(
             crate::matter::ownership::extract(&req.message.text),
         )
     });
+    let mut cross_team = None;
+    if candidate.is_none() {
+        if let Some((plan, trace, team)) = caller_source.as_ref().and_then(|s| matter::local_cross_team(&req.message, s)) {
+            cross_team = Some(team);
+            candidate = Some((plan, trace, req.message.message_id.clone(), req.message.to_session_id.clone(), Vec::new()));
+        }
+    }
+    let nested = caller_source.as_ref().and_then(|s| {
+        let grant = s.active_delegation.as_ref()?;
+        if s.active_turn_origin != Some(crate::session_activity::TurnOriginKind::SessionInbox)
+            || s.active_turn_id.is_none() || req.message.from_session_id.as_ref() != Some(&s.product_session_id)
+            || req.message.kind != crate::inbox::InboxMessageKind::Request || !req.message.reply_back
+            || req.message.network_return.is_some() || req.message.source_kind != crate::inbox::InboxSourceKind::InternalSession
+            || matter::team_of(&s.workspace_path).as_ref() != Some(&grant.origin_team_agent_id) { return None; }
+        Some((grant.matter_root.clone()?, s.product_session_id.clone(), grant.origin_team_agent_id.clone(),
+            req.message.message_id.clone(), req.message.to_session_id.clone()))
+    });
+    if let Some((matter::Plan::Open(input), _, id, _, keys)) = candidate.as_mut() {
+        if let Some(hint) = req.matter_declaration.as_ref() {
+            let work = hint["workKey"].as_str().filter(|v| !v.is_empty() && v.len() <= 64
+                && v.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)));
+            if let Some(work) = work.or_else(|| (hint["intent"] == "new").then_some(id.as_str())) {
+                keys.insert(0, format!("work:{work}"));
+            }
+            if let Some(title) = hint["title"].as_str().and_then(crate::matter::trace::title) {
+                input["title"] = serde_json::json!(title);
+            }
+        }
+    }
     let delegation = delegation
         .map(crate::session_activity::InboxAuthority::Request)
         .or_else(|| matter::receipt_authority(&headers, &req.message, caller_source.as_ref()?));
@@ -7188,6 +7237,13 @@ async fn inbox_deliver_handler(
             let delivered = matches!(&outcome,
                 crate::inbox::deliver::DeliverOutcome::Delivered { message_id } if message_id == &id);
             matter::dispatched(plan, &trace, &id, &target, delivered, &keys);
+            if let Some(team) = cross_team.filter(|_| delivered) {
+                crate::matter::trace::cross_team(&id, &target, &team);
+            }
+        } else if let Some((root, actor, team, id, target)) = nested {
+            if matches!(&outcome, crate::inbox::deliver::DeliverOutcome::Delivered { message_id } if message_id == &id) {
+                crate::matter::trace::nested(&root, &actor, &team, &id, &target);
+            }
         }
         outcome
     })
@@ -7225,6 +7281,7 @@ async fn inbox_start_session_handler(
         }));
     };
     let (mut trace, plan) = matter::fresh_session(&headers, &req);
+    let target_team = req.agent_id.clone();
     let keys = crate::matter::ownership::extract(&req.prompt);
     let outcome = match tauri::async_runtime::spawn(async move {
         crate::inbox::deliver::start_fresh_session(app_handle, manager, req).await
@@ -7242,7 +7299,12 @@ async fn inbox_start_session_handler(
     trace.merge_key = format!("reply:{}", outcome.message_id);
     if outcome.status == "accepted" {
         match plan {
-            Ok(plan) => matter::dispatched(plan, &trace, &outcome.message_id, &outcome.session_id, true, &keys),
+            Ok(plan) => {
+                matter::dispatched(plan, &trace, &outcome.message_id, &outcome.session_id, true, &keys);
+                if trace.team_id.as_ref() != Some(&target_team) {
+                    crate::matter::trace::cross_team(&outcome.message_id, &outcome.session_id, &target_team);
+                }
+            }
             Err(reason) => trace.reject(reason),
         }
     } else {
@@ -7747,6 +7809,7 @@ mod session_activity_tests {
                 monotonic_version: None,
                 busy_reasons: Vec::new(),
                 matter_grant: None,
+                matter_result: None,
                 activity: crate::session_activity::ActivityReport::Running,
                 turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
                 turn_id: None,
@@ -7816,6 +7879,7 @@ mod session_activity_tests {
             monotonic_version: None,
             busy_reasons: Vec::new(),
             matter_grant: None,
+            matter_result: None,
             activity: crate::session_activity::ActivityReport::Running,
             turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
             turn_id: Some(turn_id.to_string()),
@@ -7888,6 +7952,7 @@ mod session_activity_tests {
             monotonic_version: None,
             busy_reasons: Vec::new(),
             matter_grant: None,
+            matter_result: None,
             activity: crate::session_activity::ActivityReport::WaitingForUser,
             turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
             turn_id: Some("turn-wait".to_string()),
@@ -7908,6 +7973,7 @@ mod session_activity_tests {
             monotonic_version: None,
             busy_reasons: Vec::new(),
             matter_grant: None,
+            matter_result: None,
             activity: crate::session_activity::ActivityReport::Error,
             turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
             turn_id: Some("turn-err".to_string()),
@@ -7920,6 +7986,7 @@ mod session_activity_tests {
             monotonic_version: None,
             busy_reasons: Vec::new(),
             matter_grant: None,
+            matter_result: None,
             activity: crate::session_activity::ActivityReport::Running,
             turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
             turn_id: Some("turn-idle".to_string()),
@@ -7931,6 +7998,7 @@ mod session_activity_tests {
             monotonic_version: None,
             busy_reasons: Vec::new(),
             matter_grant: None,
+            matter_result: None,
             activity: crate::session_activity::ActivityReport::Idle,
             turn_origin: Some(crate::session_activity::TurnOriginKind::Desktop),
             turn_id: None,

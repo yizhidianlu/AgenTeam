@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Read};
 
 const TEXT_LIMIT: usize = 64 * 1024;
-fn fingerprint(path: &Path, capture: bool) -> Result<(String, u64, Option<String>), String> {
+pub(super) fn fingerprint(path: &Path, capture: bool) -> Result<(String, u64, Option<String>), String> {
     if !path.is_file() {
         return Err("Missing artifact".into());
     }

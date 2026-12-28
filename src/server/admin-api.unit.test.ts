@@ -5115,6 +5115,54 @@ it('forwards only persistent root interactions from the runtime event loop to au
   }
 });
 
+it('observe_matter_block_attributes_by_turn_across_parallel_matters', async () => {
+  sessionEngineMocks.state.context = { sessionId: 's', workspacePath: '/workspace' };
+  vi.stubEnv('AGENTEAM_SIDECAR_GENERATION', '7');
+  vi.stubEnv('AGENTEAM_SESSION_ACTIVITY_TOKEN', '11111111-1111-4111-8111-111111111111');
+  vi.resetModules();
+  const reporter = await import('./session-engine/activity-reporter');
+  await import('./admin-api');
+  const data = { requestId: 'q', questions: [{ id: 'native', question: 'Choose', options: [] }] };
+  const type = 'ask-user-question:request';
+  let pending = true;
+  const engine = {
+    getCurrentSessionContext: () => ({ sessionId: 's' }),
+    getCurrentTurnOrigin: () => 'desktop',
+    getExecutionTurnId: () => 'turn-live',
+    getSessionCompletionTerminal: () => null,
+    getLiveSessionState: () => ({ waitingForUser: pending, isBusy: true, sessionState: 'running' }),
+    getStreamReplaySnapshot: () => ({ pendingInteractiveRequests: pending ? [{ type, data }] : [] }),
+  };
+  const management = managementApiMocks.managementApi;
+  management.mockClear();
+  management.mockImplementation(async (path?: string) => path === '/api/matter/list'
+    ? { ok: true, data: Array.from({ length: 5 }, (_, i) => ({ id: 'm' + i, revision: 1, status: 'in_progress', confidenceTier: 'confirmed',
+        sourceAnchor: { sessionId: 's', channelKind: 'desktop', turnId: i === 2 ? 'turn-live' : 't' + i } })) }
+    : { ok: true });
+  vi.useFakeTimers();
+  try {
+    const { observeMatterBlock } = await import('./matter/runtime');
+    reporter.startSessionActivityReporting(
+      () => engine as unknown as import('./session-engine/types').SessionEngine,
+      observeMatterBlock,
+    );
+    reporter.notifySessionActivityTransition(type, data);
+    pending = false;
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(management.mock.calls.some(([path]) => path === '/api/matter/list')).toBe(false);
+    pending = true;
+    reporter.notifySessionActivityTransition(type, data);
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(management).toHaveBeenCalledWith('/api/matter/ask-decision', 'POST', {
+      sidecarId: 'test-session-sidecar', turnId: 'turn-live', origin: 'desktop',
+      input: { ...(await import('../shared/fixtures/matter-e3.json')).default, id: 'm2' },
+    }, { sessionActivityToken: '11111111-1111-4111-8111-111111111111' });
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
+});
+
 describe('QA CLI P1/P2 server contracts', () => {
   const existingMatter = {
     id: 'matter-existing',
@@ -5274,6 +5322,26 @@ describe('QA CLI P1/P2 server contracts', () => {
       expect(String(result.suggestion)).toContain('matter update matter-existing --input');
       expect(String(result.suggestion)).not.toContain('--expected-revision');
     } finally {
+      token.mockRestore();
+    }
+  });
+
+  it.each(['query', 'confirmation'] as const)('respects %s classification unless explicitly a task', async (intent) => {
+    sessionEngineMocks.state.context = { sessionId: 's', workspacePath: '/workspace' };
+    const reporter = await import('./session-engine/activity-reporter');
+    const token = vi.spyOn(reporter, 'currentSessionActivityToken').mockReturnValue('host-token');
+    const { setMatterClassifier } = await import('./matter/classifier');
+    setMatterClassifier(async () => ({ intent, title: 'Fresh' }));
+    try {
+      mockMatterCreateStore([], { id: 'matter-new', title: 'Fresh', progressSummary: '' });
+      const { handleMatter } = await import('./admin-api');
+      const sourceAnchor = { quote: 'Progress?' };
+      expect(await handleMatter('create', { sourceAnchor })).toMatchObject({ created: false, data: { skipped: true, intent } });
+      expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/matter/create')).toBe(false);
+      await handleMatter('create', { sourceAnchor, matterDeclaration: { intent: 'task' } });
+      expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/matter/create')).toBe(true);
+    } finally {
+      setMatterClassifier();
       token.mockRestore();
     }
   });

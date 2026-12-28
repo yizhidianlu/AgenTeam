@@ -104,6 +104,7 @@ export interface MatterAttribution {
 }
 
 export interface MatterRecord extends MatterFields {
+  sourceTurnIds?: string[];
   hostAutoTitle?: boolean;
   hostGoalActive?: boolean;
   hostBlocked?: boolean;

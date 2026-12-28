@@ -5710,6 +5710,32 @@ export async function handleMatter(command: string, input: Record<string, unknow
     }
   }
 
+  const declaration = asRecord(input.matterDeclaration);
+  if (command === 'create' && declaration) {
+    // This is an advisory sidecar field. Rust's Create schema rejects extra fields.
+    input = { ...input };
+    delete input.matterDeclaration;
+  }
+  if (command === 'create' && !existingForCreate && !input.title && origin === 'desktop') {
+    const quote = asRecord(input.sourceAnchor)?.quote;
+    if (typeof quote === 'string') {
+      const { classifyTurnOnce } = await import('./matter/classifier');
+      const titles = [...listedById.values()].filter(row =>
+        asRecord(row.sourceAnchor)?.sessionId === sessionId && ['in_progress', 'needs_me'].includes(String(row.status)))
+        .map(row => String(row.title ?? ''));
+      const suggestion = await classifyTurnOnce(sessionId, turnId, 'dispatch', quote, titles);
+      if (turnId !== engine.getExecutionTurnId() || origin !== engine.getCurrentTurnOrigin?.()
+        || sessionId !== engine.getCurrentSessionContext().sessionId) {
+        return { success: false, code: 'MATTER_TURN_CHANGED', error: 'The active turn changed.' };
+      }
+      if (declaration?.intent !== 'task'
+        && (suggestion?.intent === 'query' || suggestion?.intent === 'confirmation')) {
+        return { success: true, created: false, data: { skipped: true, intent: suggestion.intent } };
+      }
+      if (suggestion?.title) input = { ...input, title: suggestion.title.slice(0, 80) };
+    }
+  }
+
   if (existingForCreate) {
     const conflict = matterCreateConflictResponse(existingForCreate, input);
     if (conflict) return conflict;

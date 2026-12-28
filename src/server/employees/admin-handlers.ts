@@ -1144,6 +1144,9 @@ export async function handleEmployeeSend(
     messageId?: string;
     matter?: string;
     matterId?: string;
+    matterTitle?: string;
+    matterIntent?: string;
+    workKey?: string;
     owner?: string;
     ownerEmployeeId?: string;
     reassignOwner?: string;
@@ -1202,6 +1205,9 @@ export async function handleEmployeeSend(
       toSessionId: activeSessionId,
       prompt,
       expectedOwnerEmployeeId: employee.id,
+      ...(payload.matterTitle ? { matterTitle: payload.matterTitle } : {}),
+      ...(payload.matterIntent ? { matterIntent: payload.matterIntent } : {}),
+      ...(payload.workKey ? { workKey: payload.workKey } : {}),
       ...(messageId ? { messageId } : {}),
       ...(payload.resultMode ? { resultMode: payload.resultMode } : {}),
       ...(hierarchy ? { hierarchy } : {}),

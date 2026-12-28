@@ -771,6 +771,8 @@ fn w1a_shared_desktop() {
     let mut s = desktop();
     s.attended_desktop = false;
     s.has_desktop_surface = true;
+    assert!(can_observe_trace(world.path(),&s).is_ok());
+    assert!(can_act_on_matter(&s).is_err());
     assert!(root_for_delegation(&s).is_err());
     world.send(&s, &request("desk"), None).unwrap();
     s.has_desktop_surface = false;

@@ -1,3 +1,4 @@
+import { turnEditPaths } from '../../shared/turnFileEdits';
 import { observeRuntimeActivity } from '../session-core/activity-change';
 import type { observeMatterBlock } from '../matter/runtime';
 import { timingSafeEqual } from 'node:crypto';
@@ -11,6 +12,7 @@ import { createProductionNetworkResume, messageErrorText } from './network-resum
 type ActivityReport = 'running' | 'waiting_for_user' | 'idle' | SessionCompletionStatus;
 
 export interface SessionActivityPayload {
+  matterResult?: { assistantMessageId: string; editPaths: string[] };
   activity: ActivityReport;
   turnOrigin?: ActiveTurnOriginKind;
   turnId?: string;
@@ -289,6 +291,21 @@ function installActivityReporter(
       if (terminalTurnId) {
         body.turnId = terminalTurnId;
       }
+    }
+    if (activity === 'complete' && body.turnId) {
+      try {
+        const engine = getEngine();
+        const messages = engine.getStreamReplaySnapshot().replayMessages.filter(row =>
+          row.turnId === body.turnId && row.role === 'assistant' && row.messageKind !== 'diagnostic');
+        const last = messages.at(-1);
+        if (last) {
+          const blocks = messages.flatMap(row => Array.isArray(row.content) ? row.content : []);
+          body.matterResult = {
+            assistantMessageId: last.id,
+            editPaths: turnEditPaths(blocks, engine.getCurrentSessionContext().workspacePath ?? ''),
+          };
+        }
+      } catch { /* Missing replay data must never prevent the host activity acknowledgement. */ }
     }
     const result = await managementApi('/api/session/activity', 'POST', body, {
       timeoutMs: 1_000,

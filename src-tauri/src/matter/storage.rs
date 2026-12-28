@@ -127,6 +127,9 @@ pub(super) struct State {
     pub legacy_history_ids: BTreeSet<String>,
     // Exclude history from all mutation, merge and scheduler scans.
     pub history: BTreeMap<String, MatterRecord>,
+    pub mode: trace::MatterEngineMode,
+    pub ledger: Option<trace::Ledger>,
+    pub shadow_error: bool,
     dir: PathBuf,
     pub snapshot: Snapshot,
     journal: Option<DurableRecordJournal<Event>>,
@@ -153,12 +156,43 @@ impl State {
             snapshot.apply(entry.event);
         }
         let legacy_history_ids = legacy_ids(&dir, &snapshot)?;
-        let history = legacy_history_ids
+        let history: BTreeMap<_, _> = legacy_history_ids
             .iter()
             .filter_map(|id| snapshot.records.remove(id).map(|row| (id.clone(), row)))
             .collect();
         let journal = DurableRecordJournal::open(wal, ID, 1, LIMIT)?;
+        let mode = trace::MatterEngineMode::read(root);
+        let mut shadow_error = false;
+        let ledger = if mode == trace::MatterEngineMode::Wave1Only {
+            None
+        } else {
+            match trace::Ledger::open(root).and_then(|mut l| {
+                for r in snapshot.records.values() {
+                    l.observe(r)?;
+                }
+                for r in history.values() {
+                    l.sync(r, true)?;
+                }
+                for id in &snapshot.archived {
+                    if !l.has_archive(id, legacy_history_ids.contains(id)) {
+                        l.sync(&read_archive(&dir, id)?, legacy_history_ids.contains(id))?;
+                    }
+                }
+                l.reconcile_removed(&snapshot, &history)?;
+                Ok(l)
+            }) {
+                Ok(l) => Some(l),
+                Err(e) if mode == trace::MatterEngineMode::V2Active => return Err(e),
+                Err(_) => {
+                    shadow_error = true;
+                    None
+                }
+            }
+        };
         Ok(Self {
+            mode,
+            ledger,
+            shadow_error,
             dir,
             legacy_history_ids,
             history,
@@ -179,12 +213,7 @@ impl State {
         if !self.snapshot.archived.contains(id) || uuid::Uuid::parse_str(id).is_err() {
             return Err("Matter not found".into());
         }
-        let bytes = fs::read(self.dir.join("archive").join(format!("{id}.json"))).map_err(err)?;
-        let row: MatterRecord = serde_json::from_slice(&bytes).map_err(err)?;
-        if row.id != id || row.status != Status::Archived {
-            return Err("Archive mismatch".into());
-        }
-        Ok(row)
+        read_archive(&self.dir, id)
     }
 
     pub fn save(&mut self, row: &MatterRecord) -> Result<(), String> {
@@ -195,13 +224,20 @@ impl State {
             // Publish immutable content before making the cold index visible.
             let path = self.dir.join("archive").join(format!("{}.json", row.id));
             write_atomic_text(&path, &serde_json::to_string(row).map_err(err)?)?;
-            self.commit(vec![Change::Archive(row.id.clone())])
+            self.commit_inner(vec![Change::Archive(row.id.clone())], Some(row))
         } else {
             self.commit(vec![Change::Save(Box::new(row.clone()))])
         }
     }
 
     pub fn commit(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        self.commit_inner(changes, None)
+    }
+    fn commit_inner(
+        &mut self,
+        changes: Vec<Change>,
+        archived: Option<&MatterRecord>,
+    ) -> Result<(), String> {
         if changes.iter().any(|c| match c {
             Change::Save(r) => self.legacy_history_ids.contains(&r.id),
             Change::Suppress(id, ..) | Change::Archive(id) => self.legacy_history_ids.contains(id),
@@ -221,6 +257,26 @@ impl State {
         let mut writer = self.journal.take().ok_or("Matter journal needs recovery")?;
         let entry = writer.append(now(), 0, event)?;
         self.journal = Some(writer);
+        if let Some(ledger) = self.ledger.as_mut() {
+            let sync = entry
+                .event
+                .changes
+                .iter()
+                .try_for_each(|change| match change {
+                    Change::Save(r) => ledger.observe(r),
+                    Change::Archive(id) => ledger.observe(
+                        archived
+                            .filter(|r| r.id == *id)
+                            .ok_or("Missing archive row")?,
+                    ),
+                    Change::Suppress(id, ..) => ledger.suppress(id),
+                    Change::Retired(_) => Ok(()),
+                });
+            if sync.is_err() {
+                self.shadow_error = true;
+                self.ledger = None;
+            }
+        }
         self.snapshot.apply(entry.event);
         // The journal is the commit point. A failed checkpoint never turns a
         // successful claim into a client retry or truncates uncheckpointed data.
@@ -252,4 +308,16 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn read_archive(dir: &Path, id: &str) -> Result<MatterRecord, String> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err("Invalid archive id".into());
+    }
+    let bytes = fs::read(dir.join("archive").join(format!("{id}.json"))).map_err(err)?;
+    let row: MatterRecord = serde_json::from_slice(&bytes).map_err(err)?;
+    if row.id != id || row.status != Status::Archived {
+        return Err("Archive mismatch".into());
+    }
+    Ok(row)
 }

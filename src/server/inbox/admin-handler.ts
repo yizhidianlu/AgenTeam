@@ -41,6 +41,9 @@ import type { SessionMetadata } from '../types/session';
 
 /// Request body shape — matches CLI surface (`-p` / `--no-reply`)
 export interface AdminInboxRequest {
+  workKey?: string;
+  matterIntent?: string;
+  matterTitle?: string;
   resultMode?: import('../../shared/inboxResultMode').InboxResultMode;
   /** Target session id (must exist) */
   toSessionId: string;
@@ -497,6 +500,9 @@ export async function handleAdminInbox(
         body: JSON.stringify({
           message,
           resumeWorkspacePath,
+          ...(body.workKey || body.matterIntent || body.matterTitle ? {
+            matterDeclaration: { workKey: body.workKey, intent: body.matterIntent, title: body.matterTitle },
+          } : {}),
           ...(callerSidecarId ? { callerSidecarId } : {}),
         }),
       },
@@ -735,6 +741,9 @@ export async function routeSessionSend(
         }
       : undefined;
   const sessionRequest = {
+    ...(typeof payload.matterTitle === 'string' ? { matterTitle: payload.matterTitle } : {}),
+    ...(typeof payload.matterIntent === 'string' ? { matterIntent: payload.matterIntent } : {}),
+    ...(typeof payload.workKey === 'string' ? { workKey: payload.workKey } : {}),
     resultMode: payload.resultMode as import('../../shared/inboxResultMode').InboxResultMode | undefined,
     toSessionId,
     prompt: typeof payload.prompt === 'string' ? payload.prompt : '',

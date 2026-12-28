@@ -71,6 +71,8 @@ pub(super) fn status(team: &str) -> Value {
     };
     json!({
         "state": "ready",
+        "engineMode":state.mode,"shadowError":state.shadow_error,
+        "shadow":state.ledger.as_ref().map(|l|l.stats(team,&state.snapshot.records)),
         "sequence": state.snapshot.sequence,
         "matters": own().count(),
         "candidates": own().filter(|r| r.confidence_tier == Confidence::Candidate).count(),

@@ -329,6 +329,62 @@ pub(super) enum Plan {
     Continue(Chain),
 }
 
+// Observation only. Never construct a grant for a different team or another hop.
+pub(super) fn local_cross_team(
+    msg: &crate::inbox::PendingInboxMessage,
+    source: &SessionProcessSource,
+) -> Option<(Plan, Trace, String)> {
+    if msg.kind != crate::inbox::InboxMessageKind::Request
+        || msg.source_kind != crate::inbox::InboxSourceKind::InternalSession
+        || msg.from_session_id.as_deref() != Some(&source.product_session_id)
+        || !msg.reply_back
+        || msg.network_return.is_some()
+    {
+        return None;
+    }
+    let data = crate::app_dirs::agenteam_data_dir()?;
+    let (session, turn) = can_observe_trace(&data, source).ok()?;
+    let team = team_of(&source.workspace_path)?;
+    if check_target(&data, &team, &session, msg) != Err(Reason::CrossTeam) {
+        return None;
+    }
+    let employees = crate::employee_store::read_employees_snapshot_in_dir(&data);
+    let target = employees
+        .iter()
+        .find(|e| e.active_session_id == msg.to_session_id)?
+        .team_agent_id
+        .clone();
+    desk(
+        &employees,
+        &target,
+        &msg.to_session_id,
+        Reason::TargetUnregistered,
+    )
+    .ok()?;
+    let input = candidate_input(
+        &data,
+        identities,
+        &team,
+        (&session, &turn),
+        source.active_turn_origin == Some(TurnOriginKind::ImPrivate),
+        None,
+        None,
+    )
+    .ok()?;
+    Some((
+        Plan::Open(input),
+        Trace {
+            signal: Signal::Dispatch,
+            merge_key: format!("reply:{}", msg.message_id),
+            session_id: Some(session),
+            turn_id: Some(turn),
+            team_id: Some(team),
+            human: true,
+        },
+        target,
+    ))
+}
+
 /// Roots the grant and returns what this request should do once it is
 /// delivered. Every other request leaves exactly one reason behind.
 pub(super) fn dispatch(
@@ -556,8 +612,9 @@ pub(super) fn fresh_session(
         if !req.reply_back {
             return Err(Reason::NoReplyExpected);
         }
-        if req.agent_id != team
-            || team_of(std::path::Path::new(&req.workspace_path)).as_deref() != Some(team)
+        if team_of(std::path::Path::new(&req.workspace_path)).as_deref()
+            != Some(req.agent_id.as_str())
+            || (req.agent_id != team && s.active_turn_origin == Some(TurnOriginKind::SessionInbox))
         {
             return Err(Reason::CrossTeam);
         }
@@ -1465,6 +1522,22 @@ pub(crate) async fn verify_desktop(input: &Value) -> Option<()> {
 
 // Only host-admitted roots enter the journal. No inbound nonce, sender or model-supplied
 // participant is copied into the durable proof.
+pub(crate) fn direct_input(source: &SessionProcessSource) -> Option<Value> {
+    let data = crate::app_dirs::agenteam_data_dir()?;
+    let (session, turn) = can_observe_trace(&data, source).ok()?;
+    let team = team_of(&source.workspace_path)?;
+    candidate_input(
+        &data,
+        identities,
+        &team,
+        (&session, &turn),
+        source.active_turn_origin == Some(TurnOriginKind::ImPrivate),
+        None,
+        None,
+    )
+    .ok()
+}
+
 fn candidate_input(
     data: &std::path::Path,
     roster: impl Fn(&str) -> Option<Roster>,
