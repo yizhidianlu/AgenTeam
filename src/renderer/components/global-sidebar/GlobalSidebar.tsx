@@ -1730,6 +1730,12 @@ export default memo(function GlobalSidebar({
     setSearchOpen(true);
   }, [closeFlyout, historyTagIntent]);
 
+  const [memoryCount, setMemoryCount] = useState(0);
+  useEffect(() => {
+    const update = (event: Event) => setMemoryCount((event as CustomEvent<number>).detail);
+    window.addEventListener('memory-count', update);
+    return () => window.removeEventListener('memory-count', update);
+  }, []);
   const isKnowledgeActive = activeTab?.view === 'launcher'
     && (activeTab.launcherMode === 'knowledge' || activeTab.navigationIntent?.mode === 'knowledge');
   const isProjectManagementActive = activeView === 'projectmanagement';
@@ -2083,6 +2089,11 @@ export default memo(function GlobalSidebar({
                 >
                   <MemoryBrainIcon className="global-sidebar-nav-row-icon shrink-0" aria-hidden="true" />
                   <span className="min-w-0 truncate">{t('globalSidebar.knowledge')}</span>
+                  {memoryCount > 0 && (
+                    <span aria-hidden="true" className="ml-auto flex items-center gap-1 text-xs tabular-nums">
+                      <i className="size-1.5 rounded-full bg-[var(--accent-warm)]" />{memoryCount}
+                    </span>
+                  )}
                 </button>
               </div>
             </div>

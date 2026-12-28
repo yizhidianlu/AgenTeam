@@ -1,3 +1,4 @@
+import { openTeamMemory } from '@/features/knowledge/memoryNavigation';
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { join } from '@tauri-apps/api/path';
@@ -77,6 +78,7 @@ export function resolveTeamSoulPath(docKey: TeamSoulDocKey, checked: PathCheckMa
 const TeamSoulPanel = forwardRef<TeamSoulPanelRef, TeamSoulPanelProps>(
   function TeamSoulPanel({ agentDir, initialDoc = 'team', project: projectProp }, ref) {
     const { t, i18n } = useTranslation('settings');
+    const { t: launcherText } = useTranslation('launcher');
     const toast = useToast();
     const toastRef = useRef(toast);
     useEffect(() => { toastRef.current = toast; }, [toast]);
@@ -423,7 +425,17 @@ const TeamSoulPanel = forwardRef<TeamSoulPanelRef, TeamSoulPanelProps>(
           </div>
         </div>
 
-        {ownerProfileOpen ? (
+        {!ownerProfileOpen && activeDoc === 'memory' ? (
+          <button
+            className="m-auto rounded-lg border border-[var(--line)] px-4 py-2 text-sm"
+            onClick={async () => {
+              const project = projectProp ?? (await loadProjects()).find(p => workspacePathsEqual(p.path, agentDir));
+              openTeamMemory(project?.id);
+            }}
+          >
+            {launcherText('memory.title')}
+          </button>
+        ) : ownerProfileOpen ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex flex-shrink-0 items-center justify-between border-b border-[var(--line)] px-6 py-2.5">
               <div className="flex min-w-0 items-center gap-2">

@@ -13,7 +13,7 @@ import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 type FeedFilter = 'all' | KnowledgeFeedId;
 
-const FEED_FILTERS: FeedFilter[] = ['all', 'record', 'imported'];
+const FEED_FILTERS: FeedFilter[] = ['all', 'record', 'plaud', 'imported'];
 const PAGE_SIZE = 30;
 
 interface KnowledgeStreamProps {

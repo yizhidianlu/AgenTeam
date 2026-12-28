@@ -19,21 +19,25 @@ vi.mock('@/hooks/useConfig', () => ({
     config: {
       agents: [{ id: 'agent_1', name: 'Researcher' }],
     },
-    projects: [{ id: 'project_1', name: 'Research', path: '/work/research', agentId: 'agent_1', providerId: null, permissionMode: null }],
+    projects: [
+      {
+        id: 'project_1',
+        name: 'Research',
+        path: '/work/research',
+        agentId: 'agent_1',
+        providerId: null,
+        permissionMode: null,
+      },
+    ],
   }),
 }));
 vi.mock('@/components/markdown-editor/MarkdownEditor', () => ({
   default: ({ initialSource, onChange }: { initialSource: string; onChange: () => void }) => (
-    <textarea
-      data-testid="mock-markdown-editor"
-      defaultValue={initialSource}
-      onChange={() => onChange()}
-    />
+    <textarea data-testid="mock-markdown-editor" defaultValue={initialSource} onChange={() => onChange()} />
   ),
 }));
 
-const tl = (key: string, vars?: Record<string, unknown>) =>
-  String(i18n.t(`launcher:${key}`, vars));
+const tl = (key: string, vars?: Record<string, unknown>) => String(i18n.t(`launcher:${key}`, vars));
 
 function makeKb(over: Partial<KnowledgeBaseRecord> = {}): KnowledgeBaseRecord {
   return {
@@ -51,10 +55,7 @@ function makeKb(over: Partial<KnowledgeBaseRecord> = {}): KnowledgeBaseRecord {
   };
 }
 
-function makeSource(
-  id: string,
-  over: Partial<KnowledgeSourceView> = {},
-): KnowledgeSourceView {
+function makeSource(id: string, over: Partial<KnowledgeSourceView> = {}): KnowledgeSourceView {
   return {
     id,
     displayName: `${id}.md`,
@@ -119,7 +120,12 @@ describe('KnowledgeDetail', () => {
               ? { ...s, status: 'queued', ingestError: undefined, ingestSuggestion: undefined }
               : s,
           );
-          return { id: 'job_20261124_000000000002', kbId: state.kb.id, sourceId: args?.sourceId, status: 'queued' };
+          return {
+            id: 'job_20261124_000000000002',
+            kbId: state.kb.id,
+            sourceId: args?.sourceId,
+            status: 'queued',
+          };
         case 'cmd_kb_cancel_job':
           state.sources = state.sources.map((s) =>
             s.jobId === args?.jobId ? { ...s, status: 'cancelled' } : s,
@@ -271,6 +277,103 @@ describe('KnowledgeDetail', () => {
     });
   });
 
+  it.each(['light', 'dark', 'warm'])('keeps one rail and two tabs when embedded in %s', async (theme) => {
+    const { container } = render(
+      <ToastProvider>
+        <div data-theme={theme} className="mem-cols">
+          <aside />
+          <KnowledgeDetail
+            embedded
+            kbId={state.kb.id}
+            initialBase={state.kb}
+            isActive
+            onBack={vi.fn()}
+            onDeleted={vi.fn()}
+          />
+        </div>
+      </ToastProvider>,
+    );
+    await screen.findByText(tl('knowledge.sources.inProgressBanner', { count: 1 }));
+    expect(container.querySelectorAll('aside')).toHaveLength(1);
+    expect(screen.queryByText(tl('knowledge.detail.back'))).toBeNull();
+    expect(screen.getAllByRole('tab')).toHaveLength(2);
+    fireEvent.click(screen.getByText('添加'));
+    for (const label of ['本地文件', '关联文件夹', '网址']) expect(screen.getByText(label)).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByText('网址')).toBeNull();
+    fireEvent.click(screen.getByText('⋯'));
+    expect(screen.getByText('扫描更新')).toBeTruthy();
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByText('扫描更新')).toBeNull();
+  });
+
+  it('omits empty Wiki and invokes real embedded import and scan routes', async () => {
+    state.kb.linkedFolders = [
+      { path: 'C:/docs', gitConfirmed: false, organizeAllowed: false, isGitWorkTree: false },
+    ];
+    const backend = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === 'cmd_kb_list_wiki_pages') return [];
+      if (cmd === 'cmd_kb_import_files') return [];
+      if (cmd === 'cmd_kb_import_url') return { outcome: 'accepted' };
+      if (cmd === 'cmd_kb_scan_linked_folder' || cmd === 'cmd_kb_add_linked_folder') return {};
+      return backend(cmd, args);
+    });
+    render(
+      <ToastProvider>
+        <KnowledgeDetail
+          embedded
+          kbId={state.kb.id}
+          initialBase={state.kb}
+          isActive
+          onBack={vi.fn()}
+          onDeleted={vi.fn()}
+        />
+      </ToastProvider>,
+    );
+    await screen.findByText(tl('knowledge.sources.inProgressBanner', { count: 1 }));
+    fireEvent.click(screen.getByText('⋯'));
+    expect(screen.queryByText('Wiki')).toBeNull();
+    fireEvent.click(screen.getByText('扫描更新'));
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_scan_linked_folder', {
+        kbId: state.kb.id,
+        path: 'C:/docs',
+      }),
+    );
+    mocks.openDialog.mockResolvedValueOnce(['C:/paper.pdf']);
+    await waitFor(() => expect(screen.getByRole('button', { name: '添加' })).toBeEnabled());
+    fireEvent.click(screen.getByText('添加'));
+    fireEvent.click(screen.getByText('本地文件'));
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_import_files', {
+        kbId: state.kb.id,
+        paths: ['C:/paper.pdf'],
+      }),
+    );
+    mocks.openDialog.mockResolvedValueOnce('C:/more');
+    await waitFor(() => expect(screen.getByRole('button', { name: '添加' })).toBeEnabled());
+    fireEvent.click(screen.getByText('添加'));
+    fireEvent.click(screen.getByText('关联文件夹'));
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_add_linked_folder', {
+        kbId: state.kb.id,
+        path: 'C:/more',
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '添加' })).toBeEnabled());
+    fireEvent.click(screen.getByText('添加'));
+    fireEvent.click(screen.getByText('网址'));
+    const input = screen.getByLabelText('网址');
+    fireEvent.change(input, { target: { value: 'https://example.org' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_import_url', {
+        kbId: state.kb.id,
+        url: 'https://example.org',
+      }),
+    );
+  });
   const renderDetail = (onBack = vi.fn(), onDeleted = vi.fn()) =>
     render(
       <ToastProvider>
@@ -326,9 +429,7 @@ describe('KnowledgeDetail', () => {
         key: 'category',
       }),
     );
-    await waitFor(() =>
-      expect(within(drawer).queryByTestId('field-lock-category')).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(within(drawer).queryByTestId('field-lock-category')).not.toBeInTheDocument());
 
     fireEvent.click(within(drawer).getByRole('tab', { name: tl('knowledge.drawer.chunksTab') }));
     expect(await within(drawer).findByText('Core owner boundary details.')).toBeInTheDocument();
@@ -347,8 +448,11 @@ describe('KnowledgeDetail', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: tl('knowledge.search.run') }));
 
-    expect(await screen.findByTestId('kb-search-mode')).toHaveTextContent('BM25');
-    expect(screen.getByText('Core owner boundary details.')).toBeInTheDocument();
+    expect((await screen.findByText('owner boundary', { selector: 'mark' })).closest('p')).toHaveTextContent(
+      'Core owner boundary details.',
+    );
+    expect(screen.queryByTestId('kb-search-mode')).toBeNull();
+
     expect(screen.queryByText('第页')).not.toBeInTheDocument();
 
     const openButtons = screen.getAllByRole('button', { name: tl('knowledge.search.openSource') });
@@ -392,9 +496,7 @@ describe('KnowledgeDetail', () => {
     expect(await screen.findByText(tl('knowledge.deleteTitle', { name: '工程文档' }))).toBeInTheDocument();
     const deleteButtons = screen.getAllByRole('button', { name: tl('knowledge.delete') });
     fireEvent.click(deleteButtons[deleteButtons.length - 1]);
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_delete', { kbId: state.kb.id }),
-    );
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_delete', { kbId: state.kb.id }));
     expect(onDeleted).toHaveBeenCalled();
   });
 

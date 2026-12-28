@@ -451,7 +451,8 @@ vi.mock('@/hooks/useWindowPresentation', () => ({
   useWindowPresentation: () => ({ isFullscreen: false, isFocused: true }),
 }));
 
-vi.mock('@/config/useConfigData', () => ({
+vi.mock('@/config/useConfigData', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/useConfigData')>()),
   useConfigData: () => ({
     config: {
       defaultWorkspacePath: mocks.projectA.path,

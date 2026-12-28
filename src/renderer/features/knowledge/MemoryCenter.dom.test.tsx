@@ -3,19 +3,50 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import MemoryCenter, { MemoryAccess } from './MemoryCenter';
 
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: async () => 'memory.zip',
+}));
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('./KnowledgeHome', () => ({ default: () => <div>library-host</div> }));
-vi.mock('./useKnowledgeEvents', () => ({ useKnowledgeChangeSubscription: vi.fn() }));
+vi.mock('./useKnowledgeEvents', () => ({
+  useKnowledgeChangeSubscription: vi.fn(),
+}));
 beforeEach(async () => {
   await i18n.changeLanguage('zh-CN');
   let locked = true;
+  let fileLocked = false;
   invoke.mockReset().mockImplementation(async (cmd, { request } = {}) => {
+    if (cmd === 'cmd_kb_list') return [{ id: 'k', name: '库一' }];
+    if (cmd === 'cmd_mail_settings')
+      return {
+        accounts: [
+          {
+            name: 'Custom',
+            address: 'name@example.org',
+            provider: 'gmail',
+            enabled: true,
+            reauthorizationRequired: false,
+          },
+        ],
+      };
+    if (request?.action === 'scope' && request.id === 'feed') throw Error('KbAccessDenied');
     if (cmd === 'memory_profiles')
       return {
         profiles: [
-          { global: true, identity: 'g', body: '我的偏好', sections: { preferences: '茶' } },
-          { identity: 'a', conflict: 'v', external: '新内容' },
+          {
+            global: true,
+            identity: 'g',
+            body: '我的偏好',
+            sections: { preferences: '茶' },
+          },
+          {
+            identity: 'a',
+            workspaceIds: ['A'],
+            teamName: 'Alpha',
+            conflict: 'v',
+            external: '新内容',
+          },
         ],
         proposals: [{ section: 'preferences', operationId: 'op', text: '茶' }],
       };
@@ -26,7 +57,11 @@ beforeEach(async () => {
             policy: { localRulesOnly: true, dailyBudget: 400 },
             used: 10,
             rounds: [
-              { roundId: 'r', at: 1, changes: [{ id: 'locked', after: { text: '保留我', refs: {} } }] },
+              {
+                roundId: 'r',
+                at: 1,
+                changes: [{ id: 'locked', after: { text: '保留我', refs: {} } }],
+              },
             ],
             archives: {},
           };
@@ -34,7 +69,69 @@ beforeEach(async () => {
       locked = !invoke.mock.calls.at(-1)?.[1]?.password;
       return true;
     }
-    if (cmd === 'cmd_kb_list_feeds') return [];
+    if (cmd === 'cmd_kb_list_feeds') return [{ id: 'plaud', enabled: false }];
+    if (request?.action === 'ai_view')
+      return {
+        startupBlocks: [{ path: '04-MEMORY.md', content: '规则' }],
+        searchable: {
+          topics: [],
+          journals: [],
+          catalog: [],
+          boundKnowledgeBases: [],
+          externalSources: [{ sourceId: 'plaud', authorized: false, readableCount: 0 }],
+        },
+      };
+    if (request?.action === 'forget_impact') return { invalidatedCount: 3, lockedRetainedCount: 1 };
+    if (request?.action === 'lock' && request.id === 'tf:A:a') fileLocked = request.locked;
+    if (request?.action === 'views')
+      return {
+        items: [
+          {
+            id: 'source-pending',
+            title: '待收录录音',
+            feed: 'plaud',
+            state: 'pending',
+            text: '待收录录音',
+            origin: 'catalog',
+          },
+          {
+            id: 'blocked',
+            title: '不可编辑',
+            owner: 'team:A',
+            text: '只读正文',
+            origin: 'catalog',
+            state: 'active',
+          },
+          {
+            id: 'feed',
+            owner: 'team:A',
+            title: '录音',
+            feed: 'plaud',
+            text: '会议',
+            state: 'active',
+            origin: 'catalog',
+          },
+          {
+            id: 'tf:A:a',
+            locked: fileLocked,
+            revision: 'rev',
+            owner: 'team:A',
+            text: '内容',
+            title: '长期记录',
+            origin: 'team_file',
+            category: 'long_term',
+            state: 'active',
+          },
+        ],
+      };
+    if (request?.action === 'source_grants') return { grants: {} };
+    if (['candidates_list', 'external_preview'].includes(request?.action))
+      return {
+        items: [
+          { id: 'x', text: '可疑文本', flags: ['suspicious'] },
+          { id: 'y', text: '普通文本', flags: [] },
+        ],
+      };
     if (request?.action === 'access') return { enabled: true, shared: true };
     return {
       items: [
@@ -48,7 +145,13 @@ beforeEach(async () => {
           removable: true,
         },
         { id: 'p', title: '新记录', state: 'pending', kind: 'episode' },
-        { id: 'b', title: '旧记录', state: 'archived', restorable: true, kind: 'material' },
+        {
+          id: 'b',
+          title: '旧记录',
+          state: 'archived',
+          restorable: true,
+          kind: 'material',
+        },
       ],
       locked,
       protected: true,
@@ -59,63 +162,102 @@ beforeEach(async () => {
   });
 });
 async function click(text: string) {
-  fireEvent.click(await screen.findByText(text));
+  fireEvent.click(
+    (await screen.findAllByText(text)).find((node) => node.closest('button')) ?? screen.getByText(text),
+  );
 }
 async function action(name: string) {
   await waitFor(() => expect(invoke.mock.calls.some(([, a]) => a?.request?.action === name)).toBe(true));
 }
-it('exposes the six destinations without a task inbox', async () => {
+
+it('roves three tabs with one rail', async () => {
   render(<MemoryCenter />);
-  for (const name of ['记忆流', '整理动态', '我', '实体与脉络', '资料库', '插件与隐私'])
-    expect(screen.getByRole('button', { name })).toBeTruthy();
-  expect(screen.queryByText('人与项目')).toBeNull();
-  await click('资料库');
+  const tabs = screen.getAllByRole('tab');
+  expect(tabs).toHaveLength(3);
+  for (const [key, i] of [
+    ['ArrowRight', 1],
+    ['End', 2],
+    ['Home', 0],
+    ['ArrowLeft', 2],
+  ] as const) {
+    fireEvent.keyDown(screen.getByRole('tab', { selected: true }), { key });
+    expect(document.activeElement).toBe(tabs[i]);
+    expect(document.querySelectorAll('.mem-cols aside').length).toBeLessThanOrEqual(1);
+  }
+  await click('用户知识库');
   expect(await screen.findByText('library-host')).toBeTruthy();
 });
-it('manages admission, scope, removal and restoration', async () => {
+it('requires explicit ownership and excludes suspicious candidates', async () => {
   render(<MemoryCenter />);
-  await click('收录');
-  await action('approve');
-  await click('忽略');
-  await action('dismiss');
-  fireEvent.click(await screen.findByLabelText('访谈 · 可见范围'));
+  await click('待确认');
+  await click('外部 AI');
+  await screen.findByText('可疑文本');
+  expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('checkbox'));
+  for (const label of ['收录', '收录所选'])
+    expect((screen.getByText(label) as HTMLButtonElement).disabled).toBe(true);
+  await click('选择归属');
   await click('用户级');
-  await action('scope');
-  await click('忘掉');
-  await click('确认忘掉');
-  await action('forget');
-  await click('恢复');
-  await action('restore');
+  await click('收录所选');
+  await action('candidate_batch_approve');
+  expect(invoke).toHaveBeenCalledWith('memory_center', {
+    request: { action: 'candidate_batch_approve', ids: ['y'], owner: 'user' },
+  });
 });
-it('undoes items and rounds and shows preserved edits', async () => {
+it('renders real startup blocks and zero unauthorized sources', async () => {
   render(<MemoryCenter />);
-  await click('整理动态');
-  await click('撤销');
-  await action('undo');
-  await click('撤销整轮');
-  expect(await screen.findByText(/已保留.*保留我/)).toBeTruthy();
-  await click('仅本地规则');
-  await action('configure');
+  await click('Alpha');
+  await click('AI 视角');
+  expect(await screen.findByText('规则')).toBeTruthy();
+  expect(screen.getByText(/Plaud.*未授权.*0/)).toBeTruthy();
 });
-it('reviews profile sections, proposals and conflicts', async () => {
+it('defaults to locked edits and allows unlocking', async () => {
   render(<MemoryCenter />);
+  await click('Alpha');
+  await click('长期记录');
+  await click('编辑');
+  expect((screen.getByLabelText('锁定') as HTMLInputElement).checked).toBe(true);
+  await click('保存');
+  await action('edit');
   await click('我');
-  expect(await screen.findByDisplayValue('茶')).toBeTruthy();
-  await click('批准');
-  await action('approve');
-  await click('采纳外改');
-  await action('accept');
+  fireEvent.click((await screen.findAllByRole('button', { name: '锁定' }))[0]);
+  await action('lock');
 });
-it('keeps hard filtering mandatory and unlocks the vault', async () => {
+it('undoes a round preserving locks', async () => {
   render(<MemoryCenter />);
-  await click('插件与隐私');
-  expect(await screen.findByText(/硬过滤/)).toBeTruthy();
-  expect(screen.queryByRole('checkbox', { name: /硬过滤/ })).toBeNull();
-  fireEvent.change(screen.getByLabelText('保险箱口令'), { target: { value: 'phrase' } });
-  await click('解锁');
-  await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: 'phrase' }));
-  await click('锁定');
-  expect(await screen.findByText('解锁')).toBeTruthy();
+  await click('⋯');
+  await click('最近变更');
+  await click('整轮撤销');
+  expect(await screen.findByText(/保留 1 条锁定项/)).toBeTruthy();
+});
+it.each(['Claude', '其他'])('previews %s imports', async (name) => {
+  render(<MemoryCenter />);
+  await click('＋ 导入');
+  await click(name);
+  if (name === 'Claude') await click('导出文件');
+  else {
+    expect(screen.queryByText('导出文件')).toBeNull();
+    fireEvent.change(screen.getByLabelText('粘贴记忆'), {
+      target: { value: 'tea' },
+    });
+  }
+  await click('预览');
+  await action('external_preview');
+  await click('加入待确认');
+  await action('external_stage');
+});
+it('filters Plaud and resumes a paused feed', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await screen.findByText('已暂停');
+  await click('恢复');
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('cmd_kb_set_feed_enabled', {
+      feedId: 'plaud',
+      enabled: true,
+    }),
+  );
 });
 it('shows shared team semantics and updates access', async () => {
   render(<MemoryAccess agent="agent" />);
@@ -131,7 +273,10 @@ it('shows shared team semantics and updates access', async () => {
 it('separates retry from the failure and logs only the approved error code', async () => {
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
-    invoke.mockRejectedValueOnce({ code: 'KB_STORE_UNAVAILABLE', message: 'private-path' });
+    invoke.mockRejectedValueOnce({
+      code: 'KB_STORE_UNAVAILABLE',
+      message: 'private-path',
+    });
     render(<MemoryCenter />);
     const alert = await screen.findByRole('alert');
     expect(warn).toHaveBeenCalledWith('[MemoryCenter]', 'KB_STORE_UNAVAILABLE');
@@ -146,11 +291,236 @@ it('separates retry from the failure and logs only the approved error code', asy
   }
 });
 
-it('uses the same localized Agent Memory name for navigation and library setup', () => {
-  for (const [lng, title] of [['zh-CN', '智能体记忆'], ['en-US', 'Agent Memory']]) {
+it('uses the same localized Memory Management name for navigation and library setup', () => {
+  for (const [lng, title] of [
+    ['zh-CN', '记忆管理'],
+    ['en-US', 'Memory Management'],
+  ]) {
     expect(i18n.t('settings:agentSettings.knowledge.empty', { lng })).toContain(title + ' →');
     for (const key of ['app:globalSidebar.knowledge', 'launcher:memory.title'] as const) {
       expect(i18n.t(key, { lng })).toBe(title);
     }
   }
+});
+
+it('keeps one section editor, and resolves a conflict with the expected revision', async () => {
+  render(<MemoryCenter />);
+  await click('我');
+  expect(document.querySelectorAll('textarea')).toHaveLength(0);
+  const edits = screen.getAllByRole('button', { name: '编辑' });
+  fireEvent.click(edits[0]);
+  fireEvent.click(edits[1]);
+  expect(document.querySelectorAll('textarea')).toHaveLength(1);
+  fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
+  expect(document.querySelectorAll('textarea')).toHaveLength(0);
+  await click('待确认');
+  await click('对照合并');
+  fireEvent.change(screen.getByLabelText('合并结果'), { target: { value: '合并' } });
+  await click('保存合并');
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: expect.objectContaining({
+        action: 'resolve_conflict',
+        resolution: 'merge',
+        text: '合并',
+        identity: 'a',
+      }),
+    }),
+  );
+});
+it('preflights forget and sends the file revision only after confirmation', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('长期记录');
+  await click('忘掉');
+  await screen.findByText(/3 条依据/);
+  expect(invoke.mock.calls.some(([, v]) => v?.request?.action === 'forget')).toBe(false);
+  await click('确认忘掉');
+  await action('forget');
+  expect(invoke).toHaveBeenCalledWith('memory_center', {
+    request: { action: 'forget', id: 'tf:A:a', revision: 'rev' },
+  });
+});
+it('keeps mail direct-only and gates archive search while locked', async () => {
+  render(<MemoryCenter />);
+  await click('导入记录');
+  expect((screen.getByPlaceholderText('搜索原文') as HTMLInputElement).disabled).toBe(true);
+  await click('外部插件');
+  await click('Plaud');
+  await screen.findByText('录音');
+  await click('工作邮箱');
+  await screen.findByText('服务器实时直查 · 未存本地');
+  expect(screen.queryByText('录音')).toBeNull();
+  await click('智能体记忆');
+  expect(screen.getByPlaceholderText('搜索原文')).toBeTruthy();
+});
+
+it('allows no team for ungranted sources', async () => {
+  render(<MemoryCenter />);
+  await click('来源');
+  await screen.findByText('请先授权团队');
+  fireEvent.click(screen.getByRole('checkbox'));
+  expect(screen.getByText('收录')).toBeDisabled();
+  expect(screen.getByText('收录所选')).toBeDisabled();
+});
+it('locks and unlocks a real team file using its revision', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('长期记录');
+  await click('锁定');
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: { action: 'lock', id: 'tf:A:a', revision: 'rev', locked: true },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByText('锁定')).toBeNull());
+  await click('长期记录');
+  await click('解锁');
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: { action: 'lock', id: 'tf:A:a', revision: 'rev', locked: false },
+    }),
+  );
+});
+it('uses the vault password only in the vault command', async () => {
+  render(<MemoryCenter />);
+  await click('⋯');
+  await click('保险箱');
+  fireEvent.change(await screen.findByLabelText('保险箱口令'), { target: { value: 'phrase' } });
+  await click('解锁');
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: 'phrase' }));
+  await click('锁定');
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith('memory_vault_lock', { password: null }));
+});
+
+it('renders English memory controls without Chinese fallbacks', async () => {
+  await i18n.changeLanguage('en-US');
+  render(<MemoryCenter />);
+  for (const name of ['Agent memory', 'Knowledge bases', 'External plugins'])
+    expect(screen.getByRole('tab', { name })).toBeTruthy();
+  await click('External plugins');
+  expect(document.querySelector('.mem-head')?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+  expect(await screen.findByText('Work email')).toBeTruthy();
+});
+it('keeps unlocked profile sections unlocked', async () => {
+  render(<MemoryCenter />);
+  await click('我');
+  fireEvent.click(screen.getAllByText('编辑')[0]);
+  await click('保存');
+  await action('edit');
+  expect(invoke).toHaveBeenCalledWith('memory_profiles', {
+    request: expect.objectContaining({ action: 'edit', locked: false }),
+  });
+});
+it('does not offer impossible team feed scope changes', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('录音');
+  await screen.findByText('存入知识库');
+  expect(screen.queryByText('仅自己')).toBeNull();
+  expect(invoke.mock.calls.some(([, a]) => a?.request?.action === 'scope')).toBe(false);
+});
+it('keeps catalog rows without editable metadata read-only', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('不可编辑');
+  expect(screen.queryByText('编辑')).toBeNull();
+  expect(screen.queryByText('锁定')).toBeNull();
+});
+it('renders a visible thumb and three privacy pills', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('来源设置');
+  const el = await screen.findByRole('switch');
+  expect(el.querySelector('span')).toBeTruthy();
+  expect(el.closest('article')).toHaveClass('mem-grant');
+  await waitFor(() => expect(document.querySelectorAll('.mem-privacy-pill')).toHaveLength(3));
+});
+it('uses inline team headings and profile copies', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  expect(document.querySelector('.mem-team-heading')).toBeTruthy();
+  await click('我');
+  expect(document.querySelector('.mem-copy')).toHaveTextContent('03-USER.md');
+});
+it('matches a custom mailbox through explicit selection', async () => {
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('工作邮箱');
+  await click('选择账号');
+  await click('Custom');
+  expect(await screen.findByText('已启用')).toBeTruthy();
+});
+it('returns focus after outside dismissal of the header menu', async () => {
+  render(<MemoryCenter />);
+  const trigger = screen.getByText('⋯');
+  trigger.focus();
+  fireEvent.click(trigger);
+  fireEvent.pointerDown(document.body);
+  await waitFor(() => expect(screen.queryByText('最近变更')).toBeNull());
+  expect(document.activeElement).toBe(trigger);
+});
+
+it('shows the empty mail count and opens official mail grants', async () => {
+  const listener = vi.fn();
+  window.addEventListener('open-settings', listener);
+  try {
+    render(<MemoryCenter />);
+    await click('外部插件');
+    await click('个人邮箱');
+    expect(await screen.findByText('已收录 0')).toBeTruthy();
+    await click('团队授权 ↗');
+    expect(listener.mock.calls[0][0].detail).toMatchObject({ section: 'plugins', officialToolId: 'mail' });
+  } finally {
+    window.removeEventListener('open-settings', listener);
+  }
+});
+it('has matching bilingual memory dictionaries', () => {
+  const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();
+  expect(keys('en-US')).toEqual(keys('zh-CN'));
+});
+
+async function openActivePlaudSettings() {
+  const backend = invoke.getMockImplementation()!;
+  let teamIds: string[] = [];
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_kb_list_feeds') return [{ id: 'plaud', enabled: true }];
+    if (cmd === 'memory_center' && args.request.action === 'set_source_grant') {
+      const next = teamIds.length ? [] : ['A'];
+      expect(args).toEqual({ request: { action: 'set_source_grant', sourceId: 'plaud', teamIds: next } });
+      teamIds = next;
+    }
+    if (cmd === 'memory_center' && ['source_grants', 'set_source_grant'].includes(args.request.action)) {
+      return { grants: { plaud: { teamIds, revision: teamIds.length } }, knowledgeBases: [] };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('Plaud');
+  await click('来源设置');
+  await waitFor(() => expect(document.querySelectorAll('.mem-privacy-pill')).toHaveLength(3));
+}
+
+it('keeps the Plaud drawer and switch focus while granting and revoking access', async () => {
+  await openActivePlaudSettings();
+  const control = screen.getByRole('switch', { name: 'Alpha' });
+  const drawer = control.closest('.drawer');
+  control.focus();
+  for (const checked of ['true', 'false']) {
+    fireEvent.click(control);
+    await waitFor(() => expect(control).toHaveAttribute('aria-checked', checked));
+    expect(drawer).toBeInTheDocument();
+    expect(control).toHaveFocus();
+  }
+});
+
+it('offers Plaud pause only in the feed header', async () => {
+  await openActivePlaudSettings();
+  const buttons = screen.getAllByRole('button', { name: '暂停' });
+  expect(buttons).toHaveLength(1);
+  expect(buttons[0].closest('.mem-reader')).toBeTruthy();
+  expect(buttons[0].closest('.drawer')).toBeNull();
 });
