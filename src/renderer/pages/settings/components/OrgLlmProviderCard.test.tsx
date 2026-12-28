@@ -33,14 +33,40 @@ function orgProvider(overrides: Partial<Provider> = {}): Provider {
 }
 
 describe('OrgLlmProviderCard', () => {
+  it.each([
+    ['zh-CN', '海外模型 · 今日', '国产模型 · 今日'],
+    ['en-US', 'Global · Day', 'Domestic · Day'],
+  ])('localizes unlabeled buckets in the %s compact card', async (language, overseas, domestic) => {
+    await i18n.changeLanguage(language);
+    const buckets = ['overseas_premium', '__other__'].map(groupKey => ({
+      groupKey, period: 'day' as const, usedPoints: 20, capPoints: 100, remainingPoints: 80, usedPct: 20,
+    }));
+    render(<OrgLlmProviderCard provider={orgProvider({
+      orgQuota: { ...orgProvider().orgQuota!, pointsPerCny: 100, buckets },
+    })} />);
+    expect(screen.getByText(overseas)).toBeVisible();
+    expect(screen.getByText(domestic)).toBeVisible();
+  });
+
+  it('shows the sanitized server label for unknown buckets', () => {
+    const { container } = render(<OrgLlmProviderCard provider={orgProvider({
+      orgQuota: { ...orgProvider().orgQuota!, pointsPerCny: 100, buckets: [{
+        groupKey: 'custom', label: '自定义 ¥120 120 元 CNY 120 (ZenMux)', period: 'day',
+        usedPoints: 20, capPoints: 100, remainingPoints: 80, usedPct: 20,
+      }] },
+    })} />);
+    expect(screen.getByText('自定义 · 今日')).toBeVisible();
+    expect(container.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);
+  });
+
   it('shows points and refresh without routing or currency data', () => {
     const { container } = render(<OrgLlmProviderCard provider={orgProvider({
       orgQuota: { ...orgProvider().orgQuota!, pointsPerCny: 100, buckets: [{
-        groupKey: 'overseas_premium', label: '海外旗舰 (ZenMux)', period: 'day',
+        groupKey: 'overseas_premium', label: '服务端名称 (ZenMux)', period: 'day',
         usedPoints: 6800, capPoints: 8000, remainingPoints: 1200, usedPct: 85, exhausted: false,
       }] },
     })} />);
-    expect(container).toHaveTextContent('海外旗舰 · 今日');
+    expect(container).toHaveTextContent('海外模型 · 今日');
     expect(container.querySelector('.org-compact strong')).toHaveTextContent('余 1,200');
     expect(container).toHaveTextContent('余 1,200 / 8,000 积分');
     expect(container.innerHTML).not.toMatch(/ZenMux|CNY|¥|元/i);

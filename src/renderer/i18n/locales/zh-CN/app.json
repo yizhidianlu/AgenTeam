@@ -892,8 +892,8 @@
   "orgPoints": {
     "title": "组织积分余额",
     "refresh": "刷新积分",
-    "premium": "海外旗舰",
-    "other": "其余上游",
+    "premium": "海外模型",
+    "other": "国产模型",
     "day": "今日",
     "month": "本月",
     "daily": "今日积分",
@@ -901,8 +901,8 @@
     "hours": "距 {{time}} 重置 {{hours}} 小时",
     "minutes": "距 {{time}} 重置 {{minutes}} 分钟",
     "compact": {
-      "premium": "海外旗舰",
-      "other": "其余上游",
+      "premium": "海外模型",
+      "other": "国产模型",
       "day": "今日",
       "month": "本月"
     },

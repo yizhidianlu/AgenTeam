@@ -23,6 +23,11 @@ describe('member points', () => {
   it.each(['member_daily', 'member_monthly'])( 'excludes %s', scope => {
     expect(isOrgPoolExhausted(scope)).toBe(false);
   });
+  it('maps unlabeled known buckets to translation keys', () => {
+    const points = orgPoints(provider(bucket('overseas_premium', 10), bucket('__other__', 20)));
+    expect(points?.rows.map(row => row.name)).toEqual(['premium', 'other']);
+  });
+
   it('orders compact rows by pressure only on overflow and follows the selected model', () => {
     const p = provider(bucket('a', 79), bucket('b', 95), bucket('a', 80, 'month'));
     expect(orgPoints(p)?.level).toBe('warning');
@@ -62,7 +67,7 @@ describe('member points', () => {
     p.name = '元智科技研究院';
     expect(orgPoints(p)?.org).toBe('元智科技研究院');
     expect(safeLabel('腾讯混元 T2')).toBe('腾讯混元 T2');
-    expect(safeLabel('海外旗舰 (ZenMux)')).toBe('海外旗舰');
+    expect(safeLabel('海外模型 (ZenMux)')).toBe('海外模型');
     expect(orgPoints(p)?.rows[0].label).toBe('混元');
   });
   it('prioritizes explicit exhaustion over a higher percentage', () => {

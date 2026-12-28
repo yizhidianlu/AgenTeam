@@ -898,8 +898,8 @@
   "orgPoints": {
     "title": "Organization points balance",
     "refresh": "Refresh points",
-    "premium": "Global premium",
-    "other": "Other providers",
+    "premium": "Global models",
+    "other": "Domestic models",
     "day": "Today",
     "month": "This month",
     "daily": "Daily points",
@@ -907,8 +907,8 @@
     "hours": "Reset at {{time}} in {{hours}} h",
     "minutes": "Reset at {{time}} in {{minutes}} min",
     "compact": {
-      "premium": "Premium",
-      "other": "Other",
+      "premium": "Global",
+      "other": "Domestic",
       "day": "Day",
       "month": "Mo."
     },
