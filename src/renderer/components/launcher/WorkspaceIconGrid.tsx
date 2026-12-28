@@ -62,9 +62,7 @@ export default memo(function WorkspaceIconGrid({ value, onSelect }: WorkspaceIco
       </div>
 
       <div className="mb-1.5 flex items-center justify-between text-xs text-[var(--ink-muted)]">
-        <span>
-          {t('agentSettings.basics.avatarCharacter')} · {t(`agentSettings.basics.avatarCharacters.${current.character.id}`)}
-        </span>
+        <span>{t('agentSettings.basics.avatarCharacter')}</span>
         {!isDefault && (
           <button
             type="button"
