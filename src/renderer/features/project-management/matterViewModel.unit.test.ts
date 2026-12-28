@@ -330,11 +330,58 @@ describe('matterViewModel', () => {
     expect(view.state).toBe('completed');
     expect(view.section).toBe('completed_today');
     expect(view.hold).toBe(true);
-    expect(view.steps).toContain('2/3');
+    // B1: list row keeps compact numeric steps; drawer gets full stepsProgress
+    expect(view.steps).toBe('2/3');
+    expect((view as { stepsDetail?: string }).stepsDetail).toBe('已完成 2/3 步');
     expect((view as { confirmingResult?: boolean }).confirmingResult).toBe(true);
     expect((view as { conclusionOnly?: boolean }).conclusionOnly).toBe(true);
     expect(view.artifacts).toHaveLength(1);
     expect(view.artifacts[0].evidence).toBe('attached');
+  });
+
+  it('maps trace.rs dormant grace period (status=dormant, section=earlier, confirmingResult=true) to running, while dormantGraceElapsed=true stays dormant', () => {
+    const graceRecord = {
+      id: 'v2-grace-real',
+      revision: 1,
+      createdAtMs: NOW - 15 * 60_000,
+      updatedAtMs: NOW - 5 * 60_000,
+      status: 'dormant',
+      section: 'earlier',
+      title: '宽限期确认中',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: {
+        sourceKind: 'chat', sessionId: 'sess-g', messageId: 'msg-g', turnId: 'turn-g',
+        quote: '宽限期确认中', channelKind: 'desktop',
+      },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      confirmingResult: true,
+      dormantGraceElapsed: false,
+      hasConclusion: false,
+    } as unknown as MatterRecord;
+
+    const elapsedRecord = {
+      ...graceRecord,
+      id: 'v2-grace-elapsed',
+      title: '已过宽限期',
+      confirmingResult: false,
+      dormantGraceElapsed: true,
+    } as unknown as MatterRecord;
+
+    const views = buildMatterViews([graceRecord, elapsedRecord], ctx);
+    const graceView = views.find((v) => v.id === 'v2-grace-real')!;
+    const elapsedView = views.find((v) => v.id === 'v2-grace-elapsed')!;
+
+    expect(graceView.state).toBe('running');
+    expect(graceView.section).toBe('running');
+    expect(graceView.confirmingResult).toBe(true);
+
+    expect(elapsedView.state).toBe('dormant');
+    expect(elapsedView.section).toBe('earlier');
+    expect(elapsedView.confirmingResult).toBe(false);
   });
 
   it('counts V2 lightweight needs_me matters without decisions and honors awaitingMerge boolean over text', () => {
@@ -489,25 +536,37 @@ describe('matterViewModel', () => {
       } as Record<string, unknown>),
     });
 
-    const [view] = buildMatterViews([detail], ctx);
+    const [view] = buildMatterViews([detail], {
+      ...ctx,
+      ...({ teamNameById: { 'team-2': '研发二组' } } as Record<string, unknown>),
+    });
     expect(view.timeline.length).toBe(4);
     expect(view.timeline[0].state).toBe('ok');
+    expect(view.timeline[0].depth).toBe(0);
+    // parentSpanId === sourceAnchor.turnId ('turn-1') -> depth 1; child span -> depth 2
     expect(view.timeline[1]).toMatchObject({
       state: 'ok',
-      depth: 0,
+      depth: 1,
       anchorSessionId: 'sess-sub-1',
       anchorMessageId: undefined,
     });
     expect(view.timeline[2]).toMatchObject({
       state: 'err',
-      depth: 1,
+      depth: 2,
       anchorSessionId: 'sess-sub-2',
       anchorMessageId: undefined,
     });
+    expect(view.timeline[2].text).toContain('研发二组');
+    expect(view.timeline[2].text).not.toContain('team-2');
     expect(view.timeline[3]).toMatchObject({
       state: 'ok',
       anchorSessionId: 'sess-1',
       anchorMessageId: 'msg-final-42',
     });
+
+    // When targetTeamId is not in teamNameById, never expose raw internal ID
+    const [unmappedView] = buildMatterViews([detail], ctx);
+    expect(unmappedView.timeline[2].text).toContain('跨团队派单');
+    expect(unmappedView.timeline[2].text).not.toContain('team-2');
   });
 });

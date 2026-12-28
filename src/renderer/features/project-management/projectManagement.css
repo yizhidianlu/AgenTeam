@@ -457,8 +457,8 @@
 .pm-root .tl.full :is(.t, .lnk) { line-height: 18px; }
 .pm-root .tl.full li > svg { margin-top: 2px; }
 .pm-root .tl.full li > .dot { margin-top: 5px; }
-.pm-root .tl.full .d1 .x { padding-left: 14px; }
-.pm-root .tl.full .d2 .x { padding-left: 28px; }
+.pm-root .tl .d1 .x { padding-left: 14px; }
+.pm-root .tl .d2 .x { padding-left: 28px; }
 .pm-root .tl.full li:not(:last-child)::before { top: 22px; }
 .pm-root .a-row {
   position: relative;
@@ -487,6 +487,7 @@
 .pm-root .proc li:hover { background: var(--hover-bg); }
 .pm-root .proc li .ell { flex: 1; }
 .pm-root .d-b .disc { font-size: 12px; height: 28px; font-weight: 500; color: var(--ink-muted); }
+.pm-root .d-b .disc:hover { color: var(--ink); }
 
 /* 浮层 */
 .pm-root .menu {

@@ -645,14 +645,26 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     [effectiveMatters, movedOut],
   );
 
+  const teamNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const project of projects) {
+      const label = (project.displayName || project.name || '').trim();
+      if (!label) continue;
+      if (project.id) map.set(project.id, label);
+      if (project.agentId) map.set(project.agentId, label);
+    }
+    return map;
+  }, [projects]);
+
   const viewCtx = useMemo(() => ({
     nowMs,
     employeeNameById,
+    teamNameById,
     fallbackOwnerName: labels.fallbackOwnerName,
     hiddenArtifactKeys: hiddenKeys,
     livePlans,
     labels,
-  }), [nowMs, employeeNameById, labels, hiddenKeys, livePlans]);
+  }), [nowMs, employeeNameById, teamNameById, labels, hiddenKeys, livePlans]);
 
   const views = useMemo(
     () => buildMatterViews(visibleRecords, viewCtx),
@@ -1691,10 +1703,25 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     </button>
   );
 
-  const openConclusionTarget = useCallback((viewItem: PmMatterView, triggerEl?: HTMLElement | null) => {
+  const openConclusionTarget = useCallback(async (viewItem: PmMatterView, triggerEl?: HTMLElement | null) => {
     if (viewItem.finalReplyMessageId && viewItem.chat?.sessionId) {
       props.onOpenSession?.(viewItem.chat.sessionId, viewItem.finalReplyMessageId);
       return;
+    }
+    if (viewItem.conclusionOnly && matterStoreAvailable()) {
+      try {
+        const detail = await matterGet(viewItem.id);
+        if (!aliveRef.current) return;
+        const messageId = detail?.finalReply?.messageId;
+        const sessionId = detail?.sourceAnchor?.sessionId || viewItem.chat?.sessionId;
+        if (messageId && sessionId) {
+          props.onOpenSession?.(sessionId, messageId);
+          return;
+        }
+      } catch {
+        // Fall back to the conclusion dialog if detail fetch fails.
+      }
+      if (!aliveRef.current) return;
     }
     openDialog({ kind: 'conclusion', matterId: viewItem.id }, triggerEl);
   }, [openDialog, props]);
@@ -1718,7 +1745,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         <button
           type="button"
           className="tag pl"
-          onClick={(event) => openConclusionTarget(viewItem, triggerRefCapture(event))}
+          onClick={(event) => { void openConclusionTarget(viewItem, triggerRefCapture(event)); }}
         >
           {t('matter.pm.conclusionOnlyTag')}
         </button>
@@ -1729,7 +1756,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         <button
           type="button"
           className="tag pl"
-          onClick={(event) => openConclusionTarget(viewItem, triggerRefCapture(event))}
+          onClick={(event) => { void openConclusionTarget(viewItem, triggerRefCapture(event)); }}
         >
           {t('matter.pm.onlyConclusion')}
         </button>
@@ -2384,7 +2411,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
             key="concl"
             type="button"
             className="btn pri"
-            onClick={(event) => openConclusionTarget(drawerView, triggerRefCapture(event))}
+            onClick={(event) => { void openConclusionTarget(drawerView, triggerRefCapture(event)); }}
           >
             {t('matter.pm.viewConclusion')}
           </button>,
@@ -2500,16 +2527,20 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               <h3>
                 <span className="prog-h">
                   {t('matter.pm.progress')}
-                  {drawerView.steps ? <span className="num" style={{ fontWeight: 400 }}>{drawerView.steps}</span> : null}
+                  {(drawerView.stepsDetail || drawerView.steps) ? (
+                    <span className="num" style={{ fontWeight: 400 }}>{drawerView.stepsDetail || drawerView.steps}</span>
+                  ) : null}
                 </span>
-                <button
-                  type="button"
-                  className="lnk"
-                  aria-expanded={treeOpen}
-                  onClick={() => setTreeOpen((open) => !open)}
-                >
-                  {treeOpen ? t('matter.pm.collapseProgress') : t('matter.pm.fullProgress')}
-                </button>
+                {drawerView.fullTimeline.length > drawerView.timeline.length ? (
+                  <button
+                    type="button"
+                    className="lnk"
+                    aria-expanded={treeOpen}
+                    onClick={() => setTreeOpen((open) => !open)}
+                  >
+                    {treeOpen ? t('matter.pm.collapseProgress') : t('matter.pm.fullProgress')}
+                  </button>
+                ) : null}
               </h3>
               <ol className={`tl${treeOpen ? ' full' : ''}`}>
                 {traceNodes.map((node, index) => (

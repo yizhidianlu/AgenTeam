@@ -1329,11 +1329,119 @@ describe('ProjectManagementPage Wave 1B', () => {
     expect(onOpenSession).toHaveBeenCalledWith('sess-w2', 'msg-w2');
 
     const runRow = screen.getByText('V2 推进事项').closest('.row') as HTMLElement;
-    expect(runRow).toHaveTextContent('2/3');
+    // B1: list row shows compact "2/3" without overflowing label text
+    const stepCells = Array.from(runRow.querySelectorAll('.m.r.num'));
+    expect(stepCells[0]?.textContent).toBe('2/3');
     expect(runRow).toHaveTextContent('确认结果中');
 
     const doneRow = screen.getByText('V2 纯结论完成').closest('.row') as HTMLElement;
     expect(doneRow).toHaveTextContent('纯结论');
+  });
+
+  it('renders dormant grace period in running section, shows compact steps in list vs full steps in drawer, hides no-op full trace toggle, and jumps on conclusionOnly tag click via matterGet', async () => {
+    const user = userEvent.setup();
+    const onOpenSession = vi.fn();
+
+    const graceItem = {
+      id: 'v2-grace-dom',
+      revision: 1,
+      createdAtMs: NOW - 15 * MIN,
+      updatedAtMs: NOW - 3 * MIN,
+      status: 'dormant',
+      section: 'earlier',
+      title: '真实宽限期事项',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-gr', messageId: 'msg-gr', turnId: 'turn-gr', quote: '核对宽限期', channelKind: 'desktop' },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      confirmingResult: true,
+      dormantGraceElapsed: false,
+      steps: { total: 3, completed: 2 },
+      hasConclusion: false,
+    } as unknown as MatterRecord;
+
+    const conclItem = {
+      id: 'v2-concl-jump',
+      revision: 1,
+      createdAtMs: NOW - 20 * MIN,
+      updatedAtMs: NOW - 2 * MIN,
+      status: 'completed',
+      section: 'completed_today',
+      title: '纯结论一键跳转事项',
+      teamId: 'team-1',
+      workspaceId: 'ws-1',
+      ownerEmployeeId: 'emp-1',
+      sourceAnchor: { sourceKind: 'chat', sessionId: 'sess-cj', messageId: 'msg-cj-origin', turnId: 'turn-cj', quote: '直接给结论', channelKind: 'desktop' },
+      confidenceTier: 'confirmed',
+      legacyHistory: false,
+      reminderMuted: false,
+      conclusionOnly: true,
+      hasConclusion: true,
+      artifactCount: 0,
+    } as unknown as MatterRecord;
+
+    const graceDetail = {
+      ...graceItem,
+      traceTimeline: {
+        'req-g1': {
+          parentSpanId: 'turn-gr',
+          targetTeamId: 'team-unknown-uuid',
+          requestId: 'req-g1',
+          targetSessionId: 'sess-sub-gr',
+          kind: 'cross_team_dispatch',
+          startedAtMs: NOW - 10 * MIN,
+          endedAtMs: NOW - 6 * MIN,
+          failed: false,
+        },
+      },
+    } as unknown as MatterRecord;
+
+    const conclDetail = {
+      ...conclItem,
+      finalReply: { messageId: 'msg-cj-final', atMs: NOW - 2 * MIN, asksUserQuestion: false },
+    } as unknown as MatterRecord;
+
+    mock.matterList.mockResolvedValueOnce([graceItem, conclItem]);
+    mock.matterGet.mockImplementation(async (id: string) => {
+      if (id === 'v2-grace-dom') return graceDetail;
+      if (id === 'v2-concl-jump') return conclDetail;
+      return graceDetail;
+    });
+
+    renderPage({ onOpenSession });
+    await screen.findByText('真实宽限期事项');
+
+    // B2: grace item renders inside running section with calm tag and compact steps "2/3"
+    const runningSection = document.querySelector('section[data-sec="running"]') as HTMLElement;
+    expect(runningSection).toBeTruthy();
+    const graceRow = within(runningSection).getByText('真实宽限期事项').closest('.row') as HTMLElement;
+    expect(graceRow).toHaveTextContent('确认结果中');
+    expect(Array.from(graceRow.querySelectorAll('.m.r.num'))[0]?.textContent).toBe('2/3');
+
+    // Open drawer for grace item: status is running (not dormant), drawer h3 shows "已完成 2/3 步",
+    // trace depth class is d1 (default indented), raw team ID is never exposed, no-op toggle hidden
+    await user.click(within(graceRow).getByRole('button', { name: '真实宽限期事项' }));
+    const drawer = screen.getByRole('complementary');
+    expect(within(drawer).getByText('推进中')).toBeTruthy();
+    expect(within(drawer).queryByText('已休眠')).toBeNull();
+    expect(within(drawer).getByText('已完成 2/3 步')).toBeTruthy();
+    expect(within(drawer).getByRole('button', { name: '结束事项' })).toBeTruthy();
+    await waitFor(() => {
+      expect(within(drawer).getByText(/跨团队派单/)).toBeTruthy();
+    });
+    expect(drawer.textContent).not.toContain('team-unknown-uuid');
+    expect(drawer.querySelector('.tl li.d1')).toBeTruthy();
+    expect(within(drawer).queryByRole('button', { name: '完整过程' })).toBeNull();
+
+    // N1: click "纯结论" tag directly on list row -> fetches matterGet -> jumps to finalReply.messageId
+    const conclRow = screen.getByText('纯结论一键跳转事项').closest('.row') as HTMLElement;
+    await user.click(within(conclRow).getByRole('button', { name: '纯结论' }));
+    await waitFor(() => {
+      expect(onOpenSession).toHaveBeenCalledWith('sess-cj', 'msg-cj-final');
+    });
   });
 
   it('loads drawer details via matterGet with sequence guard against stale A->B responses, renders traceTimeline/processFiles/evidence, and jumps to finalReply & dispatch sessions', async () => {

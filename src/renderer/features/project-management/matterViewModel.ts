@@ -149,6 +149,7 @@ export interface PmMatterView {
   execName: string;
   activity: string;
   steps: string;
+  stepsDetail: string;
   elapsedLabel: string;
   elapsedMs: number;
   updatedAtMs: number;
@@ -182,6 +183,7 @@ export interface PmLivePlanRow {
 export interface PmMatterContext {
   nowMs: number;
   employeeNameById?: ReadonlyMap<string, string>;
+  teamNameById?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
   fallbackOwnerName?: string;
   hiddenArtifactKeys?: ReadonlySet<string>;
   livePlans?: readonly PmLivePlanRow[];
@@ -282,7 +284,10 @@ function mapState(matter: MatterRecord): PmState {
   if (matter.status === 'archived') return 'archived';
   if (matter.status === 'delivered' || matter.status === 'completed') return 'completed';
   if (matter.status === 'ended') return 'ended';
-  if (matter.status === 'dormant') return 'dormant';
+  if (matter.status === 'dormant') {
+    if (matter.confirmingResult === true && matter.dormantGraceElapsed !== true) return 'running';
+    return 'dormant';
+  }
   if (matter.status === 'in_progress') return 'running';
   // needs_me
   if (matter.section === 'earlier' || matter.reminderMuted || matter.legacyHistory) {
@@ -572,15 +577,30 @@ function normalizeTraceSpans(raw: MatterRecord['traceTimeline']): MatterSpan[] {
     .sort((a, b) => a.startedAtMs - b.startedAtMs || a.requestId.localeCompare(b.requestId));
 }
 
+function lookupTeamName(
+  teamNameById: PmMatterContext['teamNameById'],
+  teamId: string | null | undefined,
+): string {
+  if (!teamNameById || !teamId) return '';
+  const raw = teamNameById instanceof Map
+    ? teamNameById.get(teamId)
+    : (teamNameById as Readonly<Record<string, string>>)[teamId];
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 function buildV2Trace(
   matter: MatterRecord,
   nowMs: number,
   labels: PmLabels,
+  teamNameById?: PmMatterContext['teamNameById'],
 ): { timeline: PmTimelineNode[]; fullTimeline: PmTimelineNode[] } | null {
   const spans = normalizeTraceSpans(matter.traceTimeline);
   if (spans.length === 0) return null;
 
   const byReqId = new Map(spans.map((s) => [s.requestId, s]));
+  const hasUserTurnSpan = spans.some((s) => s.kind === 'user_turn');
+  const anchorTurnId = matter.sourceAnchor?.turnId?.trim() || null;
+
   const depthOf = (span: MatterSpan): 0 | 1 | 2 => {
     let depth = 0;
     let cur = span.parentSpanId;
@@ -590,11 +610,13 @@ function buildV2Trace(
       depth += 1;
       cur = byReqId.get(cur)?.parentSpanId ?? null;
     }
+    if (!hasUserTurnSpan && anchorTurnId && cur === anchorTurnId && depth < 2) {
+      depth += 1;
+    }
     return depth as 0 | 1 | 2;
   };
 
   const nodes: PmTimelineNode[] = [];
-  const hasUserTurnSpan = spans.some((s) => s.kind === 'user_turn');
   if (!hasUserTurnSpan) {
     nodes.push({
       time: formatClock(matter.createdAtMs),
@@ -617,8 +639,9 @@ function buildV2Trace(
     const durText = formatDurationLabel(durMs, labels);
     let baseLabel: string;
     if (span.kind === 'cross_team_dispatch') {
-      baseLabel = span.targetTeamId
-        ? `${labels.traceCrossTeamDispatch} · ${span.targetTeamId}`
+      const teamName = lookupTeamName(teamNameById, span.targetTeamId);
+      baseLabel = teamName
+        ? `${labels.traceCrossTeamDispatch} · ${teamName}`
         : labels.traceCrossTeamDispatch;
     } else if (span.kind === 'dispatch') {
       baseLabel = labels.traceDispatch;
@@ -676,8 +699,9 @@ function buildTrace(
   conclusion: string | null,
   labels: PmLabels,
   nowMs: number,
+  teamNameById?: PmMatterContext['teamNameById'],
 ): { timeline: PmTimelineNode[]; fullTimeline: PmTimelineNode[] } {
-  const v2Trace = buildV2Trace(matter, nowMs, labels);
+  const v2Trace = buildV2Trace(matter, nowMs, labels, teamNameById);
   if (v2Trace) return v2Trace;
   const createdTime = formatClock(matter.createdAtMs);
   const updatedTime = formatClock(matter.updatedAtMs);
@@ -825,13 +849,17 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
   const summary = summaryTextOf(record.progressSummary ?? '');
   const plan = matchingPlan(record, ctx.livePlans);
   const planSteps = plan && /^\d+\/\d+$/.test(plan.progress.trim()) ? plan.progress.trim() : '';
-  const v2Steps = record.steps && record.steps.total > 0
+  const v2StepsCompact = record.steps && record.steps.total > 0
+    ? `${record.steps.completed}/${record.steps.total}`
+    : '';
+  const v2StepsDetail = record.steps && record.steps.total > 0
     ? labels.stepsProgress(record.steps.completed, record.steps.total)
     : '';
   const activity = state === 'running'
     ? (plan?.excerpt || (summary && summary !== title ? summary : ''))
     : (summary && summary !== title ? summary : '');
-  const steps = v2Steps || (state === 'running' ? planSteps : '');
+  const steps = v2StepsCompact || (state === 'running' ? planSteps : '');
+  const stepsDetail = v2StepsDetail || (state === 'running' ? planSteps : '');
 
   const decision = mapDecision(record, labels);
   const artifacts = buildMatterArtifacts(record, title, goal, ctx);
@@ -858,7 +886,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
       || (Array.isArray(record.artifacts) && record.artifacts.some((a) => a.prState === 'open'))
       || (!isV2Projection(record) && /等(待)?合并/.test(record.progressSummary ?? '')));
   const { timeline, fullTimeline } = buildTrace(
-    record, title, goal, execName, state, decision, summary, artifacts, conclusion, labels, ctx.nowMs,
+    record, title, goal, execName, state, decision, summary, artifacts, conclusion, labels, ctx.nowMs, ctx.teamNameById,
   );
 
   const chat: PmChatAnchor | null = record.sourceAnchor?.sessionId
@@ -879,6 +907,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     execName,
     activity,
     steps,
+    stepsDetail,
     elapsedLabel,
     elapsedMs,
     updatedAtMs: record.updatedAtMs,
@@ -892,7 +921,7 @@ export function mapMatter(record: MatterRecord, ctx: PmMatterContext): PmMatterV
     timeline,
     fullTimeline,
     hold,
-    confirmingResult: record.confirmingResult === true,
+    confirmingResult: record.confirmingResult === true && record.dormantGraceElapsed !== true,
     conclusionOnly,
     finalReplyMessageId: record.finalReply?.messageId || null,
     legacy: record.legacyHistory === true,
