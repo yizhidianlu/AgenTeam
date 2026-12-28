@@ -5250,6 +5250,89 @@ describe('Symmetric footer toolbar (Plan D, #57) and retired primary nav entries
       vi.useRealTimers();
     }
   });
+
+  it('unifies memory navigation badge structure, warm dot token, 99+ truncation, and horizontal nav-meta audit', () => {
+    const { rerender } = render(sidebar({
+      activeTab: launcherTab,
+      onOpenProjectManagement: vi.fn(),
+      onOpenTaskCenter: vi.fn(),
+      onOpenKnowledge: vi.fn(),
+      projectManagementAlertCount: 2,
+      runningTaskCount: 2,
+    }));
+
+    const cardsStream = document.querySelector<HTMLElement>('[data-global-sidebar-nav-cards]')!;
+    // Initial memoryCount = 0 hides memory badge while create-session, PM, and tasks show meta.
+    expect(cardsStream.querySelector('[data-global-sidebar-memory-badge]')).toBeNull();
+    expect(cardsStream.querySelectorAll('.global-sidebar-nav-meta')).toHaveLength(3);
+
+    // Dispatch memory-count = 1 and verify unified DOM & class contract.
+    act(() => {
+      window.dispatchEvent(new CustomEvent<number>('memory-count', { detail: 1 }));
+    });
+    const memoryBadge = cardsStream.querySelector<HTMLElement>('[data-global-sidebar-memory-badge]');
+    expect(memoryBadge).not.toBeNull();
+    expect(memoryBadge).toHaveClass('global-sidebar-nav-meta');
+    expect(memoryBadge).not.toHaveAttribute('aria-hidden');
+    expect(memoryBadge).not.toHaveClass('text-xs');
+    expect(memoryBadge?.textContent).toBe('1');
+    const memoryDot = memoryBadge?.querySelector<HTMLElement>('.global-sidebar-nav-dot');
+    expect(memoryDot).not.toBeNull();
+    expect(memoryDot?.tagName).toBe('SPAN');
+    expect(memoryDot).toHaveClass('global-sidebar-nav-dot', 'global-sidebar-nav-dot-warm');
+    expect(memoryDot).toHaveAttribute('aria-hidden', 'true');
+    // No stray inline <i> dots or Tailwind text-xs badges across all 4 nav rows.
+    expect(cardsStream.querySelectorAll('.global-sidebar-nav-meta')).toHaveLength(4);
+    expect(cardsStream.querySelectorAll('.global-sidebar-nav-dot')).toHaveLength(3);
+    expect(cardsStream.querySelector('i')).toBeNull();
+
+    // Update memory-count = 2 and verify parity with PM & tasks badge structure.
+    act(() => {
+      window.dispatchEvent(new CustomEvent<number>('memory-count', { detail: 2 }));
+    });
+    const pmBadge = cardsStream.querySelector<HTMLElement>('[data-global-sidebar-pm-badge]')!;
+    const tasksBadge = cardsStream.querySelector<HTMLElement>('[data-global-sidebar-tasks-badge]')!;
+    for (const badge of [pmBadge, tasksBadge, memoryBadge!]) {
+      expect(badge).toHaveClass('global-sidebar-nav-meta');
+      expect(badge).not.toHaveAttribute('aria-hidden');
+      expect(badge.children).toHaveLength(2);
+      expect(badge.children[0]).toHaveClass('global-sidebar-nav-dot');
+      expect(badge.children[0]).toHaveAttribute('aria-hidden', 'true');
+      expect(badge.children[1].tagName).toBe('SPAN');
+      expect(badge.children[1].textContent).toBe('2');
+    }
+
+    // Truncates counts > 99 to "99+" consistently across PM, tasks, and memory.
+    rerender(sidebar({
+      activeTab: launcherTab,
+      onOpenProjectManagement: vi.fn(),
+      onOpenTaskCenter: vi.fn(),
+      onOpenKnowledge: vi.fn(),
+      projectManagementAlertCount: 120,
+      runningTaskCount: 120,
+    }));
+    act(() => {
+      window.dispatchEvent(new CustomEvent<number>('memory-count', { detail: 120 }));
+    });
+    expect(cardsStream.querySelector('[data-global-sidebar-pm-badge]')?.textContent).toBe('99+');
+    expect(cardsStream.querySelector('[data-global-sidebar-tasks-badge]')?.textContent).toBe('99+');
+    expect(cardsStream.querySelector('[data-global-sidebar-memory-badge]')?.textContent).toBe('99+');
+
+    // Collapsed rail keeps dot strictly on project-management (alert indicator only).
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    const railDots = document.querySelectorAll('[data-global-sidebar-primary-nav] [data-global-sidebar-rail-dot]');
+    expect(railDots).toHaveLength(1);
+    const collapsedPmBtn = within(document.querySelector('[data-global-sidebar-primary-nav]')!)
+      .getByRole('button', { name: String(i18n.t('app:globalSidebar.projectManagement')) });
+    expect(collapsedPmBtn.querySelector('[data-global-sidebar-rail-dot]')).not.toBeNull();
+
+    // Expand back and verify detail = 0 hides memory badge.
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    act(() => {
+      window.dispatchEvent(new CustomEvent<number>('memory-count', { detail: 0 }));
+    });
+    expect(document.querySelector('[data-global-sidebar-memory-badge]')).toBeNull();
+  });
 });
 
 it('aligns session, team and paging tails without moving titles on hover', () => {

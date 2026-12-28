@@ -4353,6 +4353,10 @@ html[data-theme-id='agenteam-warm'] .global-sidebar-mode-seg-slider {
   background: var(--success);
 }
 
+.global-sidebar-nav-dot-warm {
+  background: var(--accent-warm);
+}
+
 .global-sidebar-shift-popover {
   position: absolute;
   left: 0;

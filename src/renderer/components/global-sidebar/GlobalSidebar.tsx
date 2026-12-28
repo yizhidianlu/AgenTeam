@@ -2090,8 +2090,12 @@ export default memo(function GlobalSidebar({
                   <MemoryBrainIcon className="global-sidebar-nav-row-icon shrink-0" aria-hidden="true" />
                   <span className="min-w-0 truncate">{t('globalSidebar.knowledge')}</span>
                   {memoryCount > 0 && (
-                    <span aria-hidden="true" className="ml-auto flex items-center gap-1 text-xs tabular-nums">
-                      <i className="size-1.5 rounded-full bg-[var(--accent-warm)]" />{memoryCount}
+                    <span
+                      className="global-sidebar-nav-meta"
+                      data-global-sidebar-memory-badge
+                    >
+                      <span className="global-sidebar-nav-dot global-sidebar-nav-dot-warm" aria-hidden="true" />
+                      <span>{memoryCount > 99 ? '99+' : memoryCount}</span>
                     </span>
                   )}
                 </button>
