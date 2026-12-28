@@ -157,7 +157,7 @@
   transition: background-color 120ms, border-color 120ms, color 120ms;
 }
 .pm-root .btn:hover:not(:disabled) { background: var(--hover-bg); border-color: var(--ink-muted); }
-.pm-root .btn.pri { background: var(--button-primary-bg); border-color: var(--button-primary-bg); color: var(--button-primary-text, #fff); }
+.pm-root .btn.pri { background: var(--button-primary-bg); border-color: var(--button-primary-bg); color: var(--button-primary-text); }
 .pm-root .btn.pri:hover:not(:disabled) { background: var(--button-primary-bg-hover); border-color: var(--button-primary-bg-hover); }
 .pm-root .btn.gho { border-color: transparent; background: transparent; color: var(--ink-secondary); }
 .pm-root .btn.gho:hover:not(:disabled) { background: var(--hover-bg); color: var(--ink); border-color: transparent; }
@@ -311,7 +311,6 @@
 }
 .pm-root .chip:hover { color: var(--ink); background: var(--hover-bg); }
 .pm-root .chip[aria-pressed='true'] { background: var(--selected-bg); color: var(--ink); }
-.pm-root .row .empty-filter { grid-column: 1 / -1; padding-left: 16px; }
 
 /* 成果 */
 .pm-root .r-art { grid-template-columns: 44px minmax(0, 1fr) 88px minmax(0, 150px) 48px 28px; height: 44px; }

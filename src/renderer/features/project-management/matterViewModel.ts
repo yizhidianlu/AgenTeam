@@ -210,20 +210,23 @@ export function isLegacyReadOnlyMatter(matter: MatterRecord): boolean {
   return matter.legacyHistory === true || matter.confidenceTier === 'candidate';
 }
 
+/** Strict "等我" predicate shared by the sidebar badge, page section and reminders. */
+export function isStrictNeedsMeMatter(matter: MatterRecord): boolean {
+  return (
+    matter.confidenceTier === 'confirmed'
+    && matter.status === 'needs_me'
+    && matter.section !== 'earlier'
+    && matter.reminderMuted !== true
+    && matter.legacyHistory !== true
+    && getOpenDecision(matter) !== null
+  );
+}
+
 /** Strict "等我" count shared by the sidebar badge, page section and drawer. */
 export function countNeedsMeMatters(matters: readonly MatterRecord[]): number {
   let count = 0;
   for (const matter of matters) {
-    if (
-      matter.confidenceTier !== 'confirmed'
-      || matter.status !== 'needs_me'
-      || matter.section === 'earlier'
-      || matter.reminderMuted === true
-      || matter.legacyHistory === true
-    ) {
-      continue;
-    }
-    if (getOpenDecision(matter)) count += 1;
+    if (isStrictNeedsMeMatter(matter)) count += 1;
   }
   return count;
 }
@@ -280,10 +283,7 @@ function artifactTypeOf(deliverable: MatterDeliverable): PmArtifactType {
   if (deliverable.kind === 'pr') return 'PR';
   if (/\.(?:html?|xhtml)$/i.test(base) || /网页|预览/.test(label)) return 'HTML';
   if (/\.(?:xlsx?|csv|ods|tsv)$/i.test(base) || /数据表|表格/.test(label)) return 'XLS';
-  if (deliverable.kind === 'url') {
-    if (/发布|release/.test(label)) return '发布';
-    return /发布|release/.test(path.toLowerCase()) ? '发布' : '发布';
-  }
+  if (deliverable.kind === 'url') return '发布';
   if (/发布|release/.test(label) && deliverable.kind !== 'local_file' && deliverable.kind !== 'image') return '发布';
   return 'MD';
 }
@@ -629,14 +629,4 @@ export function buildArtifactList(
     }
   }
   return [...byKey.values()].sort((a, b) => b.atMs - a.atMs || b.versionNumber - a.versionNumber);
-}
-
-export function artifactTypeLabelKey(type: PmArtifactType): string {
-  switch (type) {
-    case 'PR': return 'pm.typePR';
-    case 'MD': return 'pm.typeDoc';
-    case 'HTML': return 'pm.typeHtml';
-    case 'XLS': return 'pm.typeSheet';
-    default: return 'pm.typeRelease';
-  }
 }

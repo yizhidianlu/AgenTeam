@@ -417,14 +417,16 @@ describe('ProjectManagementPage Wave 1B', () => {
     await waitFor(() => expect(container.querySelector('.pm-root .card.later')).toBeNull());
   });
 
-  it('confirms ending with truthful boundary, hides only locally with undo, and stops via dismiss+archive', async () => {
+  it('confirms ending with truthful boundary, hides only locally with undo, and removes with undo', async () => {
     const user = userEvent.setup();
     const { container } = renderPage();
     await screen.findByText('夜间回归构建');
     await user.click(screen.getByRole('button', { name: '结束' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('结束「夜间回归构建」？')).toBeTruthy();
-    expect(dialog.textContent).toContain('不会中断');
+    expect(dialog.textContent).toContain('归档事项并停止后续监视');
+    expect(dialog.textContent).toContain('撤销只恢复本次页面，不会恢复已中断的执行');
+    expect(dialog.textContent).not.toContain('不会中断');
     expect(within(dialog).getByRole('button', { name: '取消' })).toBeTruthy();
 
     await user.click(within(dialog).getByRole('button', { name: '仅移出页面' }));
@@ -442,6 +444,127 @@ describe('ProjectManagementPage Wave 1B', () => {
       expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-fail' }));
     });
     expect(container.querySelectorAll('.pm-root .card')).toHaveLength(2);
+    expect(screen.getByRole('status').textContent).toContain('已移除');
+    await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
+    expect(await screen.findByText('夜间回归构建')).toBeTruthy();
+    expect(container.querySelectorAll('.pm-root .card')).toHaveLength(3);
+  });
+
+  it('stops a running matter from the drawer and restores the page item on undo', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('推进事项 01');
+    await user.click(screen.getByRole('button', { name: '推进事项 01' }));
+    const drawer = await screen.findByRole('complementary');
+    await user.click(within(drawer).getByRole('button', { name: '结束事项' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('撤销只恢复本次页面，不会恢复已中断的执行');
+    await user.click(within(dialog).getByRole('button', { name: '停止执行并结束' }));
+    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1' })));
+    await waitFor(() => expect(screen.queryByRole('complementary')).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: '推进事项 01' })).toBeNull());
+    expect(screen.getByRole('status').textContent).toContain('已结束');
+    await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
+    expect(await screen.findByRole('button', { name: '推进事项 01' })).toBeTruthy();
+  });
+
+  it('archives a dormant matter from the drawer with undo', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: /更早/ }));
+    await screen.findByText('休眠事项');
+    await user.click(screen.getByRole('button', { name: '休眠事项' }));
+    const drawer = await screen.findByRole('complementary');
+    expect(within(drawer).getAllByText('已休眠').length).toBeGreaterThan(0);
+    await user.click(within(drawer).getByRole('button', { name: '归档' }));
+    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-dormant' })));
+    expect(screen.getByRole('status').textContent).toContain('已归档');
+    expect(within(drawer).getAllByText('已归档').length).toBeGreaterThan(0);
+    await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(within(drawer).getAllByText('已休眠').length).toBeGreaterThan(0));
+  });
+
+  it('merges into a target and restores both page items on undo', async () => {
+    records = records.map((r) => (r.id === 'm-choice'
+      ? { ...r, deliverables: [del({ id: 'src-doc', label: '合并文档.md', pathOrUrl: 'C:/work/merge.md' })] }
+      : r));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: '分阶段发版清单' }));
+    const drawer = await screen.findByRole('complementary');
+    await user.click(within(drawer.querySelector('.d-h') as HTMLElement).getByRole('button', { name: '更多' }));
+    await user.click(screen.getByRole('menuitem', { name: '合并到…' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('radio', { name: '推进事项 01' }));
+    await user.click(within(dialog).getByRole('button', { name: '合并' }));
+    await waitFor(() => expect(mock.matterAddDeliverable).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-run-1' })));
+    await waitFor(() => expect(mock.matterArchive).toHaveBeenCalledWith(expect.objectContaining({ id: 'm-choice' })));
+    await waitFor(() => expect(within(screen.getByRole('complementary')).getByText('合并文档.md')).toBeTruthy());
+    expect(screen.getByRole('status').textContent).toContain('已合并');
+    await user.click(within(screen.getByRole('status')).getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(within(screen.getByRole('complementary')).queryByText('合并文档.md')).toBeNull());
+    await user.click(within(screen.getByRole('complementary')).getByRole('button', { name: '关闭' }));
+    expect(await screen.findByRole('button', { name: '分阶段发版清单' })).toBeTruthy();
+  });
+
+  it('keeps artifact type chips usable when a type filter has zero matches', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('tab', { name: /成果 4/ }));
+    await screen.findByLabelText('搜索成果');
+    await user.click(screen.getByRole('button', { name: '发布' }));
+    expect(await screen.findByText('没有匹配的成果')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全部类型' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(await screen.findByText('发版说明.md')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全部类型' }).getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('relocates a moved artifact directly from the drawer row without opening preview', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    await user.click(screen.getByRole('button', { name: /更早/ }));
+    await screen.findByText('旧历史事项');
+    await user.click(screen.getByRole('button', { name: '旧历史事项' }));
+    const drawer = await screen.findByRole('complementary');
+    await user.click(within(drawer).getByRole('button', { name: '重新定位' }));
+    await waitFor(() => expect(mock.openMatterDeliverable).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'html-1', pathOrUrl: 'C:/work/preview.html',
+    })));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('已重新定位');
+  });
+
+  it('shows the team-scoped artifact count on the tab', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    expect(screen.getByRole('tab', { name: /成果 4/ })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '全部团队' }));
+    await user.click(screen.getByRole('menuitem', { name: '增长团队' }));
+    await waitFor(() => expect(screen.getByRole('tab', { name: '成果' })).toBeTruthy());
+    expect(screen.queryByRole('tab', { name: /成果 4/ })).toBeNull();
+  });
+
+  it('keeps a claimed decision awaiting confirmation without showing a submit failure', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('分阶段发版清单');
+    mock.submitMatterDecision.mockResolvedValueOnce({
+      status: 'confirming', actionId: 'a-pending', revision: 3, reason: 'awaiting_receipt',
+    });
+    records = records.map((r) => (r.id === 'm-choice'
+      ? { ...r, revision: 3, decisions: r.decisions.map((d) => ({ ...d, status: 'confirming' as const, claimedActionId: 'a-pending' })) }
+      : r));
+    await user.click(screen.getByRole('button', { name: '周五晚' }));
+    expect(await screen.findByText('已提交，等待确认')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('提交失败，请重试')).toBeNull();
+    expect(mock.matterList.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('opens the drawer in fixed order, jumps to chat, toggles full progress, previews artifacts and restores focus on Esc', async () => {

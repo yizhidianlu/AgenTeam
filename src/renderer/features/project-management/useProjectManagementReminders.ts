@@ -12,7 +12,7 @@ import { i18n } from '@/i18n';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import type { MatterRecord } from '../../../shared/types/matter';
-import { countNeedsMeMatters } from './matterViewModel';
+import { countNeedsMeMatters, isStrictNeedsMeMatter } from './matterViewModel';
 
 const REMINDER_POLL_INTERVAL_MS = 60_000;
 const LOCAL_DEDUP_COOLDOWN_MS = 30 * 60 * 1000;
@@ -47,7 +47,7 @@ export async function dispatchMatterReminders({
   const firedIds: string[] = [];
 
   for (const matter of matters) {
-    if ((matter.snoozedUntilMs ?? 0) > nowMs || matter.confidenceTier !== 'confirmed' || matter.status !== 'needs_me') {
+    if ((matter.snoozedUntilMs ?? 0) > nowMs || !isStrictNeedsMeMatter(matter)) {
       continue;
     }
     const decision = getActiveMatterDecision(matter);

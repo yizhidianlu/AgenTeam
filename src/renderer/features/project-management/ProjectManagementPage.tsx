@@ -88,7 +88,7 @@ type TypeFilter = 'all' | PmArtifactType;
 type LoadState = 'loading' | 'ready' | 'error';
 
 interface DecisionUi {
-  phase: 'idle' | 'busy' | 'ok' | 'else' | 'fail';
+  phase: 'idle' | 'busy' | 'confirming' | 'ok' | 'else' | 'fail';
   busyValue?: string;
 }
 
@@ -570,6 +570,13 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     });
   }, []);
 
+  const applyMatterSnapshot = useCallback((records: MatterRecord[]) => {
+    setMatters((prev) => {
+      const byId = new Map(records.map((record) => [record.id, record]));
+      return prev.map((record) => byId.get(record.id) ?? record);
+    });
+  }, []);
+
   const closeMenu = useCallback((restoreFocus: boolean) => {
     setMenu((current) => {
       if (restoreFocus && current?.triggerEl) {
@@ -772,7 +779,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     answer: string,
   ) => {
     const current = decisionUi[viewItem.id];
-    if (current && (current.phase === 'busy' || current.phase === 'ok' || current.phase === 'else')) return;
+    if (current && (current.phase === 'busy' || current.phase === 'confirming' || current.phase === 'ok' || current.phase === 'else')) return;
     submittingRef.current += 1;
     setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'busy', busyValue: answer } }));
     let result: Awaited<ReturnType<typeof submitMatterDecision>>;
@@ -793,12 +800,28 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       if (!aliveRef.current) return;
       const latest = latestList?.find((r) => r.id === viewItem.id) ?? null;
       const openDecision = latest ? getOpenDecision(latest) : undefined;
+      const sameDecision = openDecision?.decisionId === decision.decision.decisionId;
+      const awaitingReceipt = Boolean(
+        latest
+        && latest.status === 'needs_me'
+        && latest.section !== 'earlier'
+        && !latest.reminderMuted
+        && !latest.legacyHistory
+        && sameDecision
+        && openDecision?.status === 'confirming',
+      );
+      if (latestList && latest && awaitingReceipt) {
+        setMatters(latestList);
+        setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'confirming', busyValue: answer } }));
+        submittingRef.current = Math.max(0, submittingRef.current - 1);
+        return;
+      }
       const stillOpen = Boolean(
         latest
         && latest.status === 'needs_me'
         && latest.section !== 'earlier'
         && !latest.reminderMuted
-        && openDecision?.decisionId === decision.decision.decisionId
+        && sameDecision
         && openDecision?.status === 'pending',
       );
       if (latestList && latest && !stillOpen) {
@@ -815,8 +838,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
       setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'ok' } }));
       finishDecision(viewItem.id, 'ok', { updatedMatter: result.matter });
     } else {
-      // Server is still confirming receipt; refetch to pick up claimedActionId for an idempotent retry.
-      setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'fail' } }));
+      // Server claimed the answer and is still awaiting a verified receipt; keep it disabled instead of showing failure.
+      setDecisionUi((prev) => ({ ...prev, [viewItem.id]: { phase: 'confirming', busyValue: answer } }));
       submittingRef.current = Math.max(0, submittingRef.current - 1);
       try {
         const list = await matterList(true);
@@ -871,15 +894,18 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   }, []);
 
   const endMatterFlow = useCallback(async (viewItem: PmMatterView, toastKey: string) => {
+    const before = viewItem.record;
     try {
       const archived = await archiveLatest(viewItem.record);
       applyMatter(archived);
       if (drawerId === viewItem.id) setDrawerId(null);
-      showToast(t(`matter.pm.${toastKey}`));
+      showToast(t(`matter.pm.${toastKey}`), () => {
+        applyMatterSnapshot([before]);
+      });
     } catch {
       showToast(t('matter.pm.toastActionFailed'));
     }
-  }, [applyMatter, archiveLatest, drawerId, showToast, t]);
+  }, [applyMatter, applyMatterSnapshot, archiveLatest, drawerId, showToast, t]);
 
   const createManualMatter = useCallback(async (input: {
     title: string;
@@ -922,14 +948,17 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
   }, [applyMatter, showToast, t]);
 
   const archiveAction = useCallback(async (viewItem: PmMatterView) => {
+    const before = viewItem.record;
     try {
       const archived = await archiveLatest(viewItem.record);
       applyMatter(archived);
-      showToast(t('matter.pm.toastArchived'));
+      showToast(t('matter.pm.toastArchived'), () => {
+        applyMatterSnapshot([before]);
+      });
     } catch {
       showToast(t('matter.pm.toastActionFailed'));
     }
-  }, [applyMatter, archiveLatest, showToast, t]);
+  }, [applyMatter, applyMatterSnapshot, archiveLatest, showToast, t]);
 
   const resumeDormant = useCallback(async (viewItem: PmMatterView) => {
     await createManualMatter({
@@ -1186,6 +1215,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     const sourceView = views.find((v) => v.id === dialog.matterId);
     const targetView = views.find((v) => v.id === dialogPick);
     if (!sourceView || !targetView) return;
+    const sourceBefore = sourceView.record;
+    const targetBefore = targetView.record;
     closeDialog(false);
     try {
       let targetRecord = targetView.record;
@@ -1209,11 +1240,13 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         setTreeOpen(false);
         setProcOpen(false);
       }
-      showToast(t('matter.pm.toastMerged'));
+      showToast(t('matter.pm.toastMerged'), () => {
+        applyMatterSnapshot([targetBefore, sourceBefore]);
+      });
     } catch {
       showToast(t('matter.pm.toastActionFailed'));
     }
-  }, [applyMatter, archiveLatest, closeDialog, dialog, dialogPick, drawerId, showToast, t, views]);
+  }, [applyMatter, applyMatterSnapshot, archiveLatest, closeDialog, dialog, dialogPick, drawerId, showToast, t, views]);
 
   const selectView = useCallback((next: ViewMode) => {
     if (view === next) return;
@@ -1231,6 +1264,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
 
   const clearSearch = () => {
     setQuery('');
+    setTypeFilter('all');
     searchRef.current?.focus();
   };
 
@@ -1369,6 +1403,8 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     if (!decision) return null;
     const ui = decisionUi[viewItem.id] ?? { phase: 'idle' as const };
     const busy = ui.phase === 'busy';
+    const confirming = ui.phase === 'confirming';
+    const locked = busy || confirming;
     const showingResult = ui.phase === 'ok' || ui.phase === 'else';
     const leaving = leavingIds.has(viewItem.id);
     const freeOpen = freeFor === decision.decision.decisionId;
@@ -1377,16 +1413,16 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     const submitFree = (event?: FormEvent) => {
       event?.preventDefault();
       const text = freeText.trim();
-      if (!text || busy) return;
+      if (!text || locked) return;
       submit(text);
     };
     const openFree = () => {
-      if (busy) return;
+      if (locked) return;
       setFreeFor(decision.decision.decisionId);
       setFreeText('');
     };
     const cancelFree = () => {
-      if (busy) return;
+      if (locked) return;
       setFreeFor(null);
       setFreeText('');
     };
@@ -1415,7 +1451,14 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
     }
 
     let acts: ReactNode = null;
-    if (showingResult) {
+    if (confirming) {
+      acts = (
+        <span className="ok-line" role="status">
+          <CheckIcon size={16} />
+          {t('matter.pm.submittedConfirming')}
+        </span>
+      );
+    } else if (showingResult) {
       acts = (
         <span className="ok-line" role="status">
           <CheckIcon size={16} />
@@ -1439,7 +1482,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           <button
             type="button"
             className={`btn pri${continueBusy ? ' busy' : ''}`}
-            disabled={busy}
+            disabled={locked}
             onClick={() => submit(t('matter.pm.continueAction'))}
           >
             {continueBusy ? <LoaderIcon size={14} className="spin" /> : null}
@@ -1448,7 +1491,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           <button
             type="button"
             className="btn"
-            disabled={busy}
+            disabled={locked}
             onClick={(event) => openEndDialog(viewItem, triggerRefCapture(event))}
           >
             {t('matter.pm.stopAction')}
@@ -1464,18 +1507,18 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
             aria-label={t('matter.pm.reply')}
             placeholder={t('matter.pm.replyPlaceholder')}
             value={freeText}
-            disabled={busy}
+            disabled={locked}
             onChange={(event) => setFreeText(event.target.value)}
           />
           <button
             type="submit"
             className={`btn pri${sendBusy ? ' busy' : ''}`}
-            disabled={busy || !freeText.trim()}
+            disabled={locked || !freeText.trim()}
           >
             {sendBusy ? <LoaderIcon size={14} className="spin" /> : null}
             {sendBusy ? t('matter.pm.busySubmitting') : t('matter.pm.send')}
           </button>
-          <button type="button" className="btn gho" disabled={busy} onClick={cancelFree}>
+          <button type="button" className="btn gho" disabled={locked} onClick={cancelFree}>
             {t('matter.pm.cancel')}
           </button>
         </form>
@@ -1491,7 +1534,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                 key={option}
                 type="button"
                 className={`btn${optionBusy ? ' busy' : ''}`}
-                disabled={busy}
+                disabled={locked}
                 onClick={() => submit(option)}
               >
                 {optionBusy ? <LoaderIcon size={14} className="spin" /> : null}
@@ -1505,7 +1548,7 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               {t('matter.pm.busySubmitting')}
             </button>
           ) : null}
-          <button type="button" className="btn" disabled={busy} onClick={openFree}>
+          <button type="button" className="btn" disabled={locked} onClick={openFree}>
             {t('matter.pm.other')}
           </button>
         </>
@@ -1846,16 +1889,6 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
         </div>
       );
     }
-    if (filteredArtifacts.length === 0) {
-      return (
-        <div className="void">
-          <span>{t('matter.pm.noMatchArtifacts')}</span>
-          <button type="button" className="btn" onClick={clearSearch}>
-            {t('matter.pm.clearSearch')}
-          </button>
-        </div>
-      );
-    }
     const typeDefs: { key: TypeFilter; label: string }[] = [
       { key: 'all', label: t('matter.pm.allTypes') },
       { key: 'PR', label: t('matter.pm.typePr') },
@@ -1880,7 +1913,14 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
               </button>
             ))}
           </div>
-          {artifactGroups.map(({ group, items }) => (
+          {filteredArtifacts.length === 0 ? (
+            <div className="void">
+              <span>{t('matter.pm.noMatchArtifacts')}</span>
+              <button type="button" className="btn" onClick={clearSearch}>
+                {t('matter.pm.clearSearch')}
+              </button>
+            </div>
+          ) : artifactGroups.map(({ group, items }) => (
             <div key={group} data-group={group} style={{ marginBottom: 16 }}>
               <div className="group-h">{groupLabel(group)}</div>
               <div className="rows">
@@ -2103,7 +2143,13 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
                       <button
                         type="button"
                         className="btn gho sm"
-                        onClick={() => openArtifactPreview(artifact)}
+                        onClick={() => {
+                          if (gone) {
+                            void relocateArtifact(artifact.deliverable);
+                          } else {
+                            openArtifactPreview(artifact);
+                          }
+                        }}
                       >
                         {gone ? t('matter.pm.relocate') : t('matter.pm.open')}
                       </button>
@@ -2434,11 +2480,11 @@ export default function ProjectManagementPage(props: ProjectManagementPageProps)
           type="button"
           role="tab"
           aria-selected={view === 'artifacts'}
-          aria-label={artifacts.length > 0 ? `${t('matter.pm.tabArtifacts')} ${artifacts.length}` : t('matter.pm.tabArtifacts')}
+          aria-label={teamArtifacts.length > 0 ? `${t('matter.pm.tabArtifacts')} ${teamArtifacts.length}` : t('matter.pm.tabArtifacts')}
           onClick={() => selectView('artifacts')}
         >
           {t('matter.pm.tabArtifacts')}
-          {artifacts.length > 0 ? <>{' '}<span className="mut num" aria-hidden="true">{artifacts.length}</span></> : null}
+          {teamArtifacts.length > 0 ? <>{' '}<span className="mut num" aria-hidden="true">{teamArtifacts.length}</span></> : null}
         </button>
       </div>
       <span className="sp" />

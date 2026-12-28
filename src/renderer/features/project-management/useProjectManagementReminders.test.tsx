@@ -33,7 +33,7 @@ vi.mock('@/api/matterClient', async (importOriginal) => {
   };
 });
 
-import { useProjectManagementReminders } from './useProjectManagementReminders';
+import { dispatchMatterReminders, useProjectManagementReminders } from './useProjectManagementReminders';
 
 function decision(overrides: Partial<MatterDecision> = {}): MatterDecision {
   return {
@@ -92,6 +92,35 @@ describe('useProjectManagementReminders', () => {
     await waitFor(() => expect(result.current.loadState).toBe('unavailable'));
     expect(result.current.alertCount).toBe(0);
     expect(mock.matterList).not.toHaveBeenCalled();
+  });
+
+  it('dispatches OS reminders only for strict waiting matters', async () => {
+    mock.invoke.mockResolvedValue(undefined);
+    const now = 1_000_000;
+    const fired = await dispatchMatterReminders({
+      matters: [
+        matter('real-1'),
+        matter('muted', { reminderMuted: true }),
+        matter('earlier', { section: 'earlier' }),
+        matter('legacy', { legacyHistory: true }),
+        matter('candidate', { confidenceTier: 'candidate' }),
+        matter('snoozed', { snoozedUntilMs: now + 60_000 }),
+        matter('running', { status: 'in_progress', section: 'in_progress' }),
+      ],
+      osNotificationsEnabled: true,
+      workspacePathById: new Map([['ws-1', 'C:/work/team1']]),
+      isTauri: true,
+      invokeFn: mock.invoke,
+      nowMs: now,
+      inMemoryLastFired: new Map(),
+    });
+    expect(fired).toEqual(['real-1']);
+    expect(mock.invoke).toHaveBeenCalledTimes(1);
+    expect(mock.invoke).toHaveBeenCalledWith('cmd_show_notification', expect.objectContaining({
+      title: expect.stringContaining('real-1'),
+      body: '选哪个？',
+      sessionId: 'sess-1',
+    }));
   });
 
   it('hides the badge on error and recovers on a later refresh', async () => {
