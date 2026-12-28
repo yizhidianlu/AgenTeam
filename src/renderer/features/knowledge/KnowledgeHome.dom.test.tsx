@@ -100,6 +100,40 @@ describe('KnowledgeHome', () => {
     expect(mocks.invoke.mock.calls.some(([name]) => name === 'cmd_kb_stream')).toBe(false);
   });
 
+  it('renders embedded knowledge base cards grid when no base is selected and opens detail via card actions', async () => {
+    mocks.agents = [{ id: 'agent-a', name: 'Alpha', enabled: true, knowledgeBaseIds: ['kb_one'] } as AgentConfig];
+    mocks.projects = [
+      {
+        id: 'proj-a',
+        name: 'Alpha',
+        path: '/work/alpha',
+        agentId: 'agent-a',
+        providerId: null,
+        permissionMode: null,
+      },
+    ];
+    backend({
+      bases: [
+        base({ id: 'kb_one', name: '产品资料', description: '发布说明与设计文档' }),
+        base({ id: 'kb_two', name: '研发规范', description: '架构与评审清单' }),
+      ],
+    });
+    const onSelect = vi.fn();
+    render(
+      <ToastProvider>
+        <KnowledgeHome embedded selected={null} onSelect={onSelect} />
+      </ToastProvider>,
+    );
+    const cards = await screen.findAllByTestId('kb-grid-card');
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]).getByText('产品资料')).toBeInTheDocument();
+    expect(within(cards[0]).getByText('Alpha')).toBeInTheDocument();
+    expect(cards[0]).toHaveTextContent(/手动|自动|关闭/);
+    expect(cards[0].textContent).not.toContain('curationModes');
+    fireEvent.click(within(cards[0]).getByRole('button', { name: tl('knowledge.detail.tabs.search') }));
+    expect(onSelect).toHaveBeenCalledWith('kb_one');
+  });
+
   it('shows the empty state with a create entry when there is no library', async () => {
     backend({ bases: [] });
     renderHome();

@@ -86,12 +86,12 @@ export default function KnowledgeSearchTab({
     <li
       key={`${hit.sourceId}-${hit.chunkId}`}
       data-testid="kb-search-hit"
-      className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 transition-colors hover:border-[var(--line-strong)]"
+      className="mcard interactive rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 transition-colors hover:border-[var(--line-strong)]"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-medium text-[var(--ink)]">{hit.title}</div>
-          {hit.prefix && <p className="mt-0.5 truncate text-xs text-[var(--accent)]">{hit.prefix}</p>}
+          {hit.prefix && <p className="kb-hit-prefix mt-0.5 truncate text-xs">{hit.prefix}</p>}
         </div>
         <div className="flex shrink-0 items-center gap-2 text-xs text-[var(--ink-muted)]">
           {typeof hit.page === 'number' && (
@@ -102,7 +102,7 @@ export default function KnowledgeSearchTab({
         </div>
       </div>
 
-      <p className="mt-2 whitespace-pre-wrap break-words text-sm text-[var(--ink-secondary)]">
+      <p className="hit-snip mt-2 whitespace-pre-wrap break-words text-sm text-[var(--ink-secondary)]">
         {queryText.trim()
           ? hit.snippet.split(queryText.trim()).map((part, i) => (
               <span key={i}>

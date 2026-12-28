@@ -351,8 +351,10 @@ it('keeps mail direct-only and gates archive search while locked', async () => {
   await click('外部插件');
   await click('Plaud');
   await screen.findByText('录音');
-  await click('工作邮箱');
-  await screen.findByText('服务器实时直查 · 未存本地');
+  expect(screen.queryByText('工作邮箱')).toBeNull();
+  expect(screen.queryByText('个人邮箱')).toBeNull();
+  await click('邮箱');
+  await screen.findByText('实时直查 · 不落本地');
   expect(screen.queryByText('录音')).toBeNull();
   await click('智能体记忆');
   expect(screen.getByPlaceholderText('搜索原文')).toBeTruthy();
@@ -403,7 +405,9 @@ it('renders English memory controls without Chinese fallbacks', async () => {
     expect(screen.getByRole('tab', { name })).toBeTruthy();
   await click('External plugins');
   expect(document.querySelector('.mem-head')?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
-  expect(await screen.findByText('Work email')).toBeTruthy();
+  expect((await screen.findAllByText('Email')).length).toBeGreaterThan(0);
+  expect(screen.queryByText('Work email')).toBeNull();
+  expect(screen.queryByText('Personal email')).toBeNull();
 });
 it('keeps unlocked profile sections unlocked', async () => {
   render(<MemoryCenter />);
@@ -448,13 +452,15 @@ it('uses inline team headings and profile copies', async () => {
   await click('我');
   expect(document.querySelector('.mem-copy')).toHaveTextContent('03-USER.md');
 });
-it('matches a custom mailbox through explicit selection', async () => {
+it('renders connected mailbox account cards as honest read-only cards without fake filter toggle', async () => {
   render(<MemoryCenter />);
   await click('外部插件');
-  await click('工作邮箱');
-  await click('选择账号');
-  await click('Custom');
-  expect(await screen.findByText('已启用')).toBeTruthy();
+  await click('邮箱');
+  const card = (await screen.findByText('Custom')).closest('.acct-card');
+  expect(card).toBeTruthy();
+  expect(screen.getByText('name@example.org')).toBeTruthy();
+  expect(screen.getAllByText('已启用').length).toBeGreaterThan(0);
+  expect(card?.tagName).toBe('ARTICLE');
 });
 it('returns focus after outside dismissal of the header menu', async () => {
   render(<MemoryCenter />);
@@ -466,19 +472,205 @@ it('returns focus after outside dismissal of the header menu', async () => {
   expect(document.activeElement).toBe(trigger);
 });
 
-it('shows the empty mail count and opens official mail grants', async () => {
+it('replaces bare zero saved heading with compact empty card, omits fake server search, and opens mail grants', async () => {
   const listener = vi.fn();
   window.addEventListener('open-settings', listener);
   try {
     render(<MemoryCenter />);
     await click('外部插件');
-    await click('个人邮箱');
-    expect(await screen.findByText('已收录 0')).toBeTruthy();
+    expect(screen.queryByText('工作邮箱')).toBeNull();
+    expect(screen.queryByText('个人邮箱')).toBeNull();
+    await click('邮箱');
+    expect(await screen.findByText('暂无已收录邮件')).toBeTruthy();
+    expect(screen.queryByText('已收录 0')).toBeNull();
+    // Honest boundary: no fake server live-search bar or fake save action without backend support
+    expect(screen.queryByRole('button', { name: '直查' })).toBeNull();
+    expect(screen.queryByPlaceholderText(/直查|搜索服务器/)).toBeNull();
     await click('团队授权 ↗');
     expect(listener.mock.calls[0][0].detail).toMatchObject({ section: 'plugins', officialToolId: 'mail' });
   } finally {
     window.removeEventListener('open-settings', listener);
   }
+});
+
+it('shows compact empty mailbox guide when no accounts are configured', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_mail_settings') {
+      return { accounts: [], gmailOAuthClientId: null, accessPolicy: { allowPrivateIm: false, allowSameTeamDelegation: true } };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  await click('外部插件');
+  await click('邮箱');
+  expect(await screen.findByText('暂未连接邮箱账号')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '直查' })).toBeNull();
+});
+
+it('renders multi-account cards with reauth status and policy bar, and card-based memory views', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_mail_settings') {
+      return {
+        accounts: [
+          {
+            name: 'Gmail 工作',
+            address: 'work@gmail.com',
+            provider: 'gmail',
+            auth: 'oauth',
+            enabled: true,
+            authorizedAtMs: 1,
+            authorizationExpiresAtMs: null,
+            reauthorizationRequired: false,
+          },
+          {
+            name: '163 个人',
+            address: 'me@163.com',
+            provider: 'netease163',
+            auth: 'password',
+            enabled: true,
+            authorizedAtMs: 1,
+            authorizationExpiresAtMs: null,
+            reauthorizationRequired: true,
+          },
+        ],
+        gmailOAuthClientId: 'cid',
+        accessPolicy: { allowPrivateIm: false, allowSameTeamDelegation: true },
+        authorizedTaskViews: [{ taskId: 't1', status: 'active' }],
+      };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  // Agent memory cards + structured drawer
+  await click('Alpha');
+  expect(document.querySelector('.mem-card-grid')).toBeTruthy();
+  const memCard = (await screen.findByText('长期记录')).closest('.mcard');
+  expect(memCard).toBeTruthy();
+  await click('长期记录');
+  expect(document.querySelector('.drawer .d-hd')).toBeTruthy();
+  expect(document.querySelector('.drawer .d-card')).toBeTruthy();
+
+  // External plugins: All overview cards + single Mail view
+  await click('外部插件');
+  expect(document.querySelectorAll('.plug-overview-grid .plug-ov-card')).toHaveLength(3);
+  await click('邮箱');
+  expect(await screen.findByText('work@gmail.com')).toBeTruthy();
+  const reauthCard = (await screen.findByText('163 个人')).closest('.acct-card');
+  expect(reauthCard).toHaveClass('warn-accent');
+  expect(screen.getByText('需重新授权')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: '直查' })).toBeNull();
+});
+
+it('exposes edit, lock, copy, and forget hover actions on memory cards without opening the drawer', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  const card = (await screen.findByText('长期记录')).closest('.mem-card') as HTMLElement;
+  expect(card).toBeTruthy();
+
+  const editBtn = card.querySelector('button[aria-label="编辑 长期记录"]') as HTMLButtonElement | null;
+  const lockBtn = card.querySelector('button[aria-label="锁定 长期记录"]') as HTMLButtonElement | null;
+  const copyBtn = card.querySelector('button[aria-label="复制 长期记录"]') as HTMLButtonElement | null;
+  const forgetBtn = card.querySelector('button[aria-label="忘掉 长期记录"]') as HTMLButtonElement | null;
+  expect(editBtn).toBeTruthy();
+  expect(lockBtn).toBeTruthy();
+  expect(copyBtn).toBeTruthy();
+  expect(forgetBtn).toBeTruthy();
+
+  // Edit opens edit dialog directly without opening detail drawer
+  fireEvent.click(editBtn!);
+  expect(await screen.findByRole('dialog')).toBeTruthy();
+  expect(document.querySelector('.drawer')).toBeNull();
+  fireEvent.click(screen.getByLabelText('关闭'));
+
+  // Lock calls memory_center lock directly without opening drawer
+  fireEvent.click(lockBtn!);
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: { action: 'lock', id: 'tf:A:a', revision: 'rev', locked: true },
+    }),
+  );
+  expect(document.querySelector('.drawer')).toBeNull();
+
+  // Forget triggers forget_impact -> confirm dialog without opening drawer
+  const forgetBtnAfter = ((await screen.findByText('长期记录')).closest('.mem-card') as HTMLElement).querySelector(
+    'button[aria-label="忘掉 长期记录"]',
+  ) as HTMLButtonElement;
+  fireEvent.click(forgetBtnAfter);
+  expect(await screen.findByText(/3 条依据/)).toBeTruthy();
+  expect(document.querySelector('.drawer')).toBeNull();
+  fireEvent.click(screen.getByLabelText('关闭'));
+
+  // Readonly catalog row must not expose edit/lock/forget hover buttons
+  const readonlyCard = (await screen.findByText('不可编辑')).closest('.mem-card') as HTMLElement;
+  expect(readonlyCard.querySelector('button[aria-label="编辑 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="锁定 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="忘掉 不可编辑"]')).toBeNull();
+  expect(readonlyCard.querySelector('button[aria-label="复制 不可编辑"]')).toBeTruthy();
+});
+
+it('provides an All memories rail view aggregating active team memories and hides hover edit/forget on conflict rows', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    const res = await backend(cmd, args);
+    if (cmd === 'memory_center' && args?.request?.action === 'views') {
+      return {
+        items: [
+          ...res.items,
+          {
+            id: 'cf:A:1',
+            owner: 'team:A',
+            title: '冲突条目',
+            text: '冲突正文',
+            lockedText: '旧正文',
+            origin: 'team_file',
+            category: 'long_term',
+            state: 'conflict',
+          },
+        ],
+      };
+    }
+    return res;
+  });
+  render(<MemoryCenter />);
+  await screen.findAllByText('Alpha');
+  const aside = document.querySelector('.mem-cols aside') as HTMLElement;
+  const allBtn = Array.from(aside.querySelectorAll('button')).find((b) =>
+    b.textContent?.startsWith('全部'),
+  );
+  expect(allBtn).toBeTruthy();
+  fireEvent.click(allBtn!);
+  expect(await screen.findByText('长期记录')).toBeTruthy();
+  const conflictCard = (await screen.findByText('冲突条目')).closest('.mem-card') as HTMLElement;
+  expect(conflictCard.querySelector('button[aria-label="编辑 冲突条目"]')).toBeNull();
+  expect(conflictCard.querySelector('button[aria-label="忘掉 冲突条目"]')).toBeNull();
+});
+
+it('shows neutral disconnected chip on empty mail overview card and uses explicit desktop-hidden menu button', async () => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'cmd_mail_settings') {
+      return { accounts: [], gmailOAuthClientId: null, accessPolicy: { allowPrivateIm: false, allowSameTeamDelegation: true } };
+    }
+    return backend(cmd, args);
+  });
+  render(<MemoryCenter />);
+  expect(document.querySelector('.mem-head .mem-menu-btn')).toBeTruthy();
+  await click('外部插件');
+  await click('邮箱');
+  expect(await screen.findByText('未连接账号')).toBeTruthy();
+});
+
+it('uses upward drawer footer menu class without conflicting utility classes', async () => {
+  render(<MemoryCenter />);
+  await click('Alpha');
+  await click('长期记录');
+  const footerMenu = document.querySelector('.drawer .d-ft .mem-menu');
+  expect(footerMenu).toBeTruthy();
+  expect(footerMenu).toHaveClass('mem-menu-up');
+  expect(footerMenu).not.toHaveClass('top-auto');
+  expect(footerMenu).not.toHaveClass('bottom-full');
 });
 it('has matching bilingual memory dictionaries', () => {
   const keys = (lng: string) => Object.keys(i18n.getResource(lng, 'launcher', 'memory.ui')).sort();

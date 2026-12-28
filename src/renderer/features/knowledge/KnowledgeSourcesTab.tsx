@@ -445,7 +445,7 @@ export default function KnowledgeSourcesTab({
               {t('knowledge.sources.emptyFolder')}
             </p>
           ) : (
-            <ul className="space-y-2">
+            <ul className="doc-grid">
               {visibleSources.map((source) => {
                 const title = sourceDisplayTitle(source);
                 const cat = sourceCategory(source);
@@ -477,7 +477,7 @@ export default function KnowledgeSourcesTab({
                       event.dataTransfer.effectAllowed = 'move';
                     }}
                     data-testid="knowledge-source-row"
-                    className="group flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-3 transition-colors hover:border-[var(--line-strong)]"
+                    className="mcard interactive doc-card group flex items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-3 transition-colors hover:border-[var(--line-strong)]"
                   >
                     <div className="mt-0.5 shrink-0">
                       {inProgress ? (
@@ -493,20 +493,20 @@ export default function KnowledgeSourcesTab({
                       <button
                         type="button"
                         onClick={() => onSelectSource(source)}
-                        className="block max-w-full truncate text-left text-sm font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                        className="doc-card-title block max-w-full truncate text-left text-sm font-medium text-[var(--ink)]"
                       >
                         {title}
                       </button>
 
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
                         <span
-                          className={`rounded-md px-1.5 py-0.5 ${
+                          className={
                             source.status === 'failed'
-                              ? 'bg-[var(--error-bg)] text-[var(--error)]'
+                              ? 'chip-tag err'
                               : inProgress
-                                ? 'bg-[var(--accent-warm-subtle)] text-[var(--accent)]'
-                                : 'bg-[var(--paper-inset)] text-[var(--ink-secondary)]'
-                          }`}
+                                ? 'chip-tag'
+                                : 'rounded-md bg-[var(--paper-inset)] px-1.5 py-0.5 text-[var(--ink-secondary)]'
+                          }
                         >
                           {t(`knowledge.sources.status.${source.status}`)}
                         </span>
@@ -518,7 +518,7 @@ export default function KnowledgeSourcesTab({
                         )}
 
                         {source.curationPending && source.status === 'ready' && (
-                          <span className="rounded-md bg-[var(--warning-bg)] px-1.5 py-0.5 text-[var(--warning)]">
+                          <span className="chip-tag warn">
                             {t('knowledge.sources.curationPending')}
                           </span>
                         )}
@@ -537,7 +537,7 @@ export default function KnowledgeSourcesTab({
 
                         {duplicateOf && (
                           <span
-                            className="inline-flex items-center gap-1 rounded-md bg-[var(--warning-bg)] px-1.5 py-0.5 text-[var(--warning)]"
+                            className="chip-tag warn inline-flex items-center gap-1"
                             title={duplicateOf}
                           >
                             <AlertIcon className="h-3 w-3" />

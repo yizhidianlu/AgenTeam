@@ -461,6 +461,13 @@ describe('KnowledgeDetail', () => {
     expect(await within(drawer).findByText('#chunk_aaaaaaaaaaaa')).toBeInTheDocument();
   });
 
+  it('mounts doc-card-title full-card click target and container wrapper for 2-column sources grid', async () => {
+    renderDetail();
+    const row = (await screen.findAllByTestId('knowledge-source-row'))[0];
+    expect(row.querySelector('button.doc-card-title')).toBeTruthy();
+    expect(document.querySelector('[data-testid="knowledge-detail"]')?.className).toContain('kb-detail-container');
+  });
+
   it('confirms pending categories and browses wiki pages and lint reports', async () => {
     renderDetail();
     await screen.findByText('architecture.pdf');

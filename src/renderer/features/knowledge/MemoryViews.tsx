@@ -1,12 +1,22 @@
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
+import { getMailSettings, type MailSettingsAccount, type MailSettingsState } from '@/config/services/mailAccountService';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { useConfigDataOptional } from '@/config/useConfigData';
 import { useEffect, useState } from 'react';
 import CustomSelect from '@/components/CustomSelect';
 import {
+  LockIcon,
+  MailIcon,
+  MicIcon,
+  NotebookIcon,
+  SettingsIcon,
+} from '@/components/icons';
+import gmailLogo from '@/plugin-marketplace/plugins/google-gmail/assets/logo.svg';
+import qqLogo from '@/components/ImSettings/assets/qqbot.svg';
+import {
   center,
+  isFeed,
   profile,
   sections,
   sources,
@@ -18,16 +28,28 @@ import {
 } from './memoryModel';
 import { plugins, openMailGrants } from './memoryNavigation';
 import { knowledgeClient } from './knowledgeClient';
+
+function MailProviderLogo({ provider }: { provider: MailSettingsAccount['provider'] }) {
+  if (provider === 'gmail') {
+    return <img src={gmailLogo} alt="" width={20} height={20} />;
+  }
+  if (provider === 'qq') {
+    return <img src={qqLogo} alt="" width={20} height={20} />;
+  }
+  return <MailIcon className="h-5 w-5" />;
+}
+
 export function Avatar({ id }: { id?: string }) {
   const config = useConfigDataOptional();
   return (
     <WorkspaceIcon
       icon={config?.projects.find((p) => p.id === id)?.icon}
       size={22}
-      className="mr-2 shrink-0"
+      className="mr-1.5 shrink-0"
     />
   );
 }
+
 export function Me({
   data,
   edit,
@@ -41,65 +63,94 @@ export function Me({
 }) {
   const { t } = useTranslation('launcher');
   const p = data.profiles.find((x) => x.global);
+  const copies = data.profiles.filter((x) => !x.global);
+
   return (
-    <>
-      <h2>{t('memory.ui.me')}</h2>
-      {p &&
-        Object.entries(sections).map(([k, title]) => {
-          const locked = p.lockedSections?.includes(k) ?? false;
-          return (
-            <article className="group" key={k}>
-              <div className="flex items-center justify-between">
-                <strong>{t('memory.ui.' + title)}</strong>
-                {!p.conflict && !p.rolledBack && (
-                  <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100">
-                    <button
-                      onClick={() => void run(() => profile(p, 'lock', { section: k, locked: !locked }))}
-                    >
-                      {locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
-                    </button>
-                    <button onClick={() => edit(k)}>{t('memory.ui.edit')}</button>
-                  </div>
+    <div className="sec-block">
+      <div className="mcard toolbar-card">
+        <h2>{t('memory.ui.me')}</h2>
+      </div>
+      {p && (
+        <div className="prof-card-grid">
+          {Object.entries(sections).map(([k, title]) => {
+            const locked = p.lockedSections?.includes(k) ?? false;
+            const isEditing = editing === k;
+            return (
+              <article className={`mcard prof-card group${isEditing ? ' editing' : ''}`} key={k}>
+                <div className="prof-hd">
+                  <h4>{t('memory.ui.' + title)}</h4>
+                  {locked && (
+                    <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
+                      <LockIcon className="h-3 w-3" />
+                      {t('memory.ui.locked')}
+                    </span>
+                  )}
+                  {!p.conflict && !p.rolledBack && (
+                    <div className="prof-act">
+                      <button
+                        className="btn sm gho"
+                        onClick={() => void run(() => profile(p, 'lock', { section: k, locked: !locked }))}
+                      >
+                        {locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
+                      </button>
+                      <button className="btn sm gho" onClick={() => edit(k)}>
+                        {t('memory.ui.edit')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {isEditing ? (
+                  <form
+                    className="flex flex-col gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const text = new FormData(e.currentTarget).get('text');
+                      void run(() => profile(p, 'edit', { section: k, text, locked }));
+                    }}
+                  >
+                    <textarea className="inp" autoFocus name="text" defaultValue={p.sections[k]} />
+                    <div className="flex justify-end gap-2">
+                      <button className="btn sm" type="button" onClick={() => edit('')}>
+                        {t('memory.ui.cancel')}
+                      </button>
+                      <button className="btn sm pri">{t('memory.ui.save')}</button>
+                    </div>
+                  </form>
+                ) : (
+                  <p className="prof-body">{p.sections[k] || '—'}</p>
                 )}
-              </div>
-              {editing === k ? (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const text = new FormData(e.currentTarget).get('text');
-                    void run(() => profile(p, 'edit', { section: k, text, locked }));
-                  }}
-                >
-                  <textarea autoFocus name="text" defaultValue={p.sections[k]} />
-                  <button>{t('memory.ui.save')}</button>
-                  <button type="button" onClick={() => edit('')}>
-                    {t('memory.ui.cancel')}
-                  </button>
-                </form>
-              ) : (
-                <p>{p.sections[k] || '—'}</p>
-              )}
-            </article>
-          );
-        })}
-      <h2>{t('memory.ui.copies')}</h2>
-      {data.profiles
-        .filter((x) => !x.global)
-        .map((x) => (
-          <details key={x.identity}>
-            <summary className="mem-copy">
-              <span aria-hidden="true">▸</span>
-              <Avatar id={x.workspaceIds?.[0]} />
-              <span className="truncate">{x.teamName}</span>
-              <code>03-USER.md</code>
-              <small>{t('memory.ui.copy')}</small>
-            </summary>
-            <p>{x.body}</p>
-          </details>
-        ))}
-    </>
+              </article>
+            );
+          })}
+        </div>
+      )}
+      {copies.length > 0 && (
+        <section className="sec-block">
+          <div className="sec-hd">
+            <h3>
+              {t('memory.ui.copies')} <span className="cnt">{copies.length}</span>
+            </h3>
+          </div>
+          <div className="card-stack">
+            {copies.map((x) => (
+              <details className="mcard compact" key={x.identity}>
+                <summary className="mem-copy">
+                  <span aria-hidden="true">▸</span>
+                  <Avatar id={x.workspaceIds?.[0]} />
+                  <span className="truncate font-semibold">{x.teamName}</span>
+                  <code className="chip-tag ro">03-USER.md</code>
+                  <span className="mut text-xs">{t('memory.ui.copy')}</span>
+                </summary>
+                <p className="d-prose mt-2">{x.body || '—'}</p>
+              </details>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
   );
 }
+
 export function AiView({ id }: { id: string }) {
   const { t } = useTranslation('launcher');
   const [ai, set] = useState<AI>();
@@ -121,51 +172,76 @@ export function AiView({ id }: { id: string }) {
   const s = ai?.searchable;
   return (
     <>
-      <h2>{t('memory.ui.ai')}</h2>
-      <small>{t('memory.ui.effective')}</small>
-      {error && <p role="alert">{t('memory.ui.loadError')}</p>}
-      <h2>{t('memory.ui.startup')}</h2>
-      {ai?.startupBlocks.map((b) => (
-        <article key={b.path}>
-          <small>{b.path}</small>
-          <p>{b.content}</p>
-        </article>
-      ))}
+      <div className="d-card">
+        <div className="d-card-hd">
+          <span>{t('memory.ui.ai')}</span>
+          <span className="chip-tag ro">{t('memory.ui.effective')}</span>
+        </div>
+        {error && (
+          <p role="alert" className="text-[var(--error)]">
+            {t('memory.ui.loadError')}
+          </p>
+        )}
+      </div>
+      <div className="d-card">
+        <div className="d-card-hd">
+          <span>{t('memory.ui.startup')}</span>
+        </div>
+        {ai?.startupBlocks.map((b) => (
+          <article className="flex flex-col gap-1.5" key={b.path}>
+            <small className="mem-card-src">{b.path}</small>
+            <p className="aiv-code">{b.content}</p>
+          </article>
+        ))}
+      </div>
       {s && (
-        <>
-          <h2>{t('memory.ui.onDemand')}</h2>
-          <p>
+        <div className="d-card">
+          <div className="d-card-hd">
+            <span>{t('memory.ui.onDemand')}</span>
+          </div>
+          <p className="sec-ink text-xs num">
             {t('memory.ui.summary', {
               topics: s.topics.length,
               journals: s.journals.length,
               catalog: s.catalog.length,
             })}
           </p>
-          <p>
+          <p className="sec-ink text-xs num">
             {t('memory.ui.bound')} {s.boundKnowledgeBases.length}
           </p>
-          {s.boundKnowledgeBases.map((b, i) => (
-            <p key={i}>
-              {b.name} · {b.readySourceCount}
-            </p>
-          ))}
-          {s.externalSources.map((f) => (
-            <article key={f.sourceId}>
-              {t('memory.ui.' + sources[f.sourceId])} ·{' '}
-              {f.authorized ? t('memory.ui.authorized') : t('memory.ui.denied')} ·{' '}
-              {f.authorized ? f.readableCount : 0}
-              {f.viaKnowledgeBases?.map((k) => (
-                <p key={k.name}>
-                  {t('memory.ui.via')} · {k.name}
-                </p>
+          {s.boundKnowledgeBases.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {s.boundKnowledgeBases.map((b, i) => (
+                <span className="team-pill num" key={i}>
+                  {b.name} · {b.readySourceCount}
+                </span>
               ))}
-            </article>
-          ))}
-        </>
+            </div>
+          )}
+          <div className="card-stack">
+            {s.externalSources.map((f) => (
+              <article className="mcard compact flex flex-col gap-1" key={f.sourceId}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-medium">
+                    {t('memory.ui.' + (sources[f.sourceId] ?? f.sourceId))} ·{' '}
+                    {f.authorized ? t('memory.ui.authorized') : t('memory.ui.denied')} ·{' '}
+                    {f.authorized ? f.readableCount : 0}
+                  </span>
+                </div>
+                {f.viaKnowledgeBases?.map((k) => (
+                  <p className="mut text-xs" key={k.name}>
+                    {t('memory.ui.via')} · {k.name}
+                  </p>
+                ))}
+              </article>
+            ))}
+          </div>
+        </div>
       )}
     </>
   );
 }
+
 export function EditEntry({
   item,
   run,
@@ -184,9 +260,9 @@ export function EditEntry({
   const [target, copy] = useState('');
   const file = item.origin === 'team_file';
   return (
-    <>
+    <div className="flex flex-col gap-3">
       <h2>{t('memory.ui.edit')}</h2>
-      <p>
+      <p className="mut text-xs">
         {t('memory.ui.owner')} ·{' '}
         {item.teamName ||
           teams.find((t) => t.value === item.owner)?.label ||
@@ -194,7 +270,7 @@ export function EditEntry({
           t('memory.ui.library')}
       </p>
       {file ? (
-        <>
+        <div className="flex flex-wrap items-center gap-2">
           <CustomSelect
             value={target}
             placeholder={t('memory.ui.chooseTeam')}
@@ -202,6 +278,7 @@ export function EditEntry({
             onChange={copy}
           />
           <button
+            className="btn sm"
             disabled={!target}
             onClick={() =>
               void run(() =>
@@ -215,7 +292,7 @@ export function EditEntry({
           >
             {t('memory.ui.copyTeam')}
           </button>
-        </>
+        </div>
       ) : (
         canChangeScope && (
           <CustomSelect
@@ -230,127 +307,234 @@ export function EditEntry({
           />
         )
       )}
-      <textarea value={text} onChange={(e) => set(e.target.value)} />
-      <label>
-        <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
-        {t('memory.ui.lock')}
-      </label>
-      <button
-        className="mem-primary"
-        disabled={!text.trim()}
-        onClick={() =>
-          void run(async () => {
-            await center('edit', {
-              id: item.id,
-              revision: item.revision,
-              text,
-              locked,
-            });
-            if (scope) await center('scope', { id: item.id, scope });
-          })
-        }
-      >
-        {t('memory.ui.save')}
-      </button>
-    </>
+      <textarea className="inp" value={text} onChange={(e) => set(e.target.value)} />
+      <div className="flex items-center justify-between gap-3">
+        <label className="inline-flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
+          {t('memory.ui.lock')}
+        </label>
+        <button
+          className="btn pri mem-primary"
+          disabled={!text.trim()}
+          onClick={() =>
+            void run(async () => {
+              await center('edit', {
+                id: item.id,
+                revision: item.revision,
+                text,
+                locked,
+              });
+              if (scope) await center('scope', { id: item.id, scope });
+            })
+          }
+        >
+          {t('memory.ui.save')}
+        </button>
+      </div>
+    </div>
   );
 }
+
 export function FeedHeader({
   data,
   source,
+  mailState,
   settings,
   run,
+  onSelectSource,
 }: {
   data: Data;
   source: string;
+  mailState?: MailSettingsState;
   settings: () => void;
   run: Run;
+  onSelectSource?: (next: string) => void;
 }) {
   const { t } = useTranslation('launcher');
+  const [fallbackMailCount, setFallbackMailCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (source !== 'all' || mailState !== undefined) return;
+    let active = true;
+    void getMailSettings().then(
+      (s) => {
+        if (active) setFallbackMailCount(s?.accounts?.length ?? 0);
+      },
+      () => {
+        if (active) setFallbackMailCount(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [source, mailState]);
+
+  const mailCount = mailState !== undefined ? mailState.accounts.length : fallbackMailCount;
+
+  if (source === 'mail') return null;
+
+  if (source === 'all') {
+    const plaudFeed = data.feeds.find((x) => x.id === 'plaud');
+    const recordFeed = data.feeds.find((x) => x.id === 'record');
+    const plaudCount = data.rows.filter((r) => isFeed(r) && r.feed === 'plaud').length;
+    const recordCount = data.rows.filter((r) => isFeed(r) && r.feed === 'record').length;
+    const cards = [
+      {
+        id: 'plaud',
+        title: t('memory.ui.plaud'),
+        icon: <MicIcon className="h-4 w-4" />,
+        active: plaudFeed ? plaudFeed.enabled : false,
+        status: plaudFeed ? (plaudFeed.enabled ? t('memory.ui.flow') : t('memory.ui.paused')) : t('memory.ui.paused'),
+        meta: t('memory.ui.pluginCount', { count: plaudCount }),
+      },
+      {
+        id: 'record',
+        title: t('memory.ui.record'),
+        icon: <NotebookIcon className="h-4 w-4" />,
+        active: recordFeed ? recordFeed.enabled : true,
+        status: recordFeed ? (recordFeed.enabled ? t('memory.ui.flow') : t('memory.ui.paused')) : t('memory.ui.flow'),
+        meta: t('memory.ui.pluginCount', { count: recordCount }),
+      },
+      {
+        id: 'mail',
+        title: t('memory.ui.mail'),
+        icon: <MailIcon className="h-4 w-4" />,
+        active: (mailCount ?? 0) > 0,
+        status: t('memory.ui.direct'),
+        meta: mailCount !== null ? t('memory.ui.mailSummary', { count: mailCount }) : t('memory.ui.mail'),
+      },
+    ];
+    return (
+      <section className="sec-block">
+        <div className="sec-hd">
+          <h3>{t('memory.ui.pluginOverview')}</h3>
+        </div>
+        <div className="plug-overview-grid">
+          {cards.map((card) => (
+            <button
+              key={card.id}
+              type="button"
+              className="mcard interactive plug-ov-card"
+              onClick={() => onSelectSource?.(card.id)}
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="hero-glyph">{card.icon}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="acct-name truncate">{card.title}</div>
+                  <div className="mut text-xs num">{card.meta}</div>
+                </div>
+                <span className={`chip-tag${card.active ? ' ok' : ''}`}>
+                  <i className={`sdot ${card.active ? 'ok' : 'off'}`} />
+                  {card.status}
+                </span>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+    );
+  }
+
   const f = data.feeds.find((x) => x.id === source);
   const allowed = data.access.grants[source]?.teamIds ?? [];
   return (
-    <>
-      <div className="flex flex-wrap items-center gap-2">
-        <h2>{t('memory.ui.' + sources[source])}</h2>
-        {f && (
-          <>
-            <span className="text-xs">
-              <i
-                className="sdot"
-                style={{
-                  background: f.enabled ? 'var(--success)' : 'var(--ink-subtle)',
-                }}
-              />
+    <section className="mcard hero-card">
+      <div className="hero-top">
+        <span className="hero-glyph">
+          {source === 'plaud' ? <MicIcon className="h-5 w-5" /> : <NotebookIcon className="h-5 w-5" />}
+        </span>
+        <div className="hero-title-blk">
+          <h2>{t('memory.ui.' + sources[source])}</h2>
+          {f && (
+            <span className={`chip-tag${f.enabled ? ' ok' : ''}`}>
+              <i className={`sdot ${f.enabled ? 'ok' : 'off'}`} />
               {f.enabled ? t('memory.ui.flow') : t('memory.ui.paused')}
             </span>
-            <button onClick={() => void run(() => knowledgeClient.setFeedEnabled(f.id, !f.enabled))}>
+          )}
+        </div>
+        {f && (
+          <div className="hero-actions">
+            <button
+              className="btn sm"
+              onClick={() => void run(() => knowledgeClient.setFeedEnabled(f.id, !f.enabled))}
+            >
               {f.enabled ? t('memory.ui.pause') : t('memory.ui.resume')}
             </button>
-            <button onClick={settings}>
-              <span aria-hidden="true">⚙ </span>
+            <button className="btn sm" onClick={settings}>
+              <SettingsIcon className="h-3.5 w-3.5" aria-hidden="true" />
               {t('memory.ui.settings')}
             </button>
-          </>
+          </div>
         )}
       </div>
       {f && (
-        <small>
-          {t('memory.ui.canSearch')} ·{' '}
-          {allowed.length
-            ? data.teams
-                .filter((t) => allowed.includes(t.value.slice(5)))
-                .map((t) => (
-                  <span className="mem-pill" key={t.value}>
-                    {t.label}
-                  </span>
-                ))
-            : t('memory.ui.noTeams')}
-        </small>
+        <div className="hero-meta-bar">
+          <span>{t('memory.ui.canSearch')}</span>
+          {allowed.length ? (
+            data.teams
+              .filter((team) => allowed.includes(team.value.slice(5)))
+              .map((team) => (
+                <span className="team-pill" key={team.value}>
+                  {team.label}
+                </span>
+              ))
+          ) : (
+            <span className="mut">{t('memory.ui.noTeams')}</span>
+          )}
+        </div>
       )}
-    </>
+    </section>
   );
 }
+
 export function Grants({ data, source, run }: { data: Data; source: string; run: Run }) {
   const { t } = useTranslation('launcher');
   const allowed = data.access.grants[source]?.teamIds ?? [];
   return (
-    <>
-      <h2>{t('memory.ui.settings')}</h2>
-      {data.teams.map((team) => {
-        const id = team.value.slice(5),
-          checked = allowed.includes(id);
-        return (
-          <article key={id} className="mem-grant">
-            {team.label}
-            <button
-              className="settings-switch"
-              role="switch"
-              aria-label={team.label}
-              aria-checked={checked}
-              onClick={() =>
-                void run(() =>
-                  center('set_source_grant', {
-                    sourceId: source,
-                    teamIds: checked ? allowed.filter((i) => i !== id) : [...allowed, id],
-                  }),
-                )
-              }
-            >
-              <span />
-            </button>
-          </article>
-        );
-      })}
+    <div className="d-card">
+      <div className="d-card-hd">
+        <span>{t('memory.ui.settings')}</span>
+      </div>
+      <div className="flex flex-col gap-2">
+        {data.teams.map((team) => {
+          const id = team.value.slice(5);
+          const checked = allowed.includes(id);
+          return (
+            <article key={id} className="mem-grant set-row">
+              <span className="truncate">{team.label}</span>
+              <button
+                className="settings-switch"
+                role="switch"
+                aria-label={team.label}
+                aria-checked={checked}
+                onClick={() =>
+                  void run(() =>
+                    center('set_source_grant', {
+                      sourceId: source,
+                      teamIds: checked ? allowed.filter((i) => i !== id) : [...allowed, id],
+                    }),
+                  )
+                }
+              >
+                <span />
+              </button>
+            </article>
+          );
+        })}
+      </div>
       {data.access.knowledgeBases
         ?.filter((b) => b.includedFeeds.includes(source))
         .map((b) => (
-          <p key={b.name}>{t('memory.ui.granted', { name: b.name, teams: b.teamIds.length })}</p>
+          <p className="mut text-xs" key={b.name}>
+            {t('memory.ui.granted', { name: b.name, teams: b.teamIds.length })}
+          </p>
         ))}
-      <button onClick={plugins}>{t('memory.ui.connection')}</button>
-    </>
+      <button className="btn sm" onClick={plugins}>
+        {t('memory.ui.connection')}
+      </button>
+    </div>
   );
 }
+
 export function SearchResults({
   data,
   query,
@@ -391,98 +575,253 @@ export function SearchResults({
     matches.filter((r) => ['plaud', 'record'].includes(r.feed ?? '')),
   ];
   return (
-    <>
-      <button aria-pressed={!all} onClick={() => toggle(false)}>
-        {t('memory.ui.current')} ({groups[tab].length})
-      </button>
-      <button aria-pressed={all} onClick={() => toggle(true)}>
-        {t('memory.ui.all')} ({groups.reduce((n, g) => n + g.length, 0)})
-      </button>
+    <div className="sec-block">
+      <div className="mcard toolbar-card">
+        <div className="pills">
+          <button className="pill" aria-pressed={!all} onClick={() => toggle(false)}>
+            {t('memory.ui.current')} ({groups[tab].length})
+          </button>
+          <button className="pill" aria-pressed={all} onClick={() => toggle(true)}>
+            {t('memory.ui.all')} ({groups.reduce((n, g) => n + g.length, 0)})
+          </button>
+        </div>
+      </div>
       {groups.map(
         (group, i) =>
           (all || tab === i) && (
-            <section key={i}>
-              <h2>{[t('memory.ui.agent'), t('memory.ui.bases'), t('memory.ui.plugins')][i]}</h2>
-              {failed && i === 1 && t('memory.ui.searchError')}
-              {group.map((r, j) => (
-                <article key={j}>
-                  {'snippet' in r ? (
-                    <>
-                      <strong>{r.title}</strong>
-                      <p>{r.snippet}</p>
-                      <small>{r.reference}</small>
-                    </>
-                  ) : (
-                    <button onClick={() => inspect(r)}>{r.title}</button>
-                  )}
-                </article>
-              ))}
+            <section className="sec-block" key={i}>
+              <div className="sec-hd">
+                <h3>
+                  {[t('memory.ui.agent'), t('memory.ui.bases'), t('memory.ui.plugins')][i]}{' '}
+                  <span className="cnt">{group.length}</span>
+                </h3>
+              </div>
+              {failed && i === 1 && <p className="text-[var(--error)]">{t('memory.ui.searchError')}</p>}
+              <div className="card-stack">
+                {group.map((r, j) => (
+                  <article className="mcard compact item-card" key={j}>
+                    {'snippet' in r ? (
+                      <>
+                        <strong className="text-sm font-semibold">{r.title}</strong>
+                        <p className="hit-snip">{r.snippet}</p>
+                        <small className="mem-card-src">{r.reference}</small>
+                      </>
+                    ) : (
+                      <button className="item-card-title stretch" onClick={() => inspect(r)}>
+                        {r.title}
+                      </button>
+                    )}
+                  </article>
+                ))}
+              </div>
             </section>
           ),
       )}
-    </>
+    </div>
   );
 }
 
-export function MailView({ source }: { source: string }) {
+/**
+ * Single merged Mail view under External Plugins.
+ * Only renders capabilities backed by real Rust commands (`cmd_mail_settings`):
+ * 1) Connection & authorization overview card
+ * 2) Connected multi-account cards (or compact empty guide)
+ * 3) Saved emails section (compact empty state when 0; no fake server live-search bar)
+ */
+export function MailView({
+  mailState,
+  mailFailed = false,
+}: {
+  mailState?: MailSettingsState;
+  mailFailed?: boolean;
+} = {}) {
   const { t } = useTranslation('launcher');
-  const [state, set] = useState<MailSettingsState>();
-  const [failed, fail] = useState(false);
+  const [localState, setLocalState] = useState<MailSettingsState>();
+  const [localFailed, setLocalFailed] = useState(false);
+
   useEffect(() => {
+    if (mailState !== undefined || mailFailed) return;
     let active = true;
     void getMailSettings().then(
       (s) => {
-        if (active) set(s);
+        if (active) setLocalState(s);
       },
       () => {
-        if (active) fail(true);
+        if (active) setLocalFailed(true);
       },
     );
     return () => {
       active = false;
     };
-  }, []);
-  const [mapping, map] = useState<Record<string, string>>({});
+  }, [mailState, mailFailed]);
+
+  const state = mailState ?? localState;
+  const failed = mailFailed || localFailed;
   const accounts = state?.accounts ?? [];
-  const account = accounts.find((a) => a.name === mapping[source]);
+  const enabledCount = accounts.filter((a) => a.enabled && !a.reauthorizationRequired).length;
+  const reauthCount = accounts.filter((a) => a.reauthorizationRequired).length;
+  const activeTaskCount =
+    state?.authorizedTaskViews?.filter((task) => task.status === 'active').length ?? 0;
 
   return (
-    <>
-      <p>{t('memory.ui.direct')}</p>
-      {accounts.length > 0 && (
-        <CustomSelect
-          ariaLabel={t('memory.ui.account')}
-          placeholder={t('memory.ui.account')}
-          options={accounts.map((a) => ({ value: a.name, label: a.name }))}
-          value={account?.name ?? ''}
-          onChange={(name) => map({ ...mapping, [source]: name })}
-        />
-      )}
-      <small>
-        {failed
-          ? t('memory.ui.unavailable')
-          : !state
-            ? t('memory.ui.loading')
-            : !account && accounts.length
-              ? null
-              : account?.reauthorizationRequired
+    <div className="sec-block" data-testid="mail-merged-view">
+      {/* 1. Connection & authorization overview card */}
+      <section className="mcard hero-card">
+        <div className="hero-top">
+          <span className="hero-glyph">
+            <MailIcon className="h-5 w-5" />
+          </span>
+          <div className="hero-title-blk">
+            <h2>{t('memory.ui.mail')}</h2>
+            {failed ? (
+              <span className="chip-tag err">{t('memory.ui.unavailable')}</span>
+            ) : !state ? (
+              <span className="chip-tag">{t('memory.ui.loading')}</span>
+            ) : (
+              <>
+                {enabledCount === 0 && reauthCount === 0 && (
+                  <span className="chip-tag">{t('memory.ui.mailNotConnected')}</span>
+                )}
+                {enabledCount > 0 && (
+                  <span className="chip-tag ok num">
+                    <i className="sdot ok" />
+                    {t('memory.ui.mailAvailableCount', { count: enabledCount })}
+                  </span>
+                )}
+                {reauthCount > 0 && (
+                  <span className="chip-tag warn num">
+                    <i className="sdot warn" />
+                    {t('memory.ui.mailReauthCount', { count: reauthCount })}
+                  </span>
+                )}
+              </>
+            )}
+            <span className="chip-tag ro">{t('memory.ui.direct')}</span>
+          </div>
+          <div className="hero-actions">
+            <button type="button" className="btn sm" onClick={openMailGrants}>
+              {t('memory.ui.grants')}
+            </button>
+            <button type="button" className="btn sm" onClick={plugins}>
+              {t('memory.ui.pluginCenter')}
+            </button>
+          </div>
+        </div>
+        {state?.accessPolicy && (
+          <div className="hero-meta-bar">
+            <span>
+              {t('memory.ui.delegation')} ·{' '}
+              <strong>
+                {state.accessPolicy.allowSameTeamDelegation
+                  ? t('memory.ui.allowed')
+                  : t('memory.ui.off')}
+              </strong>
+            </span>
+            <span>·</span>
+            <span>
+              {t('memory.ui.mailPrivateIm')} ·{' '}
+              <strong>
+                {state.accessPolicy.allowPrivateIm ? t('memory.ui.allowed') : t('memory.ui.off')}
+              </strong>
+            </span>
+            <span>·</span>
+            <span className="num">
+              {t('memory.ui.mailTasksAuthorized', { count: activeTaskCount })}
+            </span>
+          </div>
+        )}
+      </section>
+
+      {/* 2. Connected multi-mailbox account cards (read-only until saved-mail query backend lands) */}
+      <section className="sec-block">
+        <div className="sec-hd">
+          <h3>
+            {t('memory.ui.mailAccounts')} <span className="cnt">{accounts.length}</span>
+          </h3>
+        </div>
+        {accounts.length > 0 ? (
+          <div className="acct-grid">
+            {accounts.map((acc) => {
+              const statusClass = acc.reauthorizationRequired
+                ? 'warn'
+                : acc.enabled
+                  ? 'ok'
+                  : '';
+              const statusText = acc.reauthorizationRequired
                 ? t('memory.ui.reauth')
-                : account?.enabled
+                : acc.enabled
                   ? t('memory.ui.enabled')
-                  : t('memory.ui.disabled')}
-      </small>
-      <button onClick={plugins}>{t('memory.ui.pluginCenter')}</button>
-      {state?.accessPolicy && (
-        <p>
-          {t('memory.ui.delegation')} ·{' '}
-          {state.accessPolicy.allowSameTeamDelegation ? t('memory.ui.allowed') : t('memory.ui.off')}
-        </p>
-      )}
-      <button onClick={openMailGrants}>{t('memory.ui.grants')}</button>
-      <h2>{t('memory.ui.saved')} 0</h2>
-    </>
+                  : t('memory.ui.disabled');
+              return (
+                <article
+                  key={`${acc.provider}:${acc.address}:${acc.name}`}
+                  className={`mcard acct-card${acc.reauthorizationRequired ? ' warn-accent' : ''}`}
+                >
+                  <div className="acct-top">
+                    <span className="acct-logo">
+                      <MailProviderLogo provider={acc.provider} />
+                    </span>
+                    <div className="acct-info">
+                      <span className="acct-name ell">{acc.name}</span>
+                      <span className="acct-addr ell">{acc.address}</span>
+                    </div>
+                    <span className={`chip-tag${statusClass ? ` ${statusClass}` : ''}`}>
+                      {statusText}
+                    </span>
+                  </div>
+                  <div className="acct-foot">
+                    <span>
+                      {acc.auth === 'oauth'
+                        ? t('memory.ui.mailAuthOauth')
+                        : t('memory.ui.mailAuthPassword')}
+                    </span>
+                    {state?.accessPolicy && (
+                      <>
+                        <span>·</span>
+                        <span>
+                          {t('memory.ui.delegation')}{' '}
+                          {state.accessPolicy.allowSameTeamDelegation
+                            ? t('memory.ui.allowed')
+                            : t('memory.ui.off')}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="mcard empty-card compact" data-testid="mail-accounts-empty">
+            <span className="empty-glyph">
+              <MailIcon className="h-5 w-5" />
+            </span>
+            <p className="empty-title">{t('memory.ui.mailNoAccounts')}</p>
+            <p className="empty-sub">{t('memory.ui.mailNoAccountsHint')}</p>
+            <button type="button" className="btn sm pri" onClick={plugins}>
+              {t('memory.ui.pluginCenter')}
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* 3. Saved emails section (compact empty card when 0; no bare "已收录 0" heading) */}
+      <section className="sec-block">
+        <div className="sec-hd">
+          <h3>{t('memory.ui.saved')}</h3>
+        </div>
+        <div className="mcard empty-card compact" data-testid="mail-saved-empty">
+          <span className="empty-glyph">
+            <MailIcon className="h-5 w-5" />
+          </span>
+          <p className="empty-title">{t('memory.ui.mailSavedEmpty')}</p>
+          <p className="empty-sub">{t('memory.ui.mailSavedEmptyHint')}</p>
+        </div>
+      </section>
+    </div>
   );
 }
+
 export function FeedActions({ row, run }: { row: Row; run: Run }) {
   const { t } = useTranslation('launcher');
   const [bases, set] = useState<Team[]>([]);
@@ -516,47 +855,60 @@ export function FeedActions({ row, run }: { row: Row; run: Run }) {
     </>
   );
 }
+
 export function NewEntry({ run, team }: { run: Run; team?: Team }) {
   const { t } = useTranslation('launcher');
   const [text, set] = useState('');
   const [message, report] = useState('');
   return (
-    <>
+    <div className="flex flex-col gap-3">
       <h2>
         {t('memory.ui.new')} · {team?.label}
       </h2>
-      <textarea aria-label={t('memory.ui.new')} value={text} onChange={(e) => set(e.target.value)} />
-      <button
-        disabled={!text.trim() || !team}
-        onClick={async () => {
-          const preview = await center<import('./memoryModel').Preview>('external_preview', { text }).catch(
-            () => undefined,
-          );
-          const item = preview?.items[0];
-          if (
-            !item ||
-            preview?.items.length !== 1 ||
-            item.duplicateOf ||
-            item.flags.length ||
-            preview.filteredSensitiveCount ||
-            preview.failures.length
-          ) {
-            report(t('memory.ui.invalid'));
-            return;
-          }
-          await run(async () => {
-            const staged = await center<import('./memoryModel').Preview>('external_stage', { text });
-            const created = staged.items[0];
-            if (!created || created.id !== item.id || created.duplicateOf || created.flags.length)
-              throw Error();
-            await center('candidate_approve', { id: created.id, owner: team?.value });
-          });
-        }}
-      >
-        {t('memory.ui.saveTeam')}
-      </button>
-      <p role="status">{message}</p>
-    </>
+      <textarea
+        className="inp"
+        aria-label={t('memory.ui.new')}
+        value={text}
+        onChange={(e) => set(e.target.value)}
+      />
+      <div className="flex items-center justify-between gap-2">
+        <p role="status" className="mut text-xs">
+          {message}
+        </p>
+        <button
+          className="btn pri mem-primary"
+          disabled={!text.trim() || !team}
+          onClick={async () => {
+            const preview = await center<import('./memoryModel').Preview>('external_preview', {
+              text,
+            }).catch(() => undefined);
+            const item = preview?.items[0];
+            if (
+              !item ||
+              preview?.items.length !== 1 ||
+              item.duplicateOf ||
+              item.flags.length ||
+              preview.filteredSensitiveCount ||
+              preview.failures.length
+            ) {
+              report(t('memory.ui.invalid'));
+              return;
+            }
+            await run(async () => {
+              const staged = await center<import('./memoryModel').Preview>('external_stage', {
+                text,
+              });
+              const created = staged.items[0];
+              if (!created || created.id !== item.id || created.duplicateOf || created.flags.length)
+                throw Error();
+              await center('candidate_approve', { id: created.id, owner: team?.value });
+            });
+          }}
+        >
+          {t('memory.ui.saveTeam')}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -565,11 +917,16 @@ export function Original({ kb, id, revision }: { kb: string; id: string; revisio
   const [raw, set] = useState<string>();
   const [failed, fail] = useState(false);
   return (
-    <>
+    <div className="mt-2 flex flex-col gap-2">
       <button
+        className="btn sm self-start"
         onClick={async () => {
           try {
-            const text = await invoke<string | null>('memory_vault_read', { kb, source: id, revision });
+            const text = await invoke<string | null>('memory_vault_read', {
+              kb,
+              source: id,
+              revision,
+            });
             if (text === null) fail(true);
             else set(text);
           } catch {
@@ -579,8 +936,8 @@ export function Original({ kb, id, revision }: { kb: string; id: string; revisio
       >
         {t('memory.ui.original')}
       </button>
-      {failed && <small>{t('memory.ui.noRaw')}</small>}
-      {raw && <p>{raw}</p>}
-    </>
+      {failed && <small className="mut">{t('memory.ui.noRaw')}</small>}
+      {raw && <p className="aiv-code">{raw}</p>}
+    </div>
   );
 }
