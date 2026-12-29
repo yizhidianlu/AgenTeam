@@ -1069,6 +1069,12 @@
   color: var(--ink);
   outline: 0;
 }
+.mem-root .inp.inp-srch {
+  padding-left: 32px;
+}
+.mem-root .err-ink {
+  color: color-mix(in srgb, var(--error) 78%, var(--ink));
+}
 .mem-root .inp:focus {
   border-color: var(--accent);
 }

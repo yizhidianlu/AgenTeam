@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { knowledgeClient } from './knowledgeClient';
+import { knowledgeClient, knowledgeErrorCode } from './knowledgeClient';
 export type Profile = {
   identity: string;
   global: boolean;
@@ -26,6 +26,8 @@ export type Catalog = {
   kb?: string;
   revision?: string;
 };
+export type EvidenceStatus = 'ok' | 'original_missing' | 'evidence_changed' | 'source_removed';
+
 export type Row = {
   id: string;
   title: string;
@@ -41,6 +43,182 @@ export type Row = {
   feed?: string;
   workspaceId?: string;
   teamName?: string;
+  evidenceRefs?: string[];
+  evidenceStatus?: EvidenceStatus;
+  selfOnly?: boolean;
+};
+
+export type ArchiveSummary = {
+  totalConversations: number;
+  platformCounts: Record<string, number>;
+};
+
+export type SourceSettingViaKb = {
+  id: string;
+  name: string;
+  teamIds: string[];
+  teamNames: string[];
+};
+
+export type SourceEffectiveStatus =
+  | 'flowing'
+  | 'connected'
+  | 'paused'
+  | 'plugin_disabled'
+  | 'reauthorization_required'
+  | 'disconnected';
+
+export type SourceSetting = {
+  id: string;
+  name: string;
+  mode: 'archive' | 'live' | string;
+  kind: string;
+  delivery: string;
+  permissions: string[];
+  limits?: { maxBytes: number; maxItems: number };
+  deletionPolicy?: string;
+  effectiveStatus: SourceEffectiveStatus;
+  statusReason: string;
+  actionTarget: 'plugin_center' | 'memory_external' | 'team_settings' | string;
+  enabled: boolean;
+  teamIds: string[];
+  revision: number;
+  retentionDays: number;
+  redactionFields: string[];
+  viaKnowledgeBases: SourceSettingViaKb[];
+  teamAccessReadOnly: boolean;
+};
+
+export type SourceSettingUpdateResult = {
+  source: SourceSetting;
+  revokedTeamIds: string[];
+  activeSessionNoticeRequired: boolean;
+};
+
+export type ExternalArchiveConversation = {
+  archiveId: string;
+  platform: string;
+  title: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  messageCount: number;
+  extractedAtMs?: number | null;
+};
+
+export type ExternalArchiveDiagnostic = {
+  code: string;
+  fileName?: string;
+  reason?: string;
+};
+
+export type ExternalArchiveImportPreview = {
+  previewOnly: true;
+  conversations: ExternalArchiveConversation[];
+  diagnostics: ExternalArchiveDiagnostic[];
+};
+
+export type ExternalArchiveImportResult = {
+  importId: string;
+  addedConversations: number;
+  updatedConversations: number;
+  unchangedConversations: number;
+  totalConversations: number;
+  archiveIds: string[];
+  diagnostics: ExternalArchiveDiagnostic[];
+};
+
+export type ExternalArchiveListResult = {
+  items: ExternalArchiveConversation[];
+  nextCursor?: string | null;
+  total: number;
+  platformCounts: Record<string, number>;
+};
+
+export type ExternalArchiveMessage = {
+  id: string;
+  role: string;
+  text: string;
+  createdAtMs?: number;
+};
+
+export type ExternalArchiveDetail = {
+  archiveId: string;
+  platform: string;
+  title: string;
+  redactedTitle?: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+  messageCount: number;
+  extractedAtMs?: number | null;
+  messages: ExternalArchiveMessage[];
+  untrustedWrapper?: string;
+};
+
+export type ExternalArchiveSearchHit = {
+  archiveId: string;
+  platform: string;
+  title: string;
+  startedAtMs: number;
+  messageIndex: number;
+  role: string;
+  snippet: string;
+};
+
+export type ExternalArchiveSearchResult = {
+  items: ExternalArchiveSearchHit[];
+  total: number;
+};
+
+export type ExternalArchiveExtractDryRun = {
+  dryRun: true;
+  conversationCount: number;
+  messageCount: number;
+  estimatedTokens: number;
+  maxCandidates: number;
+  modelInfo?: string;
+};
+
+export type ExternalArchiveExtractResult = {
+  dryRun: false;
+  extractedCount: number;
+  filteredSensitiveCount: number;
+  suspiciousCount: number;
+  items: Candidate[];
+};
+
+export type MemoryExportResult = {
+  format: 'markdown' | 'prompt' | 'json';
+  exportedAtMs: number;
+  itemCount: number;
+  rawChatCount: number;
+  content: string;
+  excludedSensitiveCount?: number;
+  redactedCount?: number;
+  schemaVersion?: string;
+  bundle?: unknown;
+};
+
+export type AutoRoundUndoReceipt = {
+  roundId: string;
+  undoneBlocks: number;
+  skippedUserLocked: string[];
+  skippedExternalEdits: string[];
+  conflicts: string[];
+  at: number;
+};
+
+export type AutoRoundItem = {
+  roundId: string;
+  workspaceId: string;
+  teamName: string;
+  kind: 'memory_auto_update' | 'memory_gardener' | 'memory_molt' | string;
+  startedAt: number;
+  finishedAt?: number;
+  addedCount: number;
+  updatedCount: number;
+  restoredLocks: number;
+  undone: boolean;
+  undoReceipt?: AutoRoundUndoReceipt | null;
 };
 export type Candidate = {
   id: string;
@@ -114,6 +292,8 @@ type BootstrapPayload = {
     }[];
   };
   catalog: Catalog[];
+  archiveSummary?: ArchiveSummary;
+  sourceSettings?: SourceSetting[];
 };
 
 function isBootstrapPayload(res: unknown): res is BootstrapPayload {
@@ -146,6 +326,8 @@ function buildMemoryData(
     }[];
   },
   catalog: Catalog[],
+  archiveSummary: ArchiveSummary = { totalConversations: 0, platformCounts: {} },
+  sourceSettings: SourceSetting[] = [],
 ) {
   const teams = new Map<string, string>();
   for (const p of profiles.profiles)
@@ -161,6 +343,8 @@ function buildMemoryData(
     privacy,
     feeds,
     access,
+    archiveSummary,
+    sourceSettings,
   };
 }
 
@@ -209,6 +393,8 @@ export async function loadMemory() {
         Array.isArray(boot.feeds) ? boot.feeds : [],
         boot.access ?? { grants: {} },
         boot.catalog,
+        boot.archiveSummary ?? { totalConversations: 0, platformCounts: {} },
+        Array.isArray(boot.sourceSettings) ? boot.sourceSettings : [],
       );
       if (epoch === vaultEpoch) {
         cachedMemory = data;
@@ -216,8 +402,7 @@ export async function loadMemory() {
       return data;
     }
   } catch (e) {
-    const code = e && typeof e === 'object' && 'code' in e ? (e as { code?: unknown }).code : undefined;
-    if (code !== 'KB_INVALID_INPUT') {
+    if (knowledgeErrorCode(e) !== 'KB_INVALID_INPUT') {
       throw e;
     }
   }

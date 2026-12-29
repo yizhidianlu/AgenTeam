@@ -5,6 +5,7 @@ import type {
   EmbeddingConnectionTestResult,
   ImportOutcome,
   IngestJob,
+  KbExtractToMemoryResult,
   KnowledgeBaseCreateInput,
   KnowledgeBaseRecord,
   KnowledgeBaseStats,
@@ -19,6 +20,7 @@ import type {
   KnowledgeSearchFilters,
   KnowledgeSearchResult,
   KnowledgeSourceView,
+  KnowledgeTeamBindingsResponse,
   LibraryEmbeddingSummary,
   LinkedFolderAttachResult,
   LinkedFolderScanSummary,
@@ -147,12 +149,49 @@ export const knowledgeClient = {
   listFeeds: () => call<KnowledgeFeed[]>('cmd_kb_list_feeds'),
   setFeedEnabled: (feedId: KnowledgeScopeFeed, enabled: boolean) =>
     call<KnowledgeFeed[]>('cmd_kb_set_feed_enabled', { feedId, enabled }),
-  setScopeRules: (kbId: string, feeds: KnowledgeScopeFeed[], tags: string[]) =>
-    call<KnowledgeBaseRecord>('cmd_kb_set_scope_rules', { kbId, feeds, tags }),
-  pinSource: (kbId: string, sourceId: string) =>
-    call<KnowledgeBaseRecord>('cmd_kb_pin_source', { kbId, sourceId }),
+  setScopeRules: (
+    kbId: string,
+    feeds: KnowledgeScopeFeed[],
+    tags: string[],
+    confirmWidenScope?: boolean,
+  ) =>
+    call<KnowledgeBaseRecord>(
+      'cmd_kb_set_scope_rules',
+      confirmWidenScope === undefined
+        ? { kbId, feeds, tags }
+        : { kbId, feeds, tags, confirmWidenScope },
+    ),
+  pinSource: (kbId: string, sourceId: string, confirmWidenScope?: boolean) =>
+    call<KnowledgeBaseRecord>(
+      'cmd_kb_pin_source',
+      confirmWidenScope === undefined
+        ? { kbId, sourceId }
+        : { kbId, sourceId, confirmWidenScope },
+    ),
   unpinSource: (kbId: string, sourceId: string) =>
     call<KnowledgeBaseRecord>('cmd_kb_unpin_source', { kbId, sourceId }),
+  getTeamBindings: (kbId: string) =>
+    call<KnowledgeTeamBindingsResponse>('cmd_kb_get_team_bindings', { kbId }),
+  setTeamBindings: (
+    kbId: string,
+    options: {
+      workspaceIds?: string[];
+      workspaceId?: string;
+      bound?: boolean;
+      confirmWidenScope?: boolean;
+    },
+  ) =>
+    call<KnowledgeTeamBindingsResponse>('cmd_kb_set_team_bindings', {
+      kbId,
+      ...options,
+    }),
+  extractToMemory: (input: {
+    kbId: string;
+    sourceId: string;
+    chunkId?: string;
+    proposedText: string;
+    proposedOwner: string;
+  }) => call<KbExtractToMemoryResult>('cmd_kb_extract_to_memory', { request: input }),
   /** Remove a captured item from the pool; its owner (e.g. the Record) stays. */
   dismissLibrarySource: (sourceId: string) =>
     call<void>('cmd_kb_dismiss_library_source', { sourceId }),

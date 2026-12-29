@@ -28,6 +28,8 @@ import {
   loadMemory,
   sources,
   type Data,
+  type EvidenceStatus,
+  type ExternalArchiveConversation,
   type Profile,
   type Row,
   type Run,
@@ -45,30 +47,29 @@ import {
   Me,
   SearchResults,
 } from './MemoryViews';
+import {
+  ExternalArchiveDetailDrawerBody,
+  ExternalArchiveView,
+  MemoryExportModal,
+} from './MemoryExternalArchive';
 import { ImportWizard, Merge, Review, conflicts, queue } from './MemoryReview';
 import './memory.css';
 
 const tabs = ['agent', 'bases', 'plugins'];
 const menus = ['recent', 'vault', 'auto', 'export'];
 
-function exportRows(data: Data, format: string) {
-  const rows = data.rows
-    .filter(
-      (r) =>
-        r.state === 'active' &&
-        !isFeed(r) &&
-        ['long_term', 'topic', 'fact', 'note', 'profile'].includes(r.category),
-    )
-    .map(({ title, text }) => ({ title, text }));
-  const content =
-    format === 'JSON'
-      ? JSON.stringify(rows, null, 2)
-      : rows.map((r) => (format === 'Markdown' ? '## ' + r.title + '\n\n' + r.text : r.text)).join('\n\n');
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }));
-  a.download = 'memory.' + (format === 'JSON' ? 'json' : format === 'Markdown' ? 'md' : 'txt');
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+function evidenceBadgeMeta(
+  status: EvidenceStatus | undefined,
+  t: (k: string) => string,
+): { label: string; className: string } | null {
+  if (!status || status === 'ok') return null;
+  if (status === 'source_removed') {
+    return { label: t('memory.ui.evidenceSourceRemoved'), className: 'chip-tag err' };
+  }
+  if (status === 'original_missing') {
+    return { label: t('memory.ui.evidenceOriginalMissing'), className: 'chip-tag warn' };
+  }
+  return { label: t('memory.ui.evidenceChanged'), className: 'chip-tag warn' };
 }
 
 export default function MemoryWorkspace({ isActive = true }: { isActive?: boolean }) {
@@ -91,7 +92,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     data.teams = [...teams.values()];
   }
   const [kb, setKb] = useState<string | null>(null);
-  const [archiveQuery, filterArchive] = useState('');
+  const [archiveDetail, setArchiveDetail] = useState<ExternalArchiveConversation | null>(null);
+  const [exportArchiveIds, setExportArchiveIds] = useState<string[]>([]);
+  const [widenScopeRetry, setWidenScopeRetry] = useState<(() => Promise<unknown>) | null>(null);
   const [busy, wait] = useState(false);
   const [error, fail] = useState(false);
   const [menu, toggle] = useState(false);
@@ -156,6 +159,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }
   function reset() {
     focus(undefined);
+    setArchiveDetail(null);
     view('');
     compare(undefined);
     counts(undefined);
@@ -291,17 +295,24 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     }
   };
 
+  const importDestinationRef = useRef<'pending' | 'archive'>('pending');
   const run: Run = async (task) => {
     if (busy) return;
     wait(true);
     try {
+      const currentModal = modal;
       await task();
-      if (modal) restore('modal');
+      if (currentModal) restore('modal');
       else if (editing) restore('editing');
       else if (drawer) restore('drawer');
-      if (modal === 'import') {
-        select('pending');
-        setFilter('external');
+      if (currentModal === 'import') {
+        if (importDestinationRef.current === 'archive') {
+          select('archive');
+        } else {
+          select('pending');
+          setFilter('external');
+        }
+        importDestinationRef.current = 'pending';
       }
       reset();
       await refresh();
@@ -312,6 +323,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       wait(false);
     }
   };
+
+  function requestWidenScope(retry: () => Promise<unknown>) {
+    setWidenScopeRetry(() => retry);
+  }
 
   function escape() {
     if (menu) {
@@ -453,6 +468,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     const sourceText =
       r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
     const lockLabel = r.locked ? t('memory.ui.unlock') : t('memory.ui.lock');
+    const evBadge = evidenceBadgeMeta(r.evidenceStatus, t);
     return (
       <article
         className={`mcard interactive mem-card${isSelected ? ' is-selected' : ''}`}
@@ -461,6 +477,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         <div className="mem-card-top">
           <span className="chip-tag">{categoryLabel(r)}</span>
           {ownerLabel && <span className="team-pill">{ownerLabel}</span>}
+          {evBadge && <span className={evBadge.className}>{evBadge.label}</span>}
           <div className="sp" />
           {r.locked && (
             <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
@@ -476,6 +493,15 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
           {r.title}
         </button>
         <p className="mem-card-desc clamp2">{r.text}</p>
+        {r.evidenceRefs && r.evidenceRefs.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {r.evidenceRefs.slice(0, 2).map((ref) => (
+              <code className="chip-tag ro mem-card-src" key={ref}>
+                {ref}
+              </code>
+            ))}
+          </div>
+        )}
         <div className="mem-card-foot">
           <span className="mem-card-src">{sourceText}</span>
           <div className="card-hover-acts">
@@ -722,7 +748,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       ),
                     )}
                     <div className="sub-sep" />
-                    {rail('archive', t('memory.ui.imports'), data.candidates.length)}
+                    {rail('archive', t('memory.ui.others'), data.archiveSummary.totalConversations)}
                     <button className="sub-item act-link" onClick={() => dialog('import')}>
                       {t('memory.ui.import')}
                     </button>
@@ -763,6 +789,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       filter={filter}
                       setFilter={setFilter}
                       merge={merge}
+                      onWidenScope={requestWidenScope}
                       inspect={(text) => {
                         view(text);
                         side('excerpt');
@@ -781,36 +808,21 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           }}
                         />
                       ) : owner === 'archive' ? (
-                        <div className="sec-block">
-                          <div className="mcard toolbar-card">
-                            <h2>{t('memory.ui.others')}</h2>
-                            <div className="sp" />
-                            {data.privacy.locked && (
-                              <button className="btn sm" onClick={() => dialog('vault')}>
-                                {t('memory.ui.unlockSearch')}
-                              </button>
-                            )}
-                          </div>
-                          <div className="mcard compact">
-                            <input
-                              className="inp"
-                              type="search"
-                              disabled={data.privacy.locked}
-                              placeholder={t('memory.ui.searchRaw')}
-                              value={archiveQuery}
-                              onChange={(e) => filterArchive(e.target.value)}
-                            />
-                          </div>
-                          <div className="card-stack">
-                            {data.candidates
-                              .filter((c) => !data.privacy.locked && c.text.includes(archiveQuery))
-                              .map((c) => (
-                                <article className="mcard compact" key={c.id}>
-                                  <p className="d-prose">{c.text}</p>
-                                </article>
-                              ))}
-                          </div>
-                        </div>
+                        <ExternalArchiveView
+                          data={data}
+                          selectedArchiveId={drawer === 'archive' ? archiveDetail?.archiveId : undefined}
+                          onInspectArchive={(conv) => {
+                            setArchiveDetail(conv);
+                            side('archive');
+                          }}
+                          onUnlockVault={() => dialog('vault')}
+                          onOpenExport={(ids) => {
+                            setExportArchiveIds(ids);
+                            dialog('export');
+                          }}
+                          onExtracted={refresh}
+                          onDeleted={refresh}
+                        />
                       ) : owner === 'all' ? (
                         <div className="mcard toolbar-card">
                           <h2>{t('memory.ui.all')}</h2>
@@ -924,7 +936,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           ? t('memory.ui.settings')
                           : drawer === 'excerpt'
                             ? t('memory.ui.view')
-                            : detail?.title}
+                            : drawer === 'archive'
+                              ? archiveDetail?.title
+                              : detail?.title}
                     </h3>
                   </div>
 
@@ -934,20 +948,32 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     ) : drawer === 'settings' ? (
                       <>
                         <Grants data={data} source={source} run={runGrant} />
-                        <div className="d-card">
-                          <Panel tab="privacy" source={source} onUpdated={refresh} />
-                        </div>
+                        {!data.sourceSettings.some((s) => s.id === source) && (
+                          <div className="d-card">
+                            <Panel tab="privacy" source={source} onUpdated={refresh} />
+                          </div>
+                        )}
                       </>
                     ) : drawer === 'excerpt' ? (
                       <div className="d-card">
                         <p className="d-prose">{excerpt}</p>
                       </div>
+                    ) : drawer === 'archive' && archiveDetail ? (
+                      <ExternalArchiveDetailDrawerBody
+                        archiveId={archiveDetail.archiveId}
+                        locked={data.privacy.locked}
+                        onUnlockVault={() => dialog('vault')}
+                      />
                     ) : (
                       detail && (
                         <>
                           <div className="d-card">
                             <div className="d-card-hd">
                               <span>{t('memory.ui.contentCard')}</span>
+                              {(() => {
+                                const badge = evidenceBadgeMeta(detail.evidenceStatus, t);
+                                return badge ? <span className={badge.className}>{badge.label}</span> : null;
+                              })()}
                             </div>
                             <p className="d-prose">{detail.text}</p>
                             {meta?.kb && meta.revision && !data.privacy.locked && (
@@ -959,6 +985,55 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                               />
                             )}
                           </div>
+
+                          {detail.evidenceRefs && detail.evidenceRefs.length > 0 && (
+                            <div className="d-card">
+                              <div className="d-card-hd">
+                                <span>{t('memory.evidence')}</span>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {detail.evidenceRefs.map((ref) => (
+                                  <code className="chip-tag ro" key={ref}>
+                                    {ref}
+                                  </code>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {isFeed(detail) && (
+                            <div className="d-card">
+                              <div className="d-card-hd">
+                                <span>{t('memory.visibility')}</span>
+                              </div>
+                              <article className="mem-grant set-row">
+                                <span>{t('memory.ui.private')}</span>
+                                <button
+                                  type="button"
+                                  className="settings-switch"
+                                  role="switch"
+                                  aria-label={t('memory.ui.private')}
+                                  aria-checked={Boolean(detail.selfOnly)}
+                                  onClick={() =>
+                                    void runGrant(async () => {
+                                      const nextSelfOnly = !detail.selfOnly;
+                                      await center('source_item_set_visibility', {
+                                        id: detail.id,
+                                        visibility: nextSelfOnly ? 'self_only' : 'follow_source',
+                                      });
+                                      focus((prev) =>
+                                        prev && prev.id === detail.id
+                                          ? { ...prev, selfOnly: nextSelfOnly }
+                                          : prev,
+                                      );
+                                    })
+                                  }
+                                >
+                                  <span />
+                                </button>
+                              </article>
+                            </div>
+                          )}
 
                           <div className="d-card">
                             <div className="d-card-hd">
@@ -1023,7 +1098,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       ) : (
                         <>
                           {isFeed(detail) ? (
-                            <FeedActions row={detail} run={run} />
+                            <FeedActions
+                              row={detail}
+                              run={run}
+                              onWidenScope={requestWidenScope}
+                            />
                           ) : (
                             (detail.origin === 'team_file' || meta?.editable) && (
                               <>
@@ -1141,7 +1220,12 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
               {modal === 'new' ? (
                 <NewEntry run={run} team={team} />
               ) : modal === 'import' ? (
-                <ImportWizard run={run} />
+                <ImportWizard
+                  run={run}
+                  onArchiveImported={() => {
+                    importDestinationRef.current = 'archive';
+                  }}
+                />
               ) : modal === 'merge' && conflict ? (
                 <Merge item={conflict} run={run} />
               ) : modal === 'edit' && detail ? (
@@ -1192,14 +1276,16 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           </button>
                         </article>
                       ))}
-                  {modal === 'export' ? (
-                    <div className="flex flex-wrap gap-2">
-                      {['Markdown', 'prompt', 'JSON'].map((f) => (
-                        <button className="btn sm" key={f} onClick={() => data && exportRows(data, f)}>
-                          {f === 'prompt' ? t('memory.ui.prompt') : f}
-                        </button>
-                      ))}
-                    </div>
+                  {modal === 'export' && data ? (
+                    <MemoryExportModal
+                      data={data}
+                      initialArchiveIds={exportArchiveIds}
+                      run={run}
+                      onImported={() => {
+                        select('pending');
+                        setFilter('external');
+                      }}
+                    />
                   ) : (
                     <Panel
                       policy={modal === 'auto'}
@@ -1210,6 +1296,34 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 </>
               )}
             </fieldset>
+          </div>
+        </div>
+      )}
+      {widenScopeRetry && (
+        <div className="mem-overlay">
+          <div role="dialog" aria-modal="true" className="mem-dialog">
+            <h2>{t('memory.ui.widenScopeTitle')}</h2>
+            <p className="d-prose mb-4">{t('memory.ui.widenScopeDesc')}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setWidenScopeRetry(null)}
+              >
+                {t('memory.ui.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn sm pri"
+                onClick={() => {
+                  const task = widenScopeRetry;
+                  setWidenScopeRetry(null);
+                  void run(task);
+                }}
+              >
+                {t('memory.ui.widenScopeConfirm')}
+              </button>
+            </div>
           </div>
         </div>
       )}
