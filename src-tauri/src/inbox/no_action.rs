@@ -80,11 +80,9 @@ pub fn has_explicit_no_action_marker(message: &PendingInboxMessage) -> bool {
     message.text.trim() == EXPLICIT_NO_REPLY_TOKEN
 }
 
-/// Four-gate silence predicate. Returns true ONLY when all 4 safety gates hold.
-pub fn should_silence_no_action(
-    message: &PendingInboxMessage,
-    has_pending_goal_dependency: bool,
-) -> bool {
+/// Pure synchronous check for Gates 1–3 (explicit marker + local non-request Reply + non-error).
+/// Allows normal replies (~99%+) to short-circuit without querying Goal storage.
+pub fn passes_sync_no_action_gates(message: &PendingInboxMessage) -> bool {
     if !has_explicit_no_action_marker(message) {
         return false;
     }
@@ -97,10 +95,24 @@ pub fn should_silence_no_action(
     if is_urgent_or_error_message(message) {
         return false;
     }
-    if has_pending_goal_dependency {
-        return false;
-    }
     true
+}
+
+/// Four-gate silence predicate. Returns true ONLY when all 4 safety gates hold.
+pub fn should_silence_no_action(
+    message: &PendingInboxMessage,
+    has_pending_goal_dependency: bool,
+) -> bool {
+    passes_sync_no_action_gates(message) && !has_pending_goal_dependency
+}
+
+/// Admission guard for the silent no-action branch (checks deleted/archived/ownership).
+#[cfg(test)]
+pub(crate) fn check_silence_admission_in_dir(
+    message: &PendingInboxMessage,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    super::archive_guard::check_delivery_in_dir(message, data_dir)
 }
 
 /// Conservatively check whether `target_session_id` has an active SessionGoal

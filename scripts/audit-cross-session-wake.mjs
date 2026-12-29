@@ -186,7 +186,11 @@ function scanInboxRequests(dataDir) {
       } else {
         modeCounts.unspecified += 1;
       }
-      const kind = typeof parsed?.kind === 'string' ? parsed.kind : 'unspecified';
+      const kind = typeof parsed?.kind === 'string' && parsed.kind
+        ? parsed.kind
+        : (typeof parsed?.sourceKind === 'string' && parsed.sourceKind) || typeof parsed?.replyBack === 'boolean'
+          ? 'request'
+          : 'unspecified';
       kindCounts[kind] = (kindCounts[kind] || 0) + 1;
 
       if (parsed?.replyBack === true || parsed?.reply_back === true) {

@@ -187,6 +187,66 @@ pub(crate) fn persist_request_result_mode_in_default_dir(
     }
 }
 
+/// Settle a persisted `inbox-requests/<id>.json` record when request dispatch
+/// or fresh-session admission fails/rejects, preventing 24h `awaiting_reply` orphans.
+pub fn settle_persisted_request_if_failed(
+    data_dir: &Path,
+    request: &PendingInboxMessage,
+    terminal_state: &str,
+    reason: &str,
+) -> std::io::Result<bool> {
+    let target_path = safe_request_file_path(data_dir, &request.message_id);
+    if !target_path.try_exists()? {
+        return Ok(false);
+    }
+    let mut row: Value = serde_json::from_slice(&std::fs::read(&target_path)?)?;
+    if row["messageId"] != request.message_id
+        || row["toSessionId"] != request.to_session_id
+        || row["fromSessionId"].as_str() != request.from_session_id.as_deref()
+        || !matches!(
+            row["state"].as_str(),
+            Some("awaiting_reply" | "pending_dispatch")
+        )
+    {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    row["state"] = json!(terminal_state);
+    row["reason"] = json!(reason);
+    row["settledAtMs"] = json!(now);
+    row["updatedAtMs"] = json!(now);
+    if let Some(events) = row["events"].as_array_mut() {
+        events.push(json!({ "state": terminal_state, "atMs": now, "reason": reason }));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(data_dir.join("inbox-requests"))?;
+    tmp.write_all(&serde_json::to_vec(&row)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target_path).map_err(|e| e.error)?;
+    Ok(true)
+}
+
+pub(crate) fn settle_persisted_request_if_failed_in_default_dir(
+    request: &PendingInboxMessage,
+    terminal_state: &str,
+    reason: &str,
+) {
+    if request.kind != InboxMessageKind::Request {
+        return;
+    }
+    let Some(data_dir) = crate::app_dirs::agenteam_data_dir() else {
+        return;
+    };
+    if let Err(err) =
+        settle_persisted_request_if_failed(&data_dir, request, terminal_state, reason)
+    {
+        ulog_warn!(
+            "[inbox] failed to settle persisted request {} on failure: {}",
+            request.message_id,
+            err
+        );
+    }
+}
+
 fn lookup_persisted_request_result_mode(
     data_dir: &Path,
     message: &PendingInboxMessage,
@@ -256,6 +316,9 @@ fn build_short_receipt(
         "{SHORT_RECEIPT_HEADER}\nref: {}\nsize: {byte_len} bytes\nstatus: {status}",
         ref_path.display()
     );
+    if header.len() >= max_bytes {
+        return truncate_utf8_prefix(&header, max_bytes).to_string();
+    }
     if header.len() + 2 >= max_bytes {
         return header;
     }
@@ -351,7 +414,8 @@ pub fn maybe_offload_internal_reply(
     if let Some(Value::Object(obj)) = &mut message.session_event {
         if obj.contains_key("payload") {
             obj.insert("payload".to_string(), json!(compact));
-        } else if obj.contains_key("latestResult") {
+        }
+        if obj.contains_key("latestResult") {
             obj.insert("latestResult".to_string(), json!(compact));
         }
         obj.insert("resultMode".to_string(), json!(InboxResultMode::Receipt));
@@ -509,5 +573,76 @@ mod tests {
         )
         .is_none());
         assert_eq!(remote_reply.text, large_cjk);
+    }
+
+    #[test]
+    fn rework_p2_4_offload_replaces_both_payload_and_latest_result_and_caps_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = "B".repeat(2200);
+        let mut reply = PendingInboxMessage::new_reply(
+            "worker".into(),
+            "Worker".into(),
+            "parent".into(),
+            large.clone(),
+            "req-both".into(),
+        );
+        reply.session_event = Some(json!({
+            "version": 1,
+            "type": "send.result",
+            "status": "ok",
+            "payload": large,
+            "latestResult": large,
+        }));
+        let _ = maybe_offload_internal_reply(
+            dir.path(),
+            &mut reply,
+            None,
+            DEFAULT_INLINE_REPLY_MAX_BYTES,
+        )
+        .expect("should offload");
+        let ev = reply.session_event.as_ref().unwrap();
+        assert!(
+            ev["payload"].as_str().unwrap().len() <= DEFAULT_INLINE_REPLY_MAX_BYTES
+                && ev["latestResult"].as_str().unwrap().len() <= DEFAULT_INLINE_REPLY_MAX_BYTES,
+            "both payload and latestResult must be replaced with compact receipt"
+        );
+
+        // Extreme budget cap never exceeds max_bytes or panics.
+        let capped = build_short_receipt("body", Path::new("/very/long/path/to/ref.md"), 2000, "ok", 40);
+        assert!(capped.len() <= 40);
+    }
+
+    #[test]
+    fn rework_p2_3_failed_request_settles_persisted_row_without_leaving_awaiting_reply_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = PendingInboxMessage::new_request(
+            "parent".into(),
+            "Parent".into(),
+            "worker".into(),
+            "do work".into(),
+            true,
+        );
+        persist_request_result_mode(dir.path(), &req, Some(InboxResultMode::Receipt)).unwrap();
+        assert!(settle_persisted_request_if_failed(
+            dir.path(),
+            &req,
+            "rejected",
+            "TARGET_REJECTED"
+        )
+        .unwrap());
+        let raw = std::fs::read_to_string(safe_request_file_path(dir.path(), &req.message_id))
+            .unwrap();
+        let row: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(row["state"], "rejected");
+        assert_eq!(row["reason"], "TARGET_REJECTED");
+        assert_eq!(row["resultMode"], "receipt");
+        // Idempotent: already settled row is not re-settled.
+        assert!(!settle_persisted_request_if_failed(
+            dir.path(),
+            &req,
+            "failed",
+            "SECOND"
+        )
+        .unwrap());
     }
 }
