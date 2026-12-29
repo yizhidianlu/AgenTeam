@@ -1,7 +1,9 @@
+pub(crate) mod adapters;
 pub mod chunker;
 pub mod commands;
 pub(crate) mod curator_task;
 pub mod embedding;
+pub(crate) use store::memory::evidence_review;
 pub mod ingest;
 pub mod linked;
 pub mod online_embedding;
@@ -13,3 +15,4 @@ pub(crate) use store::kb_bridge;
 pub mod types;
 pub mod url_import;
 pub mod vector_index;
+pub use store::watched_folders;

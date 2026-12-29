@@ -1089,6 +1089,22 @@ pub fn run() {
             knowledge::commands::cmd_kb_extract_to_memory,
             knowledge::commands::cmd_kb_get_team_bindings,
             knowledge::commands::cmd_kb_set_team_bindings,
+            knowledge::commands::cmd_memory_mail_live_search,
+            knowledge::commands::cmd_memory_mail_collect,
+            knowledge::commands::cmd_memory_mail_list_collected,
+            knowledge::commands::cmd_memory_mail_get_collected,
+            knowledge::commands::cmd_memory_mail_search_collected,
+            knowledge::commands::cmd_memory_mail_uncollect,
+            knowledge::commands::cmd_memory_watched_folder_add,
+            knowledge::commands::cmd_memory_watched_folder_list,
+            knowledge::commands::cmd_memory_watched_folder_set_enabled,
+            knowledge::commands::cmd_memory_watched_folder_scan,
+            knowledge::commands::cmd_memory_watched_folder_remove,
+            knowledge::commands::cmd_memory_source_import,
+            knowledge::commands::cmd_memory_evidence_audit,
+            knowledge::commands::cmd_memory_get_review_schedule,
+            knowledge::commands::cmd_memory_set_review_schedule,
+            knowledge::commands::cmd_memory_confirm_evidence_review,
             privacy::memory_placeholder_fields,
             privacy::memory_vault_lock,
             privacy::memory_vault_read,
@@ -2097,6 +2113,9 @@ pub fn run() {
                     Arc::clone(&store),
                     data_dir.clone(),
                 ));
+                let memory_folder_watch = Arc::new(
+                    knowledge::watched_folders::MemoryFolderWatchManager::new(Arc::clone(&store)),
+                );
                 app.manage(vector_index);
                 app.manage(embedding_service);
                 if !qa_sandbox_mode && store.review_profiles(Default::default()).is_err() {
@@ -2106,6 +2125,13 @@ pub fn run() {
                 app.manage(Arc::clone(&ingest));
                 app.manage(Arc::clone(&linked));
                 app.manage(Arc::clone(&organize));
+                app.manage(Arc::clone(&memory_folder_watch));
+                if !qa_sandbox_mode {
+                    let watch_init = Arc::clone(&memory_folder_watch);
+                    tauri::async_runtime::spawn_blocking(move || {
+                        watch_init.sync_watches();
+                    });
+                }
                 // Every Record (Plaud imports included) is projected into the
                 // knowledge pool; the projector creates the pool on first run.
                 if let Some(records) = record::get_record_store() {
@@ -2421,6 +2447,9 @@ pub fn run() {
                     }
                     if let Some(linked) = _app_handle.try_state::<Arc<knowledge::linked::KnowledgeLinkedManager>>() {
                         linked.shutdown();
+                    }
+                    if let Some(watch_mgr) = _app_handle.try_state::<Arc<knowledge::watched_folders::MemoryFolderWatchManager>>() {
+                        watch_mgr.shutdown();
                     }
                     if let Some(ingest) = _app_handle.try_state::<Arc<knowledge::ingest::KnowledgeIngestManager>>() {
                         if let Err(code) = ingest.shutdown() {

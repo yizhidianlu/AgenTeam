@@ -239,7 +239,7 @@ impl KnowledgeStore {
                 if action == "approve" && e.quarantined() {
                     let owner = team_files::owner(files, input.owner.as_deref())?;
                     let item_feed = federation::feed(e).to_owned();
-                    if matches!(item_feed.as_str(), "record" | "plaud") || e.self_only {
+                    if federation::is_external_feed(&item_feed) || e.self_only {
                         let target_teams = federation::teams_for_owner(files, &owner)?;
                         federation::check_widen_scope(
                             files,
@@ -489,3 +489,5 @@ impl KnowledgeStore {
 mod tests;
 #[cfg(test)]
 mod w2a_tests;
+#[cfg(test)]
+mod w3a_tests;

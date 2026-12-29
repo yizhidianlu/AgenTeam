@@ -15,7 +15,8 @@
 
 use super::*;
 mod gateway;
-pub(crate) use gateway::{source_manifests, MemoryIngestGateway};
+#[allow(unused_imports)]
+pub(crate) use gateway::{source_manifests, verify_signed_manifest, MemoryIngestGateway};
 use crate::knowledge::chunker::{chunk_markdown, ChunkError};
 use sha2::{Digest, Sha256};
 
@@ -29,7 +30,15 @@ pub const IMPORTED_FEED: &str = "imported";
 pub const RECORD_FEED: &str = "record";
 
 /// A feed users can include in a knowledge base scope.
-pub const SCOPE_FEEDS: [&str; 2] = [RECORD_FEED, "plaud"];
+pub const SCOPE_FEEDS: [&str; 7] = [
+    RECORD_FEED,
+    "plaud",
+    "calendar",
+    "readwise",
+    "notion",
+    "local_folder",
+    "mail_collected",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -367,8 +376,23 @@ impl KnowledgeStore {
                 files.recover_source_publications(&parent)?;
             }
             let parent = files.root.join(&pool).join("sources");
-            let aliases = files.aliases(&pool, RECORD_FEED, &owner)?;
-            let feed = if checked.note_scope().is_some_and(|s|!s.starts_with("project:")) {"external_ai:memory"} else if checked.note_scope().is_some() { "note" } else if aliases.len() > 2 { "plaud" } else { RECORD_FEED };
+            let explicit_feed = checked.explicit_feed().map(str::to_owned);
+            let aliases = if let Some(ref ef) = explicit_feed {
+                files.aliases(&pool, ef, &owner)?
+            } else {
+                files.aliases(&pool, RECORD_FEED, &owner)?
+            };
+            let feed = if let Some(ref ef) = explicit_feed {
+                ef.as_str()
+            } else if checked.note_scope().is_some_and(|s| !s.starts_with("project:")) {
+                "external_ai:memory"
+            } else if checked.note_scope().is_some() {
+                "note"
+            } else if aliases.len() > 2 {
+                "plaud"
+            } else {
+                RECORD_FEED
+            };
             let Some(policy) = checked.authorize(files, feed, &owner.id)? else { return Ok(None); };
             if markdown.len() > policy.max_bytes { return Err(KbLimitExceeded); }
             let admission = if policy.default_admission == "auto" { Admission::Admitted } else { Admission::Pending };
@@ -608,7 +632,7 @@ impl KnowledgeStore {
                     memory::controlled::federation::teams_for_kb(files, kb_id)?;
                 if !target_teams.is_empty() {
                     for feed in &feeds {
-                        if matches!(feed.as_str(), "record" | "plaud") {
+                        if memory::controlled::federation::is_external_feed(feed) {
                             memory::controlled::federation::check_widen_scope(
                                 files,
                                 feed,
@@ -653,7 +677,7 @@ impl KnowledgeStore {
             return Err(KbInvalidInput);
         }
         if let Some(feed) = source.provenance.as_ref().map(|p| p.feed.as_str()) {
-            if matches!(feed, "record" | "plaud") {
+            if memory::controlled::federation::is_external_feed(feed) {
                 self.locked(|files, _| {
                     let catalog = files.snapshot()?;
                     let self_only = catalog

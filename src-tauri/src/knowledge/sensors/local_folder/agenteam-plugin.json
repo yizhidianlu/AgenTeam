@@ -1,0 +1,38 @@
+{
+  "id": "agenteam.local_folder",
+  "name": "本地导入目录",
+  "version": "1.0.0",
+  "icon": "folder",
+  "facets": [
+    "sensor"
+  ],
+  "mode": "archive",
+  "kind": "article",
+  "delivery": "file",
+  "permissions": [
+    "local_folder.read"
+  ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "relativePath",
+    "revisionStrategy": "content_hash"
+  },
+  "deletion": "retain",
+  "complianceNote": "仅支持用户主动指定或手动导出的本地文件（含微信收藏等无合规公开接口来源的手动导出文件），不建立私有抓取连接器。",
+  "sensor": {
+    "runtime": "builtin",
+    "feeds": [
+      {
+        "id": "local_folder",
+        "kind": "article",
+        "defaultAdmission": "auto",
+        "maxBytes": 1048576,
+        "maxItems": 10000
+      }
+    ],
+    "readsMemory": false
+  }
+}

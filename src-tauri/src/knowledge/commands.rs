@@ -959,6 +959,222 @@ pub async fn cmd_kb_set_team_bindings(
     Ok(result)
 }
 
+// ------------------------------------------------------------------ Wave 3 commands
+
+#[tauri::command]
+pub async fn cmd_memory_mail_live_search(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Option<Value>,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "mail_live_search",
+        request.unwrap_or_else(|| serde_json::json!({})),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_mail_collect(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "mail_collect", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_mail_list_collected(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Option<Value>,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "mail_collected_list",
+        request.unwrap_or_else(|| serde_json::json!({})),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_mail_get_collected(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    collected_id: String,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "mail_collected_get",
+        serde_json::json!({ "collectedId": collected_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_mail_search_collected(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "mail_collected_search", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_mail_uncollect(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    collected_id: String,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "mail_uncollect",
+        serde_json::json!({ "collectedId": collected_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_watched_folder_add(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    watch_mgr: State<'_, Arc<super::watched_folders::MemoryFolderWatchManager>>,
+    request: Value,
+) -> StoreResult<Value> {
+    let result = run_main_center_action(window, state, "watched_folder_add", request).await?;
+    if let (Some(fid), Some(path)) = (
+        result["folder"]["folderId"].as_str(),
+        result["folder"]["path"].as_str(),
+    ) {
+        watch_mgr.watch_folder(fid, std::path::Path::new(path));
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn cmd_memory_watched_folder_list(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "watched_folder_list", serde_json::json!({})).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_watched_folder_set_enabled(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    watch_mgr: State<'_, Arc<super::watched_folders::MemoryFolderWatchManager>>,
+    folder_id: String,
+    enabled: bool,
+) -> StoreResult<Value> {
+    let result = run_main_center_action(
+        window,
+        state,
+        "watched_folder_set_enabled",
+        serde_json::json!({ "folderId": folder_id, "enabled": enabled }),
+    )
+    .await?;
+    if enabled {
+        if let Some(path) = result["folder"]["path"].as_str() {
+            watch_mgr.watch_folder(&folder_id, std::path::Path::new(path));
+        }
+    } else {
+        watch_mgr.unwatch_folder(&folder_id);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn cmd_memory_watched_folder_scan(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    folder_id: Option<String>,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "watched_folder_scan",
+        serde_json::json!({ "folderId": folder_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_watched_folder_remove(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    watch_mgr: State<'_, Arc<super::watched_folders::MemoryFolderWatchManager>>,
+    folder_id: String,
+    retain_archived: Option<bool>,
+) -> StoreResult<Value> {
+    watch_mgr.unwatch_folder(&folder_id);
+    run_main_center_action(
+        window,
+        state,
+        "watched_folder_remove",
+        serde_json::json!({
+            "folderId": folder_id,
+            "retainArchived": retain_archived.unwrap_or(true),
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_source_import(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "source_import", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_evidence_audit(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Option<Value>,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "memory_evidence_audit",
+        request.unwrap_or_else(|| serde_json::json!({})),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_get_review_schedule(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "review_schedule_get", serde_json::json!({})).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_set_review_schedule(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "review_schedule_set", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_memory_confirm_evidence_review(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "memory_confirm_evidence_review", request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

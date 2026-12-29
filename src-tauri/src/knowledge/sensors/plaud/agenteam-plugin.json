@@ -1,12 +1,26 @@
 {
   "id": "agenteam.plaud",
+  "name": "Plaud",
   "version": "1.0.0",
+  "icon": "plaud",
   "facets": [
     "sensor"
   ],
+  "mode": "archive",
+  "kind": "meeting",
+  "delivery": "poll",
   "permissions": [
     "plaud.read"
   ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "fileId",
+    "revisionStrategy": "monotonic"
+  },
+  "deletion": "tombstone",
   "sensor": {
     "runtime": "builtin",
     "feeds": [

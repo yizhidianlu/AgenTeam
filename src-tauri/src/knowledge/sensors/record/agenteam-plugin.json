@@ -1,12 +1,26 @@
 {
   "id": "agenteam.record",
+  "name": "记录与录音",
   "version": "1.0.0",
+  "icon": "mic",
   "facets": [
     "sensor"
   ],
+  "mode": "archive",
+  "kind": "record",
+  "delivery": "push",
   "permissions": [
     "record.read"
   ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "recordId",
+    "revisionStrategy": "monotonic"
+  },
+  "deletion": "tombstone",
   "sensor": {
     "runtime": "builtin",
     "feeds": [

@@ -17,16 +17,24 @@ pub(super) fn feed(e: &Entry) -> &str {
         .and_then(|s| s.split_once(':'))
         .map_or("", |(s, _)| s)
 }
+pub(in crate::knowledge::store) fn is_external_feed(feed: &str) -> bool {
+    matches!(
+        feed,
+        "record" | "plaud" | "calendar" | "readwise" | "notion" | "local_folder" | "mail_collected"
+    )
+}
+
 pub(super) fn visible(e: &Entry, a: &Principal, user: bool, g: &Grants) -> bool {
     if a.audience == Audience::Group || !e.live() || e.sensitivity != Sensitivity::Normal || e.self_only {
         return false;
     }
-    if matches!(feed(e), "record" | "plaud") && (e.scopes.is_empty() || g.contains_key(feed(e))) {
+    let f_id = feed(e);
+    if is_external_feed(f_id) && (e.scopes.is_empty() || g.contains_key(f_id)) {
         return user
             && a.audience != Audience::Curator
             && a.project
                 .as_ref()
-                .is_some_and(|p| g.get(feed(e)).is_some_and(|x| x.team_ids.contains(p)))
+                .is_some_and(|p| g.get(f_id).is_some_and(|x| x.team_ids.contains(p)))
             && (e.scopes.is_empty() || readable(e, a, user));
     }
     readable(e, a, user)
@@ -68,7 +76,7 @@ pub(in crate::knowledge::store) fn check_widen_scope(
     target_teams: &BTreeSet<String>,
     confirm_widen_scope: bool,
 ) -> StoreResult<Vec<String>> {
-    if !matches!(source_feed, "record" | "plaud") || target_teams.is_empty() {
+    if !is_external_feed(source_feed) || target_teams.is_empty() {
         return Ok(Vec::new());
     }
     let allowed: BTreeSet<String> = if entry_self_only {
@@ -111,6 +119,24 @@ fn read_disabled_official_plugins(f: &StoreFiles) -> BTreeSet<String> {
 }
 
 fn has_enabled_mail_account(f: &StoreFiles) -> bool {
+    // Primary authoritative location: `<app_data_dir>/config.json` -> `mailAccounts`
+    if f.app.join("config.json").exists() {
+        if let Ok((_, raw)) = read_app_data_file_no_follow(&f.app, "config.json", MAX_JSON_BYTES) {
+            if let Ok(cfg) = serde_json::from_slice::<Value>(
+                raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw),
+            ) {
+                if let Some(arr) = cfg.get("mailAccounts").and_then(Value::as_array) {
+                    if arr
+                        .iter()
+                        .any(|a| a.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Legacy fallback: `mail_accounts.json`
     let path = f.app.join("mail_accounts.json");
     if !path.exists() {
         return false;
@@ -141,10 +167,10 @@ fn compute_effective_status(
     disabled_plugins: &BTreeSet<String>,
 ) -> (&'static str, &'static str, &'static str) {
     match source_id {
-        "record" => {
+        "record" | "calendar" | "readwise" | "notion" | "local_folder" => {
             let enabled = feeds
                 .iter()
-                .find(|x| x.id == "record")
+                .find(|x| x.id == source_id)
                 .is_none_or(|x| x.enabled);
             if enabled {
                 ("flowing", "ok", "memory_external")
@@ -259,6 +285,8 @@ pub(super) fn source_settings_list_with(
         out.push(json!({
             "id": m.id,
             "name": m.name,
+            "version": m.version,
+            "icon": m.icon,
             "mode": m.mode,
             "kind": m.kind,
             "delivery": m.delivery,
@@ -267,7 +295,9 @@ pub(super) fn source_settings_list_with(
                 "maxBytes": m.max_bytes,
                 "maxItems": m.max_items,
             },
+            "identity": m.identity,
             "deletionPolicy": m.deletion_policy,
+            "complianceNote": m.compliance_note,
             "effectiveStatus": eff_status,
             "statusReason": reason,
             "actionTarget": target,
@@ -286,7 +316,7 @@ pub(super) fn source_settings_list_with(
 pub(super) fn source_settings_update(store: &KnowledgeStore, r: &Value) -> StoreResult<Value> {
     let source_id = r["sourceId"]
         .as_str()
-        .filter(|s| matches!(*s, "record" | "plaud"))
+        .filter(|s| matches!(*s, "record" | "plaud" | "calendar" | "readwise" | "notion" | "local_folder"))
         .ok_or(KbInvalidInput)?;
 
     if let Some(enabled) = r["enabled"].as_bool() {
@@ -369,7 +399,7 @@ pub(super) fn source_item_set_visibility(f: &StoreFiles, r: &Value) -> StoreResu
     let g = grants(f)?;
     let entry = c.entries.get_mut(id).filter(|e| e.live()).ok_or(KbNotFound)?;
     let item_feed = feed(entry).to_owned();
-    if !matches!(item_feed.as_str(), "record" | "plaud") {
+    if !is_external_feed(&item_feed) {
         return Err(KbAccessDenied);
     }
 
@@ -412,18 +442,13 @@ pub(super) fn source_grants_with(
     teams: &[Team],
 ) -> StoreResult<Value> {
     let mut g = grants(f)?;
-    for id in ["record", "plaud"] {
+    for id in ["record", "plaud", "calendar", "readwise", "notion", "local_folder"] {
         g.entry(id.into()).or_default();
     }
     let mut kbs = vec![];
     for id in registry {
         let kb = f.read_kb(id)?;
-        if kb
-            .scope
-            .feeds
-            .iter()
-            .any(|s| matches!(s.as_str(), "record" | "plaud"))
-        {
+        if kb.scope.feeds.iter().any(|s| is_external_feed(s)) {
             kbs.push(json!({"id":id,"name":kb.name,"includedFeeds":kb.scope.feeds,"teamIds":teams.iter().filter(|t|t.bound.contains(id)).map(|t|&t.id).collect::<Vec<_>>()}));
         }
     }
@@ -620,7 +645,7 @@ pub(super) fn query(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
             if r["action"] == "set_source_grant" {
                 let id = r["sourceId"]
                     .as_str()
-                    .filter(|s| matches!(*s, "record" | "plaud"))
+                    .filter(|s| matches!(*s, "record" | "plaud" | "calendar" | "readwise" | "notion" | "local_folder"))
                     .ok_or(KbInvalidInput)?;
                 let team_ids: BTreeSet<String> =
                     serde_json::from_value(r["teamIds"].clone()).map_err(|_| KbInvalidInput)?;
@@ -633,19 +658,14 @@ pub(super) fn query(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
                 grant.revision = grant.revision.checked_add(1).ok_or(KbLimitExceeded)?;
                 f.write_json(GRANTS, &g)?;
             }
-            for id in ["record", "plaud"] {
+            for id in ["record", "plaud", "calendar", "readwise", "notion", "local_folder"] {
                 g.entry(id.into()).or_default();
             }
             let mut kbs = vec![];
             let teams = teams(f)?;
             for id in f.read_registry()? {
                 let kb = f.read_kb(&id)?;
-                if kb
-                    .scope
-                    .feeds
-                    .iter()
-                    .any(|s| matches!(s.as_str(), "record" | "plaud"))
-                {
+                if kb.scope.feeds.iter().any(|s| is_external_feed(s)) {
                     kbs.push(json!({"id":id,"name":kb.name,"includedFeeds":kb.scope.feeds,"teamIds":teams.iter().filter(|t|t.bound.contains(&id)).map(|t|&t.id).collect::<Vec<_>>()}));
                 }
             }
@@ -888,12 +908,33 @@ fn ai(f: &StoreFiles, t: &Team, g: &Grants) -> StoreResult<Value> {
             json!({"id":id,"name":kb.name,"readySourceCount":ready,"includedFeeds":kb.scope.feeds}),
         );
     }
-    let external=["plaud","record"].map(|source|{
-        let authorized=g.get(source).is_some_and(|grant|grant.team_ids.contains(&t.id));
-        let readable=if authorized{catalog.iter().filter(|v|v["feed"]==source).count()}else{0};
-        let via:Vec<_>=bound.iter().filter(|kb|kb["includedFeeds"].as_array().is_some_and(|feeds|feeds.iter().any(|v|v==source))).map(|kb|json!({"id":kb["id"],"name":kb["name"]})).collect();
-        json!({"sourceId":source,"authorized":authorized,"readableCount":readable,"viaKnowledgeBases":via})
-    });
+    let mut external: Vec<Value> = Vec::new();
+    for source in ["plaud", "record", "calendar", "readwise", "notion", "local_folder"] {
+        let authorized = g.get(source).is_some_and(|grant| grant.team_ids.contains(&t.id));
+        let readable = if authorized {
+            catalog.iter().filter(|v| v["feed"] == source).count()
+        } else {
+            0
+        };
+        let via: Vec<_> = bound
+            .iter()
+            .filter(|kb| {
+                kb["includedFeeds"]
+                    .as_array()
+                    .is_some_and(|feeds| feeds.iter().any(|v| v == source))
+            })
+            .map(|kb| json!({"id": kb["id"], "name": kb["name"]}))
+            .collect();
+        let core_source = matches!(source, "plaud" | "record");
+        if core_source || authorized || readable > 0 || !via.is_empty() {
+            external.push(json!({
+                "sourceId": source,
+                "authorized": authorized,
+                "readableCount": readable,
+                "viaKnowledgeBases": via,
+            }));
+        }
+    }
     let searchable = json!({"topics":files.iter().filter(|v|v["category"]=="topic").collect::<Vec<_>>(),"journals":files.iter().filter(|v|v["category"]=="journal").collect::<Vec<_>>(),"catalog":catalog,"boundKnowledgeBases":bound,"externalSources":external});
     Ok(
         json!({"startupRead":{"startupBlocks":blocks,"assembledInstructions":assembled},"startupBlocks":blocks,"assembledInstructions":assembled,"searchable":searchable}),

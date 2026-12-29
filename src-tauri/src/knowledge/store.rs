@@ -19,6 +19,10 @@ pub mod pool;
 pub(crate) mod memory;
 #[path = "kb_bridge.rs"]
 pub(crate) mod kb_bridge;
+#[path = "mail_collect.rs"]
+pub(crate) mod mail_collect;
+#[path = "watched_folders.rs"]
+pub mod watched_folders;
 pub(crate) use wiki::MAX_WIKI_PAGE_BYTES;
 pub use wiki::{LintItem, LintKind, LintReport, LintReportEntry, WikiPageEntry};
 pub mod ingest;

@@ -1,0 +1,38 @@
+{
+  "id": "agenteam.notion",
+  "name": "Notion",
+  "version": "1.0.0",
+  "icon": "file-text",
+  "facets": [
+    "sensor"
+  ],
+  "mode": "archive",
+  "kind": "article",
+  "delivery": "file",
+  "permissions": [
+    "notion.read"
+  ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "pageId",
+    "revisionStrategy": "content_hash"
+  },
+  "deletion": "mark_removed",
+  "complianceNote": "支持 Notion 官方 Markdown & CSV 导出包（含嵌套 ZIP），忽略 HTML。",
+  "sensor": {
+    "runtime": "builtin",
+    "feeds": [
+      {
+        "id": "notion",
+        "kind": "article",
+        "defaultAdmission": "auto",
+        "maxBytes": 1048576,
+        "maxItems": 10000
+      }
+    ],
+    "readsMemory": false
+  }
+}
