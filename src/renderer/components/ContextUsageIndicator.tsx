@@ -30,6 +30,7 @@ import {
 import { formatAge, formatResetIn, percentText, quotaWindowLabel, sanitizeQuotaReading } from './SubscriptionQuotaIndicator';
 import { LoaderIcon } from '@/components/icons';
 import { useLiveQuotaRefresh } from '@/hooks/useLiveQuotaRefresh';
+import { HandoffAction } from './chat/SessionHandoffModal';
 import Popover from './ui/Popover';
 import Tip from './Tip';
 import type { Points } from '../../shared/orgPoints';
@@ -391,6 +392,7 @@ function UnifiedUsageRingView({
                 <strong>{Math.round(contextUsage.usedPercent)}%</strong>
               </div>
               <UsageBar percent={contextUsage.usedPercent} />
+              {contextUsage.usedPercent >= 70 && !isLoading && <HandoffAction onClose={closeNow} />}
             </section>
           )}
 

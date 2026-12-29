@@ -1,4 +1,18 @@
 {
+  "handoff": {
+    "title": "Hand off to new chat",
+    "note": "The original chat stays intact. No extra model tokens are used.",
+    "packet": "Handoff summary",
+    "size": "{{chars}} characters · {{bytes}} B / 4 KB",
+    "over": " · Shorten the summary",
+    "loading": "Preparing preview…",
+    "missing": "Chat not found or handoff unavailable in this version",
+    "unsupported": "This chat or summary isn’t eligible for handoff",
+    "failed": "Handoff failed. Check your connection and try again.",
+    "cancel": "Cancel",
+    "saving": "Creating chat…",
+    "confirm": "Confirm and open new chat"
+  },
   "retryOlderPage": "Retry loading older messages",
   "scrollToBottom": "Scroll to bottom",
   "transcriptSave": {
