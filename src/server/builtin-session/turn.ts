@@ -38,6 +38,8 @@ function emptyUsage(): BuiltinTurnUsage {
 
 let currentTurnUsage = emptyUsage();
 const currentModelUsage = new Map<string, import('../types/session').MessageUsage>();
+const currentTurnUnmeteredModels = new Set<string>();
+let currentTurnSawUnmeteredAssistantMessage = false;
 let latestMainAssistantUsage: import('../types/session').MessageUsage | null = null;
 let currentTurnStartTime: number | null = null;
 let currentPlanFileMinMtimeMs: number | null = null;
@@ -219,6 +221,8 @@ export function beginTurn(context: BuiltinTurnStartContext): void {
 export function resetTurnAccounting(startedAt: number | null): void {
   currentTurnUsage = emptyUsage();
   currentModelUsage.clear();
+  currentTurnUnmeteredModels.clear();
+  currentTurnSawUnmeteredAssistantMessage = false;
   latestMainAssistantUsage = null;
   currentTurnStartTime = startedAt;
   currentTurnToolCount = 0;
@@ -265,21 +269,66 @@ export function accumulateCurrentTurnUsage(next: import('../types/session').Mess
 /** Model-message usage is cumulative across sibling content frames. V2 replaces
  * that response's contribution; the final SDK result still owns the turn total.
  */
-export function updateCurrentTurnModelUsage(id: string, next: Partial<import('../types/session').MessageUsage>): void {
+export function updateCurrentTurnModelUsage(
+  id: string,
+  next: Partial<import('../types/session').MessageUsage>,
+  model?: string,
+): void {
   const previous = currentModelUsage.get(id) ?? { inputTokens: 0, outputTokens: 0 };
-  const merged = { ...previous, ...next,
-    inputTokens: Math.max(previous.inputTokens ?? 0, next.inputTokens ?? 0),
-    outputTokens: Math.max(previous.outputTokens ?? 0, next.outputTokens ?? 0),
-    cacheReadTokens: Math.max(previous.cacheReadTokens ?? 0, next.cacheReadTokens ?? 0),
-    cacheCreationTokens: Math.max(previous.cacheCreationTokens ?? 0, next.cacheCreationTokens ?? 0),
+  const resolvedModel = model || next.model || previous.model;
+  const mergedInput = Math.max(previous.inputTokens ?? 0, next.inputTokens ?? 0);
+  const mergedOutput = Math.max(previous.outputTokens ?? 0, next.outputTokens ?? 0);
+  const mergedCacheRead = Math.max(previous.cacheReadTokens ?? 0, next.cacheReadTokens ?? 0);
+  const mergedCacheCreation = Math.max(previous.cacheCreationTokens ?? 0, next.cacheCreationTokens ?? 0);
+  const merged: import('../types/session').MessageUsage = {
+    ...previous,
+    ...next,
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    inputTokens: mergedInput,
+    outputTokens: mergedOutput,
+    cacheReadTokens: mergedCacheRead,
+    cacheCreationTokens: mergedCacheCreation,
   };
   currentModelUsage.set(id, merged);
   accumulateCurrentTurnUsage({
-    inputTokens: merged.inputTokens - (previous.inputTokens ?? 0),
-    outputTokens: merged.outputTokens - (previous.outputTokens ?? 0),
-    cacheReadTokens: (merged.cacheReadTokens ?? 0) - (previous.cacheReadTokens ?? 0),
-    cacheCreationTokens: (merged.cacheCreationTokens ?? 0) - (previous.cacheCreationTokens ?? 0),
+    inputTokens: mergedInput - (previous.inputTokens ?? 0),
+    outputTokens: mergedOutput - (previous.outputTokens ?? 0),
+    cacheReadTokens: mergedCacheRead - (previous.cacheReadTokens ?? 0),
+    cacheCreationTokens: mergedCacheCreation - (previous.cacheCreationTokens ?? 0),
   });
+}
+
+export function recordCurrentTurnUnmeteredAssistantMessage(model?: string): void {
+  currentTurnSawUnmeteredAssistantMessage = true;
+  if (model) {
+    currentTurnUnmeteredModels.add(model);
+  }
+}
+
+export function getCurrentTurnObservedModelUsage(
+  fallbackModel?: string,
+): import('../utils/sdk-turn-outcome').ObservedTurnModelUsageInput {
+  const byModel: Record<string, import('../utils/sdk-turn-outcome').ModelUsageEntryLike> = {};
+  for (const entry of currentModelUsage.values()) {
+    const modelKey = entry.model || fallbackModel;
+    if (!modelKey) continue;
+    const acc = byModel[modelKey] ?? {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+    };
+    acc.inputTokens += entry.inputTokens ?? 0;
+    acc.outputTokens += entry.outputTokens ?? 0;
+    acc.cacheReadTokens = (acc.cacheReadTokens ?? 0) + (entry.cacheReadTokens ?? 0);
+    acc.cacheCreationTokens = (acc.cacheCreationTokens ?? 0) + (entry.cacheCreationTokens ?? 0);
+    byModel[modelKey] = acc;
+  }
+  return {
+    ...(Object.keys(byModel).length > 0 ? { byModel } : {}),
+    ...(currentTurnUnmeteredModels.size > 0 ? { unmeteredModels: [...currentTurnUnmeteredModels] } : {}),
+    ...(currentTurnSawUnmeteredAssistantMessage ? { sawAssistantMessagesWithoutUsage: true } : {}),
+  };
 }
 
 export function getLatestMainAssistantUsage(): import('../types/session').MessageUsage | null {

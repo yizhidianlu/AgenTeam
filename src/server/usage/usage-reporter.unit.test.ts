@@ -1,10 +1,33 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const managementApiMock = vi.fn();
+const activityTokenMock = vi.fn(() => 'test-session-activity-token');
+
+vi.mock('../utils/management-api-client', () => ({
+  managementApi: (...args: unknown[]) => managementApiMock(...args),
+}));
+
+vi.mock('../session-engine/activity-reporter', () => ({
+  currentSessionActivityToken: () => activityTokenMock(),
+}));
 
 import {
+  __configureUsageReporterForTests,
+  __flushUsageReportsForTests,
+  __getUsageReporterStatsForTests,
+  __resetUsageReporterForTests,
   buildTurnModelUsage,
+  reportTurnUsage,
   successfulTurnUsageReport,
   terminalTurnUsageReport,
 } from './usage-reporter';
+
+afterEach(async () => {
+  await __flushUsageReportsForTests();
+  __resetUsageReporterForTests();
+  managementApiMock.mockReset();
+  activityTokenMock.mockReturnValue('test-session-activity-token');
+});
 
 describe('successfulTurnUsageReport', () => {
   const base = {
@@ -120,4 +143,81 @@ it.each(['builtin', 'claude-code', 'antigravity', 'codex'])('prices cache once f
   const usage = { inputTokens: runtime === 'codex' ? 12000 : 1000, cacheReadTokens: 4000, cacheCreationTokens: 7000 };
   expect(buildTurnModelUsage({ modelUsage: { m: usage } }, undefined, runtime))
     .toEqual([{ model: 'm', inputTokens: 1000, cacheReadTokens: 4000, cacheWriteTokens: 7000 }]);
+});
+
+describe('reportTurnUsage bounded idempotent retry (#145-W0A)', () => {
+  const sampleReport = {
+    turnId: 'turn-retry-1',
+    runtime: 'builtin',
+    providerId: 'anthropic-sub',
+    completedAtMs: 1_760_000_000_000,
+    source: 'builtin-sdk-result' as const,
+    status: 'completed' as const,
+    models: [{ model: 'claude-x', inputTokens: 100, outputTokens: 20 }],
+  };
+
+  it('retries transient failures up to bounded limit and delivers idempotent payload', async () => {
+    __configureUsageReporterForTests({ maxRetries: 3, baseRetryDelayMs: 1 });
+    managementApiMock
+      .mockResolvedValueOnce({ ok: false, error: 'Management API 503 Service Unavailable' })
+      .mockRejectedValueOnce(new Error('ECONNRESET'))
+      .mockResolvedValueOnce({ ok: true });
+
+    reportTurnUsage(sampleReport);
+    await __flushUsageReportsForTests();
+
+    expect(managementApiMock).toHaveBeenCalledTimes(3);
+    for (const call of managementApiMock.mock.calls) {
+      expect(call[0]).toBe('/api/usage/turn');
+      expect(call[1]).toBe('POST');
+      expect(Object.keys(call[2] as Record<string, unknown>).sort()).toEqual([
+        'completedAtMs',
+        'models',
+        'providerId',
+        'runtime',
+        'source',
+        'status',
+        'turnId',
+      ]);
+    }
+  });
+
+  it('does not retry non-retryable 400 validation rejections', async () => {
+    __configureUsageReporterForTests({ maxRetries: 3, baseRetryDelayMs: 1 });
+    managementApiMock.mockResolvedValueOnce({
+      ok: false,
+      code: 'INPUT_VALIDATION_ERROR',
+      error: 'Invalid input: unknown field',
+    });
+
+    reportTurnUsage({ ...sampleReport, turnId: 'turn-400' });
+    await __flushUsageReportsForTests();
+
+    expect(managementApiMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds memory by dropping oldest queued reports when maxQueueSize is exceeded', async () => {
+    __configureUsageReporterForTests({ maxRetries: 0, baseRetryDelayMs: 1, maxQueueSize: 2 });
+    let releaseFirst!: () => void;
+    const firstPending = new Promise<Record<string, unknown>>((resolve) => {
+      releaseFirst = () => resolve({ ok: true });
+    });
+    managementApiMock
+      .mockReturnValueOnce(firstPending)
+      .mockResolvedValue({ ok: true });
+
+    // Start first report in flight, then enqueue 3 more while queue cap is 2 so 1 oldest queued item is dropped.
+    reportTurnUsage({ ...sampleReport, turnId: 'turn-q-1' });
+    await Promise.resolve();
+    reportTurnUsage({ ...sampleReport, turnId: 'turn-q-2' });
+    reportTurnUsage({ ...sampleReport, turnId: 'turn-q-3' });
+    reportTurnUsage({ ...sampleReport, turnId: 'turn-q-4' });
+
+    releaseFirst();
+    await __flushUsageReportsForTests();
+
+    expect(__getUsageReporterStatsForTests().droppedCount).toBe(1);
+    const deliveredTurnIds = managementApiMock.mock.calls.map((c) => (c[2] as { turnId: string }).turnId);
+    expect(deliveredTurnIds).toEqual(['turn-q-1', 'turn-q-3', 'turn-q-4']);
+  });
 });

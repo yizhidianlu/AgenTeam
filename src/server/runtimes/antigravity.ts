@@ -49,7 +49,9 @@ import {
 } from "./runtime-terminal-guard";
 import type { McpEffectiveServerSnapshot } from "../../shared/mcpEffectiveState";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { promises as fsPromises, readFileSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { resolveAgenteamDataPath } from "../utils/data-root";
 import type { McpServerDefinition } from "../../shared/config-types";
 import {
@@ -103,6 +105,100 @@ import {
   saveToolAttachment,
   trackInFlightSave,
 } from "./tool-attachments";
+
+const ACP_USAGE_RAW_NUMERIC_KEYS = [
+  "inputTokens",
+  "outputTokens",
+  "thoughtTokens",
+  "cachedReadTokens",
+  "cachedWriteTokens",
+  "totalTokens",
+] as const;
+
+const ACP_USAGE_SENSITIVE_KEY_PATTERN = /key|secret|password|auth|bearer|prompt|text|message|content|cookie|header|token(?!s$)/i;
+
+export interface SanitizedAcpUsageProbeRecord {
+  timestamp: string;
+  cliVersion?: string;
+  model?: string;
+  sessionId?: string;
+  turnId?: string;
+  stopReason?: string;
+  rawUsageKeys: string[];
+  rawUsage: Partial<Record<(typeof ACP_USAGE_RAW_NUMERIC_KEYS)[number], number>>;
+  emittedUsage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    thinkingTokens?: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+  };
+}
+
+export function isAcpUsageProbeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.AGENTEAM_DEBUG_ACP_USAGE === "1" || Boolean(env.AGENTEAM_DEBUG_ACP_USAGE_PATH?.trim());
+}
+
+export function buildSanitizedAcpUsageProbeRecord(input: {
+  cliVersion?: string;
+  model?: string;
+  sessionId?: string;
+  turnId?: string;
+  stopReason?: string;
+  rawUsage: Record<string, unknown>;
+  emittedUsage: SanitizedAcpUsageProbeRecord["emittedUsage"];
+}): SanitizedAcpUsageProbeRecord {
+  const rawUsage: SanitizedAcpUsageProbeRecord["rawUsage"] = {};
+  for (const key of ACP_USAGE_RAW_NUMERIC_KEYS) {
+    const value = input.rawUsage[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      rawUsage[key] = value;
+    }
+  }
+  const rawUsageKeys = Object.keys(input.rawUsage)
+    .filter((key) => {
+      if ((ACP_USAGE_RAW_NUMERIC_KEYS as readonly string[]).includes(key)) return true;
+      if (ACP_USAGE_SENSITIVE_KEY_PATTERN.test(key)) return false;
+      const val = input.rawUsage[key];
+      return typeof val === "number" && Number.isFinite(val);
+    })
+    .slice(0, 32);
+
+  return {
+    timestamp: new Date().toISOString(),
+    ...(input.cliVersion ? { cliVersion: input.cliVersion } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+    ...(input.turnId ? { turnId: input.turnId } : {}),
+    ...(input.stopReason ? { stopReason: input.stopReason } : {}),
+    rawUsageKeys,
+    rawUsage,
+    emittedUsage: {
+      ...(typeof input.emittedUsage.inputTokens === "number" ? { inputTokens: input.emittedUsage.inputTokens } : {}),
+      ...(typeof input.emittedUsage.outputTokens === "number" ? { outputTokens: input.emittedUsage.outputTokens } : {}),
+      ...(typeof input.emittedUsage.thinkingTokens === "number" ? { thinkingTokens: input.emittedUsage.thinkingTokens } : {}),
+      ...(typeof input.emittedUsage.cacheReadTokens === "number" ? { cacheReadTokens: input.emittedUsage.cacheReadTokens } : {}),
+      ...(typeof input.emittedUsage.cacheCreationTokens === "number" ? { cacheCreationTokens: input.emittedUsage.cacheCreationTokens } : {}),
+    },
+  };
+}
+
+export async function maybeRecordAcpUsageProbe(
+  input: Parameters<typeof buildSanitizedAcpUsageProbeRecord>[0],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<SanitizedAcpUsageProbeRecord | null> {
+  if (!isAcpUsageProbeEnabled(env)) return null;
+  const record = buildSanitizedAcpUsageProbeRecord(input);
+  const targetPath = env.AGENTEAM_DEBUG_ACP_USAGE_PATH?.trim()
+    || path.join(os.tmpdir(), "agenteam-acp-usage-probe.jsonl");
+  try {
+    await fsPromises.mkdir(path.dirname(targetPath), { recursive: true });
+    await fsPromises.appendFile(targetPath, `${JSON.stringify(record)}\n`, "utf8");
+  } catch {
+    // Diagnostic probe is strictly best-effort and must never affect turns.
+  }
+  return record;
+}
 import { killWithEscalation } from "./utils/kill-with-escalation";
 
 const rpcDeadline = (ms = 30_000) => ({
@@ -1596,12 +1692,8 @@ class AntigravitySession implements RuntimeProcess {
     void run()
       .then(
         (result) => {
-          if (result.usage)
-            this.emit({
-              kind: "usage",
-              // agy reports this prompt's Gemini counters. Cached input
-              // and thinking are reported separately from regular tokens.
-              semantics: "delta",
+          if (result.usage) {
+            const emittedUsage = {
               inputTokens: result.usage.inputTokens ?? undefined,
               outputTokens: result.usage.outputTokens == null
                 ? undefined
@@ -1609,7 +1701,25 @@ class AntigravitySession implements RuntimeProcess {
               thinkingTokens: result.usage.thoughtTokens ?? undefined,
               cacheReadTokens: result.usage.cachedReadTokens ?? undefined,
               cacheCreationTokens: result.usage.cachedWriteTokens ?? undefined,
+            };
+            if (isAcpUsageProbeEnabled()) {
+              void maybeRecordAcpUsageProbe({
+                model: this.getCurrentModel(),
+                sessionId: this.sessionId,
+                turnId: this.turnId,
+                stopReason: result.stopReason,
+                rawUsage: result.usage as unknown as Record<string, unknown>,
+                emittedUsage,
+              });
+            }
+            this.emit({
+              kind: "usage",
+              // agy reports this prompt's Gemini counters. Cached input
+              // and thinking are reported separately from regular tokens.
+              semantics: "delta",
+              ...emittedUsage,
             });
+          }
           switch (result.stopReason) {
             case "end_turn":
               // end_turn only ends the ACP prompt. Thinking/tool events are not a reply.

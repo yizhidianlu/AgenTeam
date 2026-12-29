@@ -29,6 +29,7 @@ import {
   getCurrentTurnAnalyticsSource,
   getCurrentTurnAnalyticsOrigin,
   getCurrentTurnCompactResult,
+  getCurrentTurnObservedModelUsage,
   getCurrentTurnProviderAnalytics,
   getCurrentTurnStartTime,
   getCurrentTurnToolCount,
@@ -75,6 +76,7 @@ import {
   terminalTurnUsageReport,
   type UsageTurnStatus,
 } from '../usage/usage-reporter';
+import { recordUsageShadowObservation } from '../usage/shadow-observer';
 
 export type BuiltinTurnTraceSnapshot = {
   turnId: string;
@@ -178,7 +180,12 @@ export type BuiltinTurnLifecycleDeps = {
 };
 
 export type BuiltinTurnLifecycle = {
-  beginSdkQueryUsage: (seed: { resumed: boolean; previous?: MessageUsage['sdkCumulativeModelUsage'] }) => void;
+  beginSdkQueryUsage: (seed: {
+    resumed: boolean;
+    previous?: MessageUsage['sdkCumulativeModelUsage'];
+    previousProcessGenerationId?: string | number;
+    currentProcessGenerationId?: string | number;
+  }) => void;
   resetSdkQueryUsage: () => void;
   canMaterializeRewindResult: (resultMessage: BuiltinSdkResultMessage) => boolean;
   handleSdkResult: (
@@ -608,7 +615,8 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
       terminalTransientProviderMaxRetries = transientRetryDecision.maxRetries;
     }
 
-    const sdkUsageResult = sdkUsage.preview(resultMessage);
+    const observedTurnUsage = getCurrentTurnObservedModelUsage(deps.getCurrentModel());
+    const sdkUsageResult = sdkUsage.preview(resultMessage, observedTurnUsage);
     sdkUsage.commit(resultMessage);
     const turnUsage = {
       ...sdkUsageResult.usage,
@@ -892,7 +900,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
           : isAbortResult
             ? 'aborted'
             : 'failed';
-      reportTurnUsage(terminalTurnUsageReport({
+      const ledgerReport = terminalTurnUsageReport({
         status: ledgerStatus,
         completedAt: effectiveCompletedAt ?? new Date().toISOString(),
         turnId: capturedCompletionTerminal?.turnId,
@@ -901,7 +909,29 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         source: 'builtin-sdk-result',
         usage: finalTurnUsage,
         fallbackModel: deps.getCurrentModel(),
-      }));
+      });
+      reportTurnUsage(ledgerReport);
+      recordUsageShadowObservation({
+        sessionId: deps.getSessionId(),
+        turnId: capturedCompletionTerminal?.turnId ?? resultTurnId,
+        runtime: 'builtin',
+        providerId: providerAnalytics.provider_id,
+        status: ledgerStatus,
+        source: 'builtin-sdk-result',
+        granularity: sdkUsageResult.diagnostic.granularity,
+        completeness: sdkUsageResult.diagnostic.completeness,
+        reportedModels: ledgerReport?.models ?? [],
+        shadowComparison: {
+          cumulativeDelta: sdkUsageResult.diagnostic.cumulativeDelta,
+          perMessageDelta: sdkUsageResult.diagnostic.perMessageDelta,
+          regressedModels: sdkUsageResult.diagnostic.regressedModels,
+          vanishedModels: sdkUsageResult.diagnostic.vanishedModels,
+          recoveredModels: sdkUsageResult.diagnostic.recoveredModels,
+          unobservableRegressedModels: sdkUsageResult.diagnostic.unobservableRegressedModels,
+          crossGenerationResetModels: sdkUsageResult.diagnostic.crossGenerationResetModels,
+          crossGenerationUnverifiedAggregate: sdkUsageResult.diagnostic.crossGenerationUnverifiedAggregate,
+        },
+      });
       forceSurfaced = completeTurn(
         durationMs,
         effectiveTerminalError,

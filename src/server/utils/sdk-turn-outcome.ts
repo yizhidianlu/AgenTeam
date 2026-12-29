@@ -156,6 +156,33 @@ export interface ModelUsageEntryLike {
   cacheCreationTokens?: number;
 }
 
+export type UsageCompleteness = 'complete' | 'partial' | 'unknown';
+
+export type UsageSourceGranularity =
+  | 'per_message_delta'
+  | 'acp_prompt'
+  | 'cli_result'
+  | 'cumulative_delta';
+
+export interface ObservedTurnModelUsageInput {
+  byModel?: Record<string, ModelUsageEntryLike>;
+  unmeteredModels?: string[];
+  sawAssistantMessagesWithoutUsage?: boolean;
+}
+
+export interface SdkUsagePreviewDiagnostic {
+  granularity: UsageSourceGranularity;
+  completeness: UsageCompleteness;
+  regressedModels?: string[];
+  vanishedModels?: string[];
+  recoveredModels?: string[];
+  unobservableRegressedModels?: string[];
+  crossGenerationResetModels?: string[];
+  crossGenerationUnverifiedAggregate?: boolean;
+  cumulativeDelta?: Record<string, ModelUsageEntryLike>;
+  perMessageDelta?: Record<string, ModelUsageEntryLike>;
+}
+
 export interface TurnUsageBreakdown {
   inputTokens: number;
   outputTokens: number;
@@ -236,23 +263,116 @@ export function extractTurnUsageFromSdkResult(input: SdkResultUsageRaw): TurnUsa
 /** SDK result.modelUsage is a cumulative snapshot, including across a resumed Query.
  * Product transcript usage is per turn, so conversion belongs at this boundary.
  * The last raw snapshot is stored with the product turn for an exact resume baseline.
+ *
+ * #145-W0A:
+ * - Baselines are tracked independently per model so one model vanishing or
+ *   regressing never wipes another model's cumulative baseline.
+ * - Cross-generation restarts and counter regressions prefer per-message
+ *   observed deltas (deduped by message.id) instead of charging `next` in full
+ *   or fabricating `0`. When no per-message observation exists for a regressed
+ *   model, that model is omitted from confirmed billing totals and marked in
+ *   `diagnostic` (`completeness: 'partial' | 'unknown'`).
  */
 export function createSdkCumulativeUsageTracker(seed: {
   resumed: boolean;
   previous?: Record<string, ModelUsageEntry>;
+  previousProcessGenerationId?: string | number;
+  currentProcessGenerationId?: string | number;
 }): {
-  preview: (result: SdkResultUsageRaw) => {
+  preview: (
+    result: SdkResultUsageRaw,
+    observed?: ObservedTurnModelUsageInput,
+  ) => {
     usage: TurnUsageBreakdown;
     cumulative?: Record<string, ModelUsageEntry>;
+    diagnostic: SdkUsagePreviewDiagnostic;
   };
   commit: (result: SdkResultUsageRaw) => void;
   reset: () => void;
 } {
-  let previous = seed.previous ?? {};
+  let previous: Record<string, ModelUsageEntry> = seed.previous ? { ...seed.previous } : {};
   // Pre-upgrade Product transcripts have no raw SDK snapshot. Their first
   // resumed result includes history that cannot be reconstructed exactly.
   let unknownHistoricalBaseline = seed.resumed && !seed.previous;
   let resetBaseline = false;
+
+  const crossGenerationPendingModels = new Set<string>();
+  const generationChanged = seed.currentProcessGenerationId !== undefined
+    && (seed.previousProcessGenerationId !== undefined
+      ? seed.previousProcessGenerationId !== seed.currentProcessGenerationId
+      : seed.resumed);
+  if (generationChanged && seed.previous) {
+    for (const modelKey of Object.keys(seed.previous)) {
+      crossGenerationPendingModels.add(modelKey);
+    }
+  }
+
+  const hasNonZero = (entry: ModelUsageEntryLike | undefined): boolean => Boolean(
+    entry && (
+      entry.inputTokens > 0
+      || entry.outputTokens > 0
+      || (entry.cacheReadTokens ?? 0) > 0
+      || (entry.cacheCreationTokens ?? 0) > 0
+    ),
+  );
+
+  const isCounterRegressed = (prior: ModelUsageEntry, next: ModelUsageEntryLike): boolean =>
+    next.inputTokens < prior.inputTokens
+    || next.outputTokens < prior.outputTokens
+    || (next.cacheReadTokens ?? 0) < (prior.cacheReadTokens ?? 0)
+    || (next.cacheCreationTokens ?? 0) < (prior.cacheCreationTokens ?? 0);
+
+  /**
+   * Detect when a freshly spawned child process started its cumulative counter
+   * at 0 even though `next >= prior` on every field.
+   *
+   * Example: prior={100,20}, new process consumed obs={120,30} and reported
+   * next={120,30}. `next` matches `obs` rather than `prior + obs`.
+   */
+  const looksLikeFreshZeroBasedCounter = (
+    prior: ModelUsageEntry,
+    next: ModelUsageEntryLike,
+    obs: ModelUsageEntryLike,
+  ): boolean => {
+    if (!hasNonZero(prior) || !hasNonZero(obs)) return false;
+    const nextCacheRead = next.cacheReadTokens ?? 0;
+    const nextCacheCreate = next.cacheCreationTokens ?? 0;
+    const priorCacheRead = prior.cacheReadTokens ?? 0;
+    const priorCacheCreate = prior.cacheCreationTokens ?? 0;
+    const obsCacheRead = obs.cacheReadTokens ?? 0;
+    const obsCacheCreate = obs.cacheCreationTokens ?? 0;
+
+    // Exact match with per-message observation while prior is non-zero.
+    if (
+      next.inputTokens === obs.inputTokens
+      && next.outputTokens === obs.outputTokens
+      && nextCacheRead === obsCacheRead
+      && nextCacheCreate === obsCacheCreate
+    ) {
+      return true;
+    }
+
+    // Distance to `obs` is strictly smaller than distance to `prior + obs`,
+    // and `next` does not reach `prior + obs` on input/output.
+    const distToObs =
+      Math.abs(next.inputTokens - obs.inputTokens)
+      + Math.abs(next.outputTokens - obs.outputTokens)
+      + Math.abs(nextCacheRead - obsCacheRead)
+      + Math.abs(nextCacheCreate - obsCacheCreate);
+    const distToCumulative =
+      Math.abs(next.inputTokens - (prior.inputTokens + obs.inputTokens))
+      + Math.abs(next.outputTokens - (prior.outputTokens + obs.outputTokens))
+      + Math.abs(nextCacheRead - (priorCacheRead + obsCacheRead))
+      + Math.abs(nextCacheCreate - (priorCacheCreate + obsCacheCreate));
+
+    return distToObs < distToCumulative
+      && next.inputTokens >= obs.inputTokens
+      && next.outputTokens >= obs.outputTokens
+      && (
+        next.inputTokens < prior.inputTokens + obs.inputTokens
+        || next.outputTokens < prior.outputTokens + obs.outputTokens
+      );
+  };
 
   const readCumulative = (result: SdkResultUsageRaw) => {
     const extracted = extractTurnUsageFromSdkResult(result);
@@ -269,28 +389,53 @@ export function createSdkCumulativeUsageTracker(seed: {
   };
 
   return {
-    preview(result) {
+    preview(result, observed) {
       const cumulative = readCumulative(result);
       if (!cumulative?.modelUsage) {
         return {
           usage: extractTurnUsageFromSdkResult({ usage: result.usage }),
           cumulative: resetBaseline ? {} : undefined,
+          diagnostic: {
+            granularity: 'cumulative_delta',
+            completeness: 'complete',
+            ...(observed?.byModel && Object.keys(observed.byModel).length > 0
+              ? { perMessageDelta: observed.byModel }
+              : {}),
+          },
         };
       }
       const snapshot = cumulative.modelUsage;
       if (unknownHistoricalBaseline) {
         // The flat result is main-loop only, but avoids charging all prior
         // history to one turn. After this result the raw snapshot is exact.
-        return { usage: extractTurnUsageFromSdkResult({ usage: result.usage }), cumulative: snapshot };
+        return {
+          usage: extractTurnUsageFromSdkResult({ usage: result.usage }),
+          cumulative: snapshot,
+          diagnostic: {
+            granularity: 'cumulative_delta',
+            completeness: 'partial',
+            ...(observed?.byModel && Object.keys(observed.byModel).length > 0
+              ? { perMessageDelta: observed.byModel }
+              : {}),
+          },
+        };
       }
-      const reset = Object.entries(previous).some(([model, prior]) => {
-        const next = snapshot[model];
-        return !next || next.inputTokens < prior.inputTokens
-          || next.outputTokens < prior.outputTokens
-          || (next.cacheReadTokens ?? 0) < (prior.cacheReadTokens ?? 0)
-          || (next.cacheCreationTokens ?? 0) < (prior.cacheCreationTokens ?? 0);
-      });
-      const baseline = reset ? {} : previous;
+
+      const vanishedModels: string[] = [];
+      for (const priorKey of Object.keys(previous)) {
+        if (!(priorKey in snapshot)) {
+          vanishedModels.push(priorKey);
+        }
+      }
+
+      const regressedModels: string[] = [];
+      const recoveredModels: string[] = [];
+      const unobservableRegressedModels: string[] = [];
+      const crossGenerationResetModels: string[] = [];
+      let crossGenerationUnverifiedAggregate = false;
+      let anyPartialRecovery = false;
+
+      const cumulativeDeltaMap: Record<string, ModelUsageEntryLike> = {};
       const modelUsage: Record<string, ModelUsageEntry> = {};
       let inputTokens = 0;
       let outputTokens = 0;
@@ -298,35 +443,136 @@ export function createSdkCumulativeUsageTracker(seed: {
       let cacheCreationTokens = 0;
       let model: string | undefined;
       let maxModelTokens = 0;
+
       for (const [key, next] of Object.entries(snapshot)) {
-        const prior = baseline[key];
-        const entry = {
-          inputTokens: next.inputTokens - (prior?.inputTokens ?? 0),
-          outputTokens: next.outputTokens - (prior?.outputTokens ?? 0),
-          cacheReadTokens: (next.cacheReadTokens ?? 0) - (prior?.cacheReadTokens ?? 0),
-          cacheCreationTokens: (next.cacheCreationTokens ?? 0) - (prior?.cacheCreationTokens ?? 0),
-        };
-        modelUsage[key] = entry;
-        inputTokens += entry.inputTokens;
-        outputTokens += entry.outputTokens;
-        cacheReadTokens += entry.cacheReadTokens;
-        cacheCreationTokens += entry.cacheCreationTokens;
-        if (entry.inputTokens + entry.outputTokens > maxModelTokens) {
-          maxModelTokens = entry.inputTokens + entry.outputTokens;
-          model = key;
+        const prior = previous[key];
+        const obs = observed?.byModel?.[key];
+        const hasObs = obs !== undefined;
+        const unmeteredForModel = Boolean(
+          observed?.sawAssistantMessagesWithoutUsage
+          || observed?.unmeteredModels?.includes(key),
+        );
+
+        const regressed = Boolean(prior && isCounterRegressed(prior, next));
+        let entry: ModelUsageEntry | undefined;
+
+        if (regressed) {
+          regressedModels.push(key);
+          if (hasObs) {
+            entry = {
+              inputTokens: obs.inputTokens,
+              outputTokens: obs.outputTokens,
+              cacheReadTokens: obs.cacheReadTokens ?? 0,
+              cacheCreationTokens: obs.cacheCreationTokens ?? 0,
+            };
+            recoveredModels.push(key);
+            if (unmeteredForModel) anyPartialRecovery = true;
+          } else {
+            unobservableRegressedModels.push(key);
+          }
+        } else {
+          const cumDelta: ModelUsageEntry = {
+            inputTokens: next.inputTokens - (prior?.inputTokens ?? 0),
+            outputTokens: next.outputTokens - (prior?.outputTokens ?? 0),
+            cacheReadTokens: (next.cacheReadTokens ?? 0) - (prior?.cacheReadTokens ?? 0),
+            cacheCreationTokens: (next.cacheCreationTokens ?? 0) - (prior?.cacheCreationTokens ?? 0),
+          };
+          cumulativeDeltaMap[key] = cumDelta;
+
+          if (prior && hasNonZero(prior) && crossGenerationPendingModels.has(key)) {
+            if (hasObs && looksLikeFreshZeroBasedCounter(prior, next, obs)) {
+              entry = {
+                inputTokens: obs.inputTokens,
+                outputTokens: obs.outputTokens,
+                cacheReadTokens: obs.cacheReadTokens ?? 0,
+                cacheCreationTokens: obs.cacheCreationTokens ?? 0,
+              };
+              crossGenerationResetModels.push(key);
+              recoveredModels.push(key);
+              if (unmeteredForModel) anyPartialRecovery = true;
+            } else {
+              if (!hasObs) {
+                crossGenerationUnverifiedAggregate = true;
+              }
+              entry = cumDelta;
+            }
+          } else {
+            entry = cumDelta;
+          }
+        }
+
+        if (entry) {
+          modelUsage[key] = entry;
+          inputTokens += entry.inputTokens;
+          outputTokens += entry.outputTokens;
+          cacheReadTokens += entry.cacheReadTokens ?? 0;
+          cacheCreationTokens += entry.cacheCreationTokens ?? 0;
+          if (entry.inputTokens + entry.outputTokens > maxModelTokens) {
+            maxModelTokens = entry.inputTokens + entry.outputTokens;
+            model = key;
+          }
         }
       }
-      return { usage: { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, model, modelUsage }, cumulative: snapshot };
+
+      const hasAnyConfirmedModel = Object.keys(modelUsage).length > 0;
+      const completeness: UsageCompleteness = !hasAnyConfirmedModel && unobservableRegressedModels.length > 0
+        ? 'unknown'
+        : (unobservableRegressedModels.length > 0 || anyPartialRecovery)
+          ? 'partial'
+          : 'complete';
+      const granularity: UsageSourceGranularity = recoveredModels.length > 0
+        ? 'per_message_delta'
+        : 'cumulative_delta';
+
+      const mergedBaseline: Record<string, ModelUsageEntry> = {
+        ...previous,
+        ...snapshot,
+      };
+
+      const diagnostic: SdkUsagePreviewDiagnostic = {
+        granularity,
+        completeness,
+        ...(regressedModels.length > 0 ? { regressedModels } : {}),
+        ...(vanishedModels.length > 0 ? { vanishedModels } : {}),
+        ...(recoveredModels.length > 0 ? { recoveredModels } : {}),
+        ...(unobservableRegressedModels.length > 0 ? { unobservableRegressedModels } : {}),
+        ...(crossGenerationResetModels.length > 0 ? { crossGenerationResetModels } : {}),
+        ...(crossGenerationUnverifiedAggregate ? { crossGenerationUnverifiedAggregate: true } : {}),
+        ...(Object.keys(cumulativeDeltaMap).length > 0 ? { cumulativeDelta: cumulativeDeltaMap } : {}),
+        ...(observed?.byModel && Object.keys(observed.byModel).length > 0
+          ? { perMessageDelta: observed.byModel }
+          : {}),
+      };
+
+      return {
+        usage: {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+          model,
+          modelUsage: hasAnyConfirmedModel ? modelUsage : undefined,
+        },
+        cumulative: mergedBaseline,
+        diagnostic,
+      };
     },
     commit(result) {
       const cumulative = readCumulative(result);
       if (!cumulative?.modelUsage) return; // Startup/crash results can be zeroed.
-      previous = cumulative.modelUsage;
+      previous = {
+        ...previous,
+        ...cumulative.modelUsage,
+      };
+      for (const modelKey of Object.keys(cumulative.modelUsage)) {
+        crossGenerationPendingModels.delete(modelKey);
+      }
       unknownHistoricalBaseline = false;
       resetBaseline = false;
     },
     reset() {
       previous = {};
+      crossGenerationPendingModels.clear();
       unknownHistoricalBaseline = false;
       resetBaseline = true;
     },
