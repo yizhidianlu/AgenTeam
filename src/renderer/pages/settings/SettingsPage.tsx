@@ -130,6 +130,7 @@ import { AntigravityCliProviderCard } from './components/AntigravityCliProviderC
 import { AntigravityCliSettingsDialog } from './components/AntigravityCliSettingsDialog';
 import { OrgLlmProviderCard } from './components/OrgLlmProviderCard';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
+import { useAntigravityCliAction } from '@/config/services/antigravityCliService';
 import { useAntigravityCatalog } from '@/hooks/useAntigravityCatalog';
 import { useAutostart } from '@/hooks/useAutostart';
 import { useBrowserResourceInstall } from '@/hooks/useBrowserResourceInstall';
@@ -2859,6 +2860,7 @@ export default function Settings({
     enabled: activeSection === 'providers' && runtimeDetection.detections.antigravity.installed,
     onRedetect: runtimeDetection.retry,
   });
+  const agyActions = useAntigravityCliAction(antigravityCliCatalog.refresh, toast);
   const showCliProxy = shouldShowCliProxyProvider(cliProxy.status);
   const persistProviderOrder = useCallback(async (patch: Partial<AppConfig>) => {
     await updateConfig(patch);
@@ -4751,6 +4753,7 @@ export default function Settings({
                     }
                   >
                     <AntigravityCliProviderCard
+                      {...agyActions}
                       catalog={{
                         readiness: antigravityCliCatalog.readiness,
                         models: antigravityCliCatalog.models,

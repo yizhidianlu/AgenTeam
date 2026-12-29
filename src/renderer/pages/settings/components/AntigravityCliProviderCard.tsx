@@ -18,6 +18,8 @@ interface AntigravityCliProviderCardProps {
   catalog: AntigravityCatalogView;
   onRefresh: () => void;
   onOpenSettings?: () => void;
+  busyAction?: 'install' | 'update' | 'login';
+  showDocs?: boolean;
   onAction?: (action: 'install' | 'update' | 'login') => void;
 }
 
@@ -28,6 +30,8 @@ export function AntigravityCliProviderCard({
   catalog,
   onRefresh,
   onOpenSettings,
+  busyAction,
+  showDocs,
   onAction,
 }: AntigravityCliProviderCardProps) {
   const { t } = useTranslation('settings');
@@ -81,7 +85,7 @@ export function AntigravityCliProviderCard({
           <button
             type="button"
             onClick={onRefresh}
-            disabled={loading}
+            disabled={loading || !!busyAction}
             aria-label={t('providers.antigravityCli.refresh')}
             title={t('providers.antigravityCli.refresh')}
             className={PROVIDER_CARD_ICON_BTN_CLASS}
@@ -111,29 +115,38 @@ export function AntigravityCliProviderCard({
           <span className={`min-w-0 flex-1 truncate text-xs ${statusTextClass}`} title={statusLabel}>
             {statusLabel}
           </span>
+          {showDocs && (
+            <button type="button" className={PROVIDER_CARD_SECONDARY_BTN_CLASS}
+              onClick={() => void openExternal(ANTIGRAVITY_INSTALL_DOCS_URL)}>
+              {t('providers.antigravityCli.docs')}
+            </button>
+          )}
           {readiness === 'not_installed' ? (
             <button
               type="button"
+              disabled={!!busyAction}
               onClick={() => triggerAction('install')}
               className={PROVIDER_CARD_SECONDARY_BTN_CLASS}
             >
-              {t('providers.antigravityCli.install')}
+              {t(busyAction === 'install' ? 'providers.antigravityCli.installPending' : 'providers.antigravityCli.install')}
             </button>
           ) : readiness === 'protocol_outdated' ? (
             <button
               type="button"
+              disabled={!!busyAction}
               onClick={() => triggerAction('update')}
               className={PROVIDER_CARD_SECONDARY_BTN_CLASS}
             >
-              {t('providers.antigravityCli.update')}
+              {t(busyAction === 'update' ? 'providers.antigravityCli.updatePending' : 'providers.antigravityCli.update')}
             </button>
           ) : readiness === 'auth_required' ? (
             <button
               type="button"
+              disabled={!!busyAction}
               onClick={() => triggerAction('login')}
               className={PROVIDER_CARD_PRIMARY_BTN_CLASS}
             >
-              {t('providers.antigravityCli.login')}
+              {t(busyAction === 'login' ? 'providers.antigravityCli.loginPending' : 'providers.antigravityCli.login')}
             </button>
           ) : null}
         </>
