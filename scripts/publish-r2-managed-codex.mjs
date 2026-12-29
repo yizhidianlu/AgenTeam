@@ -1,12 +1,14 @@
-import { readFile, stat } from 'node:fs/promises';
+import fs, { readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { verifyInstaller } from './agenteam-release.mjs';
+import { createHash } from 'node:crypto';
+import { verifyInstaller, verifyMinisignDigest } from './agenteam-release.mjs';
 import {
   DEFAULT_R2_BUCKET,
   IMMUTABLE_CACHE_CONTROL,
   LATEST_CACHE_CONTROL,
   R2S3Client,
+  verifyPublicArtifact,
 } from './publish-r2-release.mjs';
 
 export const DEFAULT_MANAGED_CODEX_PUBLIC_BASE_URL =
@@ -116,6 +118,38 @@ async function readDefaultCodexVersion(repoRoot) {
   return version;
 }
 
+function packetId(value) {
+  const line = Buffer.from(value.trim(), 'base64').toString().split(/\r?\n/)[1];
+  return Buffer.from(line ?? '', 'base64').subarray(2, 10).reverse().toString('hex').toUpperCase();
+}
+
+function componentKey(pubkey) {
+  return { id: packetId(pubkey), pubkey: pubkey.trim() };
+}
+
+export async function readComponentKeys() {
+  const root = resolve(import.meta.dirname, '../src-tauri');
+  const active = await fs.readFile(join(root, 'component-resources.pub'), 'utf8');
+  const core = await fs.readFile(join(root, 'src/resource_signature_core.rs'), 'utf8');
+  const previous = core.match(/^const PREVIOUS_COMPONENT_MINISIGN_PUBKEY:\s*&str\s*=\s*"([^"]+)";/m)?.[1];
+  // Fail closed if the release build retires a key or changes its trust list.
+  const releaseKeys = core.match(/#\[cfg\(not\(test\)\)\]\s*const TRUSTED_COMPONENT_KEYS:[^=]+=\s*&\[([^\]]+)\]/)?.[1];
+  const names = releaseKeys?.split(',').map(name => name.trim()).filter(Boolean);
+  if (!previous || names?.join(',') !== 'COMPONENT_MINISIGN_PUBKEY,PREVIOUS_COMPONENT_MINISIGN_PUBKEY') {
+    throw new Error('Unexpected Rust component signing key configuration');
+  }
+  return [componentKey(active), componentKey(previous)];
+}
+
+export async function verifyComponentFile(path, signature, keys) {
+  const id = packetId(signature);
+  const key = keys.find(candidate => candidate.id === id);
+  if (!key) throw new Error('Untrusted component signing key');
+  await verifyInstaller(path, signature, key.pubkey);
+  console.error('Verified local component', path, 'with key', id);
+  return key;
+}
+
 async function verifyPublicHead({ url, expectedBytes, fetchImpl, sleep, attempts = 5 }) {
   let lastDetail = '';
   for (let i = 1; i <= attempts; i += 1) {
@@ -144,11 +178,11 @@ async function verifyPublicText({ url, expectedText, fetchImpl, sleep, attempts 
         headers: { 'cache-control': 'no-cache' },
       });
       if (res.status === 200) {
-        const text = await res.text();
-        if (text.trim() === expectedText.trim()) {
+        const text = Buffer.from(await res.arrayBuffer());
+        if (text.equals(Buffer.from(expectedText))) {
           return text;
         }
-        lastDetail = `Body mismatch (got ${text.length} chars, expected ${expectedText.length} chars)`;
+        lastDetail = `Body mismatch (got ${text.length} bytes, expected ${Buffer.byteLength(expectedText)} bytes)`;
       } else {
         lastDetail = `HTTP ${res.status}`;
       }
@@ -163,8 +197,8 @@ async function verifyPublicText({ url, expectedText, fetchImpl, sleep, attempts 
 /**
  * Publish packaged & signed Managed Codex runtime sets directly to Cloudflare R2:
  * 1. Locally verify manifest-v1.json + manifest-v1.json.sig and zip + artifact signature
- *    against src-tauri/component-resources.pub before uploading anything.
- * 2. Upload immutable zip + sha256 first, then HEAD-verify exact byte length on CDN.
+ *    against the client component keys before uploading anything.
+ * 2. Upload immutable zip + sha256 first, then verify length, hash and signature on CDN.
  * 3. Upload manifest-v1.json + manifest-v1.json.sig with no-cache headers.
  * 4. GET-verify both manifest-v1.json and manifest-v1.json.sig from public CDN.
  */
@@ -204,10 +238,7 @@ export async function publishManagedCodexToR2(outDir, options = {}) {
     options.r2Prefix ?? env.MANAGED_CODEX_R2_PREFIX ?? DEFAULT_MANAGED_CODEX_R2_PREFIX,
   );
 
-  const componentPubKey = (
-    options.componentPublicKey
-    ?? await readFile(join(repoRoot, 'src-tauri/component-resources.pub'), 'utf8')
-  ).trim();
+  const keys = await readComponentKeys();
 
   const client = options.client ?? new R2S3Client({
     ...resolveManagedCodexR2Config(env, options),
@@ -229,7 +260,7 @@ export async function publishManagedCodexToR2(outDir, options = {}) {
     const sha256Path = `${zipPath}.sha256`;
 
     const manifestRaw = await readFile(manifestPath, 'utf8');
-    const manifestSig = (await readFile(manifestSigPath, 'utf8')).trim();
+    const manifestSig = await readFile(manifestSigPath, 'utf8');
     const manifest = JSON.parse(manifestRaw);
 
     if (
@@ -249,9 +280,8 @@ export async function publishManagedCodexToR2(outDir, options = {}) {
       );
     }
 
-    // 1. Verify both manifest signature and artifact zip signature against component-resources.pub
-    await verifyInstaller(manifestPath, manifestSig, componentPubKey);
-    await verifyInstaller(zipPath, artifact.signature, componentPubKey);
+    const manifestSigner = await verifyComponentFile(manifestPath, manifestSig, keys);
+    const zipSigner = await verifyComponentFile(zipPath, artifact.signature, keys);
 
     const zipStat = await stat(zipPath);
     await stat(sha256Path);
@@ -286,6 +316,18 @@ export async function publishManagedCodexToR2(outDir, options = {}) {
       attempts: options.verifyAttempts ?? 5,
     });
 
+    await verifyPublicArtifact({
+      url: expectedZipUrl,
+      expectedBytes: zipStat.size,
+      expectedSha256: artifact.sha256,
+      signature: artifact.signature,
+      pubkey: zipSigner.pubkey,
+      fetchImpl,
+      sleep,
+      attempts: options.verifyAttempts ?? 5,
+    });
+    console.error('Verified CDN artifact', expectedZipUrl, 'with key', zipSigner.id);
+
     // 4. Upload manifest-v1.json + manifest-v1.json.sig
     uploaded.push(
       await client.uploadFile(manifestKey, manifestPath, {
@@ -303,20 +345,28 @@ export async function publishManagedCodexToR2(outDir, options = {}) {
     // 5. Verify public CDN GET for manifest and signature
     const manifestUrl = `${publicBaseUrl}/${runtimeSet}/${platform}/manifest-v1.json`;
     const manifestSigUrl = `${publicBaseUrl}/${runtimeSet}/${platform}/manifest-v1.json.sig`;
-    await verifyPublicText({
+    const rawBytes = await verifyPublicText({
       url: manifestUrl,
       expectedText: manifestRaw,
       fetchImpl,
       sleep,
       attempts: options.verifyAttempts ?? 5,
     });
-    await verifyPublicText({
+    const cdnSignature = await verifyPublicText({
       url: manifestSigUrl,
       expectedText: manifestSig,
       fetchImpl,
       sleep,
       attempts: options.verifyAttempts ?? 5,
     });
+
+    verifyMinisignDigest({
+      wrappedSignature: cdnSignature.toString(),
+      wrappedKey: manifestSigner.pubkey,
+      rawBytes,
+      blake2b512: createHash('blake2b512').update(rawBytes).digest(),
+    });
+    console.error('Verified CDN manifest', manifestUrl, 'with key', manifestSigner.id);
 
     results.push({
       platform,

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { verifyMinisignDigest } from './agenteam-release.mjs';
 import {
   DEFAULT_MANAGED_CODEX_PUBLIC_BASE_URL,
   MANAGED_CODEX_R2_KEY_PREFIX,
   assertManagedCodexObjectKey,
   publishManagedCodexToR2,
   resolveManagedCodexR2Config,
+  verifyComponentFile,
+  readComponentKeys,
 } from './publish-r2-managed-codex.mjs';
 
 async function scratch(t) {
@@ -27,6 +30,10 @@ test('publishManagedCodexToR2 verifies signatures, uploads zip before manifest, 
   const keyPath = join(dir, 'component.key');
   signer('generate', '--ci', '--password', 'fixture', '--write-keys', keyPath);
   const pubKey = (await readFile(`${keyPath}.pub`, 'utf8')).trim();
+
+  const activePath = resolve(import.meta.dirname, '../src-tauri/component-resources.pub');
+  t.mock.method(fs, 'readFile', (path, ...args) =>
+    path === activePath ? Promise.resolve(pubKey) : readFile(path, ...args));
 
   const version = '0.177.3';
   const runtimeSet = `codex-${version}`;
@@ -79,6 +86,8 @@ test('publishManagedCodexToR2 verifies signatures, uploads zip before manifest, 
   };
 
   const fetched = [];
+  let remoteZip = zipBody;
+  let remoteManifest = manifestRaw;
   const fakeFetch = async (url, init = {}) => {
     fetched.push({ method: init.method ?? 'GET', url });
     if (init.method === 'HEAD' && url.endsWith(`/${zipName}`)) {
@@ -87,24 +96,26 @@ test('publishManagedCodexToR2 verifies signatures, uploads zip before manifest, 
         headers: { 'content-length': String(zipBody.length) },
       });
     }
+    if (url.endsWith('/' + zipName)) return new Response(remoteZip);
     if (url.includes('/manifest-v1.json.sig')) {
       return new Response(manifestSig, { status: 200 });
     }
     if (url.includes('/manifest-v1.json')) {
-      return new Response(manifestRaw, { status: 200 });
+      return new Response(remoteManifest, { status: 200 });
     }
     return new Response('not found', { status: 404 });
   };
 
-  const summary = await publishManagedCodexToR2(outDir, {
+  const publish = () => publishManagedCodexToR2(outDir, {
+    verifyAttempts: 1,
     codexVersion: version,
     platforms: [platform],
-    componentPublicKey: pubKey,
     client: fakeClient,
     fetchImpl: fakeFetch,
     sleep: async () => {},
   });
 
+  const summary = await publish();
   assert.equal(summary.codexVersion, version);
   assert.equal(summary.runtimeSet, runtimeSet);
   assert.deepEqual(
@@ -116,10 +127,23 @@ test('publishManagedCodexToR2 verifies signatures, uploads zip before manifest, 
       `components/codex/runtime-sets/${runtimeSet}/${platform}/manifest-v1.json.sig`,
     ],
   );
-  assert.equal(fetched.length, 3);
+  assert.equal(fetched.length, 4);
   assert.equal(fetched[0].method, 'HEAD');
   assert.equal(fetched[1].method, 'GET');
   assert.equal(fetched[2].method, 'GET');
+  assert.equal(fetched[3].method, 'GET');
+
+  uploaded.length = 0;
+  remoteZip = Buffer.alloc(zipBody.length);
+  await assert.rejects(publish(), /SHA-256 mismatch/);
+  assert.equal(uploaded.length, 2);
+  remoteZip = zipBody;
+  remoteManifest += ' ';
+  await assert.rejects(publish(), /Body mismatch/);
+  await writeFile(zipPath, Buffer.alloc(zipBody.length));
+  uploaded.length = 0;
+  await assert.rejects(publish(), /Invalid installer signature/);
+  assert.equal(uploaded.length, 0);
 });
 
 test('publishManagedCodexToR2 rejects artifacts signed by a mismatched key before uploading', async (t) => {
@@ -267,7 +291,6 @@ test('publishManagedCodexToR2 rejects incomplete credentials before touching sto
     publishManagedCodexToR2(dir, {
       codexVersion: '0.177.3',
       platforms: ['win32-x64'],
-      componentPublicKey: 'unused',
       env: {
         R2_COMPONENTS_ACCOUNT_ID: 'fixture-account-value',
         R2_COMPONENTS_ACCESS_KEY_ID: 'fixture-access-key-value',
@@ -319,7 +342,6 @@ test('publishManagedCodexToR2 rejects non-component prefixes and traversal with 
       publishManagedCodexToR2(dir, {
         codexVersion: '0.177.3',
         platforms: ['win32-x64'],
-        componentPublicKey: 'unused',
         r2Prefix,
         client: {
           async uploadFile() {
@@ -339,7 +361,6 @@ test('publishManagedCodexToR2 rejects non-component prefixes and traversal with 
     publishManagedCodexToR2(dir, {
       codexVersion: '0.177.3',
       platforms: ['win32-x64'],
-      componentPublicKey: 'unused',
       env: { MANAGED_CODEX_R2_PREFIX: 'releases/v0.8.15' },
       client: {
         async uploadFile() {
@@ -351,4 +372,42 @@ test('publishManagedCodexToR2 rejects non-component prefixes and traversal with 
     /Managed Codex R2 prefix/,
   );
   assert.equal(envUploadCalls, 0);
+});
+
+test('fails closed when the client retires the previous component key', async (t) => {
+  const corePath = resolve(import.meta.dirname, '../src-tauri/src/resource_signature_core.rs');
+  const core = await readFile(corePath, 'utf8');
+  t.mock.method(fs, 'readFile', (path, ...args) =>
+    path === corePath ? Promise.resolve(core.replace('PREVIOUS_COMPONENT_MINISIGN_PUBKEY,', '')) : readFile(path, ...args));
+  await assert.rejects(readComponentKeys(), /Rust component signing key configuration/);
+});
+
+test('accepts the real B96CBCECCBDAC1C3 component signature during rotation', async () => {
+  const path = resolve(import.meta.dirname, '../.github/cliproxy/manifest-v1.json');
+  const signature = await readFile(path + '.sig', 'utf8');
+  const keys = await readComponentKeys();
+  assert.deepEqual(keys.map(key => key.id), ['785311721CA0EAEE', 'B96CBCECCBDAC1C3']);
+  assert.equal((await verifyComponentFile(path, signature, keys)).id, 'B96CBCECCBDAC1C3');
+  const lines = Buffer.from(signature, 'base64').toString().split('\n');
+  const packet = Buffer.from(lines[1], 'base64');
+  for (const id of ['785311721CA0EAEE', 'C5F204A1014395E9', '0000000000000000']) {
+    Buffer.from(id, 'hex').reverse().copy(packet, 2);
+    lines[1] = packet.toString('base64');
+    const forged = Buffer.from(lines.join('\n')).toString('base64');
+    await assert.rejects(verifyComponentFile(path, forged, keys),
+      id === keys[0].id ? /Invalid installer signature/ : /signing key/);
+  }
+  const upstream = resolve(import.meta.dirname, '../src-tauri/src/cliproxy/fixtures/upstream-signed-manifest.json');
+  await assert.rejects(verifyComponentFile(upstream, await readFile(upstream + '.sig', 'utf8'), keys), /signing key/);
+});
+
+test('accepts the real 785311721CA0EAEE Managed Codex manifest prehash', async () => {
+  // Offline ED fixture from codex-0.177.3/win32-x64/manifest-v1.json and its .sig.
+  const [active] = await readComponentKeys();
+  assert.equal(active.id, '785311721CA0EAEE');
+  assert.equal(verifyMinisignDigest({
+    wrappedKey: active.pubkey,
+    wrappedSignature: 'dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUdTZxQWNjaEZUZUNoWW01cEN3WS84NG00NFkxa3BoSVZUTEFXRE9vNTJRdWFhV0FqaHBNWklERWd2YmlnalhaWEF5ZG1OKzMzQ0xrR2dHNEpxMW0xTk5KWEZFY3o0SkEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDgzNTc2CWZpbGU6bWFuaWZlc3QtdjEuanNvbgo0bjZoWEtIc3BMNW52MUNraFcrY1JxOXlmTlNnL0NFRmsrTWwrTWdRUkorRlFVOE4ybVI5c01NUThsd2dlWGwyWnRkMS9kWDg4L1gxUFdBb2Q0eGFBQT09Cg==',
+    blake2b512: Buffer.from('d92bf35126d5245d0b6fc5ef5690a243280d3328a662f50eb2abe96171a4bc0e26c0324df3dbdf7a78650c7671789c4b1ed74665c704fc4ce022fbc75ae8daf6', 'hex'),
+  }), true);
 });
