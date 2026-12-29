@@ -12,6 +12,7 @@ import {
   ComposerChevronUpIcon as ChevronUpIcon,
   LoaderIcon,
   AttachIcon,
+  ChevronRightIcon,
   PlusIcon,
   PluginIcon,
   TimerIcon,
@@ -2146,9 +2147,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 placement="top-start"
                 className="composer-toolbar-menu-enter composer-popover w-48 py-1"
               >
-                {/* Order: 创建项目 · 上传文件 · 选文件夹 · 使用技能 · 定时任务.
-                  * 创建项目 only belongs to the Launcher, where no project is bound yet; a Chat
-                  * composer already sits inside its project, so offering a new one there is noise. */}
                 {isLauncherMode && (
                   <button
                     type="button"
@@ -2164,29 +2162,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     {t('input.createProject')}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleUploadButtonClick();
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                >
-                  <AttachIcon className="h-4 w-4" />
-                  {t('input.uploadFile')}
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleFolderButtonClick();
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                  data-composer-reference-folder
-                >
-                  <FolderIcon className="h-4 w-4" />
-                  {t('input.referenceFolder')}
-                </button>
+                <AttachmentChoices onFiles={handleUploadButtonClick} onFolder={handleFolderButtonClick} />
                 <button
                   type="button"
                   // Moves focus to the textarea; preventDefault on mousedown keeps the tap from
@@ -2830,3 +2806,100 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 }));
 
 export default SimpleChatInput;
+
+const attachmentRow = 'flex w-full items-center gap-2 px-3 py-2 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]';
+
+function AttachmentChoices({ onFiles, onFolder }: { onFiles: () => void; onFolder: () => void }) {
+  const { t } = useTranslation('chat');
+  const trigger = useRef<HTMLButtonElement>(null);
+  const first = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  const cancelClose = useCallback(() => window.clearTimeout(timer.current), []);
+  useEffect(() => cancelClose, [cancelClose]);
+
+  const focusOnOpen = useRef(false);
+  const bindFirst = useCallback((node: HTMLButtonElement | null) => {
+    first.current = node;
+    if (node && focusOnOpen.current) {
+      node.focus();
+      focusOnOpen.current = false;
+    }
+  }, []);
+
+  function show() {
+    cancelClose();
+    setOpen(true);
+  }
+
+  function leave() {
+    cancelClose();
+    // Allow diagonal travel across the gap to either portaled row.
+    timer.current = window.setTimeout(() => setOpen(false), 200);
+  }
+
+  return (
+    <div onKeyDown={event => {
+      if (event.key === 'ArrowLeft' && open) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }}>
+      <button
+        type="button"
+        className={attachmentRow}
+        ref={trigger}
+        aria-expanded={open}
+        onMouseEnter={show}
+        onMouseLeave={leave}
+        onClick={event => {
+          event.stopPropagation();
+          show();
+          if (event.detail === 0) {
+            if (open) first.current?.focus();
+            else focusOnOpen.current = true;
+          }
+        }}
+        onKeyDown={event => {
+          if (event.key === 'ArrowRight') {
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.click();
+          }
+        }}
+      >
+        <AttachIcon className="h-4 w-4" />
+        {t('input.filesAndFolders')}
+        <ChevronRightIcon className="ml-auto h-4 w-4" />
+      </button>
+      <Popover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={trigger}
+        placement="right-start"
+        fallbackAxisSideDirection="start"
+        zIndex={261}
+        onMouseEnter={cancelClose}
+        onMouseLeave={leave}
+        className="composer-popover w-40 py-1"
+      >
+        <button type="button" ref={bindFirst} className={attachmentRow} onClick={event => {
+          event.stopPropagation();
+          onFiles();
+        }}>
+          <AttachIcon className="h-4 w-4" />
+          {t('input.chooseFile')}
+        </button>
+        <button type="button" data-composer-reference-folder className={attachmentRow} onClick={event => {
+          event.stopPropagation();
+          onFolder();
+        }}>
+          <FolderIcon className="h-4 w-4" />
+          {t('input.chooseFolder')}
+        </button>
+      </Popover>
+    </div>
+  );
+}

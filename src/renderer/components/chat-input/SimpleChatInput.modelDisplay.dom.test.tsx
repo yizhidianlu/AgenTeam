@@ -1,5 +1,5 @@
 import { CUSTOM_EVENTS } from '../../../shared/constants';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +18,7 @@ import BrandSection from '../launcher/BrandSection';
 import { ToastProvider } from '../Toast';
 
 const mocks = vi.hoisted(() => ({
+  dialog: vi.fn(),
   invoke: vi.fn(),
   fetchUnifiedPlugins: vi.fn(),
   service: {
@@ -31,6 +32,8 @@ const mocks = vi.hoisted(() => ({
     listSlashCommands: vi.fn().mockResolvedValue([]),
   },
 }));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.dialog }));
 
 vi.mock('@/api/unifiedPlugins', () => ({ fetchUnifiedPlugins: mocks.fetchUnifiedPlugins }));
 
@@ -616,7 +619,7 @@ describe('composer popovers', () => {
   it('switches toolbar menus exclusively and dismisses each outside or with Escape', async () => {
     const user = userEvent.setup();
     const menus = [
-      [i18n.t('chat:input.addContext'), i18n.t('chat:input.uploadFile')],
+      [i18n.t('chat:input.addContext'), i18n.t('chat:input.filesAndFolders')],
       [i18n.t('chat:input.permissionModeTitle'), i18n.t('chat:input.permissionModeHeader')],
       ['切换模型', null],
       ['使用插件', '管理插件'],
@@ -682,5 +685,63 @@ describe('organization model trigger', () => {
     const trigger = screen.getByRole('button', { name: expected });
     expect(trigger).toHaveTextContent(expected);
     expect(trigger.textContent).not.toMatch(/deepseek[- ]direct|\//i);
+  });
+});
+
+describe('composer attachments', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    await i18n.changeLanguage('zh-CN');
+  });
+
+  it.each([false, true])('opens the original desktop picker (directory %s)', async directory => {
+    const user = userEvent.setup();
+    renderChatInput({ mode: directory ? 'launcher' : 'chat', onCronButtonClick: vi.fn() });
+    await user.click(screen.getByTitle(i18n.t('chat:input.addContext')));
+    expect(screen.getAllByText('文件和文件夹')).toHaveLength(1);
+    expect(screen.queryByText(/^(上传文件|选文件夹|选择文件夹?|定时任务)$/)).toBeNull();
+    expect(screen.getByText('自动化任务')).toBeVisible();
+    const trigger = screen.getByText('文件和文件夹');
+    if (directory) await user.hover(trigger);
+    else fireEvent.click(trigger);
+    expect(screen.getByText('选择文件夹')).toHaveAttribute('data-composer-reference-folder');
+    vi.stubGlobal('__TAURI__', {});
+    try {
+      await user.click(screen.getByText(directory ? '选择文件夹' : '选择文件'));
+      expect(mocks.dialog).toHaveBeenCalledTimes(1);
+      expect(mocks.dialog).toHaveBeenCalledWith(expect.objectContaining({ directory, multiple: !directory }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(screen.queryByText('选择文件')).toBeNull();
+    expect(screen.queryByText('文件和文件夹')).toBeNull();
+  });
+
+  it('supports keyboard navigation, Escape and outside dismissal', async () => {
+    const user = userEvent.setup();
+    renderChatInput({});
+    const plus = screen.getByTitle(i18n.t('chat:input.addContext'));
+    await user.click(plus);
+    const trigger = screen.getByText('文件和文件夹');
+    trigger.focus();
+    for (const key of ['{ArrowRight}', '{Enter}', ' ']) {
+      await user.keyboard(key);
+      expect(screen.getByText('选择文件')).toHaveFocus();
+      await user.keyboard('{ArrowLeft}');
+      expect(trigger).toHaveFocus();
+      expect(screen.queryByText('选择文件')).toBeNull();
+    }
+    await user.keyboard('{ArrowRight}{Escape}');
+    expect(trigger).not.toBeInTheDocument();
+    expect(screen.queryByText('选择文件')).toBeNull();
+    await user.click(plus);
+    await user.hover(screen.getByText('文件和文件夹'));
+    expect(screen.getByText('选择文件')).toBeVisible();
+    await user.hover(screen.getByText('使用技能'));
+    await waitFor(() => expect(screen.queryByText('选择文件')).toBeNull());
+    await user.hover(screen.getByText('文件和文件夹'));
+    await user.click(document.body);
+    expect(screen.queryByText('文件和文件夹')).toBeNull();
+    expect(screen.queryByText('选择文件')).toBeNull();
   });
 });
