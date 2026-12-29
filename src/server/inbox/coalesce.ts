@@ -40,7 +40,7 @@ function protection(message: PendingInboxMessage) {
     .some(key => /^(?:(?:turn[-_])?(?:error|failed|failure|stopped|aborted|blocked|cancelled|canceled)|waiting[-_]user[-_]action|(?:pending|waiting|awaiting)[-_]approval)$/i.test(String(event[key]).trim()));
   return {
     urgentOrError: message.urgentOrError || event.urgentOrError === true || unsafeState
-      || message.text.trimStart().startsWith('[ERROR ')
+      || /^\[ERROR(?: |\])/.test(message.text.trimStart())
       || event.type === 'watch.error' || event.type === 'network.return_unavailable'
       || (event.status != null && String(event.status).trim().toLowerCase() !== 'ok')
       || (event.error != null && (typeof event.error !== 'string' || !!event.error.trim()))
@@ -132,6 +132,15 @@ type AdmissionOptions = {
   deadline?: number;
 };
 
+type GoalProbe = {
+  waiters: Array<{
+    admission: CoalescedInboxAdmission;
+    options: AdmissionOptions;
+    resolve: (result: Promise<DrainResponse>) => void;
+  }>;
+  settle: (dependent: boolean) => void;
+};
+
 function readNonNegativeInt(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
   const parsed = Number(raw);
@@ -154,7 +163,7 @@ export function resolveInboxCoalesceOptions(
 export class InboxEventCoalescer {
   private readonly config: Required<InboxCoalesceOptions>;
   private readonly batches = new Map<string, PendingBatch>();
-  private readonly probes = new Map<string, (dependent: boolean) => void>();
+  private readonly probes = new Map<string, GoalProbe>();
   private readonly tails = new Map<string, Promise<void>>();
 
   constructor(options: InboxCoalesceOptions = {}) {
@@ -174,23 +183,42 @@ export class InboxEventCoalescer {
   admit(admission: CoalescedInboxAdmission, options: AdmissionOptions = {}): Promise<DrainResponse> {
     const { message } = admission;
     const key = message.toSessionId;
-    // Never let a later urgent admission overtake a pending legacy Goal
-    // lookup. Settle the earlier item directly before admitting the new one.
-    this.probes.get(key)?.(true);
-    if (options.probeGoal && this.enabled && options.hasGoalDependency === undefined
+    const currentProbe = this.probes.get(key);
+    const probe = options.probeGoal;
+    if (probe && this.enabled && (options.hasGoalDependency ?? message.hasGoalDependency) === undefined
         && !options.urgentOrError && !options.hasInboxMeta && !options.hasDispatchGuard
         && !options.hasChannelHandoff && !options.hasDedicatedDisplay && isCoalescableInboxMessage(message)) {
-      const probe = options.probeGoal;
       return new Promise(resolve => {
-        const finish = (dependent: boolean) => {
-          if (this.probes.get(key) !== finish) return;
-          this.probes.delete(key);
-          resolve(this.admit(admission, { ...options, hasGoalDependency: dependent }));
+        const waiter = { admission, options, resolve };
+        if (currentProbe) {
+          currentProbe.waiters.push(waiter);
+          return;
+        }
+        const group: GoalProbe = {
+          waiters: [waiter],
+          settle: dependent => {
+            if (this.probes.get(key) !== group) return;
+            this.probes.delete(key);
+            clearTimeout(timer);
+            // Admit synchronously in FIFO order so ordinary results share one window.
+            for (const item of group.waiters) {
+              item.resolve(this.admit(item.admission, {
+                ...item.options, hasGoalDependency: dependent, probeGoal: undefined,
+              }));
+            }
+          },
         };
-        this.probes.set(key, finish);
-        void probe(key).then(finish, () => finish(true));
+        const timer = setTimeout(() => group.settle(true), 500);
+        this.probes.set(key, group);
+        try {
+          void probe(key).then(group.settle, () => group.settle(true));
+        } catch {
+          group.settle(true);
+        }
       });
     }
+    // A protected admission must neither wait for the probe nor overtake its group.
+    currentProbe?.settle(true);
     let batch = this.batches.get(key);
     // Only the first queue ID runs. Never lend its receipt authority across domains.
     if (batch && Boolean(batch.items[0].message.matterReceipt) !== Boolean(message.matterReceipt)) {
@@ -294,7 +322,7 @@ export class InboxEventCoalescer {
 
   /// Flush every open batch. Used on shutdown and by tests.
   async flushAll(): Promise<void> {
-    for (const finish of this.probes.values()) finish(true);
+    for (const group of this.probes.values()) group.settle(true);
     await Promise.all(Array.from(new Set([...this.batches.keys(), ...this.tails.keys()])).map((key) => this.flush(key)));
   }
 

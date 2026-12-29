@@ -12151,8 +12151,8 @@ description: >
             // runtime keeps accumulating work and never interrupts it.
             {
               isSessionBusy: () => engine.isBusy(),
-              // Older Rust transports omit the dependency bit. Goal views hide
-              // pendingWork, so conservatively bypass batching for any Goal.
+              // Without hasGoalDependency, the coalescer shares one Goal lookup per
+              // Session. Any Goal, lookup failure or 500 ms timeout bypasses batching.
               hasGoalDependency: async sessionId => {
                 try {
                   const query = new URLSearchParams({ sessionId });

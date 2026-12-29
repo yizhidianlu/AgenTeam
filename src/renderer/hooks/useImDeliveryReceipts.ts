@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 
-export type ImDeliveryStatus = 'sending' | 'sent' | 'failed';
+export type ImDeliveryStatus = 'sending' | 'sent' | 'failed' | 'suppressed';
 
 export interface ImDeliveryReceipt {
   sessionId: string;
@@ -58,7 +58,8 @@ export function resolveEffectiveImDeliveryReceipt(
 /** Aggregate receipts for a single message across one or more IM channels. */
 export function summarizeImDeliveryReceipts(
   receipts: readonly ImDeliveryReceipt[],
-): ImDeliverySummary {
+): ImDeliverySummary | null {
+  if (receipts.every(receipt => receipt.status === 'suppressed')) return null;
   let hasFailed = false;
   let hasSending = false;
   const failedRetryable: ImDeliveryReceipt[] = [];

@@ -357,3 +357,66 @@ it('never lets a stalled Goal lookup delay or reorder an error', async () => {
   await Promise.all([first, next]);
   expect(inject.mock.calls).toEqual([['first'], ['error']]);
 });
+
+describe('per-session Goal probes', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function burst(probeGoal: (key: string) => Promise<boolean>) {
+    const coalescer = new InboxEventCoalescer({ quietMs: 20 });
+    const inject = vi.fn<InjectMock>(async () => ({ queued: true }));
+    const send = (id: number, error = false) => {
+      const message = makeMessage({
+        messageId: String(id),
+        sessionEvent: { type: error ? 'watch.error' : 'send.result', targetSessionId: 'parent-1' } as PendingInboxMessage['sessionEvent'],
+      });
+      return coalescer.admit(makeAdmission(message, `<agenteam-session-event id="${id}"/>`, inject), { probeGoal });
+    };
+    return { inject, send, coalescer };
+  }
+
+  it('shares one in-flight probe and merges three passive events in arrival order', async () => {
+    const probe = vi.fn(async () => false);
+    const { send, inject } = burst(probe);
+    const done = Promise.all([send(1), send(2), send(3)]);
+    await vi.advanceTimersByTimeAsync(30);
+    await done;
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(inject.mock.calls).toEqual([['<agenteam-session-event id="1"/>\n\n<agenteam-session-event id="2"/>\n\n<agenteam-session-event id="3"/>']]);
+  });
+
+  it('dispatches each active Goal result directly and in order', async () => {
+    const probe = vi.fn(async () => true);
+    const { send, inject } = burst(probe);
+    await Promise.all([send(1), send(2)]);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(inject.mock.calls).toEqual([['<agenteam-session-event id="1"/>'], ['<agenteam-session-event id="2"/>']]);
+  });
+
+  it.each(['timeout', 'flushAll', 'rejection'])('settles the whole group directly on %s', async mode => {
+    const probe = vi.fn(() => mode === 'rejection' ? Promise.reject(new Error('offline')) : new Promise<boolean>(() => {}));
+    const { send, inject, coalescer } = burst(probe);
+    const done = Promise.all([send(1), send(2)]);
+    expect(probe).toHaveBeenCalledTimes(1);
+    if (mode === 'timeout') {
+      await vi.advanceTimersByTimeAsync(499);
+      expect(inject).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    if (mode === 'flushAll') await coalescer.flushAll();
+    await done;
+    expect(inject.mock.calls).toEqual([['<agenteam-session-event id="1"/>'], ['<agenteam-session-event id="2"/>']]);
+  });
+
+  it('preempts the entire group immediately on error and ignores a late result', async () => {
+    let finish!: (result: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    const probe = vi.fn(() => pending);
+    const { send, inject } = burst(probe);
+    await Promise.all([send(1), send(2), send(3, true)]);
+    expect(probe).toHaveBeenCalledTimes(1);
+    finish(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(inject.mock.calls).toEqual([1, 2, 3].map(id => [`<agenteam-session-event id="${id}"/>`]));
+  });
+});
