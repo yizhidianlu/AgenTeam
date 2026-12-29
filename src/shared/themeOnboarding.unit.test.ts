@@ -90,3 +90,25 @@ describe('runtime preference migration on empty disk', () => {
     expect(hasExistingUserConfig({ ...seed, ...extra })).toBe(true);
   });
 });
+
+describe('startup writes before onboarding', () => {
+  const implicit = { themeId: DEFAULT_THEME_ID, appearanceMode: 'system', themeSelectionExplicit: false };
+  it.each([
+    { agentChannelIndependenceMigrationV1: true, ...implicit },
+    { mcpEnabledServers: ['browser'] },
+    { mcpEnabledServers: [] },
+    { agents: [], agentRuntimePreferenceSchemaVersion: 1, mcpEnabledServers: ['browser'] },
+    { ...implicit, agents: [], agentRuntimePreferenceSchemaVersion: 1, mcpEnabledServers: ['browser'] },
+  ])('recognizes bootstrap data %j', raw => {
+    expect(hasExistingUserConfig(raw)).toBe(false);
+    expect(hasExistingUserConfig(raw, 1)).toBe(true);
+  });
+
+  it.each([
+    { agentChannelIndependenceMigrationV1: false }, { mcpEnabledServers: ['browser', 'custom'] },
+    { defaultProviderId: 'custom' }, { providerApiKeys: {} }, { agents: [{ id: 'owner' }] },
+    { themeSelectionExplicit: true }, { appearanceMode: 'dark' }, { themeId: 'custom' },
+  ])('preserves user history %j', extra => {
+    expect(hasExistingUserConfig({ ...implicit, agentChannelIndependenceMigrationV1: true, ...extra })).toBe(true);
+  });
+});
