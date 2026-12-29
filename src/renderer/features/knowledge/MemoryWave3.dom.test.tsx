@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/components/Toast';
@@ -947,7 +949,9 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
 
     // Invalid custom days (out of 1..=3650) shows readable error without firing IPC
     const customInput = screen.getByTestId('review-schedule-custom-input');
-    expect(customInput.className).not.toContain('w-24');
+    expect(customInput.classList.contains('inp-days')).toBe(true);
+    const memoryCss = fs.readFileSync(path.resolve(__dirname, 'memory.css'), 'utf8');
+    expect(memoryCss).toMatch(/\.mem-root\s+\.inp\.inp-days\s*\{[^}]*width:\s*14[0-9]px;[^}]*flex:\s*none;/s);
     fireEvent.change(customInput, {
       target: { value: '5000' },
     });

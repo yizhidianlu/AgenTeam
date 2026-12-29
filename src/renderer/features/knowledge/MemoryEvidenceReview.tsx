@@ -273,7 +273,7 @@ export function EvidenceReviewSection({
                 type="number"
                 min={1}
                 max={3650}
-                className="inp w-36"
+                className="inp inp-days"
                 aria-label={t('memory.ui.reviewCustomDaysPlaceholder')}
                 placeholder={t('memory.ui.reviewCustomDaysPlaceholder')}
                 value={customDays}

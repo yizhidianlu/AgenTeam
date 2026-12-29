@@ -1075,6 +1075,10 @@
 .mem-root .inp.inp-srch {
   padding-left: 32px;
 }
+.mem-root .inp.inp-days {
+  width: 144px;
+  flex: none;
+}
 .mem-root .err-ink {
   color: color-mix(in srgb, var(--error) 78%, var(--ink));
 }
