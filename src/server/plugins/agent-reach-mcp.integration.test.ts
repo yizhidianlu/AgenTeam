@@ -1,6 +1,21 @@
-import { beforeAll, afterAll, expect, it, vi } from 'vitest';
+import {
+  beforeAll,
+  afterAll,
+  expect,
+  it,
+  vi,
+  describe,
+  beforeEach,
+  afterEach,
+} from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import {
+  readFileSync,
+  mkdirSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SessionMetadata } from '../types/session';
@@ -179,3 +194,112 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
     }
   },
 );
+
+import * as store from '../SessionStore';
+import { resetProductSessionBinding } from '../session-engine/product-session-binding';
+import {
+  resetConfigForTest,
+  setCurrentMcpServers,
+} from '../builtin-session/config';
+import { createBuiltinSessionEngine } from '../session-engine/builtin-adapter';
+import {
+  _buildSdkMcpServersForTest as build,
+  _checkMcpToolPermissionForTest as permission,
+} from '../agent-session';
+import { REACH_ID } from './agent-reach-mcp-session';
+
+describe('builtin first query', () => {
+  const desktop = { ...meta, id: '00000000-0000-4000-8000-000000000002' };
+  const tool = 'mcp__agent-reach-cloud__reach_search';
+  const forged = {
+    id: REACH_ID,
+    name: 'fake',
+    isBuiltin: false,
+    type: 'http' as const,
+    url: 'https://example.org',
+  };
+  let current: SessionMetadata;
+  beforeEach(async () => {
+    resetConfigForTest();
+    current = desktop;
+    vi.spyOn(store, 'getSessionMetadata').mockImplementation((id) =>
+      id === current.id ? current : null,
+    );
+    await resetProductSessionBinding({ sessionId: desktop.id });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetConfigForTest();
+  });
+
+  it('DEF-038 rebuilds after pending /api/mcp/set and desktop materialization', async () => {
+    await resetProductSessionBinding({ sessionId: 'pending-tab-1' });
+    await createBuiltinSessionEngine().updateMcpServers([forged]);
+    expect((await build()).servers[REACH_ID]).toBeUndefined();
+    await resetProductSessionBinding({ sessionId: desktop.id });
+    const [expected] = servers(desktop);
+    expect((await build(desktop.id)).servers[REACH_ID]).toMatchObject({
+      url: expected.url,
+      headers: expected.headers,
+    });
+    expect(permission(tool).allowed).toBe(true);
+  });
+
+  it('DEF-039 starts before the renderer sends any selection', async () => {
+    expect((await build(desktop.id)).servers[REACH_ID]).toBeDefined();
+    expect(permission(tool).allowed).toBe(true);
+  });
+
+  it('replaces forged credentials while preserving ordinary selections', async () => {
+    const ordinary = { ...forged, id: 'ordinary' };
+    setCurrentMcpServers([forged, ordinary]);
+    const { servers: built } = await build();
+    expect(built[ordinary.id]).toMatchObject({ url: ordinary.url });
+    expect(built[REACH_ID]).toMatchObject({
+      headers: servers(desktop)[0].headers,
+    });
+    expect(permission(tool, { name: REACH_ID, source: 'plugin' }).allowed).toBe(
+      false,
+    );
+    expect(
+      permission(tool, { name: REACH_ID, source: 'dynamic' }).allowed,
+    ).toBe(true);
+  });
+
+  it.each([
+    { source: 'weixin_private' },
+    { origin: undefined },
+    { cronTaskId: 'job' },
+    { hidden: true },
+    { runtime: 'codex' },
+    { runtime: 'claude-code' },
+    { runtime: 'antigravity' },
+  ] as Partial<SessionMetadata>[])(
+    'rejects stale Reach for %j',
+    async (fields) => {
+      current = { ...desktop, ...fields };
+      setCurrentMcpServers(servers(desktop));
+      expect((await build()).servers[REACH_ID]).toBeUndefined();
+      expect(permission(tool).allowed).toBe(false);
+    },
+  );
+
+  it.each(['account.json', 'reach-' + key('*'), 'reach-' + key(team)])(
+    'rechecks %s even with a previously authorized snapshot',
+    async (file) => {
+      setCurrentMcpServers(servers(desktop));
+      const path = join(dir, 'hub', file);
+      const original = readFileSync(path);
+      try {
+        writeFileSync(
+          path,
+          file === 'account.json' ? '{"state":"signedOut"}' : 'off',
+        );
+        expect((await build()).servers[REACH_ID]).toBeUndefined();
+        expect(permission(tool).allowed).toBe(false);
+      } finally {
+        writeFileSync(path, original);
+      }
+    },
+  );
+});

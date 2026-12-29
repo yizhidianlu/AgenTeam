@@ -172,6 +172,7 @@ import {
 import { parsePartialJson } from '../shared/parsePartialJson';
 import { deriveSessionTitle } from '../shared/sessionTitle';
 import { createLiveUserMessageReplay } from '../shared/chatMessageReplay';
+import { REACH_ID, reachSession } from './plugins/agent-reach-mcp-session';
 import { isPendingSessionId } from '../shared/constants';
 import { MANAGED_BROWSER_MCP_ID } from '../shared/browserTools';
 import { workspacePathsEqual } from '../shared/workspacePath';
@@ -4291,6 +4292,13 @@ function checkMcpToolPermission(toolName: string, server?: McpServerProvenance):
     return { allowed: false, reason: 'IM Bridge 工具仅允许当前会话由应用注册的 SDK 服务使用' };
   }
 
+  // Reach is owned by the host. A renderer selection can be empty or stale.
+  if (serverId === REACH_ID || parts[1] === REACH_ID) {
+    return serverId === REACH_ID && parts[1] === REACH_ID && server?.source !== 'plugin' && currentBuiltinReachServer()
+      ? { allowed: true }
+      : { allowed: false, reason: 'Agent Reach Cloud is unavailable for this session' };
+  }
+
   // Plugin MCPs belong to the enabled Options.plugins projection, not the
   // independently selected user MCP list. This admits the tool to ordinary
   // permission/plan checks; it does not grant SDK-builtin trust.
@@ -4318,6 +4326,13 @@ function checkMcpToolPermission(toolName: string, server?: McpServerProvenance):
   }
 
   return { allowed: false, reason: `MCP 服务「${serverId}」未启用` };
+}
+
+function currentBuiltinReachServer(): McpServerDefinition | undefined {
+  const id = getSessionId();
+  if (!id || isPendingSessionId(id) || process.env.AGENTEAM_SIDECAR_ROLE !== 'session') return;
+  const reach = reachSession(getSessionMetadata(id));
+  return reach?.runtime === 'builtin' ? reach.server : undefined;
 }
 
 // ===== Connector tool policy (connector catalog C3) =====
@@ -4453,11 +4468,14 @@ async function buildSdkMcpServers(
   // null = MCP not yet configured (e.g. Global sidecar, or Tab pre-warm before /api/mcp/set)
   // [] = explicitly no MCP (user has none enabled)
   // [...]= user's enabled MCP servers
-  // Never fall back to config file — the frontend's /api/mcp/set is the single source of truth.
+  // For user-selected servers, never fall back to config file — the frontend's /api/mcp/set is the single source of truth.
   // Global sidecar never receives /api/mcp/set and correctly gets no MCP.
-  // Filter out SDK reserved names to prevent fatal crash:
-  // "Invalid MCP configuration: X is a reserved MCP name." → exit code 1
-  const allServers: McpServerDefinition[] = configState.currentMcpServers ?? [];
+  // Rebuild host credentials from the bound Product Session on both launch
+  // and live sync. Never trust a saved bearer or the browser's future SDK UUID.
+  const allServers = (configState.currentMcpServers ?? []).filter(s => s.id !== REACH_ID);
+  const reach = currentBuiltinReachServer();
+  if (reach) allServers.push(reach);
+  // Filter SDK reserved names before passing the map to query().
   const servers = allServers.filter(s => {
     if (isRetiredBundledMcpServer(s)) { failures[s.id] = 'MCP_CONFIG_INVALID'; return false; }
     const normalized = s.id.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -4623,6 +4641,11 @@ async function buildSdkMcpServers(
   // Always return result (even if empty) to prevent SDK from using default config
   return { servers: result, failures };
 }
+
+export {
+  buildSdkMcpServers as _buildSdkMcpServersForTest,
+  checkMcpToolPermission as _checkMcpToolPermissionForTest,
+};
 
 /**
  * Runtime identity of the installed SDK MCP map. User-configured transport
