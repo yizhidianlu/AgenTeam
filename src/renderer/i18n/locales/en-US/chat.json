@@ -73,6 +73,9 @@
     "removeReference": "Remove reference {{name}}",
     "addContext": "Add context",
     "useSkill": "Use skill",
+    "filesAndFolders": "Files and folders",
+    "chooseFile": "Choose files",
+    "chooseFolder": "Choose folder",
     "uploadFile": "Upload file",
     "referenceFolder": "Choose folder",
     "createProject": "New Team",
@@ -161,8 +164,8 @@
       "readOnly": "This Runtime manages plugins in its CLI configuration",
       "knowledgeHeader": "Knowledge Bases (This Session)"
     },
-    "cronEnabled": "Schedule enabled",
-    "cron": "Schedule",
+    "cronEnabled": "Automation enabled",
+    "cron": "Automation",
     "switchModel": "Switch model",
     "antigravityStatus": {
       "needsUpdate": "Update required",

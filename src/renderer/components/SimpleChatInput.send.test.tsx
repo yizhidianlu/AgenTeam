@@ -968,18 +968,18 @@ describe('SimpleChatInput send paths', () => {
     const onCronButtonClick = vi.fn();
     renderInput({ mode, onCronButtonClick });
 
-    expect(screen.queryByRole('button', { name: '定时任务' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '自动化任务' })).not.toBeInTheDocument();
 
     await user.click(screen.getByTitle('添加上下文'));
 
-    const cronButton = screen.getByRole('button', { name: '定时任务' });
+    const cronButton = screen.getByRole('button', { name: '自动化任务' });
     expect(cronButton.querySelector('.app-icon-timer')).toBeInTheDocument();
     expect(cronButton.closest('.composer-toolbar-menu-enter')).toBeInTheDocument();
 
     await user.click(cronButton);
 
     expect(onCronButtonClick).toHaveBeenCalledOnce();
-    expect(screen.queryByRole('button', { name: '定时任务' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '自动化任务' })).not.toBeInTheDocument();
   });
 
   it.each([
@@ -993,7 +993,7 @@ describe('SimpleChatInput send paths', () => {
     await user.click(screen.getByTitle('添加上下文'));
 
     // The menu is open in both modes; only the team-creation entry differs.
-    expect(screen.getByRole('button', { name: '上传文件' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '文件和文件夹' })).toBeInTheDocument();
     if (expected) {
       expect(screen.getByRole('button', { name: '新建团队' })).toBeInTheDocument();
     } else {
@@ -1024,7 +1024,7 @@ describe('SimpleChatInput send paths', () => {
     try {
       renderInput({ mode: 'launcher' });
       await user.click(screen.getByTitle('添加上下文'));
-      expect(screen.getByRole('button', { name: '选文件夹' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '文件和文件夹' })).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: '新建团队' }));
       expect(onOpenNewProject).toHaveBeenCalledTimes(1);
       expect(document.querySelectorAll('.composer-toolbar-menu-enter')).toHaveLength(0);
@@ -1809,7 +1809,7 @@ describe('SimpleChatInput send paths', () => {
   it('renders launcher input chrome in English when the UI language is English', async () => {
     await i18n.changeLanguage('en-US');
     const user = userEvent.setup();
-    renderInput({ mode: 'launcher', providerAvailable: true });
+    renderInput({ mode: 'launcher', providerAvailable: true, onCronButtonClick: vi.fn() });
 
     expect(screen.getByPlaceholderText('Dispatch a task, use @ to specify an agent')).toBeInTheDocument();
     expect(screen.getByTitle('Add context')).toBeInTheDocument();
@@ -1819,9 +1819,11 @@ describe('SimpleChatInput send paths', () => {
 
     await user.click(screen.getByTitle('Add context'));
     expect(screen.queryByText('Reference file')).not.toBeInTheDocument();
+    expect(screen.getByText('Automation')).toBeVisible();
+    await user.click(screen.getByText('Files and folders'));
     expect(screen.getByText('Choose folder')).toBeInTheDocument();
     expect(screen.getByText('Use skill')).toBeInTheDocument();
-    expect(screen.getByText('Upload file')).toBeInTheDocument();
+    expect(screen.getByText('Choose files')).toBeInTheDocument();
 
     await user.click(screen.getByTitle('Switch execution mode'));
     expect(screen.getByText('Session mode')).toBeInTheDocument();
