@@ -215,7 +215,6 @@ import { ProviderDefaultsSection } from './sections/ProviderDefaultsSection';
 import { clampEffortForProviderModel } from '@/utils/reasoningEffortClamp';
 import { ExternalCliSettingsSection } from './sections/ExternalCliSettingsSection';
 import { PluginsHubPage } from '@/features/plugins/PluginsHubPage';
-import codexModelSelectorOnboarding from '@/assets/onboarding/codex-model-selector.png';
 
 type ManagedCodexLoginStatus =
   | 'idle'
@@ -4089,11 +4088,6 @@ export default function Settings({
                     </p>
                   </div>
                 </div>
-                <img
-                  src={codexModelSelectorOnboarding}
-                  alt={tSettings('providers.loginDialog.codexModelSelectorAlt')}
-                  className="mx-auto mt-5 block h-auto w-full max-w-xs rounded-xl border border-[var(--line-subtle)]"
-                />
               </section>
             )}
             {(state.status === 'cancelled' || state.status === 'error') && (
