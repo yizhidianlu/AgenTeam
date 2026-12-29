@@ -62,6 +62,8 @@ const mocks = vi.hoisted(() => {
   return {
     projectA,
     projectB,
+    projects: [projectA, projectB],
+    updateConfig: vi.fn(async () => undefined),
     agentA,
     agentB,
     provider,
@@ -363,7 +365,7 @@ vi.mock('@/hooks/useConfig', () => ({
       enabledOfficialToolIds: [],
       officialToolSettings: {},
     },
-    projects: [mocks.projectA, mocks.projectB],
+    projects: mocks.projects,
     providers: [mocks.provider],
     isLoading: false,
     error: null,
@@ -373,7 +375,7 @@ vi.mock('@/hooks/useConfig', () => ({
     patchProject: vi.fn(async () => undefined),
     touchProject: vi.fn(async () => undefined),
     refreshProviders: vi.fn(),
-    updateConfig: vi.fn(async () => undefined),
+    updateConfig: mocks.updateConfig,
     refreshConfig: vi.fn(async () => undefined),
   }),
   useConfigActions: () => ({
@@ -387,7 +389,7 @@ vi.mock('@/hooks/useConfig', () => ({
       defaultProviderId: mocks.provider.id,
       agents: [mocks.agentA, mocks.agentB],
     },
-    projects: [mocks.projectA, mocks.projectB],
+    projects: mocks.projects,
     providers: [mocks.provider],
     apiKeys: { 'provider-1': 'key' },
     providerVerifyStatus: { 'provider-1': { status: 'valid' } },
@@ -464,7 +466,7 @@ vi.mock('@/config/useConfigData', async (importOriginal) => ({
       enabledOfficialToolIds: [],
       officialToolSettings: {},
     },
-    projects: [mocks.projectA, mocks.projectB],
+    projects: mocks.projects,
     providers: [mocks.provider],
     isLoading: false,
     error: null,
@@ -628,6 +630,8 @@ import App from './App';
 
 function latestSidebarProps() {
   return mocks.sidebarProps[mocks.sidebarProps.length - 1] as {
+    onNewAgentPanelOpenChange: (open: boolean) => void;
+    onWorkspaceCreated?: (project: typeof mocks.projectB, opensSession: boolean) => void;
     activeTab: Tab | undefined;
     activeWorkspacePath: string | null;
   };
@@ -639,6 +643,46 @@ describe('App project row new-task routing', () => {
     clearAllComposerDrafts();
     vi.clearAllMocks();
     mocks.sidebarProps.length = 0;
+    mocks.projects = [mocks.projectA, mocks.projectB];
+  });
+
+  it('selects a newly created team after the catalog catches up without repinning the default', async () => {
+    mocks.projects = [mocks.projectA];
+    renderWithTheme(<App />);
+    await screen.findByRole('textbox', {}, { timeout: 8000 });
+    await waitFor(() => expect(latestSidebarProps().activeWorkspacePath).toBe(mocks.projectA.path));
+    act(() => latestSidebarProps().onNewAgentPanelOpenChange(true));
+    act(() => latestSidebarProps().onWorkspaceCreated?.(mocks.projectB, false));
+    mocks.projects = [mocks.projectB, mocks.projectA];
+    act(() => latestSidebarProps().onNewAgentPanelOpenChange(false));
+    await waitFor(() => expect(latestSidebarProps().activeWorkspacePath).toBe(mocks.projectB.path));
+    expect(screen.getByTitle(mocks.projectB.path)).toBeInTheDocument();
+    expect(mocks.updateConfig).not.toHaveBeenCalledWith(expect.objectContaining({ defaultWorkspacePath: expect.anything() }));
+  });
+
+  it('selects the template team when returning from its lead session', async () => {
+    renderWithTheme(<App />);
+    await screen.findByTitle(mocks.projectA.path, {}, { timeout: 8000 });
+    act(() => {
+      latestSidebarProps().onWorkspaceCreated?.(mocks.projectB, true);
+      fireEvent.click(screen.getByTestId('sidebar-open-session'));
+    });
+    await screen.findByTestId('chat-page');
+    fireEvent.click(screen.getByTestId('sidebar-new-chat'));
+    await screen.findByTitle(mocks.projectB.path);
+  });
+
+  it('respects an explicit project choice after opening the template session', async () => {
+    renderWithTheme(<App />);
+    await screen.findByTitle(mocks.projectA.path, {}, { timeout: 8000 });
+    act(() => {
+      latestSidebarProps().onWorkspaceCreated?.(mocks.projectB, true);
+      fireEvent.click(screen.getByTestId('sidebar-open-session'));
+    });
+    await screen.findByTestId('chat-page');
+    fireEvent.click(screen.getByTestId('sidebar-project-a-new-task'));
+    await screen.findByTitle(mocks.projectA.path);
+    expect(latestSidebarProps().activeWorkspacePath).toBe(mocks.projectA.path);
   });
 
   it('opens Launcher with the clicked project selected without calling handleLaunchProject or creating a pending Chat', async () => {
