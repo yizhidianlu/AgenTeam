@@ -559,7 +559,7 @@
     "team": {
       "title": "New Team",
       "detailTitle": "New Team",
-      "locationLabel": "Location",
+      "locationLabel": "Workspace",
       "locationDefault": "Default location",
       "locationNew": "New folder",
       "locationExisting": "Existing folder",

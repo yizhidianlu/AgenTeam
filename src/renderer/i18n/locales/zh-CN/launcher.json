@@ -559,7 +559,7 @@
     "team": {
       "title": "新建团队",
       "detailTitle": "新建团队",
-      "locationLabel": "位置",
+      "locationLabel": "工作区位置",
       "locationDefault": "默认位置",
       "locationNew": "新建文件夹",
       "locationExisting": "已有文件夹",
