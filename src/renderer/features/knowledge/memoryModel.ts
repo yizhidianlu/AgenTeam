@@ -87,7 +87,358 @@ export type SourceSetting = {
   redactionFields: string[];
   viaKnowledgeBases: SourceSettingViaKb[];
   teamAccessReadOnly: boolean;
+  version?: string;
+  icon?: string;
+  identity?: { externalIdField: string; revisionStrategy: string };
+  complianceNote?: string | null;
 };
+
+export type CollectedMailSummary = {
+  totalCollected: number;
+  accountCounts: Record<string, number>;
+};
+
+export type WatchedFoldersSummary = {
+  totalFolders: number;
+  enabledFolders: number;
+};
+
+export type ReviewSummary = {
+  globalReviewIntervalDays: number | null;
+  scheduledItemCount: number;
+  dueScheduledCount: number;
+};
+
+export type MailLiveSearchRequest = {
+  account?: string;
+  mailbox?: string;
+  query?: string;
+  terms?: string[];
+  windowDays?: number;
+  sinceMs?: number;
+  unseenOnly?: boolean;
+  limit?: number;
+};
+
+export type MailLiveSearchAccountStatus = {
+  account: string;
+  mailbox: string;
+  uidValidity: number;
+  count: number;
+  error: string | null;
+};
+
+export type MailLiveSearchItem = {
+  account: string;
+  mailbox: string;
+  uid: number;
+  uidValidity: number;
+  remoteId: string;
+  subject: string;
+  from: string;
+  dateMs: number;
+  unread: boolean;
+  collected: boolean;
+  collectedId: string | null;
+  untrusted: boolean;
+};
+
+export type MailLiveSearchResult = {
+  accounts: MailLiveSearchAccountStatus[];
+  items: MailLiveSearchItem[];
+  total: number;
+  untrusted: boolean;
+};
+
+export type MailCollectRequest = {
+  account: string;
+  mailbox: string;
+  uid: number;
+  uidValidity: number;
+};
+
+export type CollectedMailItem = {
+  collectedId: string;
+  account: string;
+  mailbox: string;
+  uid: number;
+  uidValidity: number;
+  remoteId: string;
+  subject: string;
+  from: string;
+  dateMs: number;
+  collectedAtMs: number;
+  attachmentCount: number;
+  poolSourceId: string;
+  selfOnly: boolean;
+  untrusted: boolean;
+};
+
+export type MailCollectResult = {
+  alreadyCollected: boolean;
+  item: CollectedMailItem;
+};
+
+export type CollectedMailListRequest = {
+  account?: string;
+  fromMs?: number;
+  toMs?: number;
+  cursor?: string | null;
+  limit?: number;
+};
+
+export type CollectedMailListResult = {
+  items: CollectedMailItem[];
+  nextCursor: string | null;
+  total: number;
+};
+
+export type CollectedMailAttachment = {
+  fileName?: string;
+  name?: string;
+  contentType?: string;
+  sizeBytes?: number;
+};
+
+export type CollectedMailDetail = CollectedMailItem & {
+  to?: string;
+  cc?: string;
+  replyTo?: string;
+  text: string;
+  attachments?: CollectedMailAttachment[];
+  untrustedWrapper?: string;
+};
+
+export type CollectedMailSearchRequest = {
+  query: string;
+  account?: string;
+  limit?: number;
+};
+
+export type CollectedMailSearchHit = {
+  collectedId: string;
+  account: string;
+  subject: string;
+  from: string;
+  dateMs: number;
+  snippet: string;
+  untrusted: boolean;
+};
+
+export type CollectedMailSearchResult = {
+  items: CollectedMailSearchHit[];
+  total: number;
+};
+
+export type MailUncollectResult = {
+  collectedId: string;
+  uncollected: boolean;
+};
+
+export type WatchedFolderSourceKind =
+  | 'auto'
+  | 'local_folder'
+  | 'calendar'
+  | 'readwise'
+  | 'notion';
+
+export type WatchedFolderConfig = {
+  folderId: string;
+  path: string;
+  pathKey: string;
+  label: string;
+  sourceKind: WatchedFolderSourceKind | string;
+  enabled: boolean;
+  createdAtMs: number;
+  lastScanAtMs: number | null;
+  fileCount: number;
+};
+
+export type WatchedFolderAddRequest = {
+  path: string;
+  label?: string;
+  sourceKind?: WatchedFolderSourceKind;
+  scanImmediately?: boolean;
+};
+
+export type WatchedFolderScanResult = {
+  added: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  removed: number;
+  folders: WatchedFolderConfig[];
+};
+
+export type WatchedFolderAddResult = {
+  folder: WatchedFolderConfig;
+  scan?: WatchedFolderScanResult | null;
+};
+
+export type WatchedFolderListResult = {
+  folders: WatchedFolderConfig[];
+  total: number;
+};
+
+export type WatchedFolderRemoveResult = {
+  folderId: string;
+  removed: boolean;
+  retainArchived: boolean;
+  purgedSources: number;
+};
+
+export type SourceImportSourceId = 'calendar' | 'readwise' | 'notion' | 'local_folder';
+
+export type SourceImportRequest = {
+  sourceId: SourceImportSourceId;
+  filePath?: string;
+  zipBase64?: string;
+  text?: string;
+  fileName?: string;
+};
+
+export type SourceImportDiagnostic = {
+  code?: string;
+  fileName?: string;
+  reason?: string;
+  message?: string;
+};
+
+export type SourceImportResult = {
+  sourceId: string;
+  added: number;
+  updated: number;
+  unchanged: number;
+  total: number;
+  sourceIds: string[];
+  diagnostics: Array<string | SourceImportDiagnostic>;
+};
+
+export type EvidenceAuditReason =
+  | 'original_missing'
+  | 'evidence_changed'
+  | 'review_due'
+  | 'source_removed';
+
+export type ReviewScheduleItem = {
+  intervalDays: number;
+  lastReviewedAtMs: number | null;
+  nextReviewAtMs: number | null;
+};
+
+export type ReviewSchedule = {
+  globalReviewIntervalDays: number | null;
+  items: Record<string, ReviewScheduleItem>;
+};
+
+export type SetReviewScheduleRequest = {
+  globalReviewIntervalDays?: number | null;
+  entryId?: string;
+  intervalDays?: number | null;
+};
+
+export type EvidenceAuditRequest = {
+  owner?: string;
+  reason?: 'all' | EvidenceAuditReason;
+};
+
+export type EvidenceAuditItem = {
+  id: string;
+  title: string;
+  owner: string;
+  status: string;
+  reasons: EvidenceAuditReason[];
+  evidenceRefs: string[];
+  lastReviewedAtMs: number | null;
+  nextReviewAtMs: number | null;
+};
+
+export type EvidenceAuditCounts = {
+  totalScanned: number;
+  needsAttention: number;
+  originalMissing: number;
+  evidenceChanged: number;
+  reviewDue: number;
+  sourceRemoved: number;
+};
+
+export type EvidenceAuditResult = {
+  items: EvidenceAuditItem[];
+  counts: EvidenceAuditCounts;
+};
+
+export type ConfirmEvidenceReviewResult = {
+  id: string;
+  decision: 'keep_valid';
+  status: string;
+  evidenceRefs: string[];
+  lastReviewedAtMs: number | null;
+  nextReviewAtMs: number | null;
+};
+
+export const memoryWave3Client = {
+  mailLiveSearch: (request: MailLiveSearchRequest = {}) =>
+    invoke<MailLiveSearchResult>('cmd_memory_mail_live_search', { request }),
+  mailCollect: (request: MailCollectRequest) =>
+    invoke<MailCollectResult>('cmd_memory_mail_collect', { request }),
+  mailListCollected: (request: CollectedMailListRequest = {}) =>
+    invoke<CollectedMailListResult>('cmd_memory_mail_list_collected', { request }),
+  mailGetCollected: (collectedId: string) =>
+    invoke<CollectedMailDetail>('cmd_memory_mail_get_collected', { collectedId }),
+  mailSearchCollected: (request: CollectedMailSearchRequest) =>
+    invoke<CollectedMailSearchResult>('cmd_memory_mail_search_collected', { request }),
+  mailUncollect: (collectedId: string) =>
+    invoke<MailUncollectResult>('cmd_memory_mail_uncollect', { collectedId }),
+  watchedFolderAdd: (request: WatchedFolderAddRequest) =>
+    invoke<WatchedFolderAddResult>('cmd_memory_watched_folder_add', { request }),
+  watchedFolderList: () =>
+    invoke<WatchedFolderListResult>('cmd_memory_watched_folder_list'),
+  watchedFolderSetEnabled: (folderId: string, enabled: boolean) =>
+    invoke<{ folder: WatchedFolderConfig }>('cmd_memory_watched_folder_set_enabled', {
+      folderId,
+      enabled,
+    }),
+  watchedFolderScan: (folderId?: string) =>
+    invoke<WatchedFolderScanResult>(
+      'cmd_memory_watched_folder_scan',
+      folderId ? { folderId } : {},
+    ),
+  watchedFolderRemove: (folderId: string, retainArchived = true) =>
+    invoke<WatchedFolderRemoveResult>('cmd_memory_watched_folder_remove', {
+      folderId,
+      retainArchived,
+    }),
+  sourceImport: (request: SourceImportRequest) =>
+    invoke<SourceImportResult>('cmd_memory_source_import', { request }),
+  evidenceAudit: (request: EvidenceAuditRequest = {}) =>
+    invoke<EvidenceAuditResult>('cmd_memory_evidence_audit', { request }),
+  getReviewSchedule: () =>
+    invoke<ReviewSchedule>('cmd_memory_get_review_schedule'),
+  setReviewSchedule: (request: SetReviewScheduleRequest) =>
+    invoke<ReviewSchedule>('cmd_memory_set_review_schedule', { request }),
+  confirmEvidenceReview: (id: string, decision: 'keep_valid' = 'keep_valid') =>
+    invoke<ConfirmEvidenceReviewResult>('cmd_memory_confirm_evidence_review', {
+      request: { id, decision },
+    }),
+};
+
+export function memoryWave3ErrorText(err: unknown, t: (key: string) => string): string {
+  const code = knowledgeErrorCode(err);
+  switch (code) {
+    case 'KB_INVALID_INPUT':
+      return t('memory.ui.w3ErrInvalidInput');
+    case 'KB_ACCESS_DENIED':
+      return t('memory.ui.w3ErrAccessDenied');
+    case 'KB_NOT_FOUND':
+      return t('memory.ui.w3ErrNotFound');
+    case 'KB_LIMIT_EXCEEDED':
+      return t('memory.ui.w3ErrLimitExceeded');
+    case 'KB_STORE_UNAVAILABLE':
+      return t('memory.ui.w3ErrStoreUnavailable');
+    default:
+      return t('memory.failed');
+  }
+}
 
 export type SourceSettingUpdateResult = {
   source: SourceSetting;
@@ -294,6 +645,9 @@ type BootstrapPayload = {
   catalog: Catalog[];
   archiveSummary?: ArchiveSummary;
   sourceSettings?: SourceSetting[];
+  collectedMailSummary?: CollectedMailSummary;
+  watchedFoldersSummary?: WatchedFoldersSummary;
+  reviewSummary?: ReviewSummary;
 };
 
 function isBootstrapPayload(res: unknown): res is BootstrapPayload {
@@ -328,6 +682,13 @@ function buildMemoryData(
   catalog: Catalog[],
   archiveSummary: ArchiveSummary = { totalConversations: 0, platformCounts: {} },
   sourceSettings: SourceSetting[] = [],
+  collectedMailSummary: CollectedMailSummary = { totalCollected: 0, accountCounts: {} },
+  watchedFoldersSummary: WatchedFoldersSummary = { totalFolders: 0, enabledFolders: 0 },
+  reviewSummary: ReviewSummary = {
+    globalReviewIntervalDays: null,
+    scheduledItemCount: 0,
+    dueScheduledCount: 0,
+  },
 ) {
   const teams = new Map<string, string>();
   for (const p of profiles.profiles)
@@ -345,6 +706,9 @@ function buildMemoryData(
     access,
     archiveSummary,
     sourceSettings,
+    collectedMailSummary,
+    watchedFoldersSummary,
+    reviewSummary,
   };
 }
 
@@ -395,6 +759,13 @@ export async function loadMemory() {
         boot.catalog,
         boot.archiveSummary ?? { totalConversations: 0, platformCounts: {} },
         Array.isArray(boot.sourceSettings) ? boot.sourceSettings : [],
+        boot.collectedMailSummary ?? { totalCollected: 0, accountCounts: {} },
+        boot.watchedFoldersSummary ?? { totalFolders: 0, enabledFolders: 0 },
+        boot.reviewSummary ?? {
+          globalReviewIntervalDays: null,
+          scheduledItemCount: 0,
+          dueScheduledCount: 0,
+        },
       );
       if (epoch === vaultEpoch) {
         cachedMemory = data;

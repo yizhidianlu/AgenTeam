@@ -370,6 +370,9 @@
 .mem-root .mcard.err-accent {
   border-color: color-mix(in srgb, var(--error) 34%, var(--cd-line));
 }
+.mem-root .mcard.warn-accent .chip-tag.err {
+  color: color-mix(in srgb, var(--error) 58%, var(--ink));
+}
 
 /* 顶部工具卡与概览头卡 */
 .mem-root .toolbar-card {
@@ -1071,6 +1074,10 @@
 }
 .mem-root .inp.inp-srch {
   padding-left: 32px;
+}
+.mem-root .inp.inp-days {
+  width: 144px;
+  flex: none;
 }
 .mem-root .err-ink {
   color: color-mix(in srgb, var(--error) 78%, var(--ink));

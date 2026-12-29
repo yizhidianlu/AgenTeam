@@ -27,6 +27,7 @@ import {
   isFeed,
   loadMemory,
   sources,
+  type CollectedMailItem,
   type Data,
   type EvidenceStatus,
   type ExternalArchiveConversation,
@@ -47,6 +48,9 @@ import {
   Me,
   SearchResults,
 } from './MemoryViews';
+import { CollectedMailDetailDrawerBody } from './MemoryMailView';
+import { OfficialSourcesSection, WatchedFoldersSection } from './MemorySourcesSection';
+import { EntryReviewScheduleCard, EvidenceReviewSection } from './MemoryEvidenceReview';
 import {
   ExternalArchiveDetailDrawerBody,
   ExternalArchiveView,
@@ -93,6 +97,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }
   const [kb, setKb] = useState<string | null>(null);
   const [archiveDetail, setArchiveDetail] = useState<ExternalArchiveConversation | null>(null);
+  const [collectedMailDetail, setCollectedMailDetail] = useState<CollectedMailItem | null>(null);
   const [exportArchiveIds, setExportArchiveIds] = useState<string[]>([]);
   const [widenScopeRetry, setWidenScopeRetry] = useState<(() => Promise<unknown>) | null>(null);
   const [busy, wait] = useState(false);
@@ -160,6 +165,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   function reset() {
     focus(undefined);
     setArchiveDetail(null);
+    setCollectedMailDetail(null);
     view('');
     compare(undefined);
     counts(undefined);
@@ -777,9 +783,37 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         }}
                       />
                       {source === 'mail' ? (
-                        <MailView mailState={mailState} mailFailed={mailFailed} />
+                        <MailView
+                          mailState={mailState}
+                          mailFailed={mailFailed}
+                          data={data}
+                          selectedCollectedId={
+                            drawer === 'collectedMail' ? collectedMailDetail?.collectedId : undefined
+                          }
+                          onInspectCollected={(item) => {
+                            setCollectedMailDetail(item);
+                            side('collectedMail');
+                          }}
+                          onUnlockVault={() => dialog('vault')}
+                          onChanged={refresh}
+                        />
                       ) : (
-                        feedRows(data)
+                        <>
+                          {source === 'all' && (
+                            <>
+                              <OfficialSourcesSection
+                                data={data}
+                                onSelectSource={(next) => {
+                                  reset();
+                                  choose(next);
+                                }}
+                                onChanged={refresh}
+                              />
+                              <WatchedFoldersSection data={data} onChanged={refresh} />
+                            </>
+                          )}
+                          {feedRows(data)}
+                        </>
                       )}
                     </>
                   ) : owner === 'pending' ? (
@@ -868,6 +902,26 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                           </div>
                         </div>
                       )}
+                      {(owner === 'all' || owner.startsWith('team:')) && (
+                        <EvidenceReviewSection
+                          data={data}
+                          scopeOwner={owner}
+                          onEditItem={(id) => {
+                            const target = data.rows.find((r) => r.id === id);
+                            if (target) {
+                              focus(target);
+                              dialog('edit');
+                            }
+                          }}
+                          onForgetItem={(id, triggerEl) => {
+                            const target = data.rows.find((r) => r.id === id);
+                            if (target) {
+                              void requestForget(target, triggerEl);
+                            }
+                          }}
+                          onChanged={refresh}
+                        />
+                      )}
                       {owner !== 'archive' &&
                         ['long', 'topics', 'conclusions'].map((c) => {
                           const items = rows.filter(
@@ -938,7 +992,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                             ? t('memory.ui.view')
                             : drawer === 'archive'
                               ? archiveDetail?.title
-                              : detail?.title}
+                              : drawer === 'collectedMail'
+                                ? collectedMailDetail?.subject
+                                : detail?.title}
                     </h3>
                   </div>
 
@@ -963,6 +1019,19 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         archiveId={archiveDetail.archiveId}
                         locked={data.privacy.locked}
                         onUnlockVault={() => dialog('vault')}
+                      />
+                    ) : drawer === 'collectedMail' && collectedMailDetail ? (
+                      <CollectedMailDetailDrawerBody
+                        item={collectedMailDetail}
+                        locked={data.privacy.locked}
+                        teams={data.teams}
+                        onUnlockVault={() => dialog('vault')}
+                        onWidenScope={requestWidenScope}
+                        onUncollected={() => {
+                          setCollectedMailDetail(null);
+                          show('');
+                        }}
+                        onChanged={refresh}
                       />
                     ) : (
                       detail && (
@@ -1054,6 +1123,13 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                               </dd>
                             </dl>
                           </div>
+
+                          {!isFeed(detail) &&
+                            detail.origin !== 'profile' &&
+                            detail.category !== 'journal' &&
+                            detail.state !== 'pending' && (
+                              <EntryReviewScheduleCard entryId={detail.id} onChanged={refresh} />
+                            )}
 
                           {(detail.category === 'journal' ||
                             detail.origin === 'profile' ||
@@ -1318,7 +1394,18 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 onClick={() => {
                   const task = widenScopeRetry;
                   setWidenScopeRetry(null);
-                  void run(task);
+                  void (async () => {
+                    wait(true);
+                    try {
+                      await task();
+                      await refresh();
+                    } catch {
+                      await refresh();
+                      fail(true);
+                    } finally {
+                      wait(false);
+                    }
+                  })();
                 }}
               >
                 {t('memory.ui.widenScopeConfirm')}

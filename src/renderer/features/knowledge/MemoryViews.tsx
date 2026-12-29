@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { getMailSettings, type MailSettingsAccount, type MailSettingsState } from '@/config/services/mailAccountService';
+import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { useConfigDataOptional } from '@/config/useConfigData';
 import { useEffect, useState } from 'react';
@@ -12,8 +12,6 @@ import {
   NotebookIcon,
   SettingsIcon,
 } from '@/components/icons';
-import gmailLogo from '@/plugin-marketplace/plugins/google-gmail/assets/logo.svg';
-import qqLogo from '@/components/ImSettings/assets/qqbot.svg';
 import {
   center,
   isFeed,
@@ -61,15 +59,7 @@ function sourceStatusLabel(status: SourceEffectiveStatus, t: (k: string) => stri
   }
 }
 
-function MailProviderLogo({ provider }: { provider: MailSettingsAccount['provider'] }) {
-  if (provider === 'gmail') {
-    return <img src={gmailLogo} alt="" width={20} height={20} />;
-  }
-  if (provider === 'qq') {
-    return <img src={qqLogo} alt="" width={20} height={20} />;
-  }
-  return <MailIcon className="h-5 w-5" />;
-}
+export { MailView } from './MemoryMailView';
 
 export function Avatar({ id }: { id?: string }) {
   const config = useConfigDataOptional();
@@ -820,206 +810,7 @@ export function SearchResults({
   );
 }
 
-/**
- * Single merged Mail view under External Plugins.
- * Only renders capabilities backed by real Rust commands (`cmd_mail_settings`):
- * 1) Connection & authorization overview card
- * 2) Connected multi-account cards (or compact empty guide)
- * 3) Saved emails section (compact empty state when 0; no fake server live-search bar)
- */
-export function MailView({
-  mailState,
-  mailFailed = false,
-}: {
-  mailState?: MailSettingsState;
-  mailFailed?: boolean;
-} = {}) {
-  const { t } = useTranslation('launcher');
-  const [localState, setLocalState] = useState<MailSettingsState>();
-  const [localFailed, setLocalFailed] = useState(false);
-
-  useEffect(() => {
-    if (mailState !== undefined || mailFailed) return;
-    let active = true;
-    void getMailSettings().then(
-      (s) => {
-        if (active) setLocalState(s);
-      },
-      () => {
-        if (active) setLocalFailed(true);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [mailState, mailFailed]);
-
-  const state = mailState ?? localState;
-  const failed = mailFailed || localFailed;
-  const accounts = state?.accounts ?? [];
-  const enabledCount = accounts.filter((a) => a.enabled && !a.reauthorizationRequired).length;
-  const reauthCount = accounts.filter((a) => a.reauthorizationRequired).length;
-  const activeTaskCount =
-    state?.authorizedTaskViews?.filter((task) => task.status === 'active').length ?? 0;
-
-  return (
-    <div className="sec-block" data-testid="mail-merged-view">
-      {/* 1. Connection & authorization overview card */}
-      <section className="mcard hero-card">
-        <div className="hero-top">
-          <span className="hero-glyph">
-            <MailIcon className="h-5 w-5" />
-          </span>
-          <div className="hero-title-blk">
-            <h2>{t('memory.ui.mail')}</h2>
-            {failed ? (
-              <span className="chip-tag err">{t('memory.ui.unavailable')}</span>
-            ) : !state ? (
-              <span className="chip-tag">{t('memory.ui.loading')}</span>
-            ) : (
-              <>
-                {enabledCount === 0 && reauthCount === 0 && (
-                  <span className="chip-tag">{t('memory.ui.mailNotConnected')}</span>
-                )}
-                {enabledCount > 0 && (
-                  <span className="chip-tag ok num">
-                    <i className="sdot ok" />
-                    {t('memory.ui.mailAvailableCount', { count: enabledCount })}
-                  </span>
-                )}
-                {reauthCount > 0 && (
-                  <span className="chip-tag warn num">
-                    <i className="sdot warn" />
-                    {t('memory.ui.mailReauthCount', { count: reauthCount })}
-                  </span>
-                )}
-              </>
-            )}
-            <span className="chip-tag ro">{t('memory.ui.direct')}</span>
-          </div>
-          <div className="hero-actions">
-            <button type="button" className="btn sm" onClick={openMailGrants}>
-              {t('memory.ui.grants')}
-            </button>
-            <button type="button" className="btn sm" onClick={plugins}>
-              {t('memory.ui.pluginCenter')}
-            </button>
-          </div>
-        </div>
-        {state?.accessPolicy && (
-          <div className="hero-meta-bar">
-            <span>
-              {t('memory.ui.delegation')} ·{' '}
-              <strong>
-                {state.accessPolicy.allowSameTeamDelegation
-                  ? t('memory.ui.allowed')
-                  : t('memory.ui.off')}
-              </strong>
-            </span>
-            <span>·</span>
-            <span>
-              {t('memory.ui.mailPrivateIm')} ·{' '}
-              <strong>
-                {state.accessPolicy.allowPrivateIm ? t('memory.ui.allowed') : t('memory.ui.off')}
-              </strong>
-            </span>
-            <span>·</span>
-            <span className="num">
-              {t('memory.ui.mailTasksAuthorized', { count: activeTaskCount })}
-            </span>
-          </div>
-        )}
-      </section>
-
-      {/* 2. Connected multi-mailbox account cards (read-only until saved-mail query backend lands) */}
-      <section className="sec-block">
-        <div className="sec-hd">
-          <h3>
-            {t('memory.ui.mailAccounts')} <span className="cnt">{accounts.length}</span>
-          </h3>
-        </div>
-        {accounts.length > 0 ? (
-          <div className="acct-grid">
-            {accounts.map((acc) => {
-              const statusClass = acc.reauthorizationRequired
-                ? 'warn'
-                : acc.enabled
-                  ? 'ok'
-                  : '';
-              const statusText = acc.reauthorizationRequired
-                ? t('memory.ui.reauth')
-                : acc.enabled
-                  ? t('memory.ui.enabled')
-                  : t('memory.ui.disabled');
-              return (
-                <article
-                  key={`${acc.provider}:${acc.address}:${acc.name}`}
-                  className={`mcard acct-card${acc.reauthorizationRequired ? ' warn-accent' : ''}`}
-                >
-                  <div className="acct-top">
-                    <span className="acct-logo">
-                      <MailProviderLogo provider={acc.provider} />
-                    </span>
-                    <div className="acct-info">
-                      <span className="acct-name ell">{acc.name}</span>
-                      <span className="acct-addr ell">{acc.address}</span>
-                    </div>
-                    <span className={`chip-tag${statusClass ? ` ${statusClass}` : ''}`}>
-                      {statusText}
-                    </span>
-                  </div>
-                  <div className="acct-foot">
-                    <span>
-                      {acc.auth === 'oauth'
-                        ? t('memory.ui.mailAuthOauth')
-                        : t('memory.ui.mailAuthPassword')}
-                    </span>
-                    {state?.accessPolicy && (
-                      <>
-                        <span>·</span>
-                        <span>
-                          {t('memory.ui.delegation')}{' '}
-                          {state.accessPolicy.allowSameTeamDelegation
-                            ? t('memory.ui.allowed')
-                            : t('memory.ui.off')}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="mcard empty-card compact" data-testid="mail-accounts-empty">
-            <span className="empty-glyph">
-              <MailIcon className="h-5 w-5" />
-            </span>
-            <p className="empty-title">{t('memory.ui.mailNoAccounts')}</p>
-            <p className="empty-sub">{t('memory.ui.mailNoAccountsHint')}</p>
-            <button type="button" className="btn sm pri" onClick={plugins}>
-              {t('memory.ui.pluginCenter')}
-            </button>
-          </div>
-        )}
-      </section>
-
-      {/* 3. Saved emails section (compact empty card when 0; no bare "已收录 0" heading) */}
-      <section className="sec-block">
-        <div className="sec-hd">
-          <h3>{t('memory.ui.saved')}</h3>
-        </div>
-        <div className="mcard empty-card compact" data-testid="mail-saved-empty">
-          <span className="empty-glyph">
-            <MailIcon className="h-5 w-5" />
-          </span>
-          <p className="empty-title">{t('memory.ui.mailSavedEmpty')}</p>
-          <p className="empty-sub">{t('memory.ui.mailSavedEmptyHint')}</p>
-        </div>
-      </section>
-    </div>
-  );
-}
+// MailView is implemented in ./MemoryMailView and re-exported above.
 
 export function FeedActions({
   row,
