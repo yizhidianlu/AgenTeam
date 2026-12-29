@@ -9,6 +9,7 @@ pub mod organize;
 pub mod record_projector;
 pub(crate) mod read;
 pub mod store;
+pub(crate) use store::kb_bridge;
 pub mod types;
 pub mod url_import;
 pub mod vector_index;

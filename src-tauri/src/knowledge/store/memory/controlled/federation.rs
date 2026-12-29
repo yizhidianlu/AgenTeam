@@ -18,7 +18,7 @@ fn feed(e: &Entry) -> &str {
         .map_or("", |(s, _)| s)
 }
 pub(super) fn visible(e: &Entry, a: &Principal, user: bool, g: &Grants) -> bool {
-    if !e.live() || e.sensitivity != Sensitivity::Normal {
+    if a.audience == Audience::Group || !e.live() || e.sensitivity != Sensitivity::Normal || e.self_only {
         return false;
     }
     if matches!(feed(e), "record" | "plaud") && (e.scopes.is_empty() || g.contains_key(feed(e))) {
@@ -30,6 +30,381 @@ pub(super) fn visible(e: &Entry, a: &Principal, user: bool, g: &Grants) -> bool 
             && (e.scopes.is_empty() || readable(e, a, user));
     }
     readable(e, a, user)
+}
+
+pub(in crate::knowledge::store) fn teams_for_owner(
+    f: &StoreFiles,
+    owner: &str,
+) -> StoreResult<BTreeSet<String>> {
+    if let Some(team_id) = owner.strip_prefix("team:") {
+        return Ok(BTreeSet::from([team_id.to_owned()]));
+    }
+    if owner == "user" {
+        let policy: Policy = f.read_json(POLICY)?.unwrap_or_default();
+        return Ok(teams(f)?
+            .into_iter()
+            .filter(|t| !policy.blocked.contains(&t.agent))
+            .map(|t| t.id)
+            .collect());
+    }
+    Ok(BTreeSet::new())
+}
+
+pub(in crate::knowledge::store) fn teams_for_kb(
+    f: &StoreFiles,
+    kb_id: &str,
+) -> StoreResult<BTreeSet<String>> {
+    Ok(teams(f)?
+        .into_iter()
+        .filter(|t| t.bound.iter().any(|id| id == kb_id))
+        .map(|t| t.id)
+        .collect())
+}
+
+pub(in crate::knowledge::store) fn check_widen_scope(
+    f: &StoreFiles,
+    source_feed: &str,
+    entry_self_only: bool,
+    target_teams: &BTreeSet<String>,
+    confirm_widen_scope: bool,
+) -> StoreResult<Vec<String>> {
+    if !matches!(source_feed, "record" | "plaud") || target_teams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allowed: BTreeSet<String> = if entry_self_only {
+        BTreeSet::new()
+    } else {
+        grants(f)?
+            .get(source_feed)
+            .map(|g| g.team_ids.clone())
+            .unwrap_or_default()
+    };
+    let widened: Vec<String> = target_teams
+        .iter()
+        .filter(|tid| !allowed.contains(*tid))
+        .cloned()
+        .collect();
+    if !widened.is_empty() && !confirm_widen_scope {
+        return Err(KbAccessDenied);
+    }
+    Ok(widened)
+}
+
+fn read_disabled_official_plugins(f: &StoreFiles) -> BTreeSet<String> {
+    if !f.app.join("config.json").exists() {
+        return BTreeSet::new();
+    }
+    let Ok((_, raw)) = read_app_data_file_no_follow(&f.app, "config.json", MAX_JSON_BYTES) else {
+        return BTreeSet::new();
+    };
+    let Ok(cfg) =
+        serde_json::from_slice::<Value>(raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw))
+    else {
+        return BTreeSet::new();
+    };
+    cfg["disabledOfficialPlugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn has_enabled_mail_account(f: &StoreFiles) -> bool {
+    let path = f.app.join("mail_accounts.json");
+    if !path.exists() {
+        return false;
+    }
+    let Ok((_, raw)) = read_app_data_file_no_follow(&f.app, "mail_accounts.json", MAX_JSON_BYTES)
+    else {
+        return false;
+    };
+    let Ok(val) =
+        serde_json::from_slice::<Value>(raw.strip_prefix(&[239, 187, 191]).unwrap_or(&raw))
+    else {
+        return false;
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("accounts").and_then(Value::as_array));
+    arr.is_some_and(|items| {
+        items
+            .iter()
+            .any(|a| a.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+    })
+}
+
+fn compute_effective_status(
+    f: &StoreFiles,
+    source_id: &str,
+    feeds: &[pool::KnowledgeFeed],
+    disabled_plugins: &BTreeSet<String>,
+) -> (&'static str, &'static str, &'static str) {
+    match source_id {
+        "record" => {
+            let enabled = feeds
+                .iter()
+                .find(|x| x.id == "record")
+                .is_none_or(|x| x.enabled);
+            if enabled {
+                ("flowing", "ok", "memory_external")
+            } else {
+                ("paused", "feed_paused", "memory_external")
+            }
+        }
+        "plaud" => {
+            if disabled_plugins.contains("plaud") {
+                return ("plugin_disabled", "plugin_disabled", "plugin_center");
+            }
+            let conn = f.connector_state().unwrap_or_default();
+            if conn.connected_at_ms.is_none() {
+                return ("disconnected", "not_connected", "plugin_center");
+            }
+            if conn.reauthorization_required {
+                return (
+                    "reauthorization_required",
+                    "reauthorization_required",
+                    "plugin_center",
+                );
+            }
+            let enabled = feeds
+                .iter()
+                .find(|x| x.id == "plaud")
+                .is_none_or(|x| x.enabled);
+            if enabled {
+                ("flowing", "ok", "memory_external")
+            } else {
+                ("paused", "feed_paused", "memory_external")
+            }
+        }
+        "mail" => {
+            if disabled_plugins.contains("mail") {
+                return ("plugin_disabled", "plugin_disabled", "plugin_center");
+            }
+            if has_enabled_mail_account(f) {
+                ("connected", "ok", "team_settings")
+            } else {
+                ("disconnected", "not_connected", "plugin_center")
+            }
+        }
+        _ => ("disconnected", "unknown_source", "plugin_center"),
+    }
+}
+
+pub(super) fn source_settings_list_with(
+    f: &StoreFiles,
+    registry: &BTreeSet<KnowledgeBaseId>,
+    teams: &[Team],
+) -> StoreResult<Vec<Value>> {
+    let manifests = pool::source_manifests()?;
+    let g = grants(f)?;
+    let feeds = f.list_feeds()?;
+    let disabled_plugins = read_disabled_official_plugins(f);
+    let redaction: BTreeMap<String, Vec<String>> =
+        f.read_json("memory/redaction.json")?.unwrap_or_default();
+    let retention: BTreeMap<String, i64> =
+        f.read_json("memory/feed-retention.json")?.unwrap_or_default();
+    let pool_kb = f.pool_in(registry)?;
+
+    let mut kb_entries: Vec<(KnowledgeBase, BTreeSet<String>)> = Vec::new();
+    for id in registry {
+        let kb = f.read_kb(id)?;
+        if kb.role != KbRole::User {
+            continue;
+        }
+        let mut kb_feeds: BTreeSet<String> = kb.scope.feeds.iter().cloned().collect();
+        if let Some(ref pool) = pool_kb {
+            for pinned_id in &kb.scope.pinned {
+                if let Ok(Some(rec)) = f.read_record(&pool.id, pinned_id) {
+                    if let Some(prov) = rec.source.provenance {
+                        kb_feeds.insert(prov.feed);
+                    }
+                }
+            }
+        }
+        kb_entries.push((kb, kb_feeds));
+    }
+
+    let mut out = Vec::new();
+    for m in manifests {
+        let (eff_status, reason, target) =
+            compute_effective_status(f, &m.id, &feeds, &disabled_plugins);
+        let grant = g.get(&m.id);
+        let team_ids: Vec<String> = grant
+            .map(|x| x.team_ids.iter().cloned().collect())
+            .unwrap_or_default();
+        let revision = grant.map_or(0, |x| x.revision);
+        let enabled = if m.mode == "live" {
+            !disabled_plugins.contains(&m.id)
+        } else {
+            feeds
+                .iter()
+                .find(|x| x.id == m.id)
+                .is_none_or(|x| x.enabled)
+        };
+        let via_kbs: Vec<Value> = kb_entries
+            .iter()
+            .filter(|(_, kb_feeds)| kb_feeds.contains(&m.id))
+            .map(|(kb, _)| {
+                let bound_teams: Vec<&Team> =
+                    teams.iter().filter(|t| t.bound.contains(&kb.id)).collect();
+                json!({
+                    "id": kb.id,
+                    "name": kb.name,
+                    "teamIds": bound_teams.iter().map(|t| &t.id).collect::<Vec<_>>(),
+                    "teamNames": bound_teams.iter().map(|t| &t.name).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        out.push(json!({
+            "id": m.id,
+            "name": m.name,
+            "mode": m.mode,
+            "kind": m.kind,
+            "delivery": m.delivery,
+            "permissions": m.permissions,
+            "limits": {
+                "maxBytes": m.max_bytes,
+                "maxItems": m.max_items,
+            },
+            "deletionPolicy": m.deletion_policy,
+            "effectiveStatus": eff_status,
+            "statusReason": reason,
+            "actionTarget": target,
+            "enabled": enabled,
+            "teamIds": team_ids,
+            "revision": revision,
+            "retentionDays": retention.get(&m.id).copied().unwrap_or(0),
+            "redactionFields": redaction.get(&m.id).cloned().unwrap_or_default(),
+            "viaKnowledgeBases": via_kbs,
+            "teamAccessReadOnly": m.mode == "live",
+        }));
+    }
+    Ok(out)
+}
+
+pub(super) fn source_settings_update(store: &KnowledgeStore, r: &Value) -> StoreResult<Value> {
+    let source_id = r["sourceId"]
+        .as_str()
+        .filter(|s| matches!(*s, "record" | "plaud"))
+        .ok_or(KbInvalidInput)?;
+
+    if let Some(enabled) = r["enabled"].as_bool() {
+        store.set_feed_enabled(source_id, enabled)?;
+    }
+
+    let mut revoked_team_ids: Vec<String> = Vec::new();
+    store.locked(|f, registry| {
+        if let Some(team_ids_val) = r.get("teamIds").filter(|v| !v.is_null()) {
+            let team_ids: BTreeSet<String> =
+                serde_json::from_value(team_ids_val.clone()).map_err(|_| KbInvalidInput)?;
+            let list = teams(f)?;
+            if team_ids.iter().any(|s| !list.iter().any(|t| &t.id == s)) {
+                return Err(KbInvalidInput);
+            }
+            let mut g = grants(f)?;
+            let prev = g
+                .get(source_id)
+                .map(|x| x.team_ids.clone())
+                .unwrap_or_default();
+            revoked_team_ids = prev
+                .iter()
+                .filter(|id| !team_ids.contains(*id))
+                .cloned()
+                .collect();
+            let entry = g.entry(source_id.to_owned()).or_default();
+            entry.team_ids = team_ids;
+            entry.revision = entry.revision.checked_add(1).ok_or(KbLimitExceeded)?;
+            f.write_json(GRANTS, &g)?;
+        }
+
+        if let Some(days_val) = r.get("retentionDays").filter(|v| !v.is_null()) {
+            let days = days_val
+                .as_i64()
+                .filter(|n| (0..=3650).contains(n))
+                .ok_or(KbInvalidInput)?;
+            let mut rules: BTreeMap<String, i64> =
+                f.read_json("memory/feed-retention.json")?.unwrap_or_default();
+            rules.insert(source_id.to_owned(), days);
+            f.write_json("memory/feed-retention.json", &rules)?;
+        }
+
+        if let Some(fields_val) = r.get("redactionFields").filter(|v| !v.is_null()) {
+            let fields: Vec<String> =
+                serde_json::from_value(fields_val.clone()).map_err(|_| KbInvalidInput)?;
+            if fields
+                .iter()
+                .any(|x| !matches!(x.as_str(), "phone" | "email" | "address" | "name"))
+            {
+                return Err(KbInvalidInput);
+            }
+            let dedup: Vec<String> = fields
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut map: BTreeMap<String, Vec<String>> =
+                f.read_json("memory/redaction.json")?.unwrap_or_default();
+            map.insert(source_id.to_owned(), dedup);
+            f.write_json("memory/redaction.json", &map)?;
+        }
+
+        let team_list = teams(f)?;
+        let all_settings = source_settings_list_with(f, registry, &team_list)?;
+        let current = all_settings
+            .into_iter()
+            .find(|s| s["id"] == source_id)
+            .ok_or(KbNotFound)?;
+        Ok(json!({
+            "source": current,
+            "revokedTeamIds": revoked_team_ids,
+            "activeSessionNoticeRequired": !revoked_team_ids.is_empty(),
+        }))
+    })
+}
+
+pub(super) fn source_item_set_visibility(f: &StoreFiles, r: &Value) -> StoreResult<Value> {
+    let id = r["id"].as_str().filter(|s| !s.is_empty()).ok_or(KbInvalidInput)?;
+    let mut c = f.snapshot()?;
+    let g = grants(f)?;
+    let entry = c.entries.get_mut(id).filter(|e| e.live()).ok_or(KbNotFound)?;
+    let item_feed = feed(entry).to_owned();
+    if !matches!(item_feed.as_str(), "record" | "plaud") {
+        return Err(KbAccessDenied);
+    }
+
+    // Hard boundary: single-item action may NEVER widen beyond source's SourceGrant.teamIds
+    if let Some(req_teams) = r.get("teamIds").and_then(Value::as_array) {
+        let allowed = g
+            .get(&item_feed)
+            .map(|x| &x.team_ids)
+            .cloned()
+            .unwrap_or_default();
+        for t in req_teams {
+            let tid = t.as_str().ok_or(KbInvalidInput)?;
+            if !allowed.contains(tid) {
+                return Err(KbAccessDenied);
+            }
+        }
+        return Err(KbAccessDenied);
+    }
+
+    match r["visibility"].as_str() {
+        Some("self_only") => {
+            entry.self_only = true;
+        }
+        Some("follow_source") => {
+            entry.self_only = false;
+        }
+        _ => return Err(KbInvalidInput),
+    }
+    let self_only = entry.self_only;
+    c.publish(f)?;
+    Ok(json!({
+        "id": id,
+        "visibility": if self_only { "self_only" } else { "follow_source" },
+        "selfOnly": self_only,
+    }))
 }
 pub(super) fn source_grants_with(
     f: &StoreFiles,
@@ -78,6 +453,7 @@ pub(super) fn all_and_catalog_items(
             out.push(json!({"id":sha(path),"origin":"profile","category":"profile","owner":team.map_or("user".into(),|t|format!("team:{}",t.id)),"title":path,"text":text,"state":"active"}));
         }
     }
+    let evidence_links = crate::knowledge::kb_bridge::load_evidence_links(f)?;
     let mut catalog_items = Vec::new();
     for (id, e) in &catalog.entries {
         let in_registry = registry.contains(&e.home);
@@ -157,7 +533,15 @@ pub(super) fn all_and_catalog_items(
             Kind::Fact => "fact",
             _ => "episode",
         };
-        out.push(json!({"id":id,"origin":"catalog","category":category,"owner":owner,"feed":feed(e),"title":title,"text":text,"locked":locked,"evidenceRemoved":removed,"state":if e.pending||e.quarantined(){"pending"}else{"active"}}));
+        let (evidence_refs, evidence_status) =
+            crate::knowledge::kb_bridge::evaluate_memory_evidence_status(
+                f,
+                registry,
+                id,
+                removed,
+                &evidence_links,
+            );
+        out.push(json!({"id":id,"origin":"catalog","category":category,"owner":owner,"feed":feed(e),"title":title,"text":text,"locked":locked,"evidenceRemoved":removed,"evidenceRefs":evidence_refs,"evidenceStatus":evidence_status,"selfOnly":e.self_only,"state":if e.pending||e.quarantined(){"pending"}else{"active"}}));
     }
     catalog_items.sort_by_key(|r| std::cmp::Reverse(r["at"].as_i64().unwrap_or_default()));
     Ok((out, catalog_items))
@@ -178,6 +562,8 @@ pub(super) fn all(f: &StoreFiles) -> StoreResult<Vec<Value>> {
         }
     }
     let c = f.snapshot()?;
+    let registry = f.read_registry()?;
+    let evidence_links = crate::knowledge::kb_bridge::load_evidence_links(f)?;
     for (id, e) in &c.entries {
         if !e.visible_in_inbox() {
             continue;
@@ -215,7 +601,15 @@ pub(super) fn all(f: &StoreFiles) -> StoreResult<Vec<Value>> {
             Kind::Fact => "fact",
             _ => "episode",
         };
-        out.push(json!({"id":id,"origin":"catalog","category":category,"owner":owner,"feed":feed(e),"title":title,"text":text,"locked":locked,"evidenceRemoved":removed,"state":if e.pending||e.quarantined(){"pending"}else{"active"}}));
+        let (evidence_refs, evidence_status) =
+            crate::knowledge::kb_bridge::evaluate_memory_evidence_status(
+                f,
+                &registry,
+                id,
+                removed,
+                &evidence_links,
+            );
+        out.push(json!({"id":id,"origin":"catalog","category":category,"owner":owner,"feed":feed(e),"title":title,"text":text,"locked":locked,"evidenceRemoved":removed,"evidenceRefs":evidence_refs,"evidenceStatus":evidence_status,"selfOnly":e.self_only,"state":if e.pending||e.quarantined(){"pending"}else{"active"}}));
     }
     Ok(out)
 }

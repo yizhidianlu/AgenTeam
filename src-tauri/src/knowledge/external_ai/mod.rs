@@ -2,6 +2,14 @@ use super::*;
 use base64::Engine;
 use std::io::{Cursor, Read};
 
+mod archive;
+mod export;
+mod parsers;
+
+pub(super) fn archive_summary(f: &StoreFiles) -> StoreResult<Value> {
+    archive::summary(f)
+}
+
 pub const EXTRACTION_PROMPT_TEMPLATE: &str = r#"请列出你目前保存的、关于我的全部长期记忆和自定义指令。
 要求：
 1. 尽量保留原文，不要概括，不要推测。
@@ -238,8 +246,19 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
     if action == "external_prompt_template" {
         return Ok(json!(EXTRACTION_PROMPT_TEMPLATE));
     }
+    match action {
+        "external_archive_import" => return archive::import(store, r),
+        "external_archive_list" => return archive::list(store, r),
+        "external_archive_get" => return archive::get(store, r),
+        "external_archive_search" => return archive::search(store, r),
+        "external_archive_delete" => return archive::delete(store, r),
+        "external_archive_extract" => return archive::extract(store, r),
+        "memory_export" | "external_export" => return export::export_memories(store, r),
+        _ => {}
+    }
     if matches!(action, "candidate_approve" | "candidate_batch_approve") {
         let batch = action == "candidate_batch_approve";
+        let confirm_widen = !batch && r["confirmWidenScope"] == true;
         let ids = if batch {
             r["ids"].as_array().ok_or(KbInvalidInput)?.clone()
         } else {
@@ -247,6 +266,7 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
         };
         let (owner, items) = store.locked(|f, _| {
             let owner = team_files::owner(f, r["owner"].as_str())?;
+            let target_teams = federation::teams_for_owner(f, &owner)?;
             let queue: Candidates = f.read_json(FILE)?.unwrap_or_default();
             let mut items = BTreeMap::new();
             for id in ids {
@@ -258,15 +278,26 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
                 if (batch || r["confirmSuspicious"] != true) && v["flags"] != json!([]) {
                     return Err(KbAccessDenied);
                 }
+                if let Some(feed) = v["underlyingFeed"].as_str() {
+                    federation::check_widen_scope(f, feed, false, &target_teams, confirm_widen)?;
+                }
                 items.insert(id.to_owned(), v.clone());
             }
             Ok((owner, items))
         })?;
         store.ensure_pool()?;
+        let mut approved_ids = Vec::new();
         for (id, v) in &items {
             let text = v["text"].as_str().ok_or(KbStoreCorrupt)?;
             let source = pool::MemoryIngestGateway::external(store, owner.clone(), text, id)?;
+            let kb_ev: Option<crate::knowledge::kb_bridge::KbEvidenceLink> = v
+                .get("kbEvidence")
+                .filter(|val| !val.is_null())
+                .and_then(|val| serde_json::from_value(val.clone()).ok());
             store.locked(|f, _| {
+                if let Some(link) = kb_ev {
+                    crate::knowledge::kb_bridge::save_evidence_link(f, &source.id, link)?;
+                }
                 let mut q: Candidates = f.read_json(FILE)?.ok_or(KbStoreCorrupt)?;
                 q.insert(
                     id.clone(),
@@ -274,12 +305,37 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
                 );
                 f.write_json(FILE, &q)
             })?;
+            approved_ids.push(source.id);
         }
-        return Ok(json!({"approved":items.len()}));
+        return Ok(json!({"approved": items.len(), "sourceIds": approved_ids}));
     }
     let mut parsed = Parsed::default();
-    if matches!(action, "external_preview" | "external_stage") {
-        if let Some(path) = r.get("filePath") {
+    if matches!(
+        action,
+        "external_preview" | "external_stage" | "memory_import_export_bundle"
+    ) {
+        if action == "memory_import_export_bundle" {
+            let bundle_val: Value = if let Some(b) = r.get("bundle").filter(|v| v.is_object()) {
+                b.clone()
+            } else if let Some(text) = r["text"].as_str() {
+                serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                    .map_err(|_| KbInvalidInput)?
+            } else {
+                return Err(KbInvalidInput);
+            };
+            if bundle_val["schemaVersion"].as_str() != Some(export::EXPORT_SCHEMA_VERSION) {
+                return Err(KbInvalidInput);
+            }
+            let arr = bundle_val["items"].as_array().ok_or(KbInvalidInput)?;
+            for item in arr {
+                if let Some(t) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    parsed.lines.push(t.to_owned());
+                    if parsed.lines.len() > 500 {
+                        return Err(KbLimitExceeded);
+                    }
+                }
+            }
+        } else if let Some(path) = r.get("filePath") {
             parsed.local_file(Path::new(path.as_str().ok_or(KbInvalidInput)?))?;
         } else if let Some(encoded) = r["zipBase64"].as_str() {
             if encoded.len() > 48 * 1024 * 1024 {
@@ -291,16 +347,47 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
                     .map_err(|_| KbInvalidInput)?,
             )?;
         } else {
-            parsed.part(
-                if r["format"] == "json" {
-                    "input.json"
+            let text_raw = r["text"].as_str().ok_or(KbInvalidInput)?;
+            // Recognize versioned AgenTeam JSON export bundle directly
+            if let Ok(bundle_val) =
+                serde_json::from_str::<Value>(text_raw.trim_start_matches('\u{feff}'))
+            {
+                if bundle_val["schemaVersion"].as_str() == Some(export::EXPORT_SCHEMA_VERSION) {
+                    if let Some(arr) = bundle_val["items"].as_array() {
+                        for item in arr {
+                            if let Some(t) =
+                                item["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                parsed.lines.push(t.to_owned());
+                                if parsed.lines.len() > 500 {
+                                    return Err(KbLimitExceeded);
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    "input.md"
-                },
-                r["text"].as_str().ok_or(KbInvalidInput)?.as_bytes(),
-            )?;
+                    parsed.part(
+                        if r["format"] == "json" {
+                            "input.json"
+                        } else {
+                            "input.md"
+                        },
+                        text_raw.as_bytes(),
+                    )?;
+                }
+            } else {
+                parsed.part(
+                    if r["format"] == "json" {
+                        "input.json"
+                    } else {
+                        "input.md"
+                    },
+                    text_raw.as_bytes(),
+                )?;
+            }
         }
     }
+    let should_stage = matches!(action, "external_stage" | "memory_import_export_bundle");
     store.locked(|f,_|{
     let mut q:Candidates=f.read_json(FILE)?.unwrap_or_default();
     if action=="candidates_list"{return Ok(json!({"items":q.values().filter(|v|v["status"]=="pending").collect::<Vec<_>>()}))}
@@ -328,7 +415,7 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
         let v=json!({"id":id,"text":text,"flags":flags,"duplicateOf":duplicate,"proposedOwner":null,"status":"pending","normHash":hash});
         if duplicate.is_none(){
             existing.insert(hash,json!(id));
-            if action=="external_stage"{q.insert(id,v.clone());added+=1;}
+            if should_stage{q.insert(id,v.clone());added+=1;}
         }
         items.push(v);
     }

@@ -60,6 +60,9 @@ pub struct KnowledgeSourceView {
     #[serde(flatten)]
     pub detail: KnowledgeSourceDetail,
     pub search_status: KnowledgeSearchStatus,
+    pub freshness_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshness_reason: Option<String>,
 }
 
 async fn run_store<T: Send + 'static>(
@@ -292,8 +295,13 @@ pub async fn cmd_kb_pin_source(
     state: State<'_, Arc<KnowledgeStore>>,
     kb_id: String,
     source_id: String,
+    confirm_widen_scope: Option<bool>,
 ) -> StoreResult<KnowledgeBase> {
-    run_store(state, move |store| store.pin_pool_source(&kb_id, &source_id)).await
+    let confirm = confirm_widen_scope.unwrap_or(false);
+    run_store(state, move |store| {
+        store.pin_pool_source_checked(&kb_id, &source_id, confirm)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -381,9 +389,13 @@ pub async fn cmd_kb_list_source_views(
                     .as_ref()
                     .and_then(|engine| engine.knowledge_search_status(&kb_id, &detail.source.id).ok())
                     .unwrap_or(KnowledgeSearchStatus::Pending);
+                let (freshness_status, freshness_reason) =
+                    store.source_freshness(&kb_id, &detail);
                 KnowledgeSourceView {
                     detail,
                     search_status,
+                    freshness_status,
+                    freshness_reason,
                 }
             })
             .collect();
@@ -765,6 +777,158 @@ pub async fn cmd_kb_retry_embedding(
     spawn_blocking(move || manager.retry_embedding(&kb_id, source_id.as_deref()))
         .await
         .map_err(|_| KnowledgeErrorCode::KbStoreUnavailable)?
+}
+
+async fn run_main_center_action(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    action: &'static str,
+    mut request: Value,
+) -> StoreResult<Value> {
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
+    if !request.is_object() {
+        request = serde_json::json!({});
+    }
+    if let Some(obj) = request.as_object_mut() {
+        obj.insert("action".into(), serde_json::json!(action));
+    }
+    run_store(state, move |store| store.center(request)).await
+}
+
+#[tauri::command]
+pub async fn external_archive_import(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "external_archive_import", request).await
+}
+
+#[tauri::command]
+pub async fn external_archive_list(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Option<Value>,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "external_archive_list",
+        request.unwrap_or_else(|| serde_json::json!({})),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn external_archive_get(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    archive_id: String,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "external_archive_get",
+        serde_json::json!({ "archiveId": archive_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn external_archive_search(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "external_archive_search", request).await
+}
+
+#[tauri::command]
+pub async fn external_archive_delete(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "external_archive_delete", request).await
+}
+
+#[tauri::command]
+pub async fn external_archive_extract(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "external_archive_extract", request).await
+}
+
+#[tauri::command]
+pub async fn memory_export(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "memory_export", request).await
+}
+
+#[tauri::command]
+pub async fn external_export(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "external_export", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_kb_extract_to_memory(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    request: Value,
+) -> StoreResult<Value> {
+    run_main_center_action(window, state, "kb_extract_to_memory", request).await
+}
+
+#[tauri::command]
+pub async fn cmd_kb_get_team_bindings(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    kb_id: String,
+) -> StoreResult<Value> {
+    run_main_center_action(
+        window,
+        state,
+        "kb_team_bindings",
+        serde_json::json!({ "kbId": kb_id }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_kb_set_team_bindings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<KnowledgeStore>>,
+    kb_id: String,
+    workspace_ids: Option<Vec<String>>,
+    workspace_id: Option<String>,
+    bound: Option<bool>,
+) -> StoreResult<Value> {
+    let result = run_main_center_action(
+        window,
+        state,
+        "set_kb_team_bindings",
+        serde_json::json!({
+            "kbId": kb_id,
+            "workspaceIds": workspace_ids,
+            "workspaceId": workspace_id,
+            "bound": bound,
+        }),
+    )
+    .await?;
+    let _ = app.emit("agent:config-changed", serde_json::json!({}));
+    Ok(result)
 }
 
 #[cfg(test)]

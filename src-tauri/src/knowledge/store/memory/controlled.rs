@@ -2,10 +2,11 @@ use super::*;
 pub(crate) mod center;
 #[path = "../../external_ai/mod.rs"]
 mod external_ai;
-mod federation;
+pub(in crate::knowledge::store) mod federation;
 pub(crate) mod profile;
 #[path = "../../team_files.rs"]
 mod team_files;
+pub(crate) use team_files::TeamFileAutoRoundTicket;
 use serde_json::{json, Value};
 use KnowledgeErrorCode::{KbAccessDenied, KbJobConflict};
 
@@ -13,6 +14,7 @@ use KnowledgeErrorCode::{KbAccessDenied, KbJobConflict};
 pub(crate) enum Audience {
     Desktop,
     Private,
+    Group,
     Curator,
 }
 #[derive(Serialize)]
@@ -39,6 +41,8 @@ struct Input {
     id: Option<String>,
     text: Option<String>,
     enabled: Option<bool>,
+    #[serde(rename = "confirmWidenScope")]
+    confirm_widen_scope: Option<bool>,
     proposal: Option<Proposal>,
 }
 #[derive(Serialize, Deserialize)]
@@ -148,6 +152,7 @@ impl KnowledgeStore {
     ) -> StoreResult<Value> {
         if a.agent.is_empty()
             || a.session.is_empty()
+            || a.audience == Audience::Group
             || !valid_scope(&format!("agent_private:{}", a.agent))
         {
             return Err(KbAccessDenied);
@@ -252,9 +257,17 @@ impl KnowledgeStore {
                         return Err(KbJobConflict);
                     }
                     let content = body(files, e, id)?;
+                    let owner = team_files::owner(files, input.owner.as_deref())?;
+                    let target_teams = federation::teams_for_owner(files, &owner)?;
+                    federation::check_widen_scope(
+                        files,
+                        &provenance.feed,
+                        e.self_only,
+                        &target_teams,
+                        input.confirm_widen_scope == Some(true),
+                    )?;
                     provenance.admission = Admission::Admitted;
                     e.pending = false;
-                    let owner = team_files::owner(files, input.owner.as_deref())?;
                     e.team_confirmed = owner.starts_with("team:");
                     e.scopes.insert(owner);
                     let source = record.source.clone();
@@ -462,3 +475,5 @@ impl KnowledgeStore {
 }
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod w2a_tests;

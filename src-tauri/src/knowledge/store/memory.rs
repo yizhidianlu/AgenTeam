@@ -65,6 +65,8 @@ pub(crate) struct Entry {
     team_confirmed: bool,
     #[serde(default,skip_serializing_if="std::ops::Not::not")]
     manual_lock:bool,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub(super) self_only: bool,
     scopes: BTreeSet<String>,
     sensitivity: Sensitivity,
     evidence: BTreeSet<String>,
@@ -88,7 +90,7 @@ impl Entry {
     pub(super) fn legacy(home: &str, aliases: Vec<String>) -> Self {
         Self {
             home: home.into(), kind: Kind::Episode, state: State::Active,
-            team_confirmed:false, manual_lock:false, scopes: BTreeSet::new(), sensitivity: Sensitivity::Normal, evidence: BTreeSet::new(),
+            team_confirmed:false, manual_lock:false, self_only:false, scopes: BTreeSet::new(), sensitivity: Sensitivity::Normal, evidence: BTreeSet::new(),
             pending: false, watermark: None, aliases, effective_from: None, effective_until: None,
             supersedes: None, superseded_by: None, retained:false, lease_until:None,
         }
@@ -120,7 +122,7 @@ impl Entry {
     }
 
     fn allowed(&self, scope: &str, group: bool, sensitive: bool) -> bool {
-        !group && self.live() && valid_scope(scope)
+        !group && !self.self_only && self.live() && valid_scope(scope)
             && (self.sensitivity == Sensitivity::Normal || sensitive) && self.scopes.contains(scope)
     }
 }

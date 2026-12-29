@@ -354,6 +354,23 @@ pub(crate) async fn execute_task(
         activation_event: activation,
     };
 
+    let evolution_round = if is_memory_evolution {
+        handle
+            .try_state::<std::sync::Arc<crate::knowledge::store::KnowledgeStore>>()
+            .and_then(|ks| {
+                let kind = task.managed_kind.as_deref().unwrap_or("memory_evolution");
+                let ticket = crate::memory_evolution::begin_evolution_file_round(
+                    ks.inner(),
+                    &task.workspace_id,
+                    &task.workspace_path,
+                    kind,
+                )?;
+                Some((std::sync::Arc::clone(ks.inner()), ticket))
+            })
+    } else {
+        None
+    };
+
     let result = execute_cron_task(
         handle,
         &sidecar,
@@ -362,6 +379,9 @@ pub(crate) async fn execute_task(
         session_lifecycle,
     )
     .await;
+    if let Some((ks, ticket)) = evolution_round {
+        crate::memory_evolution::finish_evolution_file_round(&ks, ticket);
+    }
     let response = result.map_err(|error| {
         ulog_error!(
             "[task] execution transport failed task={}: {}",

@@ -248,6 +248,60 @@ pub(crate) fn memory_placeholder_fields(window: tauri::WebviewWindow,
 #[derive(Debug)]
 pub(crate) struct VaultUnavailable;
 
+pub(crate) fn vault_seal(
+    domain: &str,
+    rev: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, VaultUnavailable> {
+    let guard = SESSION.lock().map_err(|_| VaultUnavailable)?;
+    let key = guard.clone().or_else(|| device_key(None)).ok_or(VaultUnavailable)?;
+    seal(&key, domain, rev, plaintext).ok_or(VaultUnavailable)
+}
+
+pub(crate) fn vault_open(
+    domain: &str,
+    rev: &str,
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, VaultUnavailable> {
+    let guard = SESSION.lock().map_err(|_| VaultUnavailable)?;
+    let key = guard.clone().or_else(|| device_key(None)).ok_or(VaultUnavailable)?;
+    open(&key, domain, rev, ciphertext).ok_or(VaultUnavailable)
+}
+
+#[cfg(test)]
+pub(crate) struct TestVaultGuard {
+    prev_cred: Vec<u8>,
+    prev_session: Option<Key>,
+}
+
+#[cfg(test)]
+impl TestVaultGuard {
+    pub(crate) fn new() -> Self {
+        let prev_cred = TEST_CREDENTIAL.with(|slot| slot.borrow().clone());
+        let prev_session = SESSION.lock().ok().and_then(|g| g.clone());
+        Self {
+            prev_cred,
+            prev_session,
+        }
+    }
+
+    pub(crate) fn set_session(&self, password: Option<String>) -> bool {
+        set_vault_session(password)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVaultGuard {
+    fn drop(&mut self) {
+        TEST_CREDENTIAL.with(|slot| {
+            slot.replace(self.prev_cred.clone());
+        });
+        if let Ok(mut guard) = SESSION.lock() {
+            *guard = self.prev_session.clone();
+        }
+    }
+}
+
 /// Only Ok(None) authorizes clearing an existing slot. A locked vault or
 /// encryption failure must leave the last recoverable ciphertext intact.
 pub(crate) fn encrypted(

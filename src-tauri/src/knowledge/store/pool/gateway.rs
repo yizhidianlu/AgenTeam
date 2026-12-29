@@ -67,6 +67,56 @@ pub(super) fn registry() -> StoreResult<Vec<Feed>> {
     register(&[(0, BUNDLES[0]), (1, BUNDLES[1])])
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SourceManifest {
+    pub id: String,
+    pub name: String,
+    pub mode: String,
+    pub kind: String,
+    pub delivery: String,
+    pub permissions: Vec<String>,
+    pub max_bytes: usize,
+    pub max_items: usize,
+    pub deletion_policy: String,
+}
+
+/// Builtin signed source manifests covering both archive sources (`record`, `plaud`)
+/// and live direct-query sources (`mail`, which never writes mail bodies to memory dir).
+pub(crate) fn source_manifests() -> StoreResult<Vec<SourceManifest>> {
+    let mut out = Vec::new();
+    for f in registry()? {
+        let (name, delivery) = match f.id.as_str() {
+            "record" => ("记录与录音", "push"),
+            "plaud" => ("Plaud", "poll"),
+            other => (other, "poll"),
+        };
+        out.push(SourceManifest {
+            id: f.id.clone(),
+            name: name.to_owned(),
+            mode: "archive".to_owned(),
+            kind: f.kind,
+            delivery: delivery.to_owned(),
+            permissions: vec![format!("{}.read", f.id)],
+            max_bytes: f.max_bytes,
+            max_items: f.max_items,
+            deletion_policy: "tombstone".to_owned(),
+        });
+    }
+    out.push(SourceManifest {
+        id: "mail".to_owned(),
+        name: "邮箱".to_owned(),
+        mode: "live".to_owned(),
+        kind: "mail".to_owned(),
+        delivery: "poll".to_owned(),
+        permissions: vec!["mail.read".to_owned()],
+        max_bytes: 0,
+        max_items: 0,
+        deletion_policy: "remote_only".to_owned(),
+    });
+    Ok(out)
+}
+
 pub(crate) struct MemoryIngestGateway {
     feeds: Vec<KnowledgeFeed>,
     connection: Option<u64>,
@@ -163,7 +213,7 @@ impl MemoryIngestGateway {
         };
         let owner = SourceOwner {
             kind: "agent_note".into(),
-            id: id.trim_start_matches("ext:").into(),
+            id: id.rsplit_once(':').map_or(id, |(_, rest)| rest).into(),
             revision: 1,
         };
         let title: String = text

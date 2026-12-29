@@ -17,6 +17,8 @@ pub use linked::{LinkedFolder, LinkedSourceSnapshot};
 mod wiki;
 pub mod pool;
 pub(crate) mod memory;
+#[path = "kb_bridge.rs"]
+pub(crate) mod kb_bridge;
 pub(crate) use wiki::MAX_WIKI_PAGE_BYTES;
 pub use wiki::{LintItem, LintKind, LintReport, LintReportEntry, WikiPageEntry};
 pub mod ingest;
