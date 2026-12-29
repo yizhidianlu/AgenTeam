@@ -2,9 +2,10 @@
  * ContextUsageIndicator — 对话框右下角的统一速度仪表盘指标（上下文 + 订阅额度）。
  *
  * 形态：model 选择器左侧唯一一个经典速度仪表盘（250° 开口表弧 + 动态指针，透明底融入工具栏）：
- * - 外弧：订阅额度（自动抓取当前会话 Provider 最紧窗口；无订阅额度时退化为上下文进度）。
- * - 动态指针 + 中心圆轴：有上下文时按上下文占用率在 -125°..+125° 平滑偏转；
- *   仅有额度时指针指向额度进度。指针与轴心始终与外弧同色。
+ * - 外弧与动态指针永远同步指向当前最紧指标 `max(额度/积分进度, 上下文进度)`：
+ *   外弧末端与指针角度按同一进度在 -125°..+125° 偏转（stale 额度不覆盖有效上下文）。
+ * - 颜色等级取当前有效指标中的最紧等级（critical > warning > steady > stale），
+ *   警示红点覆盖任一指标 critical；指针与轴心始终与外弧同色。
  * - 悬停/点击：弹出 384px 白底卡片，上区上下文（含压缩），下区订阅额度（含换模型与多订阅摘要）。
  *
  * 关键约束：
@@ -19,6 +20,7 @@ import { useTabCoreStateOptional, type TabContextValue } from '@/context/TabCont
 import { useSubscriptionQuota } from '@/hooks/useSubscriptionQuota';
 import {
   usageLevel as contextLevel,
+  usageLevel as quotaUsageLevel,
   quotaProvidersByPressure,
   quotaSeverity,
   type QuotaSeverity,
@@ -59,6 +61,23 @@ const GAUGE_START_DEG = -125;
 const GAUGE_SWEEP_DEG = 250;
 const GAUGE_NEEDLE_LENGTH = 5.2;
 const GAUGE_ARC_LENGTH = (GAUGE_SWEEP_DEG / 360) * 2 * Math.PI * GAUGE_RADIUS;
+
+const GAUGE_SEVERITY_RANK: Record<QuotaSeverity, number> = { critical: 3, warning: 2, steady: 1, stale: 0 };
+
+/** Picks the tightest severity among valid metrics; `stale` only survives when nothing else is active. */
+function tightestGaugeLevel(levels: ReadonlyArray<QuotaSeverity | null | undefined>): QuotaSeverity {
+  let tightest: QuotaSeverity | null = null;
+  let hasStale = false;
+  for (const level of levels) {
+    if (!level) continue;
+    if (level === 'stale') {
+      hasStale = true;
+      continue;
+    }
+    if (!tightest || GAUGE_SEVERITY_RANK[level] > GAUGE_SEVERITY_RANK[tightest]) tightest = level;
+  }
+  return tightest ?? (hasStale ? 'stale' : 'steady');
+}
 
 function polarPoint(cx: number, cy: number, radius: number, angleDegFromTop: number): { x: number; y: number } {
   const rad = ((angleDegFromTop - 90) * Math.PI) / 180;
@@ -228,13 +247,24 @@ function UnifiedUsageRingView({
 
   const ctxLevel = contextUsage ? contextLevel(contextUsage.usedPercent) : null;
   const quotaLevel = tightestQuota ? quotaSeverity(tightestQuota, now) : null;
-  const high = points?.level ? points.level === 'critical' : ctxLevel === 'critical' || quotaLevel === 'critical';
+  const high = points?.level === 'critical' || ctxLevel === 'critical' || quotaLevel === 'critical';
 
-  // 外弧：有订阅额度时显示最紧额度；无订阅额度时退化为上下文进度。
-  const outerPercent = points?.current ? points.current.percent : tightestQuota
-    ? (quotaLevel === 'stale' ? 0 : (tightestQuota.utilization ?? (tightestQuota.status === 'rejected' ? 100 : 0)))
-    : (contextUsage?.usedPercent ?? 0);
-  const needlePercent = contextUsage?.usedPercent ?? outerPercent;
+  // 外弧与指针永远指向最紧指标：额度/积分进度与上下文进度取较大值。
+  const quotaOrPointsPercent = points?.current
+    ? points.current.percent
+    : tightestQuota
+      ? (quotaLevel === 'stale'
+        ? null
+        : (tightestQuota.utilization ?? (tightestQuota.status === 'rejected' ? 100 : 0)))
+      : null;
+  const contextPercent = contextUsage ? contextUsage.usedPercent : null;
+  const dominantPercent = Math.max(quotaOrPointsPercent ?? 0, contextPercent ?? 0);
+  const outerPercent = dominantPercent;
+  const needlePercent = dominantPercent;
+  const pointsLevel = points
+    ? (points.level ?? (points.current ? quotaUsageLevel(points.current.percent) : null))
+    : null;
+  const gaugeLevel = tightestGaugeLevel([pointsLevel, quotaLevel, ctxLevel]);
 
   const latestObserved = primaryGroup
     ? Math.max(...primaryGroup.windows.map(w => w.observedAt))
@@ -305,7 +335,7 @@ function UnifiedUsageRingView({
         <UnifiedSingleRing
           outerPercent={outerPercent}
           needlePercent={needlePercent}
-          gaugeLevel={points?.level ?? quotaLevel ?? ctxLevel ?? 'steady'}
+          gaugeLevel={gaugeLevel}
           high={high}
         />
       </button>

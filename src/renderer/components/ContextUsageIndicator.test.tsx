@@ -476,22 +476,22 @@ describe('ContextUsageIndicator (unified single ring + white card)', () => {
   });
 
   it.each([
-    [78, 30, 'warning', 'steady'],
-    [95, 34, 'critical', 'steady'],
-    [20, 88, 'steady', 'critical'],
-    [50, 81, 'steady', 'critical'],
-    [60.1, 80, 'warning', 'warning'],
-    [80.1, 50, 'critical', 'steady'],
-    [74, 85, 'warning', 'critical'],
-    [75, 90, 'warning', 'critical'],
-    [90, 30, 'critical', 'steady'],
-  ] as const)('colors the gauge by quota %i and keeps context %i independent in the popover', async (utilization, usedPercent, quotaLevel, contextLevel) => {
+    [78, 30, 'warning', 'warning', 'steady'],
+    [95, 34, 'critical', 'critical', 'steady'],
+    [20, 88, 'critical', 'steady', 'critical'],
+    [50, 81, 'critical', 'steady', 'critical'],
+    [60.1, 80, 'warning', 'warning', 'warning'],
+    [80.1, 50, 'critical', 'critical', 'steady'],
+    [74, 85, 'critical', 'warning', 'critical'],
+    [75, 90, 'critical', 'warning', 'critical'],
+    [90, 30, 'critical', 'critical', 'steady'],
+  ] as const)('colors the gauge by the tightest of quota %i and context %i while keeping both popover rows independent', async (utilization, usedPercent, gaugeLevel, quotaLevel, contextLevel) => {
     mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent };
     mocks.invoke.mockResolvedValue({ readings: [quotaReading({ utilization, status: 'allowed' })] });
     render(<ContextUsageIndicator quotaProvider="claude" />);
     const button = await screen.findByRole('button', { name: /Claude/ });
     for (const part of ['arc', 'needle', 'hub']) {
-      expect(button.querySelector('[data-gauge-' + part + ']')).toHaveAttribute('data-level', quotaLevel);
+      expect(button.querySelector('[data-gauge-' + part + ']')).toHaveAttribute('data-level', gaugeLevel);
     }
     const dial = button.querySelector('g.usage-dial');
     const hub = button.querySelector('[data-gauge-hub]');
@@ -703,6 +703,98 @@ describe('ContextUsageIndicator (unified single ring + white card)', () => {
       expect(screen.queryByText(/Claude 额度/)).toBeNull();
       expect(screen.queryByText(/已用完/)).toBeNull();
       expect(mocks.apiPost).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('dominant-gauge sync (#144)', () => {
+    const ARC_LENGTH = (250 / 360) * 2 * Math.PI * 8.2;
+    const angleAt = (percent: number) => -125 + (percent / 100) * 250;
+    const gaugeParts = (button: HTMLElement) => ['arc', 'needle', 'hub'].map(part => button.querySelector(`[data-gauge-${part}]`));
+
+    it('points both arc and needle at 45% when context 45% dominates quota 6%', async () => {
+      mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent: 45 };
+      mocks.invoke.mockResolvedValue({ readings: [quotaReading({ utilization: 6, status: 'allowed' })] });
+      render(<ContextUsageIndicator quotaProvider="claude" />);
+      const button = await screen.findByRole('button', { name: /Claude/ });
+      const arc = button.querySelector('[data-gauge-arc]');
+      const needle = button.querySelector('[data-gauge-needle]');
+      expect(Number(arc?.getAttribute('stroke-dashoffset'))).toBeCloseTo(ARC_LENGTH * (1 - 0.45), 4);
+      expect(Number(needle?.getAttribute('data-needle-angle'))).toBeCloseTo(angleAt(45), 4);
+      for (const part of gaugeParts(button)) expect(part).toHaveAttribute('data-level', 'steady');
+      expect(button.querySelector('[data-gauge-dot]')).toBeNull();
+      expect(button).not.toHaveAttribute('data-high');
+    });
+
+    it('points both arc and needle at 85% when quota 85% dominates context 20%', async () => {
+      mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent: 20 };
+      mocks.invoke.mockResolvedValue({ readings: [quotaReading({ utilization: 85, status: 'allowed' })] });
+      render(<ContextUsageIndicator quotaProvider="claude" />);
+      const button = await screen.findByRole('button', { name: /Claude/ });
+      const arc = button.querySelector('[data-gauge-arc]');
+      const needle = button.querySelector('[data-gauge-needle]');
+      expect(Number(arc?.getAttribute('stroke-dashoffset'))).toBeCloseTo(ARC_LENGTH * (1 - 0.85), 4);
+      expect(Number(needle?.getAttribute('data-needle-angle'))).toBeCloseTo(angleAt(85), 4);
+      for (const part of gaugeParts(button)) expect(part).toHaveAttribute('data-level', 'critical');
+      expect(button.querySelector('[data-gauge-dot]')).toHaveAttribute('fill', 'var(--usage-critical)');
+      expect(button).toHaveAttribute('data-high', 'true');
+    });
+
+    it('points both arc and needle at 85% when context 85% dominates quota 6% and colors it critical', async () => {
+      mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent: 85 };
+      mocks.invoke.mockResolvedValue({ readings: [quotaReading({ utilization: 6, status: 'allowed' })] });
+      render(<ContextUsageIndicator quotaProvider="claude" />);
+      const button = await screen.findByRole('button', { name: /Claude/ });
+      const arc = button.querySelector('[data-gauge-arc]');
+      const needle = button.querySelector('[data-gauge-needle]');
+      expect(Number(arc?.getAttribute('stroke-dashoffset'))).toBeCloseTo(ARC_LENGTH * (1 - 0.85), 4);
+      expect(Number(needle?.getAttribute('data-needle-angle'))).toBeCloseTo(angleAt(85), 4);
+      for (const part of gaugeParts(button)) expect(part).toHaveAttribute('data-level', 'critical');
+      expect(button.querySelector('[data-gauge-dot]')).toBeInTheDocument();
+      expect(button).toHaveAttribute('data-high', 'true');
+    });
+
+    const pointsProvider = (usedPoints: number) => ({
+      id: 'org:test', name: 'Test', primaryModel: 'a', models: [{ model: 'a', quotaGroupKey: 'overseas_premium' }],
+      orgQuota: { pointsPerCny: 100, buckets: [
+        { groupKey: 'overseas_premium', period: 'day' as const, usedPoints, capPoints: 100, remainingPoints: 100 - usedPoints },
+      ] },
+    } as Provider);
+
+    it('syncs organization points with context by max percent and tightest level', () => {
+      mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent: 75 };
+      const points = orgPoints(pointsProvider(40))!;
+      const view = render(<ContextUsageIndicator points={points} />);
+      const button = view.container.querySelector('button.usage-gauge') as HTMLElement;
+      expect(Number(button.querySelector('[data-gauge-arc]')?.getAttribute('stroke-dashoffset'))).toBeCloseTo(ARC_LENGTH * (1 - 0.75), 4);
+      expect(Number(button.querySelector('[data-gauge-needle]')?.getAttribute('data-needle-angle'))).toBeCloseTo(angleAt(75), 4);
+      for (const part of gaugeParts(button)) expect(part).toHaveAttribute('data-level', 'warning');
+      view.unmount();
+
+      mocks.tabState.contextUsage = { ...mocks.tabState.contextUsage!, usedPercent: 20 };
+      const criticalPoints = orgPoints(pointsProvider(96))!;
+      const second = render(<ContextUsageIndicator points={criticalPoints} />);
+      const criticalButton = second.container.querySelector('button.usage-gauge') as HTMLElement;
+      expect(Number(criticalButton.querySelector('[data-gauge-arc]')?.getAttribute('stroke-dashoffset'))).toBeCloseTo(ARC_LENGTH * (1 - 0.96), 4);
+      expect(Number(criticalButton.querySelector('[data-gauge-needle]')?.getAttribute('data-needle-angle'))).toBeCloseTo(angleAt(96), 4);
+      for (const part of gaugeParts(criticalButton)) expect(part).toHaveAttribute('data-level', 'critical');
+      expect(criticalButton.querySelector('[data-gauge-dot]')).toBeInTheDocument();
+      expect(criticalButton).toHaveAttribute('data-high', 'true');
+    });
+
+    it('keeps an empty stale quota without context at 0% and stale', async () => {
+      mocks.tabState.contextUsage = null;
+      mocks.invoke.mockResolvedValue({
+        readings: [quotaReading({ utilization: 95, status: 'allowed', resetsAt: NOW - 1 })],
+      });
+      render(<ContextUsageIndicator quotaProvider="claude" />);
+      const button = await screen.findByRole('button', { name: /Claude/ });
+      expect(button.querySelector('[data-gauge-arc]')).toBeNull();
+      expect(button.querySelector('[data-gauge-needle]')).toHaveAttribute('data-needle-angle', '-125');
+      for (const part of gaugeParts(button).filter(el => el?.hasAttribute('data-gauge-needle') || el?.hasAttribute('data-gauge-hub'))) {
+        expect(part).toHaveAttribute('data-level', 'stale');
+      }
+      expect(button.querySelector('[data-gauge-dot]')).toBeNull();
+      expect(button).not.toHaveAttribute('data-high');
     });
   });
 });
