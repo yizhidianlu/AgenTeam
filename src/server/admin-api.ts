@@ -2627,6 +2627,33 @@ export async function handleAgentChannelRemove(payload: {
   return result;
 }
 
+export async function handleAgentChannelReconnect(payload: {
+  agentId: string;
+  channelId: string;
+}): Promise<AdminResponse> {
+  const agentId = typeof payload.agentId === 'string' ? payload.agentId.trim() : '';
+  const channelId = typeof payload.channelId === 'string' ? payload.channelId.trim() : '';
+  if (!agentId)
+    return { success: false, error: 'Missing required field: agentId' };
+  if (!channelId)
+    return { success: false, error: 'Missing required field: channelId' };
+
+  const resp = await managementApi(
+    '/api/agent/reconnect-channel',
+    'POST',
+    { agentId, channelId },
+    { timeoutMs: AGENT_LIFECYCLE_LOOPBACK_TIMEOUT_MS },
+  );
+  if (resp.ok !== true) {
+    return mgmtError(resp, 'Failed to reconnect Agent channel');
+  }
+  const { ok: _ok, ...data } = resp;
+  return {
+    success: true,
+    data,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Config Handlers
 // ---------------------------------------------------------------------------
@@ -4643,9 +4670,10 @@ Management:
                                   providerId/model/permissionMode; the latter
                                   sync the Project mirror and live channels
   runtime-status                  Runtime drift status across agents
-  channel list <agent-id>         List channels
-  channel add <agent-id>          Add a channel
-  channel remove <a-id> <ch-id>   Remove a channel
+  channel list <agent-id>           List channels
+  channel add <agent-id>            Add a channel
+  channel remove <a-id> <ch-id>     Remove a channel
+  channel reconnect <a-id> <ch-id>  Losslessly reconnect a channel (alias: restart)
 
 Options for 'channel add':
   --type        telegram | feishu | dingtalk (required)
@@ -4712,6 +4740,28 @@ Existing Session configuration
 has its own lifecycle; Agent defaults do not prove its effective permissions.
 --json returns the result. Read agent show first; network references and unknown
 keys are not supported. There is no --dry-run.`,
+
+  'agent/channel': `agenteam agent channel — Manage IM channels on a local Agent
+
+Usage: agenteam agent channel <subcommand> [options]
+
+Subcommands:
+  list <agent-id>                       List configured channels
+  add <agent-id>                        Add a new channel
+  remove <agent-id> <channel-id>        Remove a channel and stop its runtime
+  reconnect <agent-id> <channel-id>     Losslessly stop and restart one enabled channel
+                                        (alias: restart; preserves config, credentials,
+                                        session bindings, and openclaw-state/)
+
+Options for 'reconnect' (alias: 'restart'):
+  --agent <agent-id>                    Agent ID (alternative to 1st positional arg)
+  --channel <channel-id>                Channel ID (alternative to 2nd positional arg)
+  --json                                Print structured JSON result
+
+Examples:
+  agenteam agent channel list <agent-id>
+  agenteam agent channel reconnect <agent-id> <channel-id>
+  agenteam agent channel restart --agent <agent-id> --channel <channel-id> --json`,
 
   'team': `agenteam team — Manage Teams (top-level workspaces with shared Team Soul and channels)
 

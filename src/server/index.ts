@@ -1597,6 +1597,7 @@ async function routeAdminApi(
   if (route === 'agent/channel/list') return api.handleAgentChannelList(payload as Parameters<typeof api.handleAgentChannelList>[0]);
   if (route === 'agent/channel/add') return api.handleAgentChannelAdd(payload as Parameters<typeof api.handleAgentChannelAdd>[0]);
   if (route === 'agent/channel/remove') return api.handleAgentChannelRemove(payload as Parameters<typeof api.handleAgentChannelRemove>[0]);
+  if (route === 'agent/channel/reconnect') return api.handleAgentChannelReconnect(payload as Parameters<typeof api.handleAgentChannelReconnect>[0]);
   if (route === 'runtime/list') return await api.handleRuntimeList();
   if (route === 'runtime/describe')
     return await api.handleRuntimeDescribe(

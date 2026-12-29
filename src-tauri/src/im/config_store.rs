@@ -1335,17 +1335,20 @@ pub(super) fn is_channel_health_dead(state: &types::ImHealthState) -> bool {
 /// shortly afterwards must not reset its cooldown and spin in a 30s restart
 /// loop. Cooldowns grow exponentially (60s -> 120s -> 240s -> 300s) and reset
 /// only after the channel stays healthy for `STABLE_RESET_WINDOW`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct ChannelRestartThrottle {
     entries: HashMap<(String, String), ChannelRestartRecord>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct ChannelRestartRecord {
     last_restart_at: std::time::Instant,
     next_allowed_at: std::time::Instant,
     recent_restarts: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl ChannelRestartThrottle {
     const MIN_COOLDOWN: Duration = Duration::from_secs(60);
     const MAX_COOLDOWN: Duration = Duration::from_secs(300);
@@ -1459,43 +1462,85 @@ pub(crate) async fn schedule_general_proxy_channel_reconnects<R: Runtime>(
     scheduled
 }
 
+pub(super) fn resolve_agent_channel_start_config_from_inputs(
+    projects: &[PartialProjectEntry],
+    archived_workspaces: &ArchivedAgentWorkspaces,
+    agent_configs: Vec<AgentConfigRust>,
+    agent_id: &str,
+    channel_id: &str,
+) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), super::agent_channel::ChannelReconnectError>
+{
+    use super::agent_channel::ChannelReconnectError;
+    if let Some(error) = agent_claim_conflict(projects, agent_id) {
+        return Err(ChannelReconnectError::AgentClaimConflict(error));
+    }
+    let agent_cfg = agent_configs
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| {
+            ChannelReconnectError::AgentNotFound(format!("Agent '{}' not found", agent_id))
+        })?;
+    if is_agent_workspace_archived_with(&agent_cfg, archived_workspaces) {
+        return Err(ChannelReconnectError::AgentArchived(format!(
+            "Agent '{}' workspace is archived; unarchive it before reconnecting channels",
+            agent_id
+        )));
+    }
+    let channel_cfg = agent_cfg
+        .channels
+        .iter()
+        .find(|c| c.id == channel_id)
+        .cloned()
+        .ok_or_else(|| {
+            ChannelReconnectError::ChannelNotFound(format!(
+                "Channel '{}' not found on Agent '{}'",
+                channel_id, agent_id
+            ))
+        })?;
+    if !channel_cfg.enabled {
+        return Err(ChannelReconnectError::ChannelDisabled(format!(
+            "Channel '{}' on Agent '{}' is disabled; enable it before reconnecting",
+            channel_id, agent_id
+        )));
+    }
+    let mut im_config = channel_cfg.to_im_config(&agent_cfg);
+    // Suppress per-channel heartbeat interval — agent-level heartbeat controls timing.
+    im_config.heartbeat_config = Some(types::HeartbeatConfig {
+        enabled: false,
+        ..types::HeartbeatConfig::default()
+    });
+    if !im_config_has_start_credentials(&im_config) {
+        return Err(ChannelReconnectError::MissingCredentials(format!(
+            "Channel '{}' on Agent '{}' is missing required platform credentials",
+            channel_id, agent_id
+        )));
+    }
+    Ok((agent_cfg, channel_cfg, im_config))
+}
+
+pub(crate) fn resolve_agent_channel_start_config_for_reconnect(
+    agent_id: &str,
+    channel_id: &str,
+) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), super::agent_channel::ChannelReconnectError>
+{
+    let projects = read_projects_for_agent_projection();
+    let archived_workspaces = read_archived_agent_workspaces_from_disk();
+    let agent_configs = read_agent_configs_from_disk();
+    resolve_agent_channel_start_config_from_inputs(
+        &projects,
+        &archived_workspaces,
+        agent_configs,
+        agent_id,
+        channel_id,
+    )
+}
+
 pub(super) fn current_agent_channel_start_config(
     agent_id: &str,
     channel_id: &str,
 ) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), String> {
-    if let Some(error) = agent_claim_conflict(&read_projects_for_agent_projection(), agent_id) {
-        return Err(error);
-    }
-    let agent = read_agent_configs_from_disk()
-        .into_iter()
-        .find(|agent| agent.id == agent_id)
-        .ok_or_else(|| {
-            format!(
-                "Agent '{}' has no resolvable workspace configuration",
-                agent_id
-            )
-        })?;
-    if is_agent_workspace_archived(&agent) {
-        return Err(format!("Agent '{}' workspace is archived", agent_id));
-    }
-    let channel = agent
-        .channels
-        .iter()
-        .find(|channel| channel.id == channel_id && channel.enabled)
-        .ok_or_else(|| format!("Agent channel '{}' is missing or disabled", channel_id))?
-        .clone();
-    let mut config = channel.to_im_config(&agent);
-    config.heartbeat_config = Some(types::HeartbeatConfig {
-        enabled: false,
-        ..types::HeartbeatConfig::default()
-    });
-    if !im_config_has_start_credentials(&config) {
-        return Err(format!(
-            "Agent channel '{}' has incomplete credentials",
-            channel_id
-        ));
-    }
-    Ok((agent, channel, config))
+    resolve_agent_channel_start_config_for_reconnect(agent_id, channel_id)
+        .map_err(|err| err.message().to_string())
 }
 
 fn current_agent_channel_config(agent_id: &str, channel_id: &str) -> Option<ImConfig> {
@@ -5097,6 +5142,16 @@ pub fn schedule_agent_auto_start<R: Runtime>(app_handle: AppHandle<R>) {
     });
 }
 
+pub(super) async fn ensure_agent_level_runners_started_pub<R: Runtime>(
+    app_handle: AppHandle<R>,
+    agent_state: ManagedAgents,
+    sidecar_manager: ManagedSidecarManager,
+    agent_config: AgentConfigRust,
+) {
+    ensure_agent_level_runners_started(app_handle, agent_state, sidecar_manager, agent_config)
+        .await;
+}
+
 async fn ensure_agent_level_runners_started<R: Runtime>(
     _app_handle: AppHandle<R>,
     agent_state: ManagedAgents,
@@ -5217,40 +5272,36 @@ async fn ensure_agent_level_runners_started<R: Runtime>(
 }
 
 /// Monitor agent channels and auto-restart dead ones (Error/Stopped).
-/// Periodically scans all agent channels, restarts dead ones using the same
-/// dedup + create_bot_instance pattern as schedule_agent_auto_start.
+/// Periodically scans all agent channels and self-heals degraded or dead ones
+/// with controlled exponential backoff (`30s -> 60s -> 120s -> 300s` capped,
+/// no finite give-up deadlock) while strictly skipping non-recoverable errors
+/// (auth/credential/config/QR/ban/egress-blocked/manual-stop).
 pub async fn monitor_agent_channels(
     app_handle: AppHandle,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
 
-    const CHECK_INTERVAL_SECS: u64 = 30;
-    const MAX_CONSECUTIVE_FAILURES: u32 = 5;
-    const BACKOFF_BASE_SECS: u64 = 30;
-    const MAX_BACKOFF_SECS: u64 = 300;
+    const CHECK_INTERVAL_SECS: u64 = 15;
+    const WAKE_DEBOUNCE_SECS: u64 = 2;
 
     // Initial delay: let auto-start finish first
     tokio::time::sleep(Duration::from_secs(15)).await;
-    ulog_info!("[agent-monitor] Agent channel health monitor started");
+    ulog_info!("[agent-monitor] Agent channel health monitor started (with controlled exponential-backoff self-heal)");
 
-    // Track per (agent_id, channel_id): consecutive failures + next retry timestamp.
-    // Keyed by the full pair — runtime identity is (agent_id, channel_id) everywhere
-    // else in this loop (dead_channels, running_channel_keys, find_missing_*), so the
-    // bookkeeping maps must match: a channel_id reused across two agents (imported /
-    // manually-edited config) would otherwise cross-contaminate backoff/orphan state.
-    // Keys persist across cycles even if the channel is removed from agent_state during
-    // a failed restart — this prevents orphaned channels from being lost to monitoring.
-    let mut failure_counts: HashMap<(String, String), u32> = HashMap::new();
-    let mut next_retry: HashMap<(String, String), tokio::time::Instant> = HashMap::new();
-    let mut restart_throttle = ChannelRestartThrottle::default();
+    let mut self_heal_tracker = super::self_heal::ChannelSelfHealTracker::default();
     // Orphaned channels: (agent_id, channel_id) for channels removed from agent_state
-    // during a failed restart. Merged into dead_channels on each cycle so they get retried.
-    let mut orphaned: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
+    // during a failed restart. Merged into candidates on each cycle so they get retried.
+    let mut orphaned: HashMap<(String, String), Option<String>> = HashMap::new();
 
     loop {
-        tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL_SECS)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(CHECK_INTERVAL_SECS)) => {}
+            _ = super::self_heal::wait_self_heal_wake() => {
+                // Coalesce bursty wake notifications without busy-looping.
+                tokio::time::sleep(Duration::from_secs(WAKE_DEBOUNCE_SECS)).await;
+            }
+        }
         if shutdown.load(Relaxed) {
             break;
         }
@@ -5259,9 +5310,7 @@ pub async fn monitor_agent_channels(
         let agent_state = app_handle.state::<ManagedAgents>();
         let sidecar_manager = app_handle.state::<ManagedSidecarManager>();
 
-        // Phase 1: Find dead channels — snapshot health refs under lock, check outside.
-        // Also keep the running key set so the monitor can reconcile enabled
-        // channels that never made it into ManagedAgents during startup.
+        // Phase 1: Snapshot live channel health refs under lock, inspect outside.
         let channel_health_refs: Vec<(String, String, Arc<crate::im::health::HealthManager>)> = {
             let agents_guard = agent_state.lock().await;
             let mut refs = Vec::new();
@@ -5275,290 +5324,377 @@ pub async fn monitor_agent_channels(
                 }
             }
             refs
-            // lock dropped here
         };
         let running_channel_keys: std::collections::HashSet<(String, String)> = channel_health_refs
             .iter()
             .map(|(agent_id, channel_id, _)| (agent_id.clone(), channel_id.clone()))
             .collect();
 
-        let mut dead_channels: Vec<(String, String)> = Vec::new();
+        let now = std::time::Instant::now();
+        let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
+
         for (agent_id, channel_id, health) in &channel_health_refs {
+            let key = (agent_id.clone(), channel_id.clone());
             let state = health.get_state().await;
-            if is_channel_health_dead(&state) {
-                dead_channels.push((agent_id.clone(), channel_id.clone()));
+            if super::self_heal::health_state_is_healthy(&state) {
+                if let Some(prior_attempts) = self_heal_tracker.observe_healthy(&key, now) {
+                    ulog_info!(
+                        "[im:self-heal] Channel {} (agent={}) stayed healthy for {}s after {} self-heal attempt(s); reset backoff to {}s",
+                        channel_id,
+                        agent_id,
+                        super::self_heal::DEFAULT_STABLE_RESET_WINDOW_SECS,
+                        prior_attempts,
+                        super::self_heal::DEFAULT_BACKOFF_SCHEDULE_SECS[0],
+                    );
+                }
+                orphaned.remove(&key);
+            } else if super::self_heal::health_state_needs_self_heal(&state) {
+                candidates.push((agent_id.clone(), channel_id.clone(), state.error_message));
             }
         }
 
         // Phase 2: Read configs from disk for restart and missing-channel reconcile.
         let agent_configs = read_agent_configs_from_disk();
         let archived_workspaces = read_archived_agent_workspaces_from_disk();
-        dead_channels.extend(find_missing_startable_agent_channels(
+        let existing_pairs: Vec<(String, String)> = candidates
+            .iter()
+            .map(|(aid, cid, _)| (aid.clone(), cid.clone()))
+            .collect();
+        for (aid, cid) in find_missing_startable_agent_channels(
             &agent_configs,
             &running_channel_keys,
-            &dead_channels,
+            &existing_pairs,
             &archived_workspaces,
-        ));
+        ) {
+            let prior_err = orphaned.get(&(aid.clone(), cid.clone())).cloned().flatten();
+            candidates.push((aid, cid, prior_err));
+        }
 
         // Merge orphaned channels (failed restart last cycle, no longer in agent_state)
-        for (agent_id, channel_id) in &orphaned {
-            if !dead_channels
+        for ((agent_id, channel_id), prior_err) in &orphaned {
+            if !candidates
                 .iter()
-                .any(|(aid, cid)| aid == agent_id && cid == channel_id)
+                .any(|(aid, cid, _)| aid == agent_id && cid == channel_id)
             {
-                dead_channels.push((agent_id.clone(), channel_id.clone()));
+                candidates.push((agent_id.clone(), channel_id.clone(), prior_err.clone()));
             }
         }
 
-        let now_std = std::time::Instant::now();
-        if dead_channels.is_empty() {
-            failure_counts.clear();
-            next_retry.clear();
-            restart_throttle.prune_stable(now_std, &orphaned);
+        if candidates.is_empty() || agent_configs.is_empty() {
+            let active_keys: std::collections::HashSet<(String, String)> = running_channel_keys
+                .into_iter()
+                .chain(orphaned.keys().cloned())
+                .collect();
+            self_heal_tracker.prune_untracked(&active_keys);
             continue;
         }
 
-        if agent_configs.is_empty() {
-            continue;
-        }
+        let egress_blocked = !crate::egress_restriction::is_allowed();
 
-        let now = tokio::time::Instant::now();
-
-        for (agent_id, channel_id) in &dead_channels {
+        for (agent_id, channel_id, error_detail) in &candidates {
             if shutdown.load(Relaxed) {
                 break;
             }
 
             let key = (agent_id.clone(), channel_id.clone());
-            let count = failure_counts.entry(key.clone()).or_insert(0);
-            if *count >= MAX_CONSECUTIVE_FAILURES {
+
+            // Find matching config from disk — disabled/removed/archived channels
+            // must NEVER be resurrected by self-healing.
+            let Some(agent_cfg) = agent_configs.iter().find(|a| a.id == *agent_id) else {
+                self_heal_tracker.cancel(&key);
+                orphaned.remove(&key);
                 continue;
-            }
-
-            // Skip if backoff hasn't elapsed yet (non-blocking)
-            if let Some(&retry_at) = next_retry.get(&key) {
-                if now < retry_at {
-                    continue;
-                }
-            }
-
-            // Skip if a previous successful restart is still inside its cooldown window.
-            if !restart_throttle.can_restart(&key, now_std) {
-                continue;
-            }
-
-            // Find matching config from disk
-            let agent_cfg = match agent_configs.iter().find(|a| a.id == *agent_id) {
-                Some(c) => c,
-                None => continue,
             };
             if is_agent_workspace_archived_with(agent_cfg, &archived_workspaces) {
+                self_heal_tracker.cancel(&key);
+                orphaned.remove(&key);
                 continue;
             }
-            let channel_cfg = match agent_cfg.channels.iter().find(|c| c.id == *channel_id) {
-                Some(c) => c,
-                None => continue,
+            let Some(channel_cfg) = agent_cfg.channels.iter().find(|c| c.id == *channel_id) else {
+                self_heal_tracker.cancel(&key);
+                orphaned.remove(&key);
+                continue;
             };
             if !channel_cfg.enabled {
+                self_heal_tracker.cancel(&key);
+                orphaned.remove(&key);
                 continue;
             }
 
-            let lifecycle_lock = agent_channel_lifecycle_lock(agent_id, channel_id);
-            let _lifecycle_guard = lifecycle_lock.lock().await;
+            let observed_gen =
+                super::self_heal::channel_cancel_generation(agent_id, channel_id);
+            let decision = super::self_heal::classify_channel_failure(
+                error_detail.as_deref(),
+                egress_blocked,
+            );
 
-            let current_health = {
-                let agents_guard = agent_state.lock().await;
-                agents_guard
-                    .get(agent_id)
-                    .and_then(|agent| agent.channels.get(channel_id))
-                    .map(|channel| Arc::clone(&channel.bot_instance.health))
-            };
-            if let Some(health) = current_health {
-                let state = health.get_state().await;
-                if !is_channel_health_dead(&state) {
-                    failure_counts.remove(&key);
-                    next_retry.remove(&key);
-                    orphaned.remove(&key);
+            match decision {
+                super::self_heal::SelfHealDecision::NonRecoverable { category, reason } => {
+                    let sig = format!(
+                        "{:?}:{}:{}",
+                        category,
+                        reason,
+                        error_detail.as_deref().unwrap_or("")
+                    );
+                    if self_heal_tracker.should_log_non_recoverable(&key, &sig, observed_gen) {
+                        ulog_warn!(
+                            "[im:self-heal] Skipping auto-restart for channel {} (agent={}): non-recoverable category={:?} reason={} detail={}",
+                            channel_id,
+                            agent_id,
+                            category,
+                            reason,
+                            error_detail.as_deref().unwrap_or("<none>"),
+                        );
+                    }
                     continue;
                 }
-            }
-
-            // Re-read after acquiring the same lifecycle boundary used by
-            // commands and proxy reconciliation. Disabled/deleted channels
-            // must not be resurrected from the monitor's earlier snapshot.
-            let Some(im_config) = current_agent_channel_config(agent_id, channel_id) else {
-                continue;
-            };
-            let agent_channel_permission_mode = im_config.permission_mode.clone();
-
-            // Remove dead channel — shut down old instance properly first
-            let old_instance: Option<ImBotInstance> = {
-                let mut agents_guard = agent_state.lock().await;
-                if let Some(agent) = agents_guard.get_mut(agent_id) {
-                    agent.channels.remove(channel_id).map(|ch| ch.bot_instance)
-                } else {
-                    None
-                }
-            };
-            let was_missing = old_instance.is_none();
-            if let Some(instance) = old_instance {
-                let _ = shutdown_bot_instance(instance, &sidecar_manager, channel_id).await;
-            }
-
-            if was_missing {
-                ulog_info!(
-                    "[agent-monitor] Auto-starting missing channel {} of agent {}",
-                    channel_id,
-                    agent_id
-                );
-            } else {
-                ulog_info!(
-                    "[agent-monitor] Auto-restarting channel {} of agent {}",
-                    channel_id,
-                    agent_id
-                );
-            }
-
-            let creation_permit = match crate::sidecar::begin_lifecycle_spawn_permit() {
-                Ok(permit) => permit,
-                Err(error) => {
-                    ulog_warn!(
-                        "[agent-monitor] Restart admission closed for channel {}: {}",
-                        channel_id,
-                        error
+                super::self_heal::SelfHealDecision::Recoverable { reason } => {
+                    let candidate_now = std::time::Instant::now();
+                    let scheduled = self_heal_tracker.observe_recoverable_failure(
+                        &key,
+                        candidate_now,
+                        observed_gen,
                     );
-                    continue;
-                }
-            };
-            match create_bot_instance(
-                &app_handle,
-                &sidecar_manager,
-                channel_id.clone(),
-                im_config,
-                Some(agent_id.clone()),
-                &creation_permit,
-            )
-            .await
-            {
-                Ok((bot_instance, _status)) => {
-                    failure_counts.remove(&key);
-                    next_retry.remove(&key);
-                    orphaned.remove(&key);
-                    let next_cooldown = restart_throttle.record_restart_success(key.clone(), now_std);
-                    ulog_debug!(
-                        "[agent-monitor] Recorded restart throttle for channel {} (next cooldown {}s)",
-                        channel_id,
-                        next_cooldown.as_secs()
-                    );
+                    if !self_heal_tracker.is_due(&key, candidate_now) {
+                        let remaining = scheduled
+                            .next_attempt_at
+                            .saturating_duration_since(candidate_now)
+                            .as_secs();
+                        ulog_debug!(
+                            "[im:self-heal] Channel {} (agent={}) backoff pending: attempt={} remaining={}s reason={}",
+                            channel_id,
+                            agent_id,
+                            scheduled.attempt_number,
+                            remaining,
+                            reason,
+                        );
+                        continue;
+                    }
 
-                    // Re-insert into agent state. If startup missed this channel
-                    // completely, create the AgentInstance from disk config so
-                    // future monitor cycles can see it.
-                    let mut agents_guard = agent_state.lock().await;
-                    let agent =
+                    let lifecycle_lock = agent_channel_lifecycle_lock(agent_id, channel_id);
+                    let _lifecycle_guard = lifecycle_lock.lock().await;
+
+                    // Re-verify all invariants after acquiring the lifecycle lock.
+                    if shutdown.load(Relaxed) || !crate::egress_restriction::is_allowed() {
+                        continue;
+                    }
+                    if super::self_heal::channel_cancel_generation(agent_id, channel_id)
+                        != observed_gen
+                    {
+                        self_heal_tracker.cancel(&key);
+                        orphaned.remove(&key);
+                        ulog_info!(
+                            "[im:self-heal] Aborted scheduled restart for channel {} (agent={}): cancelled by manual stop or CLI reconnect",
+                            channel_id,
+                            agent_id,
+                        );
+                        continue;
+                    }
+
+                    let current_health = {
+                        let agents_guard = agent_state.lock().await;
                         agents_guard
-                            .entry(agent_id.clone())
-                            .or_insert_with(|| AgentInstance {
-                                agent_id: agent_id.clone(),
-                                config: agent_cfg.clone(),
-                                channels: HashMap::new(),
-                                last_active_channel: Arc::new(RwLock::new(
-                                    agent_cfg.last_active_channel.clone(),
-                                )),
-                                last_active_private_target: Arc::new(RwLock::new(
-                                    agent_cfg.last_active_private_target.clone(),
-                                )),
-                                heartbeat_handle: None,
-                                heartbeat_wake_tx: None,
-                                heartbeat_config: None,
-                                current_model: Arc::new(RwLock::new(agent_cfg.model.clone())),
-                                current_provider_env: Arc::new(RwLock::new(
-                                    agent_cfg
-                                        .provider_env_json
-                                        .as_ref()
-                                        .and_then(|s| serde_json::from_str(s).ok()),
-                                )),
-                                permission_mode: Arc::new(RwLock::new(
-                                    agent_channel_permission_mode.clone(),
-                                )),
-                                mcp_servers_json: Arc::new(RwLock::new(
-                                    agent_cfg.mcp_servers_json.clone(),
-                                )),
-                                runtime_config: Arc::new(RwLock::new(
-                                    agent_cfg.runtime_config.clone(),
-                                )),
-                                memory_evolution_config: None,
-                            });
-                    let link = AgentChannelLink {
-                        channel_id: channel_id.clone(),
-                        agent_id: agent_id.clone(),
-                        last_active_channel: Arc::clone(&agent.last_active_channel),
-                        last_active_private_target: Arc::clone(&agent.last_active_private_target),
+                            .get(agent_id)
+                            .and_then(|agent| agent.channels.get(channel_id))
+                            .map(|channel| Arc::clone(&channel.bot_instance.health))
                     };
-                    *bot_instance.agent_link.write().await = Some(link);
+                    if let Some(health) = current_health {
+                        let state = health.get_state().await;
+                        if !super::self_heal::health_state_needs_self_heal(&state) {
+                            orphaned.remove(&key);
+                            continue;
+                        }
+                        if !super::self_heal::classify_channel_failure(
+                            state.error_message.as_deref(),
+                            !crate::egress_restriction::is_allowed(),
+                        )
+                        .is_recoverable()
+                        {
+                            continue;
+                        }
+                    }
 
-                    agent.channels.insert(
-                        channel_id.clone(),
-                        ChannelInstance {
-                            channel_id: channel_id.clone(),
-                            bot_instance,
-                        },
-                    );
-                    drop(agents_guard);
+                    // Re-read authoritative disk config under lifecycle lock so
+                    // disabled/deleted channels are never resurrected.
+                    let Some(im_config) = current_agent_channel_config(agent_id, channel_id) else {
+                        self_heal_tracker.cancel(&key);
+                        orphaned.remove(&key);
+                        continue;
+                    };
+                    let agent_channel_permission_mode = im_config.permission_mode.clone();
 
-                    ensure_agent_level_runners_started(
-                        app_handle.clone(),
-                        Arc::clone(&*agent_state),
-                        Arc::clone(&*sidecar_manager),
-                        agent_cfg.clone(),
-                    )
-                    .await;
+                    // Remove degraded/dead channel and preserve pending_cron_events
+                    // while shutting down old instance cleanly (persists active_sessions
+                    // and preserves openclaw-state/ without touching config.json).
+                    let old_instance: Option<ImBotInstance> = {
+                        let mut agents_guard = agent_state.lock().await;
+                        if let Some(agent) = agents_guard.get_mut(agent_id) {
+                            agent.channels.remove(channel_id).map(|ch| ch.bot_instance)
+                        } else {
+                            None
+                        }
+                    };
+                    let was_missing = old_instance.is_none();
+                    let pending_cron_events = old_instance
+                        .as_ref()
+                        .map(|inst| Arc::clone(&inst.pending_cron_events));
+                    if let Some(instance) = old_instance {
+                        let _ = shutdown_bot_instance(instance, &sidecar_manager, channel_id).await;
+                    }
 
                     ulog_info!(
-                        "[agent-monitor] Channel {} is running after monitor recovery",
-                        channel_id
-                    );
-                    let _ = app_handle.emit(
-                        "agent:status-changed",
-                        serde_json::json!({
-                            "agentId": agent_id,
-                            "event": "channel_auto_restarted",
-                            "channelId": channel_id,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    *count += 1;
-                    // Track as orphaned so next cycle retries even though
-                    // the channel was removed from agent_state
-                    orphaned.insert(key.clone());
-                    // Schedule next retry with exponential backoff
-                    let backoff = std::cmp::min(
-                        BACKOFF_BASE_SECS.saturating_mul(2u64.saturating_pow(*count - 1)),
-                        MAX_BACKOFF_SECS,
-                    );
-                    next_retry.insert(key.clone(), now + Duration::from_secs(backoff));
-                    ulog_error!(
-                        "[agent-monitor] Failed to restart channel {} (attempt {}, next retry in {}s): {}",
+                        "[im:self-heal] {} channel {} (agent={}, attempt={}, reason={}, detail={})",
+                        if was_missing { "Auto-starting missing" } else { "Self-healing degraded/dead" },
                         channel_id,
-                        count,
-                        backoff,
-                        e
+                        agent_id,
+                        scheduled.attempt_number,
+                        reason,
+                        error_detail.as_deref().unwrap_or("<none>"),
                     );
+
+                    let creation_permit = match crate::sidecar::begin_lifecycle_spawn_permit() {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            ulog_warn!(
+                                "[im:self-heal] Restart admission closed for channel {}: {}",
+                                channel_id,
+                                error
+                            );
+                            continue;
+                        }
+                    };
+
+                    let attempt_now = std::time::Instant::now();
+                    match super::agent_channel::create_bot_instance_with_pending_cron_events_pub(
+                        &app_handle,
+                        &sidecar_manager,
+                        channel_id.clone(),
+                        im_config,
+                        Some(agent_id.clone()),
+                        pending_cron_events,
+                        &creation_permit,
+                    )
+                    .await
+                    {
+                        Ok((bot_instance, _status)) => {
+                            bot_instance.health.increment_restart_count().await;
+                            orphaned.remove(&key);
+                            let (attempts, next_backoff) = self_heal_tracker.record_attempt(
+                                &key,
+                                attempt_now,
+                                true,
+                                observed_gen,
+                            );
+
+                            let mut agents_guard = agent_state.lock().await;
+                            let agent =
+                                agents_guard
+                                    .entry(agent_id.clone())
+                                    .or_insert_with(|| AgentInstance {
+                                        agent_id: agent_id.clone(),
+                                        config: agent_cfg.clone(),
+                                        channels: HashMap::new(),
+                                        last_active_channel: Arc::new(RwLock::new(
+                                            agent_cfg.last_active_channel.clone(),
+                                        )),
+                                        last_active_private_target: Arc::new(RwLock::new(
+                                            agent_cfg.last_active_private_target.clone(),
+                                        )),
+                                        heartbeat_handle: None,
+                                        heartbeat_wake_tx: None,
+                                        heartbeat_config: None,
+                                        current_model: Arc::new(RwLock::new(
+                                            agent_cfg.model.clone(),
+                                        )),
+                                        current_provider_env: Arc::new(RwLock::new(
+                                            agent_cfg
+                                                .provider_env_json
+                                                .as_ref()
+                                                .and_then(|s| serde_json::from_str(s).ok()),
+                                        )),
+                                        permission_mode: Arc::new(RwLock::new(
+                                            agent_channel_permission_mode.clone(),
+                                        )),
+                                        mcp_servers_json: Arc::new(RwLock::new(
+                                            agent_cfg.mcp_servers_json.clone(),
+                                        )),
+                                        runtime_config: Arc::new(RwLock::new(
+                                            agent_cfg.runtime_config.clone(),
+                                        )),
+                                        memory_evolution_config: None,
+                                    });
+                            let link = AgentChannelLink {
+                                channel_id: channel_id.clone(),
+                                agent_id: agent_id.clone(),
+                                last_active_channel: Arc::clone(&agent.last_active_channel),
+                                last_active_private_target: Arc::clone(
+                                    &agent.last_active_private_target,
+                                ),
+                            };
+                            *bot_instance.agent_link.write().await = Some(link);
+
+                            agent.channels.insert(
+                                channel_id.clone(),
+                                ChannelInstance {
+                                    channel_id: channel_id.clone(),
+                                    bot_instance,
+                                },
+                            );
+                            drop(agents_guard);
+
+                            ensure_agent_level_runners_started(
+                                app_handle.clone(),
+                                Arc::clone(&*agent_state),
+                                Arc::clone(&*sidecar_manager),
+                                agent_cfg.clone(),
+                            )
+                            .await;
+
+                            ulog_info!(
+                                "[im:self-heal] Channel {} (agent={}) recovered after attempt={} (next_backoff_if_relapse={}s, resets after {}s healthy)",
+                                channel_id,
+                                agent_id,
+                                attempts,
+                                next_backoff.as_secs(),
+                                super::self_heal::DEFAULT_STABLE_RESET_WINDOW_SECS,
+                            );
+                            let _ = app_handle.emit(
+                                "agent:status-changed",
+                                serde_json::json!({
+                                    "agentId": agent_id,
+                                    "event": "channel_auto_restarted",
+                                    "channelId": channel_id,
+                                }),
+                            );
+                        }
+                        Err(e) => {
+                            orphaned.insert(key.clone(), Some(e.clone()));
+                            let (attempts, next_backoff) = self_heal_tracker.record_attempt(
+                                &key,
+                                attempt_now,
+                                false,
+                                observed_gen,
+                            );
+                            ulog_error!(
+                                "[im:self-heal] Failed to restart channel {} (agent={}, attempt={}, next_backoff={}s): {}",
+                                channel_id,
+                                agent_id,
+                                attempts,
+                                next_backoff.as_secs(),
+                                e,
+                            );
+                        }
+                    }
                 }
             }
         }
 
-        // Clean up: remove entries for channels that recovered or were manually stopped
-        // Keep entries that are in orphaned (awaiting retry) or in dead_channels
-        let tracked: std::collections::HashSet<(String, String)> = dead_channels
-            .iter()
-            .cloned()
-            .chain(orphaned.iter().cloned())
+        // Clean up tracker entries for channels no longer running or orphaned.
+        let active_keys: std::collections::HashSet<(String, String)> = running_channel_keys
+            .into_iter()
+            .chain(orphaned.keys().cloned())
             .collect();
-        failure_counts.retain(|k, _| tracked.contains(k));
-        next_retry.retain(|k, _| tracked.contains(k));
-        restart_throttle.prune_stable(now_std, &tracked);
+        self_heal_tracker.prune_untracked(&active_keys);
     }
 }
 
@@ -5842,5 +5978,161 @@ mod channel_discovery_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original backup");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_start_config_tests {
+    use super::*;
+    use crate::im::agent_channel::ChannelReconnectError;
+
+    fn sample_agent(heartbeat: Option<types::HeartbeatConfig>, enabled: bool, with_creds: bool) -> AgentConfigRust {
+        let mut agent: AgentConfigRust = serde_json::from_value(serde_json::json!({
+            "id": "agent-1",
+            "name": "Test Agent",
+            "workspacePath": "/tmp/ws-1",
+            "enabled": true,
+            "channels": [{
+                "id": "ch-1",
+                "type": "telegram",
+                "name": "TG",
+                "botToken": if with_creds { "12345:valid-token" } else { "" },
+                "enabled": enabled
+            }]
+        }))
+        .unwrap();
+        agent.heartbeat = heartbeat;
+        agent
+    }
+
+    #[test]
+    fn reconnect_start_config_suppresses_per_channel_heartbeat_for_default_and_enabled_agent() {
+        let archived = ArchivedAgentWorkspaces::default();
+
+        // Case 1: agent.heartbeat is None (would otherwise default to enabled=true!)
+        let (_, _, cfg_none) = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect("enabled channel with credentials should resolve");
+        assert_eq!(
+            cfg_none.heartbeat_config.as_ref().map(|h| h.enabled),
+            Some(false),
+            "reconnect must force per-channel heartbeat disabled when agent.heartbeat is None"
+        );
+
+        // Case 2: agent.heartbeat is Some(enabled: true)
+        let enabled_hb = Some(types::HeartbeatConfig {
+            enabled: true,
+            ..types::HeartbeatConfig::default()
+        });
+        let (_, _, cfg_enabled) = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(enabled_hb, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect("enabled channel with agent heartbeat should resolve");
+        assert_eq!(
+            cfg_enabled.heartbeat_config.as_ref().map(|h| h.enabled),
+            Some(false),
+            "reconnect must force per-channel heartbeat disabled so agent-level heartbeat stays sole timer"
+        );
+    }
+
+    #[test]
+    fn reconnect_start_config_rejects_agent_claim_conflict_with_http_409() {
+        let archived = ArchivedAgentWorkspaces::default();
+        let projects: Vec<PartialProjectEntry> = serde_json::from_value(serde_json::json!([
+            { "id": "proj-a", "path": "/tmp/ws-a", "agentId": "agent-1" },
+            { "id": "proj-b", "path": "/tmp/ws-b", "agentId": "agent-1" }
+        ]))
+        .unwrap();
+
+        let err = resolve_agent_channel_start_config_from_inputs(
+            &projects,
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect_err("multi-workspace claim conflict must reject reconnect");
+
+        let (status, reason, retryable, _) = err.status_and_reason();
+        assert!(matches!(err, ChannelReconnectError::AgentClaimConflict(_)));
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(reason, "agent_claim_conflict");
+        assert!(!retryable);
+    }
+
+    #[test]
+    fn reconnect_start_config_maps_disabled_archived_missing_channel_and_credentials() {
+        let archived_empty = ArchivedAgentWorkspaces::default();
+
+        // Disabled channel -> 409 channel_disabled
+        let err_disabled = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, false, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_disabled.status_and_reason().0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(err_disabled.status_and_reason().1, "channel_disabled");
+
+        // Archived agent -> 409 agent_archived
+        let mut archived = ArchivedAgentWorkspaces::default();
+        archived.agent_ids.insert("agent-1".to_string());
+        let err_archived = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_archived.status_and_reason().0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(err_archived.status_and_reason().1, "agent_archived");
+
+        // Missing channel -> 404 channel_not_found
+        let err_missing_ch = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-does-not-exist",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing_ch.status_and_reason().0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(err_missing_ch.status_and_reason().1, "channel_not_found");
+
+        // Missing credentials -> 400 missing_credentials
+        let err_creds = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, true, false)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_creds.status_and_reason().0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(err_creds.status_and_reason().1, "missing_credentials");
     }
 }

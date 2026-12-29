@@ -33,6 +33,7 @@ mod team_commands;
 pub mod reply_router;
 pub mod router;
 pub mod runtime_change;
+pub(crate) mod self_heal;
 pub(crate) mod session_commands;
 pub(crate) mod outbound_sanitize;
 pub(crate) mod session_delivery;
@@ -66,7 +67,10 @@ use agent_channel::{
     restart_agent_channel_instance, shutdown_bot_instance,
 };
 pub use agent_channel::{get_all_bots_status, get_im_bot_status, start_im_bot, stop_im_bot};
-pub(crate) use agent_channel::{stop_agent_channel_runtime, stop_agent_channels_runtime};
+pub(crate) use agent_channel::{
+    reconnect_agent_channel_runtime, stop_agent_channel_runtime, stop_agent_channels_runtime,
+    ChannelReconnectError,
+};
 use bridge::BridgeAdapter;
 use buffer::MessageBuffer;
 pub(crate) use commands::reload_agent_config_from_disk;

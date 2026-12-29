@@ -346,6 +346,7 @@ async fn stop_agent_channel_with_lock_held_inner<R: Runtime>(
     channel_id: &str,
     for_project_switch: bool,
 ) -> Result<bool, String> {
+    super::self_heal::cancel_channel_self_heal(agent_id, channel_id);
     let (bot_instance, heartbeat_handle) = {
         let mut agents_guard = agent_state.lock().await;
         if let Some(agent) = agents_guard.get_mut(agent_id) {
@@ -427,6 +428,9 @@ pub(crate) async fn stop_agent_channels_runtime(
     };
     let channel_ids = agent_channel_ids_for_stop(durable_ids, live_ids);
     let _lifecycle_guards = lock_agent_channels_for_stop(agent_id, &channel_ids).await;
+    for cid in &channel_ids {
+        super::self_heal::cancel_channel_self_heal(agent_id, cid);
+    }
 
     let maybe_agent = {
         let mut guard = agent_state.lock().await;
@@ -1185,6 +1189,219 @@ pub(super) async fn restart_agent_channel_instance<R: Runtime>(
     Ok(true)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ChannelReconnectError {
+    InvalidInput(String),
+    AgentClaimConflict(String),
+    AgentNotFound(String),
+    ChannelNotFound(String),
+    AgentArchived(String),
+    ChannelDisabled(String),
+    MissingCredentials(String),
+    Internal(String),
+}
+
+impl ChannelReconnectError {
+    pub(crate) fn status_and_reason(&self) -> (axum::http::StatusCode, &'static str, bool, &str) {
+        use axum::http::StatusCode;
+        match self {
+            Self::InvalidInput(msg) => (StatusCode::BAD_REQUEST, "invalid_input", false, msg),
+            Self::AgentClaimConflict(msg) => {
+                (StatusCode::CONFLICT, "agent_claim_conflict", false, msg)
+            }
+            Self::AgentNotFound(msg) => (StatusCode::NOT_FOUND, "agent_not_found", false, msg),
+            Self::ChannelNotFound(msg) => (StatusCode::NOT_FOUND, "channel_not_found", false, msg),
+            Self::AgentArchived(msg) => (StatusCode::CONFLICT, "agent_archived", false, msg),
+            Self::ChannelDisabled(msg) => (StatusCode::CONFLICT, "channel_disabled", false, msg),
+            Self::MissingCredentials(msg) => {
+                (StatusCode::BAD_REQUEST, "missing_credentials", false, msg)
+            }
+            Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "reconnect_failed", true, msg),
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        self.status_and_reason().3
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChannelReconnectResult {
+    pub(crate) agent_id: String,
+    pub(crate) channel_id: String,
+    pub(crate) platform: String,
+    pub(crate) status: ImStatus,
+    pub(crate) reconnected: bool,
+    pub(crate) was_running: bool,
+}
+
+/// Lossless single-channel reconnect for CLI `agenteam agent channel reconnect`.
+/// Serializes on `agent_channel_lifecycle_lock`, cancels any pending self-heal
+/// backoff, stops the live runtime instance (if any), and starts a fresh
+/// instance from authoritative disk config without mutating `config.json`,
+/// credentials, `openclaw-state/`, or persisted `active_sessions`.
+pub(crate) async fn reconnect_agent_channel_runtime(
+    app_handle: &AppHandle,
+    agent_state: &ManagedAgents,
+    sidecar_manager: &ManagedSidecarManager,
+    agent_id: &str,
+    channel_id: &str,
+) -> Result<ChannelReconnectResult, ChannelReconnectError> {
+    let agent_id = agent_id.trim();
+    let channel_id = channel_id.trim();
+    if agent_id.is_empty() {
+        return Err(ChannelReconnectError::InvalidInput(
+            "Missing required field: agentId".to_string(),
+        ));
+    }
+    if channel_id.is_empty() {
+        return Err(ChannelReconnectError::InvalidInput(
+            "Missing required field: channelId".to_string(),
+        ));
+    }
+
+    let lifecycle_lock = agent_channel_lifecycle_lock(agent_id, channel_id);
+    let _lifecycle_guard = lifecycle_lock.lock().await;
+
+    // Cancel any scheduled self-heal backoff immediately so it cannot collide
+    // with or override this explicit reconnect.
+    super::self_heal::cancel_channel_self_heal(agent_id, channel_id);
+
+    // Resolve authoritative start config through the shared constructor so
+    // agent_claim_conflict, archive, enabled, credentials, and per-channel
+    // heartbeat suppression stay strictly aligned with monitor/restart paths.
+    let (agent_cfg, _channel_cfg, im_config) =
+        super::config_store::resolve_agent_channel_start_config_for_reconnect(
+            agent_id, channel_id,
+        )?;
+
+    let platform_label = match &im_config.platform {
+        ImPlatform::Telegram => "telegram".to_string(),
+        ImPlatform::Feishu => "feishu".to_string(),
+        ImPlatform::Dingtalk => "dingtalk".to_string(),
+        ImPlatform::OpenClaw(id) => format!("openclaw:{}", id),
+    };
+
+    let old = {
+        let mut agents = agent_state.lock().await;
+        agents
+            .get_mut(agent_id)
+            .and_then(|agent| agent.channels.remove(channel_id))
+    };
+    let was_running = old.is_some();
+    let pending_cron_events = old
+        .as_ref()
+        .map(|ch| Arc::clone(&ch.bot_instance.pending_cron_events));
+
+    if let Some(old_ch) = old {
+        if let Err(err) =
+            shutdown_bot_instance(old_ch.bot_instance, sidecar_manager, channel_id).await
+        {
+            ulog_warn!(
+                "[agent] Failed to cleanly stop channel {} before CLI reconnect: {}",
+                channel_id,
+                err
+            );
+        }
+    }
+
+    let creation_permit = crate::sidecar::begin_lifecycle_spawn_permit()
+        .map_err(ChannelReconnectError::Internal)?;
+    let permission_mode = im_config.permission_mode.clone();
+    let (new_instance, bot_status) = create_bot_instance_with_pending_cron_events(
+        app_handle,
+        sidecar_manager,
+        channel_id.to_string(),
+        im_config,
+        Some(agent_id.to_string()),
+        pending_cron_events,
+        &creation_permit,
+    )
+    .await
+    .map_err(ChannelReconnectError::Internal)?;
+
+    new_instance.health.increment_restart_count().await;
+
+    {
+        let mut agents = agent_state.lock().await;
+        let agent = agents
+            .entry(agent_id.to_string())
+            .or_insert_with(|| AgentInstance {
+                agent_id: agent_id.to_string(),
+                config: agent_cfg.clone(),
+                channels: HashMap::new(),
+                last_active_channel: Arc::new(RwLock::new(agent_cfg.last_active_channel.clone())),
+                last_active_private_target: Arc::new(RwLock::new(
+                    agent_cfg.last_active_private_target.clone(),
+                )),
+                heartbeat_handle: None,
+                heartbeat_wake_tx: None,
+                heartbeat_config: None,
+                current_model: Arc::new(RwLock::new(agent_cfg.model.clone())),
+                current_provider_env: Arc::new(RwLock::new(
+                    agent_cfg
+                        .provider_env_json
+                        .as_ref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
+                )),
+                permission_mode: Arc::new(RwLock::new(permission_mode)),
+                mcp_servers_json: Arc::new(RwLock::new(agent_cfg.mcp_servers_json.clone())),
+                runtime_config: Arc::new(RwLock::new(agent_cfg.runtime_config.clone())),
+                memory_evolution_config: None,
+            });
+        let link = AgentChannelLink {
+            channel_id: channel_id.to_string(),
+            agent_id: agent_id.to_string(),
+            last_active_channel: Arc::clone(&agent.last_active_channel),
+            last_active_private_target: Arc::clone(&agent.last_active_private_target),
+        };
+        *new_instance.agent_link.write().await = Some(link);
+        agent.channels.insert(
+            channel_id.to_string(),
+            ChannelInstance {
+                channel_id: channel_id.to_string(),
+                bot_instance: new_instance,
+            },
+        );
+    }
+
+    super::config_store::ensure_agent_level_runners_started_pub(
+        app_handle.clone(),
+        Arc::clone(agent_state),
+        Arc::clone(sidecar_manager),
+        agent_cfg,
+    )
+    .await;
+
+    let _ = app_handle.emit(
+        "agent:status-changed",
+        json!({
+            "agentId": agent_id,
+            "event": "channel_reconnected",
+            "channelId": channel_id,
+        }),
+    );
+
+    ulog_info!(
+        "[im:reconnect] Reconnected channel {} (agent={}, platform={}, was_running={}, status={:?})",
+        channel_id,
+        agent_id,
+        platform_label,
+        was_running,
+        bot_status.status
+    );
+
+    Ok(ChannelReconnectResult {
+        agent_id: agent_id.to_string(),
+        channel_id: channel_id.to_string(),
+        platform: platform_label,
+        status: bot_status.status,
+        reconnected: true,
+        was_running,
+    })
+}
+
 /// Create a bot instance without locking or inserting into any global container.
 /// Core logic extracted from start_im_bot for reuse by agent channel commands.
 /// `agent_id` controls:
@@ -1205,6 +1422,27 @@ pub(super) async fn create_bot_instance<R: Runtime>(
         config,
         agent_id,
         None,
+        creation_permit,
+    )
+    .await
+}
+
+pub(super) async fn create_bot_instance_with_pending_cron_events_pub<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    sidecar_manager: &ManagedSidecarManager,
+    bot_id: String,
+    config: ImConfig,
+    agent_id: Option<String>,
+    carried_pending_cron_events: Option<Arc<Mutex<Vec<types::PendingCronEvent>>>>,
+    creation_permit: &crate::sidecar::LifecycleSpawnPermit,
+) -> Result<(ImBotInstance, ImBotStatus), String> {
+    create_bot_instance_with_pending_cron_events(
+        app_handle,
+        sidecar_manager,
+        bot_id,
+        config,
+        agent_id,
+        carried_pending_cron_events,
         creation_permit,
     )
     .await
@@ -1645,6 +1883,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                         let _ = app_for_watcher.emit(event_name, json!({ "event": ImStatus::Error }));
                         // Signal shutdown so the processing loop also stops cleanly
                         let _ = shutdown_tx_for_watcher.send(true);
+                        super::self_heal::notify_self_heal_monitor();
                         return;
                     }
                 }
