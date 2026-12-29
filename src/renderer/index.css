@@ -2967,8 +2967,7 @@ html[data-color-scheme='dark'] .sidebar-dynamic-island {
   --sidebar-footer-ctrl-border: color-mix(in srgb, var(--line) 95%, transparent);
 }
 
-html[data-theme-id='agenteam-warm'][data-color-scheme='light'] .launcher-composer-band,
-html[data-theme-id='agenteam-warm'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='agenteam-warm'][data-color-scheme='light'] .launcher-composer-band {
   --dock-idle-ink: #2a2723;
   --dock-hover-ink: #2a2723;
   --dock-hover-bg: #ffffff;
@@ -2979,14 +2978,26 @@ html[data-theme-id='agenteam-warm'][data-color-scheme='light'] [data-global-side
 }
 
 html[data-theme-id='agenteam-warm'][data-color-scheme='light'] [data-global-sidebar-footer-actions] {
+  --dock-idle-bg: rgb(255 254 251 / 0.78);
+  --dock-idle-border: rgb(70 56 42 / 0.14);
+  --dock-idle-shadow: 0 1px 2px rgb(45 41 37 / 0.04);
   --dock-idle-ink: #45403a;
-  --dock-idle-border: rgb(70 56 42 / 0.15);
-  --dock-hover-border: rgb(70 56 42 / 0.14);
-  --dock-active-border: rgb(70 56 42 / 0.22);
+  --dock-hover-bg: #fffefb;
+  --dock-hover-border: rgb(70 56 42 / 0.21);
+  --dock-hover-shadow: 0 2px 5px rgb(45 41 37 / 0.07), 0 1px 2px rgb(45 41 37 / 0.04);
+  --dock-hover-ink: #2a2723;
+  --dock-active-bg: #fcf5ef;
+  --dock-active-border: rgb(184 89 58 / 0.34);
+  --dock-active-shadow: 0 1px 3px rgb(138 66 40 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.70);
+  --dock-active-ink: #2a2723;
+  --dock-active-icon: #a34d31;
+  --dock-tile-bg: #fffefb;
+  --dock-tile-border: rgb(70 56 42 / 0.10);
+  --dock-tile-shadow: 0 1px 2px rgb(45 41 37 / 0.08);
+  --dock-tile-border-width: 1px;
 }
 
-html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] .launcher-composer-band,
-html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
+html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] .launcher-composer-band {
   --dock-idle-ink: #f1ece5;
   --dock-hover-ink: #f1ece5;
   --dock-hover-bg: #272420;
@@ -2997,10 +3008,23 @@ html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] [data-global-sideb
 }
 
 html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] [data-global-sidebar-footer-actions] {
-  --dock-idle-ink: #c5bdb3;
-  --dock-idle-border: rgb(255 242 228 / 0.13);
-  --dock-hover-border: rgb(255 242 228 / 0.15);
-  --dock-active-border: rgb(255 242 228 / 0.22);
+  --dock-idle-bg: #1e1b18;
+  --dock-idle-border: rgb(255 242 228 / 0.11);
+  --dock-idle-shadow: inset 0 1px 0 rgb(255 245 235 / 0.03);
+  --dock-idle-ink: #cfc7bd;
+  --dock-hover-bg: #272420;
+  --dock-hover-border: rgb(255 242 228 / 0.18);
+  --dock-hover-shadow: 0 2px 6px rgb(0 0 0 / 0.24);
+  --dock-hover-ink: #f1ece5;
+  --dock-active-bg: #2d241f;
+  --dock-active-border: rgb(217 119 87 / 0.40);
+  --dock-active-shadow: inset 0 1px 0 rgb(255 235 220 / 0.06);
+  --dock-active-ink: #f5efe8;
+  --dock-active-icon: #e58e70;
+  --dock-tile-bg: #f7f3ed;
+  --dock-tile-border: rgb(255 242 228 / 0.18);
+  --dock-tile-shadow: 0 1px 2.5px rgb(0 0 0 / 0.30);
+  --dock-tile-border-width: 1px;
 }
 
 html[data-theme-id='agenteam-light'][data-color-scheme='light'] .launcher-composer-band {
@@ -3092,10 +3116,10 @@ html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-foote
 /* Keep the same box in every state, including keyboard focus. */
 .launcher-composer-band .workspace-selector-trigger,
 [data-global-sidebar-footer-actions] :is(.sidebar-island-account, .sidebar-island-plugins, .sidebar-island-settings) {
-  background: transparent;
+  background: var(--dock-idle-bg, transparent);
   border: 1px solid transparent;
   border-radius: var(--radius-control);
-  box-shadow: none;
+  box-shadow: var(--dock-idle-shadow, none);
   color: var(--dock-idle-ink, var(--ink));
   font-size: 14px;
   line-height: 20px;
@@ -3120,7 +3144,7 @@ html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-foote
     background: var(--dock-active-bg, var(--selected-bg));
     border-color: var(--dock-active-border, transparent);
     box-shadow: var(--dock-active-shadow, none);
-    color: var(--dock-hover-ink, var(--ink));
+    color: var(--dock-active-ink, var(--dock-hover-ink, var(--ink)));
   }
 
   &:focus-visible {
@@ -3135,6 +3159,10 @@ html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-foote
 
 [data-global-sidebar-footer-actions] :is(.sidebar-island-account, .sidebar-island-plugins, .sidebar-island-settings) {
   border-color: var(--dock-idle-border, transparent);
+}
+
+[data-global-sidebar-footer-actions] :is(.sidebar-island-account, .sidebar-island-settings):is(:active, [data-island-open='true'], [data-island-active='true'], [aria-expanded='true'], [aria-current='page']) svg {
+  color: var(--dock-active-icon, currentColor);
 }
 
 .launcher-composer-band .workspace-selector-trigger > svg {
@@ -3189,11 +3217,9 @@ html[data-theme-id='river'][data-color-scheme='dark'] [data-global-sidebar-foote
   width: 20px;
   height: 20px;
   border-radius: 6px;
-  background: #ffffff;
-  border: 1.5px solid #ffffff;
-  box-shadow:
-    0 1.5px 4px rgba(0, 0, 0, 0.14),
-    0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  background: var(--dock-tile-bg, #ffffff);
+  border: var(--dock-tile-border-width, 1.5px) solid var(--dock-tile-border, #ffffff);
+  box-shadow: var(--dock-tile-shadow, 0 1.5px 4px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08));
   display: inline-flex;
   align-items: center;
   justify-content: center;
