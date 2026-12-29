@@ -50,7 +50,7 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
   --cs-card-ink: #e2e2e2;
 }
 
-:is(.cross-session-bar, .cross-session-header, .silent-merged-row) {
+:is(.cross-session-bar, .cross-session-header) {
   display: flex;
   align-items: center;
   max-width: 100%;
@@ -62,7 +62,7 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
     border-color 120ms cubic-bezier(0.165, 0.84, 0.44, 1);
 }
 
-:is(.cross-session-bar, .cross-session-header, .silent-merged-row):focus-visible {
+:is(.cross-session-bar, .cross-session-header, .silent-row):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -80,7 +80,7 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
   border-color: var(--cs-bar-hover-border, var(--line));
 }
 
-:is(.cross-session-bar, .cross-session-header, .silent-merged-row):hover {
+:is(.cross-session-bar, .cross-session-header):hover {
   background: var(--cs-bar-hover-bg, var(--hover-bg));
 }
 
@@ -140,10 +140,21 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
   color: var(--cs-card-ink, var(--ink));
 }
 
-.silent-merged-row {
-  height: 28px;
-  padding: 0 8px;
+.silent-row {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 4px;
+  padding: 4px 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-muted);
   border-radius: 6px;
+  transition: background-color 120ms ease;
+}
+
+.silent-row:hover {
+  background: var(--paper-inset);
 }
 
 .cs-drawer {
@@ -153,14 +164,14 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
   padding: 8px 10px;
 }
 
-:is(.cs-action, .silent-merged-row) > svg {
+:is(.cs-action, .silent-row) > svg {
   flex: none;
   width: 12px;
   height: 12px;
   transition: transform 140ms ease;
 }
 
-.silent-merged-row[aria-expanded='true'] > svg { transform: rotate(180deg); }
+.silent-row[aria-expanded='true'] > svg { transform: rotate(180deg); }
 
 @keyframes cs-turn {
   from { transform: rotate(-180deg); }
@@ -169,8 +180,8 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] :is(.cross-sessio
 .cs-action > svg { animation: cs-turn 140ms ease; }
 
 @media (prefers-reduced-motion: reduce) {
-  :is(.cross-session-bar, .cross-session-header, .silent-merged-row),
-  :is(.cs-action, .silent-merged-row) > svg {
+  :is(.cross-session-bar, .cross-session-header, .silent-row),
+  :is(.cs-action, .silent-row) > svg {
     transition: none;
     animation: none;
   }

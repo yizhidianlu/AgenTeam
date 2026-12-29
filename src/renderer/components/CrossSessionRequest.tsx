@@ -61,7 +61,7 @@ export function SilentRequests({ requests, ops, children }: { requests: number; 
   const { expanded, toggle } = useDisclosure();
   return (
     <div className="silent-requests">
-      <button type="button" className="silent-merged-row" aria-expanded={expanded} onClick={toggle}>
+      <button type="button" className="silent-row silent-merged-row" aria-expanded={expanded} onClick={toggle}>
         <span className="cs-label">{t('message.silentRequests', { requests, ops })}</span>
         <ChevronDownIcon />
       </button>

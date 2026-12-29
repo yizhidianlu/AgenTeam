@@ -227,6 +227,7 @@ describe('silent <NO_REPLY> sentinel hiding (timeline & streaming)', () => {
     const button = screen.getByRole('button', { name: /跨会话/, expanded: false });
     expect(button).toHaveClass('cross-session-bar');
     const requestStyles = readFileSync('src/renderer/components/CrossSessionRequest.css', 'utf8');
+    expect(requestStyles).toMatch(/\.silent-row\s*\{[^}]*gap: 4px;[^}]*padding: 4px 0;/);
     expect(requestStyles).toMatch(/\.cross-session-bar\s*\{[^}]*height: 30px/);
     expect(requestStyles).toMatch(/\.cs-excerpt, \.cs-label\s*\{[^}]*text-overflow: ellipsis;\s*white-space: nowrap/);
     expect(button).toHaveTextContent('请核对 清单。');
@@ -247,6 +248,8 @@ describe('silent <NO_REPLY> sentinel hiding (timeline & streaming)', () => {
     const { container } = render(<Message message={rows[0]} />);
     const group = screen.getByRole('button', { expanded: false });
     expect(group).toHaveTextContent('静默处理 · 收到 2 条跨会话消息 · 3 项操作');
+    expect(group).toHaveClass('silent-row');
+    expect(group.querySelector('.cs-label')).toBeTruthy();
     fireEvent.click(group);
     const bars = container.querySelectorAll('.cross-session-bar');
     expect(bars).toHaveLength(2);
@@ -282,6 +285,8 @@ describe('silent <NO_REPLY> sentinel hiding (timeline & streaming)', () => {
     const { rerender } = render(view(rows[0]));
     const group = screen.getByRole('button', { expanded: false });
     expect(group).toHaveTextContent('静默处理 · 8 轮 · 17 项操作');
+    expect(group).toHaveClass('silent-row');
+    expect(group.querySelector('.cs-label')).toBeTruthy();
     fireEvent.click(group);
     const children = screen.getAllByRole('button', { expanded: false });
     expect(children).toHaveLength(8);
@@ -290,6 +295,8 @@ describe('silent <NO_REPLY> sentinel hiding (timeline & streaming)', () => {
     expect(screen.getAllByText('Read')).toHaveLength(3);
     rerender(view(projectVisibleChatTimelineRows([...history, turn('more')])[0]));
     expect(group).toHaveTextContent('9 轮');
+    expect(group).toHaveClass('silent-row');
+    expect(group.querySelector('.cs-label')).toBeTruthy();
     expect(group).toHaveAttribute('aria-expanded', 'true');
     fireEvent.click(group);
     expect(screen.getAllByRole('button')).toHaveLength(1);

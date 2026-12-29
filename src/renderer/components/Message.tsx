@@ -404,14 +404,14 @@ function SilentProcess({ count, turns, children }: { count: number; turns?: numb
       <button
         type="button"
         aria-expanded={expanded}
-        className="inline-flex items-center gap-1 rounded-md py-1 text-xs text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
+        className="silent-row"
         onClick={() => {
           notify(expanded ? 'process-row-collapse' : 'process-row-expand');
           setExpanded(!expanded);
         }}
       >
-        {turns ? t('message.silentRun', { turns, ops: count }) : t('message.silentProcess', { count })}
-        <ChevronDownIcon className={expanded ? 'h-3 w-3 rotate-180' : 'h-3 w-3'} />
+        <span className="cs-label">{turns ? t('message.silentRun', { turns, ops: count }) : t('message.silentProcess', { count })}</span>
+        <ChevronDownIcon />
       </button>
       {expanded && children}
     </div>
