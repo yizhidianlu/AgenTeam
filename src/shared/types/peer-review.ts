@@ -36,6 +36,7 @@ export interface PeerReviewSeatSpec {
   runtime: string;
   providerId?: string | null;
   modelId?: string | null;
+  reasoningEffort?: string | null;
   votingEnabled: boolean;
   roleLabel?: string | null;
 }

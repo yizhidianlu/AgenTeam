@@ -284,10 +284,20 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
       if (input.seat.modelId) {
         metadata.model = input.seat.modelId;
       }
+      const seatEffort =
+        typeof input.seat.reasoningEffort === 'string' &&
+        input.seat.reasoningEffort.trim() &&
+        input.seat.reasoningEffort.trim() !== 'default'
+          ? input.seat.reasoningEffort.trim()
+          : undefined;
+      if (seatEffort) {
+        metadata.reasoningEffort = seatEffort;
+      }
       metadata.activeTarget = executionTargetFromLegacyMetadata({
         runtime,
         providerId: metadata.providerId,
         model: metadata.model,
+        reasoningEffort: metadata.reasoningEffort,
       });
       metadata.peerReviewRunContext = runContext;
       await saveMeta(metadata);

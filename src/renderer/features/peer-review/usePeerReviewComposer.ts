@@ -381,8 +381,9 @@ export function usePeerReviewComposer(
       if (resumingRunId === runId || !linkedCandidate || !workspacePath) return;
       setResumingRunId(runId);
       try {
+        const candidate = await snapshotReviewTeam(linkedCandidate).catch(() => linkedCandidate);
         const synthesizerSeat = buildSynthesizerSeat({
-          candidate: linkedCandidate,
+          candidate,
           fallbackRuntime: currentRuntime,
           fallbackProviderId: currentProviderId,
           fallbackModelId: currentModelId,

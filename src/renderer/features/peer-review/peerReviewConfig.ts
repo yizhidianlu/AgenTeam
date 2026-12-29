@@ -221,18 +221,41 @@ export function buildSynthesizerSeat(params: {
   fallbackRuntime?: string;
   fallbackProviderId?: string | null;
   fallbackModelId?: string | null;
+  fallbackReasoningEffort?: string | null;
   fallbackName: string;
 }): PeerReviewSeatSpec {
-  const { candidate, fallbackRuntime, fallbackProviderId, fallbackModelId, fallbackName } = params;
+  const {
+    candidate,
+    fallbackRuntime,
+    fallbackProviderId,
+    fallbackModelId,
+    fallbackReasoningEffort,
+    fallbackName,
+  } = params;
   const mod = candidate.moderatorEmployee;
   if (mod) {
+    const target = mod.defaultTarget;
+    const hasExplicitTarget = Boolean(
+      target?.model?.trim() ||
+        target?.providerId?.trim() ||
+        (target?.runtime?.trim() && target.runtime.trim() !== 'builtin'),
+    );
+    const rawEffort = target?.reasoningEffort?.trim();
+    const normalizedEffort = rawEffort && rawEffort !== 'default' ? rawEffort : null;
     return {
       seatId: mod.id,
       employeeId: mod.id,
       displayName: mod.name,
-      runtime: mod.defaultTarget?.runtime ?? fallbackRuntime ?? 'builtin',
-      providerId: mod.defaultTarget?.providerId ?? fallbackProviderId ?? null,
-      modelId: mod.defaultTarget?.model ?? fallbackModelId ?? null,
+      runtime: target?.runtime?.trim() || fallbackRuntime || 'builtin',
+      providerId: hasExplicitTarget
+        ? (target?.providerId?.trim() || null)
+        : (target?.providerId?.trim() || fallbackProviderId || null),
+      modelId: hasExplicitTarget
+        ? (target?.model?.trim() || null)
+        : (target?.model?.trim() || fallbackModelId || null),
+      reasoningEffort: hasExplicitTarget
+        ? normalizedEffort
+        : (normalizedEffort ?? fallbackReasoningEffort ?? null),
       votingEnabled: false,
       roleLabel: mod.roleTitle ?? null,
     };
@@ -244,6 +267,7 @@ export function buildSynthesizerSeat(params: {
     runtime: fallbackRuntime ?? 'builtin',
     providerId: fallbackProviderId ?? null,
     modelId: fallbackModelId ?? null,
+    reasoningEffort: fallbackReasoningEffort ?? null,
     votingEnabled: false,
     roleLabel: null,
   };

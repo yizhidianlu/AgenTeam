@@ -1583,6 +1583,7 @@
       "skip": "Off",
       "title": "Create advisory team",
       "lead": "Advisory team lead",
+      "leadBadge": "Summary",
       "leadHint": "Summary · Current model",
       "thinking": "Thinking",
       "rounds": "Review rounds",

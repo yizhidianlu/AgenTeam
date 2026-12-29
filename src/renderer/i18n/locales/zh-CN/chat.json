@@ -1583,6 +1583,7 @@
       "skip": "不参与",
       "title": "创建顾问团队",
       "lead": "顾问团队负责人",
+      "leadBadge": "汇总",
       "leadHint": "汇总 · 沿用当前模型",
       "thinking": "思考",
       "rounds": "评审轮次",
