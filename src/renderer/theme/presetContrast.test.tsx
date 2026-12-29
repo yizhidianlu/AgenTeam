@@ -978,9 +978,9 @@ it.each(['light', 'dark'] as const)('isolates Warm review colors and maintains A
 
 it.each([
   ['agenteam-warm', 'light', '.launcher-composer-band', '#2a2723', '#2a2723', '#ffffff', '0 1px 2px rgb(42 39 35 / 0.05)', '#ffffff', 'rgb(70 56 42 / 0.14)', '0 1px 2px rgb(42 39 35 / 0.06)'],
-  ['agenteam-warm', 'light', '[data-global-sidebar-footer-actions]', '#45403a', '#2a2723', '#ffffff', '0 1px 2px rgb(42 39 35 / 0.05)', '#ffffff', 'rgb(70 56 42 / 0.22)', '0 1px 2px rgb(42 39 35 / 0.06)', 'rgb(70 56 42 / 0.15)', 'rgb(70 56 42 / 0.14)', '#f5f3ee'],
+  ['agenteam-warm', 'light', '[data-global-sidebar-footer-actions]', '#45403a', '#2a2723', '#fffefb', '0 2px 5px rgb(45 41 37 / 0.07), 0 1px 2px rgb(45 41 37 / 0.04)', '#fcf5ef', 'rgb(184 89 58 / 0.34)', '0 1px 3px rgb(138 66 40 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.70)', 'rgb(70 56 42 / 0.14)', 'rgb(70 56 42 / 0.21)', '#f5f3ee'],
   ['agenteam-warm', 'dark', '.launcher-composer-band', '#f1ece5', '#f1ece5', '#272420', 'none', '#302c27', 'rgb(255 242 228 / 0.16)', 'none'],
-  ['agenteam-warm', 'dark', '[data-global-sidebar-footer-actions]', '#c5bdb3', '#f1ece5', '#272420', 'none', '#302c27', 'rgb(255 242 228 / 0.22)', 'none', 'rgb(255 242 228 / 0.13)', 'rgb(255 242 228 / 0.15)', '#151311'],
+  ['agenteam-warm', 'dark', '[data-global-sidebar-footer-actions]', '#cfc7bd', '#f1ece5', '#272420', '0 2px 6px rgb(0 0 0 / 0.24)', '#2d241f', 'rgb(217 119 87 / 0.40)', 'inset 0 1px 0 rgb(255 235 220 / 0.06)', 'rgb(255 242 228 / 0.11)', 'rgb(255 242 228 / 0.18)', '#151311'],
   ['agenteam-light', 'light', '.launcher-composer-band', '#191919', '#191919', '#ffffff', '0 1px 2px rgb(0 0 0 / 0.06)', '#ffffff', 'rgb(0 0 0 / 0.10)', '0 1px 2px rgb(0 0 0 / 0.06)'],
   ['agenteam-light', 'light', '[data-global-sidebar-footer-actions]', '#3d3d3d', '#191919', 'rgb(0 0 0 / 0.05)', 'none', 'rgb(0 0 0 / 0.09)', 'rgb(0 0 0 / 0.18)', 'none', 'rgb(0 0 0 / 0.11)', 'rgb(0 0 0 / 0.14)', '#fafafa'],
   ['agenteam-light', 'dark', '.launcher-composer-band', '#efefef', '#ffffff', '#2e2e2e', 'none', '#383838', 'rgb(255 255 255 / 0.12)', 'none'],
@@ -1010,11 +1010,42 @@ it.each([
   } else {
     expect(borders).toEqual([undefined, undefined]);
   }
+  const porcelain = ['idle-bg', 'idle-shadow', 'active-ink', 'active-icon', 'tile-bg', 'tile-border-width', 'tile-border', 'tile-shadow']
+    .map(key => palette.get(`--dock-${key}`));
+  if (theme === 'agenteam-warm' && region === '[data-global-sidebar-footer-actions]') {
+    expect(porcelain).toEqual(scheme === 'light' ? [
+      'rgb(255 254 251 / 0.78)', '0 1px 2px rgb(45 41 37 / 0.04)', '#2a2723', '#a34d31', '#fffefb', '1px', 'rgb(70 56 42 / 0.10)', '0 1px 2px rgb(45 41 37 / 0.08)',
+    ] : [
+      '#1e1b18', 'inset 0 1px 0 rgb(255 245 235 / 0.03)', '#f5efe8', '#e58e70', '#f7f3ed', '1px', 'rgb(255 242 228 / 0.18)', '0 1px 2.5px rgb(0 0 0 / 0.30)',
+    ]);
+    const idleFill = scheme === 'light' ? composite('#fffefbc7', values[9]) : '#1e1b18';
+    expect(contrast(values[0], idleFill)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(porcelain[2]!, values[4])).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(porcelain[3]!, values[4])).toBeGreaterThanOrEqual(3);
+  } else {
+    expect(porcelain.every(value => value === undefined)).toBe(true);
+    expect([...palette.keys()].some(key => key.startsWith('--dock-tile-'))).toBe(false);
+  }
   if (theme === 'agenteam-warm') {
     const [idle, ink, hover, , active] = values;
     expect(contrast(idle, scheme === 'light' ? '#f5f3ee' : '#1a1815')).toBeGreaterThanOrEqual(4.5);
     for (const fill of [hover, active]) expect(contrast(ink, fill)).toBeGreaterThanOrEqual(4.5);
   }
+});
+
+it('tints only the active account and settings SVGs and preserves tile fallbacks', () => {
+  const css = readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8');
+  const icons: string[] = [];
+  parse(css).walkRules(rule => {
+    if (rule.nodes.some(node => node.type === 'decl' && node.prop === 'color' && node.value === 'var(--dock-active-icon, currentColor)')) {
+      icons.push(rule.selector);
+    }
+  });
+  expect(icons).toEqual(["[data-global-sidebar-footer-actions] :is(.sidebar-island-account, .sidebar-island-settings):is(:active, [data-island-open='true'], [data-island-active='true'], [aria-expanded='true'], [aria-current='page']) svg"]);
+  const tile = css.slice(css.indexOf('.sidebar-island-plugin-tile {')).split('}')[0];
+  expect(tile).toContain('background: var(--dock-tile-bg, #ffffff)');
+  expect(tile).toContain('border: var(--dock-tile-border-width, 1.5px) solid var(--dock-tile-border, #ffffff)');
+  expect(tile).toContain('box-shadow: var(--dock-tile-shadow, 0 1.5px 4px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08))');
 });
 
 it('isolates peer review and prioritizes open controls over hover', () => {
@@ -1033,7 +1064,7 @@ it('isolates peer review and prioritizes open controls over hover', () => {
   for (const selector of ['.sidebar-island-account', '.sidebar-island-plugins', '.sidebar-island-settings']) {
     expect(controls).toContain(selector);
   }
-  for (const token of ['hover-bg', 'hover-ink', 'hover-shadow', 'active-bg', 'active-border', 'active-shadow']) {
+  for (const token of ['idle-bg', 'idle-shadow', 'hover-bg', 'hover-ink', 'hover-shadow', 'active-bg', 'active-border', 'active-shadow', 'active-ink']) {
     expect(controls).toContain(`var(--dock-${token},`);
   }
   expect(controls.indexOf('var(--dock-active-bg, var(--selected-bg))')).toBeGreaterThan(controls.indexOf('var(--dock-hover-bg, var(--hover-bg))'));
