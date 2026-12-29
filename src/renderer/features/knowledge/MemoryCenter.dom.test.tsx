@@ -21,6 +21,8 @@ beforeEach(async () => {
   let fileLocked = false;
   invoke.mockReset().mockImplementation(async (cmd, { request } = {}) => {
     if (cmd === 'cmd_kb_list') return [{ id: 'k', name: '库一' }];
+    if (cmd === 'cmd_memory_mail_list_collected') return { items: [], nextCursor: null, total: 0 };
+    if (cmd === 'cmd_memory_watched_folder_list') return { folders: [], total: 0 };
     if (cmd === 'cmd_mail_settings')
       return {
         accounts: [
@@ -523,7 +525,7 @@ it('returns focus after outside dismissal of the header menu', async () => {
   expect(document.activeElement).toBe(trigger);
 });
 
-it('replaces bare zero saved heading with compact empty card, omits fake server search, and opens mail grants', async () => {
+it('replaces bare zero saved heading with compact empty card, keeps live search manual-only, and opens mail grants', async () => {
   const listener = vi.fn();
   window.addEventListener('open-settings', listener);
   try {
@@ -532,11 +534,11 @@ it('replaces bare zero saved heading with compact empty card, omits fake server 
     expect(screen.queryByText('工作邮箱')).toBeNull();
     expect(screen.queryByText('个人邮箱')).toBeNull();
     await click('邮箱');
+    // Wave 3 live search is manual-only (never auto-fired on open)
+    expect(invoke).not.toHaveBeenCalledWith('cmd_memory_mail_live_search', expect.anything());
+    fireEvent.click(screen.getByTestId('mail-view-tab-collected'));
     expect(await screen.findByText('暂无已收录邮件')).toBeTruthy();
     expect(screen.queryByText('已收录 0')).toBeNull();
-    // Honest boundary: no fake server live-search bar or fake save action without backend support
-    expect(screen.queryByRole('button', { name: '直查' })).toBeNull();
-    expect(screen.queryByPlaceholderText(/直查|搜索服务器/)).toBeNull();
     await click('团队授权 ↗');
     expect(listener.mock.calls[0][0].detail).toMatchObject({ section: 'plugins', officialToolId: 'mail' });
   } finally {
