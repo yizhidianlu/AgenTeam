@@ -184,10 +184,44 @@ describe('OrgEmblem & 4-slot integration (ISS-029 7A)', () => {
     expect(container.querySelector('img')).toBeNull();
   });
 
+  it.each([
+    ['preset', { iconMode: 'preset', iconPreset: 'flask' }, 'svg'],
+    ['uploaded', { iconMode: 'uploaded', iconSha256: SAMPLE_SHA, iconUrl: SAMPLE_PNG_DATA_URL }, 'img'],
+    ['fallback', {}, 'span'],
+    ['agenteam', { iconMode: 'preset', iconPreset: 'agenteam' }, 'svg.app-icon-agenteam-brand-mark'],
+  ] as const)('keeps the verified badge outside the %s surface', (mode, props, glyph) => {
+    const { container } = render(<OrgEmblem name="Test Org" size="md" verified {...props} />);
+    const root = container.querySelector<HTMLElement>('[data-org-emblem]')!;
+    expect(root).not.toHaveClass('overflow-hidden');
+    expect(root.style.borderRadius).toBe('');
+    expect(root.style.backgroundImage).toBe('');
+    expect(root.querySelector('[data-org-verified-dot]')?.parentElement).toBe(root);
+    const surface = root.querySelector<HTMLElement>('[data-org-emblem-surface]')!;
+    expect(surface.querySelector(glyph)).not.toBeNull();
+    if (mode === 'agenteam') {
+      expect(surface.className).not.toMatch(/overflow-hidden|bg-|shadow-|ring-/);
+      expect(surface.style.borderRadius).toBe('');
+      expect(surface.style.backgroundImage).toBe('');
+    } else {
+      expect(surface).toHaveClass('overflow-hidden', 'shadow-xs');
+      expect(surface.style.borderRadius).toBe('11px');
+      if (mode === 'uploaded') {
+        expect(surface).toHaveClass('bg-[var(--paper-elevated)]', 'ring-1');
+      } else {
+        expect(surface.style.backgroundImage).toContain('linear-gradient');
+      }
+    }
+  });
+
+  it.each(['xs', 'sm'] as const)('omits the verified badge at %s', (size) => {
+    const { container } = render(<OrgEmblem name="Test Org" size={size} verified />);
+    expect(container.querySelector('[data-org-verified-dot]')).toBeNull();
+  });
+
   function expectEmblemSize(root: HTMLElement, px: number, glyph: number, stroke: number, radius: number) {
     expect.soft(root.style.width).toBe(`${px}px`);
     expect.soft(root.style.height).toBe(`${px}px`);
-    expect.soft(root.style.borderRadius).toBe(`${radius}px`);
+    expect.soft(root.querySelector<HTMLElement>('[data-org-emblem-surface]')?.style.borderRadius).toBe(`${radius}px`);
     const svg = root.querySelector('svg.app-icon');
     expect.soft(svg).toHaveAttribute('width', String(glyph));
     expect.soft(svg).toHaveAttribute('height', String(glyph));
