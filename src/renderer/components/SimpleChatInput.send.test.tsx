@@ -1710,7 +1710,7 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('暂未发现可用模型。')).toBeVisible();
   });
 
-  it('uses the actual Antigravity command instead of a colliding project command', async () => {
+  it('exposes workspace custom commands under Antigravity while preferring colliding native commands', async () => {
     await i18n.changeLanguage('zh-CN');
     const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
@@ -1724,11 +1724,18 @@ describe('SimpleChatInput send paths', () => {
       });
       const textbox = screen.getByRole('textbox');
       fireEvent.change(textbox, { target: { value: '/', selectionStart: 1 } });
+      // Native Antigravity commands win on name collisions.
       expect(await screen.findByText('Native description · <path>')).toBeVisible();
       expect(screen.queryByText('Project description')).not.toBeInTheDocument();
-      expect(screen.queryByText('/project-only')).not.toBeInTheDocument();
+      // #140: non-colliding workspace custom commands are exposed under Antigravity.
+      expect(screen.getByText('/project-only')).toBeVisible();
+      expect(screen.getByText('Not an Antigravity command')).toBeVisible();
       fireEvent.click(screen.getByText('/inspect'));
       expect(textbox).toHaveValue('/inspect ');
+      fireEvent.change(textbox, { target: { value: '', selectionStart: 0 } });
+      fireEvent.change(textbox, { target: { value: '/', selectionStart: 1 } });
+      fireEvent.click(await screen.findByText('/project-only'));
+      expect(textbox).toHaveValue('/project-only ');
     } finally {
       if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll);
       else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
