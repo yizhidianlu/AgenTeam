@@ -204,3 +204,13 @@ it('allows exactly 4096 UTF-8 bytes and rejects 4097 and whitespace', async () =
     expect(screen.getByText(confirm)).toBeDisabled();
   }
 });
+
+it('decouples Chat SessionHandoff bound from sessionDeleteProtected and gates fixed employees + active goals (#165)', () => {
+  const chat = readFileSync('src/renderer/pages/Chat.tsx', 'utf8');
+  const startIdx = chat.indexOf('<SessionHandoff');
+  expect(startIdx).toBeGreaterThan(-1);
+  const block = chat.slice(startIdx, startIdx + 500);
+  expect(block).not.toContain('sessionDeleteProtected');
+  expect(block).toContain('isFixedEmployeeRecord');
+  expect(block).toContain("sessionGoalState.goal?.status === 'active'");
+});

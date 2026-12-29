@@ -1,5 +1,9 @@
 import type { SessionData, SessionMetadata } from '../types/session';
 import {
+  isFixedEmployeeRecord,
+  type FixedEmployeeCandidate,
+} from '../../shared/activeEmployee';
+import {
   buildOfflineHandoffPacket,
   validateCustomHandoffPacket,
   validateHandoffEligibility,
@@ -13,7 +17,44 @@ export interface HandoffRouteResult {
 export interface HandoffPreviewRouteDeps {
   getSessionData: (sessionId: string) => Promise<SessionData | null>;
   isHistoryVisibleSession: (session: SessionMetadata) => boolean;
-  findBoundEmployeeId: (sessionId: string) => Promise<string | undefined>;
+  findBoundEmployeeId: (sessionId: string, meta?: SessionMetadata) => Promise<string | undefined>;
+  employeeIdVerified?: boolean;
+}
+
+/**
+ * Resolves whether a session is bound to a true fixed employee desk (as opposed
+ * to an auto-promoted ordinary desktop session or its continuation chain).
+ */
+export function resolveBoundFixedEmployeeId(
+  session: SessionMetadata,
+  lookup: {
+    findByActiveSessionId: (sessionId: string) => FixedEmployeeCandidate | undefined;
+    getById: (employeeId: string) => FixedEmployeeCandidate | undefined;
+  },
+): string | undefined {
+  const byActive = lookup.findByActiveSessionId(session.id);
+  if (byActive && isFixedEmployeeRecord(byActive)) {
+    return byActive.id;
+  }
+
+  const rawMetaEmpId = session.employeeId?.trim();
+  if (!rawMetaEmpId) return undefined;
+
+  const byMeta = lookup.getById(rawMetaEmpId);
+  if (byMeta) {
+    return isFixedEmployeeRecord(byMeta) ? byMeta.id : undefined;
+  }
+
+  if (
+    rawMetaEmpId.startsWith('emp-')
+    || (
+      rawMetaEmpId !== session.id.trim()
+      && rawMetaEmpId !== session.continuationOf?.sessionId?.trim()
+    )
+  ) {
+    return rawMetaEmpId;
+  }
+  return undefined;
 }
 
 export interface HandoffCreateRouteDeps extends HandoffPreviewRouteDeps {
@@ -58,8 +99,11 @@ export async function handleHandoffPreviewRequest(
     return { status: 404, body: { success: false, error: 'Session not found.' } };
   }
 
-  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id);
-  const eligibility = validateHandoffEligibility(sourceData, { boundEmployeeId });
+  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id, sourceData);
+  const eligibility = validateHandoffEligibility(sourceData, {
+    boundEmployeeId,
+    employeeIdVerified: deps.employeeIdVerified,
+  });
   if (!eligibility.allowed) {
     return {
       status: 400,
@@ -112,8 +156,11 @@ export async function handleHandoffCreateRequest(
     return { status: 404, body: { success: false, error: 'Session not found.' } };
   }
 
-  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id);
-  const eligibility = validateHandoffEligibility(sourceData, { boundEmployeeId });
+  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id, sourceData);
+  const eligibility = validateHandoffEligibility(sourceData, {
+    boundEmployeeId,
+    employeeIdVerified: deps.employeeIdVerified,
+  });
   if (!eligibility.allowed) {
     return {
       status: 400,

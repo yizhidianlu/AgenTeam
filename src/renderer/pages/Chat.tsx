@@ -119,7 +119,7 @@ import OverlayBackdrop from '@/components/OverlayBackdrop';
 import MessageList from '@/components/MessageList';
 import type { Message as MessageType } from '@/types/chat';
 import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
-import { uniqueActiveEmployee } from '../../shared/activeEmployee';
+import { isFixedEmployeeRecord, uniqueActiveEmployee } from '../../shared/activeEmployee';
 import { projectIdentityIds } from '../../shared/teamOwnership';
 import EmployeeTurnControls from '@/components/chat/EmployeeTurnControls';
 import {
@@ -7423,7 +7423,12 @@ export default function Chat({
       sessionId={sessionId ?? ''}
       desktop={isTauriEnvironment() && isActive && !!onOpenSession && !!sessionId &&
         !isPendingSessionId(sessionId) && sessionMeta?.id === sessionId}
-      bound={sessionDeleteProtected || !!surfaces.channel || !!surfaces.cron || !!activeEmployee}
+      bound={
+        !!surfaces.channel ||
+        !!surfaces.cron ||
+        sessionGoalState.goal?.status === 'active' ||
+        Boolean(activeEmployee && isFixedEmployeeRecord(activeEmployee))
+      }
       busy={isLoading || isSessionLoading || awaitingSessionAttachment}
       open={id => {
         void taskCenterActions.refreshSessions();
