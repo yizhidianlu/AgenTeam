@@ -49,7 +49,7 @@ on:
           - 'darwin-x64'
           - 'all'
       allow_unsigned_macos_helpers:
-        description: 'Allow ad-hoc / unsigned macOS helper binaries when Apple Developer ID certificate secrets are not yet configured'
+        description: 'Allow ad-hoc signing of unsigned macOS helpers when Apple Developer ID certificate secrets are not yet configured'
         type: boolean
         required: false
         default: false
@@ -200,10 +200,10 @@ jobs:
           EXTRA_ARGS=()
           if [ "$KEYCHAIN_CONFIGURED" != "true" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
             if [ "$ALLOW_UNSIGNED_HELPERS" = "true" ]; then
-              echo "Apple signing certificate not configured and allow_unsigned_macos_helpers=true; passing --allow-unsigned."
-              EXTRA_ARGS+=(--allow-unsigned)
+              unset APPLE_SIGNING_IDENTITY
+              EXTRA_ARGS+=(--allow-unsigned-macos-helpers)
             else
-              echo "Apple Developer ID signing certificate secrets (APPLE_CERTIFICATE_BASE64 / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY) are not configured; skipping helper codesign with --allow-unsigned only when allow_unsigned_macos_helpers=true." >&2
+              echo "Apple Developer ID signing certificate secrets (APPLE_CERTIFICATE_BASE64 / APPLE_CERTIFICATE_PASSWORD / APPLE_SIGNING_IDENTITY) are not configured; set allow_unsigned_macos_helpers=true to allow ad-hoc helper signing." >&2
               exit 1
             fi
           fi

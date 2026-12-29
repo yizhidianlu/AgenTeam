@@ -58,9 +58,9 @@
       "reason": "Vendored @myagents/agent-network-protocol dependency and guard script names",
       "lines": {
         "423453f9d62735dd7e2bcb71870cbc47d66c191d912bf08279ba4fea46fe7e9f": 1,
+        "61bd66a4fccb3adf2910031bbab6319e48cfa37ac202c8b4e84a54244a057517": 1,
         "63123c96d07811615c0e846e4998c543ac7ccdc179d6a212343cb4a00cd32d25": 1,
-        "676074b442a7fcb353c5635c0536712076be5711cec82469d950c8ec46de6098": 1,
-        "7b02b0c22d20fa2ffdba747aca3883925c107f789b752bd7299775a2507c4067": 1
+        "676074b442a7fcb353c5635c0536712076be5711cec82469d950c8ec46de6098": 1
       }
     },
     "qa/verify-windows-candidate-upgrade.ps1": {

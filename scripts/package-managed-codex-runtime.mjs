@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   buildWindowsAuthenticodeScript,
@@ -64,12 +65,13 @@ function defaultPlatformsForHost() {
   throw new Error('Managed Codex runtime packaging is only supported on macOS and Windows hosts unless --platforms is provided');
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = {
     codexVersion: DEFAULT_CODEX_VERSION,
     outDir: resolve('dist/managed-codex'),
     baseUrl: DEFAULT_BASE_URL,
     allowUnsigned: false,
+    allowUnsignedMacosHelpers: false,
     platforms: null,
   };
   const readValue = (index, option) => {
@@ -85,6 +87,7 @@ function parseArgs(argv) {
     else if (arg === '--out') args.outDir = resolve(readValue(i++, arg));
     else if (arg === '--base-url') args.baseUrl = readValue(i++, arg).replace(/\/$/, '');
     else if (arg === '--platforms') args.platforms = readValue(i++, arg).split(',').map(p => p.trim()).filter(Boolean);
+    else if (arg === '--allow-unsigned-macos-helpers') args.allowUnsignedMacosHelpers = true;
     else if (arg === '--allow-unsigned') args.allowUnsigned = true;
     else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -333,7 +336,7 @@ function zipPackage(packageDir, zipPath) {
   };
 }
 
-function signFile(filePath, allowUnsigned, label) {
+export function signFile(filePath, allowUnsigned, label) {
   if (!shouldSignManagedCodexPackage({ allowUnsigned })) return '';
   // Component key, never the desktop updater key .
   const key = process.env.AGENTEAM_COMPONENT_SIGNING_PRIVATE_KEY;
@@ -506,7 +509,7 @@ function teamIdFromSigningIdentity(identity) {
   return teamId;
 }
 
-function prepareMacHelperSigning(platform, packageDir, allowUnsigned) {
+export function prepareMacHelperSigning(platform, packageDir, allowUnsignedMacosHelpers) {
   if (!platform.startsWith('darwin-')) {
     return { helperSigningByPath: new Map(), preparations: [] };
   }
@@ -515,7 +518,7 @@ function prepareMacHelperSigning(platform, packageDir, allowUnsigned) {
   }
 
   const { helperPaths } = macNativePathPolicy(platform);
-  const upstreamSigning = signingSpecForPlatform(platform, allowUnsigned);
+  const upstreamSigning = signingSpecForPlatform(platform);
   const signingCandidates = managedCodexMacHelperSigningCandidates(upstreamSigning);
   const helperSigningByPath = new Map();
   const preparations = [];
@@ -551,10 +554,9 @@ function prepareMacHelperSigning(platform, packageDir, allowUnsigned) {
       throw signedVerificationError;
     }
 
-    const identity = allowUnsigned
-      ? '-'
-      : (process.env.MANAGED_CODEX_MACOS_HELPER_SIGNING_IDENTITY?.trim()
-        || process.env.APPLE_SIGNING_IDENTITY?.trim());
+    const identity = process.env.MANAGED_CODEX_MACOS_HELPER_SIGNING_IDENTITY?.trim()
+      || process.env.APPLE_SIGNING_IDENTITY?.trim()
+      || (allowUnsignedMacosHelpers ? '-' : undefined);
     if (!identity) {
       throw new Error(
         `APPLE_SIGNING_IDENTITY is required to sign unsigned Managed Codex ${platform} helpers`,
@@ -671,7 +673,7 @@ function main() {
         throw new Error(`Managed Codex fileAllowlist does not contain executable ${executableRelativePath}`);
       }
       const signing = signingSpecForPlatform(platform, args.allowUnsigned);
-      const helperSigning = prepareMacHelperSigning(platform, packageDir, args.allowUnsigned);
+      const helperSigning = prepareMacHelperSigning(platform, packageDir, args.allowUnsignedMacosHelpers);
       const nativeSigningVerifications = verifyPackageNativeSigning(
         platform,
         packageDir,
@@ -766,9 +768,11 @@ function main() {
   console.log(`[managed-codex] upload ${runtimeSetOutDir}/ to R2 path runtimes/codex/sets/${args.runtimeSet}/`);
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`[managed-codex] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`[managed-codex] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
