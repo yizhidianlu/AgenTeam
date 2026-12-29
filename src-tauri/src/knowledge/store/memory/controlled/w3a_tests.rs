@@ -763,15 +763,15 @@ fn w3a_evidence_audit_schedule_and_confirm_keep_valid_never_rewrites_text() {
         .unwrap();
     let src_dir = tmp.path().join("docs");
     fs::create_dir_all(&src_dir).unwrap();
-    let doc_path = src_dir.join("policy.md");
+    let linked = store.add_linked_folder(&kb.id, &src_dir).unwrap();
+    let doc_path = linked.path.join("policy.md");
     fs::write(&doc_path, "# 报销规范\n\n差旅报销需在 15 天内提交。\n").unwrap();
-    store.add_linked_folder(&kb.id, &src_dir).unwrap();
 
     let linked_src = store
         .publish_linked_source(
             &kb.id,
             None,
-            &src_dir,
+            &linked.path,
             &doc_path,
             "md",
             &"a".repeat(64),
