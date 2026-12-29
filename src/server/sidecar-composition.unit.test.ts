@@ -97,6 +97,8 @@ describe('Sidecar production composition', () => {
     ['POST', '/api/session-tags/manage', 'global'],
     ['GET', '/sessions/session-1', 'common'],
     ['PATCH', '/sessions/session-1', 'common'],
+    ['GET', '/api/sessions/session-1/handoff-preview', 'common'],
+    ['POST', '/api/sessions/session-1/handoff', 'common'],
     ['POST', '/chat/send', 'session'],
     ['POST', '/cron/execute-sync', 'session'],
     ['POST', '/goal/execute-sync', 'session'],

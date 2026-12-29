@@ -341,9 +341,53 @@ export function resolveAntigravityStartModel(
   return resolveAntigravityStartModelPlan(requestedModel, catalog).candidates[0];
 }
 
+/**
+ * Normalize the optional `AGY_CLI_AUTO_COMPACT_OVERRIDE` probe env var.
+ *
+ * Off by default: when unset or empty, returns `undefined` so no override is
+ * passed to the Antigravity CLI child process. Accepts only strictly positive
+ * safe integer strings (e.g. "256000", "200000"); invalid values are safely
+ * ignored with a warning so malformed values never leak into child processes.
+ */
+export function normalizeAntigravityAutoCompactOverride(
+  raw: string | undefined,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^[1-9]\d*$/u.test(trimmed)) {
+    console.warn(`[antigravity] Ignoring invalid AGY_CLI_AUTO_COMPACT_OVERRIDE value: ${JSON.stringify(raw)}`);
+    return undefined;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    console.warn(`[antigravity] Ignoring out-of-range AGY_CLI_AUTO_COMPACT_OVERRIDE value: ${JSON.stringify(raw)}`);
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Apply (or strip) `AGY_CLI_AUTO_COMPACT_OVERRIDE` on an Antigravity CLI child
+ * process environment. Leaves default behavior 100% untouched when unset.
+ */
+export function applyAntigravityAutoCompactOverrideEnv(
+  env: Record<string, string | undefined>,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string | undefined> {
+  const raw = sourceEnv.AGY_CLI_AUTO_COMPACT_OVERRIDE ?? env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  const normalized = normalizeAntigravityAutoCompactOverride(raw);
+  if (normalized) {
+    env.AGY_CLI_AUTO_COMPACT_OVERRIDE = normalized;
+  } else {
+    delete env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+  }
+  return env;
+}
+
 async function executable(policy?: RuntimeEnvPolicy) {
   await ensureShellPath();
-  const env = augmentedProcessEnv('antigravity', policy);
+  const env = applyAntigravityAutoCompactOverrideEnv(augmentedProcessEnv('antigravity', policy));
   return { env, path: resolveCommand("agy", env) };
 }
 

@@ -6918,20 +6918,21 @@ export function buildClaudeSessionEnv(
     else env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = '';
   }
   const modelContextLength = resolveContextLength(resolvedModel);
-  // Bound policies and launch snapshots do not expose a declaring layer; treat
-  // them as catalog values so a large host-approved window still gets the soft
-  // cap. Provider-scoped lookups keep user-declared (`custom`) windows intact.
+  // Bound policies do not expose a declaring layer; treat them as catalog
+  // values so a large host-approved window still gets the soft cap unless the
+  // model explicitly requests `[1m]`. Provider-scoped lookups keep user-declared
+  // (`custom` / `contextLengthExplicit`) windows intact even when a launch
+  // contextWindowSnapshot is supplied.
   const modelCapability = boundModelPolicy && resolvedModel === boundModelPolicy.id
     ? undefined
-    : opts?.contextWindowSnapshot
-      ? undefined
-      : lookupProviderModelCapability(resolvedModel, effectiveProviderId);
+    : lookupProviderModelCapability(resolvedModel, effectiveProviderId);
   const inheritedCompactWindow = Number(process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
   const compactWindow = resolveCostAwareCompactWindow({
     contextLength: modelContextLength,
     contextLengthSource: modelCapability?.contextLengthSource ?? modelCapability?.source,
     contextLengthExplicit: modelCapability?.contextLengthExplicit === true,
     explicitEnvWindow: Number.isFinite(inheritedCompactWindow) ? inheritedCompactWindow : undefined,
+    rawModelId: resolvedModel,
   });
   if (compactWindow && compactWindow > 0) {
     env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(compactWindow);

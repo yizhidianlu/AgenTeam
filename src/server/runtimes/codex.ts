@@ -5213,6 +5213,7 @@ export class CodexRuntime implements AgentRuntime {
     codexProc: CodexProcess,
     method: string,
     p: Record<string, unknown>,
+    asyncEmit?: UnifiedEventCallback,
   ): boolean {
     const control = codexProc.compactControl;
     if (!control) return false;
@@ -5245,7 +5246,18 @@ export class CodexRuntime implements AgentRuntime {
         return true;
       }
       control.turnId = turnId ?? control.turnId;
-      takeCodexExactTurnUsage(codexProc.exactUsageByTurn, control.turnId);
+      const exactUsage = takeCodexExactTurnUsage(codexProc.exactUsageByTurn, control.turnId);
+      if (exactUsage && asyncEmit) {
+        asyncEmit({
+          kind: 'usage',
+          inputTokens: exactUsage.inputTokens,
+          outputTokens: exactUsage.outputTokens,
+          cacheReadTokens: exactUsage.cacheReadTokens,
+          cacheCreationTokens: exactUsage.cacheCreationTokens,
+          thinkingTokens: exactUsage.thinkingTokens || undefined,
+          semantics: 'delta',
+        });
+      }
       codexProc.compactControl = null;
       if (!control.turnId || codexProc.currentTurnId === control.turnId) {
         codexProc.currentTurnId = '';
@@ -5338,7 +5350,7 @@ export class CodexRuntime implements AgentRuntime {
       }
     }
 
-    if (this.handleCompactControlNotification(codexProc, method, p)) return null;
+    if (this.handleCompactControlNotification(codexProc, method, p, asyncEmit)) return null;
 
     switch (method) {
       // ── Thread lifecycle ──
