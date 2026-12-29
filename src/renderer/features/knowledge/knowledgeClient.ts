@@ -191,7 +191,7 @@ export const knowledgeClient = {
     chunkId?: string;
     proposedText: string;
     proposedOwner: string;
-  }) => call<KbExtractToMemoryResult>('cmd_kb_extract_to_memory', input),
+  }) => call<KbExtractToMemoryResult>('cmd_kb_extract_to_memory', { request: input }),
   /** Remove a captured item from the pool; its owner (e.g. the Record) stays. */
   dismissLibrarySource: (sourceId: string) =>
     call<void>('cmd_kb_dismiss_library_source', { sourceId }),

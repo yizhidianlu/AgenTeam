@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { knowledgeClient } from './knowledgeClient';
+import { knowledgeClient, knowledgeErrorCode } from './knowledgeClient';
 export type Profile = {
   identity: string;
   global: boolean;
@@ -402,8 +402,7 @@ export async function loadMemory() {
       return data;
     }
   } catch (e) {
-    const code = e && typeof e === 'object' && 'code' in e ? (e as { code?: unknown }).code : undefined;
-    if (code !== 'KB_INVALID_INPUT') {
+    if (knowledgeErrorCode(e) !== 'KB_INVALID_INPUT') {
       throw e;
     }
   }

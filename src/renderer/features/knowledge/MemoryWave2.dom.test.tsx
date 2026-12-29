@@ -617,10 +617,11 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
         };
       }
       if (cmd === 'cmd_kb_extract_to_memory') {
+        const req = (args?.request ?? {}) as Record<string, unknown>;
         return {
           candidate: {
             id: 'kbext:1',
-            text: args?.proposedText,
+            text: req.proposedText,
             flags: [],
             status: 'pending',
             sourceKind: 'knowledge_base',
@@ -673,11 +674,13 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '加入待确认' }));
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith('cmd_kb_extract_to_memory', {
-        kbId: 'kb_1',
-        sourceId: 'src_missing',
-        chunkId: 'c1',
-        proposedText: '关键结论：单写者模式避免竞争',
-        proposedOwner: 'user',
+        request: {
+          kbId: 'kb_1',
+          sourceId: 'src_missing',
+          chunkId: 'c1',
+          proposedText: '关键结论：单写者模式避免竞争',
+          proposedOwner: 'user',
+        },
       }),
     );
   });
