@@ -11,10 +11,19 @@ pub(crate) async fn memory_center(
     if window.label() != "main" {
         return Err(KbAccessDenied);
     }
+    let emit_agent_cfg = request["action"].as_str() == Some("set_kb_team_bindings");
     let owner = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || owner.center(request))
+    let result = tauri::async_runtime::spawn_blocking(move || owner.center(request))
         .await
-        .map_err(|_| KbStoreUnavailable)?
+        .map_err(|_| KbStoreUnavailable)??;
+    if emit_agent_cfg {
+        let _ = tauri::Emitter::emit(
+            tauri::Manager::app_handle(&window),
+            "agent:config-changed",
+            serde_json::json!({}),
+        );
+    }
+    Ok(result)
 }
 
 impl KnowledgeStore {
@@ -114,6 +123,18 @@ impl KnowledgeStore {
                 let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
                 self.get_kb_team_bindings(kb_id)
             }
+            "kb_set_scope_rules" => {
+                let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
+                let feeds: Vec<String> =
+                    serde_json::from_value(req["feeds"].clone()).map_err(|_| KbInvalidInput)?;
+                let tags: Vec<String> = match req.get("tags") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|_| KbInvalidInput)?,
+                };
+                let confirm = req["confirmWidenScope"] == true;
+                let kb = self.set_scope_rules_checked(kb_id, feeds, tags, confirm)?;
+                serde_json::to_value(kb).map_err(|_| KbStoreCorrupt)
+            }
             "set_kb_team_bindings" => {
                 let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
                 let workspace_ids: Option<Vec<String>> = req
@@ -123,7 +144,8 @@ impl KnowledgeStore {
                     .transpose()?;
                 let single_ws = req["workspaceId"].as_str().map(str::to_owned);
                 let single_bound = req["bound"].as_bool();
-                self.set_kb_team_bindings(kb_id, workspace_ids, single_ws, single_bound)
+                let confirm = req["confirmWidenScope"] == true;
+                self.set_kb_team_bindings(kb_id, workspace_ids, single_ws, single_bound, confirm)
             }
             "resolve_conflict" if id.starts_with("tf:") => self.locked(|f, _| {
                 let row = federation::all(f)?

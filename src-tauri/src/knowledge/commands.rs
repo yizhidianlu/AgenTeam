@@ -273,30 +273,47 @@ pub async fn cmd_kb_list_feeds(
 
 #[tauri::command]
 pub async fn cmd_kb_set_feed_enabled(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<KnowledgeStore>>,
     feed_id: String,
     enabled: bool,
 ) -> StoreResult<Vec<KnowledgeFeed>> {
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
     run_store(state, move |store| store.set_feed_enabled(&feed_id, enabled)).await
 }
 
 #[tauri::command]
 pub async fn cmd_kb_set_scope_rules(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<KnowledgeStore>>,
     kb_id: String,
     feeds: Vec<String>,
     tags: Vec<String>,
+    confirm_widen_scope: Option<bool>,
 ) -> StoreResult<KnowledgeBase> {
-    run_store(state, move |store| store.set_scope_rules(&kb_id, feeds, tags)).await
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
+    let confirm = confirm_widen_scope.unwrap_or(false);
+    run_store(state, move |store| {
+        store.set_scope_rules_checked(&kb_id, feeds, tags, confirm)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn cmd_kb_pin_source(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<KnowledgeStore>>,
     kb_id: String,
     source_id: String,
     confirm_widen_scope: Option<bool>,
 ) -> StoreResult<KnowledgeBase> {
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
     let confirm = confirm_widen_scope.unwrap_or(false);
     run_store(state, move |store| {
         store.pin_pool_source_checked(&kb_id, &source_id, confirm)
@@ -306,10 +323,14 @@ pub async fn cmd_kb_pin_source(
 
 #[tauri::command]
 pub async fn cmd_kb_unpin_source(
+    window: tauri::WebviewWindow,
     state: State<'_, Arc<KnowledgeStore>>,
     kb_id: String,
     source_id: String,
 ) -> StoreResult<KnowledgeBase> {
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
     run_store(state, move |store| store.unpin_pool_source(&kb_id, &source_id)).await
 }
 
@@ -317,10 +338,14 @@ pub async fn cmd_kb_unpin_source(
 /// and is not captured again.
 #[tauri::command]
 pub async fn cmd_kb_dismiss_library_source(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<KnowledgeStore>>,
     source_id: String,
 ) -> StoreResult<()> {
+    if window.label() != "main" {
+        return Err(KnowledgeErrorCode::KbAccessDenied);
+    }
     let engine = app.try_state::<Arc<SearchEngine>>().map(|e| Arc::clone(e.inner()));
     run_store(state, move |store| {
         let kb = store.pool_id()?.ok_or(KnowledgeErrorCode::KbNotFound)?;
@@ -906,6 +931,7 @@ pub async fn cmd_kb_get_team_bindings(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_kb_set_team_bindings(
     app: AppHandle,
     window: tauri::WebviewWindow,
@@ -914,6 +940,7 @@ pub async fn cmd_kb_set_team_bindings(
     workspace_ids: Option<Vec<String>>,
     workspace_id: Option<String>,
     bound: Option<bool>,
+    confirm_widen_scope: Option<bool>,
 ) -> StoreResult<Value> {
     let result = run_main_center_action(
         window,
@@ -924,6 +951,7 @@ pub async fn cmd_kb_set_team_bindings(
             "workspaceIds": workspace_ids,
             "workspaceId": workspace_id,
             "bound": bound,
+            "confirmWidenScope": confirm_widen_scope.unwrap_or(false),
         }),
     )
     .await?;

@@ -334,6 +334,12 @@ impl KnowledgeStore {
                 .as_ref()
                 .map(|p| p.feed.clone())
                 .filter(|feed| matches!(feed.as_str(), "record" | "plaud"));
+            let underlying_self_only = if underlying_feed.is_some() {
+                let catalog = f.snapshot()?;
+                catalog.entries.get(source_id).is_some_and(|e| e.self_only)
+            } else {
+                false
+            };
 
             let link = KbEvidenceLink {
                 evidence_ref: evidence_ref.clone(),
@@ -382,6 +388,8 @@ impl KnowledgeStore {
                 "evidenceRef": evidence_ref,
                 "kbEvidence": link,
                 "underlyingFeed": underlying_feed,
+                "underlyingSelfOnly": underlying_self_only,
+                "underlyingSourceId": underlying_feed.as_ref().map(|_| source_id),
             });
             queue.insert(cand_id, candidate.clone());
             f.write_json("memory/external-candidates.json", &queue)?;
@@ -492,12 +500,13 @@ impl KnowledgeStore {
         workspace_ids: Option<Vec<String>>,
         single_workspace_id: Option<String>,
         single_bound: Option<bool>,
+        confirm_widen_scope: bool,
     ) -> StoreResult<Value> {
         if !is_knowledge_base_id(kb_id) {
             return Err(KbInvalidInput);
         }
-        // Validate KB exists and is User role
-        let (target_ws_to_agent, target_agent_dirs) = self.locked(|f, registry| {
+        // Validate KB exists, is User role, and check scope-widening for newly bound teams
+        let (target_agent_dirs, desired_agents) = self.locked(|f, registry| {
             if !registry.contains(kb_id) {
                 return Err(KbNotFound);
             }
@@ -536,33 +545,90 @@ impl KnowledgeStore {
                     }
                 }
             }
-            Ok((ws_map, dir_map))
-        })?;
 
-        // Validate requested workspaceIds
-        let desired_agents: BTreeMap<String, bool> = if let Some(list) = workspace_ids {
-            for ws in &list {
-                if !target_ws_to_agent.contains_key(ws) {
+            let prev_bound_teams =
+                memory::controlled::federation::teams_for_kb(f, kb_id)?;
+            let (desired_agents, desired_bound_teams): (BTreeMap<String, bool>, BTreeSet<String>) =
+                if let Some(list) = workspace_ids {
+                    for ws in &list {
+                        if !ws_map.contains_key(ws) {
+                            return Err(KbInvalidInput);
+                        }
+                    }
+                    let wanted: BTreeSet<String> = list.into_iter().collect();
+                    let mut map = BTreeMap::new();
+                    for (ws, agent) in &ws_map {
+                        let want = wanted.contains(ws);
+                        map.entry(agent.clone())
+                            .and_modify(|v| *v = *v || want)
+                            .or_insert(want);
+                    }
+                    (map, wanted)
+                } else if let (Some(ws), Some(bound)) = (single_workspace_id, single_bound) {
+                    let agent = ws_map.get(&ws).ok_or(KbInvalidInput)?;
+                    let mut map = BTreeMap::new();
+                    map.insert(agent.clone(), bound);
+                    let mut next_teams = prev_bound_teams.clone();
+                    if bound {
+                        next_teams.insert(ws);
+                    } else {
+                        next_teams.remove(&ws);
+                    }
+                    (map, next_teams)
+                } else {
                     return Err(KbInvalidInput);
+                };
+
+            let newly_added_teams: BTreeSet<String> = desired_bound_teams
+                .difference(&prev_bound_teams)
+                .cloned()
+                .collect();
+            if !newly_added_teams.is_empty()
+                && (!kb.scope.feeds.is_empty() || !kb.scope.pinned.is_empty())
+            {
+                for feed in &kb.scope.feeds {
+                    if matches!(feed.as_str(), "record" | "plaud") {
+                        memory::controlled::federation::check_widen_scope(
+                            f,
+                            feed,
+                            false,
+                            &newly_added_teams,
+                            confirm_widen_scope,
+                        )?;
+                    }
+                }
+                if !kb.scope.pinned.is_empty() {
+                    if let Some(pool) = f.pool_in(registry)? {
+                        let catalog = f.snapshot()?;
+                        for pinned_id in &kb.scope.pinned {
+                            if let Ok(Some(rec)) = f.read_record(&pool.id, pinned_id) {
+                                if let Some(feed) = rec
+                                    .source
+                                    .provenance
+                                    .as_ref()
+                                    .map(|p| p.feed.as_str())
+                                    .filter(|fd| matches!(*fd, "record" | "plaud"))
+                                {
+                                    let self_only = catalog
+                                        .entries
+                                        .get(pinned_id)
+                                        .is_some_and(|e| e.self_only);
+                                    memory::controlled::federation::check_widen_scope(
+                                        f,
+                                        feed,
+                                        self_only,
+                                        &newly_added_teams,
+                                        confirm_widen_scope,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let wanted: BTreeSet<String> = list.into_iter().collect();
-            let mut map = BTreeMap::new();
-            for (ws, agent) in &target_ws_to_agent {
-                let want = wanted.contains(ws);
-                map.entry(agent.clone())
-                    .and_modify(|v| *v = *v || want)
-                    .or_insert(want);
-            }
-            map
-        } else if let (Some(ws), Some(bound)) = (single_workspace_id, single_bound) {
-            let agent = target_ws_to_agent.get(&ws).ok_or(KbInvalidInput)?;
-            let mut map = BTreeMap::new();
-            map.insert(agent.clone(), bound);
-            map
-        } else {
-            return Err(KbInvalidInput);
-        };
+
+            Ok((dir_map, desired_agents))
+        })?;
 
         // Atomically update config.json under config_io lock
         let config_path = self.app_data_dir.join("config.json");

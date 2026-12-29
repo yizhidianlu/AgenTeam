@@ -11,7 +11,7 @@ type Grants = BTreeMap<String, Grant>;
 pub(super) fn grants(f: &StoreFiles) -> StoreResult<Grants> {
     Ok(f.read_json(GRANTS)?.unwrap_or_default())
 }
-fn feed(e: &Entry) -> &str {
+pub(super) fn feed(e: &Entry) -> &str {
     e.watermark
         .as_deref()
         .and_then(|s| s.split_once(':'))

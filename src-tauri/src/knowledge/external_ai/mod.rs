@@ -268,6 +268,7 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
             let owner = team_files::owner(f, r["owner"].as_str())?;
             let target_teams = federation::teams_for_owner(f, &owner)?;
             let queue: Candidates = f.read_json(FILE)?.unwrap_or_default();
+            let catalog = f.snapshot()?;
             let mut items = BTreeMap::new();
             for id in ids {
                 let id = id.as_str().ok_or(KbInvalidInput)?;
@@ -279,7 +280,18 @@ pub(super) fn handle(store: &KnowledgeStore, r: &Value, action: &str) -> StoreRe
                     return Err(KbAccessDenied);
                 }
                 if let Some(feed) = v["underlyingFeed"].as_str() {
-                    federation::check_widen_scope(f, feed, false, &target_teams, confirm_widen)?;
+                    let entry_self_only = v["underlyingSelfOnly"].as_bool().unwrap_or(false)
+                        || v["underlyingSourceId"]
+                            .as_str()
+                            .and_then(|sid| catalog.entries.get(sid))
+                            .is_some_and(|e| e.self_only);
+                    federation::check_widen_scope(
+                        f,
+                        feed,
+                        entry_self_only,
+                        &target_teams,
+                        confirm_widen,
+                    )?;
                 }
                 items.insert(id.to_owned(), v.clone());
             }

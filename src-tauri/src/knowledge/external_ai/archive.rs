@@ -557,20 +557,40 @@ pub(super) fn search(store: &KnowledgeStore, req: &Value) -> StoreResult<Value> 
     })
 }
 
+fn is_valid_archive_id(id: &str) -> bool {
+    id.len() == 21
+        && id.starts_with("arch_")
+        && id[5..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(super) fn delete(store: &KnowledgeStore, req: &Value) -> StoreResult<Value> {
-    let explicit_ids: Vec<String> = req
-        .get("archiveIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let single_id = req["archiveId"]
-        .as_str()
-        .or_else(|| req["id"].as_str())
-        .map(str::to_owned);
+    let mut explicit_ids: Vec<String> = Vec::new();
+    if let Some(arr_val) = req.get("archiveIds").filter(|v| !v.is_null()) {
+        let arr = arr_val.as_array().ok_or(KbInvalidInput)?;
+        for item in arr {
+            let id = item.as_str().ok_or(KbInvalidInput)?;
+            if !is_valid_archive_id(id) {
+                return Err(KbInvalidInput);
+            }
+            explicit_ids.push(id.to_owned());
+        }
+    }
+    let single_id = match req
+        .get("archiveId")
+        .filter(|v| !v.is_null())
+        .or_else(|| req.get("id").filter(|v| !v.is_null()))
+    {
+        Some(v) => {
+            let id = v.as_str().ok_or(KbInvalidInput)?;
+            if !is_valid_archive_id(id) {
+                return Err(KbInvalidInput);
+            }
+            Some(id.to_owned())
+        }
+        None => None,
+    };
     let platform = req["platform"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "all")
@@ -589,20 +609,29 @@ pub(super) fn delete(store: &KnowledgeStore, req: &Value) -> StoreResult<Value> 
         }
         if let Some(p) = &platform {
             for (id, e) in &manifest.conversations {
-                if &e.platform == p {
+                if &e.platform == p && is_valid_archive_id(id) {
                     to_remove.insert(id.clone());
                 }
             }
         }
+        let chunks_root = f.root.join(ARCHIVE_DIR).join("chunks");
         let mut deleted = 0usize;
         for id in &to_remove {
-            if manifest.conversations.remove(id).is_some() {
-                deleted += 1;
+            if !is_valid_archive_id(id) {
+                return Err(KbInvalidInput);
             }
+            let existed = manifest.conversations.remove(id).is_some();
             index.docs.remove(id);
-            let dir = f.root.join(ARCHIVE_DIR).join("chunks").join(id);
-            if dir.exists() {
-                let _ = fs::remove_dir_all(&dir);
+            if existed {
+                deleted += 1;
+                let dir = chunks_root.join(id);
+                if dir.parent() == Some(chunks_root.as_path()) {
+                    if let Ok(meta) = fs::symlink_metadata(&dir) {
+                        if meta.is_dir() && !metadata_is_link_like(&meta) {
+                            let _ = fs::remove_dir_all(&dir);
+                        }
+                    }
+                }
             }
         }
         f.write_json(MANIFEST_FILE, &manifest)?;

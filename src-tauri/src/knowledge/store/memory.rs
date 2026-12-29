@@ -586,7 +586,12 @@ impl KnowledgeStore {
         let c = files.snapshot()?;
         let mut denied = c.forgotten;
         for (id, entry) in c.entries {
-            if !entry.visible_in_inbox() || (!inbox && entry.pending) || entry.sensitivity == Sensitivity::Sensitive || !entry.scopes.is_empty() {
+            if !entry.visible_in_inbox()
+                || (!inbox && entry.pending)
+                || entry.sensitivity == Sensitivity::Sensitive
+                || entry.self_only
+                || !entry.scopes.is_empty()
+            {
                 denied.insert((entry.home, id));
             }
         }

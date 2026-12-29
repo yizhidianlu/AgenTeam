@@ -810,3 +810,263 @@ fn w2a_auto_round_multi_lock_restore_and_three_way_undo_preserves_locks_and_exte
     assert!(final_text.contains("用户在外部编辑器手改后的条目二"));
     assert!(final_text.contains("用户亲手写的笔记"));
 }
+
+#[test]
+fn w2a_rework_p0_archive_delete_rejects_traversal_and_absolute_paths_without_deletion() {
+    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, _, _) = setup_two_teams(tmp.path());
+
+    // Create an external sentinel directory that MUST NEVER be deleted
+    let sentinel_dir = tmp.path().join("sentinel_must_survive");
+    fs::create_dir_all(&sentinel_dir).unwrap();
+    let sentinel_file = sentinel_dir.join("keep.txt");
+    fs::write(&sentinel_file, "DO_NOT_DELETE").unwrap();
+
+    // Import one valid archive
+    let memo_path = tmp.path().join("ok.md");
+    fs::write(&memo_path, "## User\n保留这段合法归档\n").unwrap();
+    let imp = store
+        .center(json!({"action": "external_archive_import", "filePath": memo_path}))
+        .unwrap();
+    let valid_id = imp["archiveIds"][0].as_str().unwrap().to_owned();
+
+    // Attempt traversal, absolute path, malformed id, and mixed valid+invalid batch
+    for bad_req in [
+        json!({"action": "external_archive_delete", "archiveIds": ["../outside"]}),
+        json!({"action": "external_archive_delete", "archiveIds": [sentinel_dir.to_string_lossy()]}),
+        json!({"action": "external_archive_delete", "archiveId": "arch_INVALID_CHARS!"}),
+        json!({"action": "external_archive_delete", "archiveIds": [valid_id, "../escape"]}),
+    ] {
+        assert_eq!(store.center(bad_req), Err(KbInvalidInput));
+    }
+
+    // Sentinel dir and valid archive must BOTH remain 100% intact
+    assert!(sentinel_file.exists());
+    assert_eq!(fs::read_to_string(&sentinel_file).unwrap(), "DO_NOT_DELETE");
+    let list = store
+        .center(json!({"action": "external_archive_list"}))
+        .unwrap();
+    assert_eq!(list["total"], 1);
+}
+
+#[test]
+fn w2a_rework_p1_scope_rules_reverse_bindings_and_self_only_denial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, team_a, team_b) = setup_two_teams(tmp.path());
+    let pool_id = store.pool_id().unwrap().unwrap();
+
+    let rec = store
+        .publish_projected_source(
+            None,
+            "record",
+            SourceOwner {
+                kind: "record".into(),
+                id: "rec-scope-1".into(),
+                revision: 1,
+            },
+            "内部录音",
+            "机密会议纪要内容",
+            1_710_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+
+    // 1. KB bound to team_a (which has NO grant for record) -> set_scope_rules(["record"]) must be denied
+    let kb1 = store
+        .create(KnowledgeBasePatch {
+            name: Some("团队A库".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .center(json!({
+            "action": "set_kb_team_bindings",
+            "kbId": kb1.id,
+            "workspaceIds": [team_a]
+        }))
+        .unwrap();
+    assert_eq!(
+        store.set_scope_rules(&kb1.id, vec!["record".into()], vec![]),
+        Err(KbAccessDenied)
+    );
+    store
+        .center(json!({
+            "action": "kb_set_scope_rules",
+            "kbId": kb1.id,
+            "feeds": ["record"],
+            "tags": [],
+            "confirmWidenScope": true
+        }))
+        .unwrap();
+
+    // 2. Reverse binding: KB already includes "record" feed (unbound), then binding to team_b without confirmWidenScope -> KbAccessDenied
+    let kb2 = store
+        .create(KnowledgeBasePatch {
+            name: Some("含录音库".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_scope_rules(&kb2.id, vec!["record".into()], vec![])
+        .unwrap();
+    assert_eq!(
+        store.center(json!({
+            "action": "set_kb_team_bindings",
+            "kbId": kb2.id,
+            "workspaceIds": [team_b]
+        })),
+        Err(KbAccessDenied)
+    );
+    store
+        .center(json!({
+            "action": "set_kb_team_bindings",
+            "kbId": kb2.id,
+            "workspaceIds": [team_b],
+            "confirmWidenScope": true
+        }))
+        .unwrap();
+
+    // 3. Single item tightened to self_only -> MUST appear in memory_denials / projection_denials
+    store
+        .center(json!({
+            "action": "source_item_set_visibility",
+            "id": rec.id,
+            "visibility": "self_only"
+        }))
+        .unwrap();
+    let denials = store.memory_denials().unwrap();
+    assert!(
+        denials.contains(&(pool_id, rec.id)),
+        "self_only pool entry must be denied in projection_denials"
+    );
+}
+
+#[test]
+fn w2a_rework_p1_self_only_candidate_and_p2_quarantined_approve_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, team_a, team_b) = setup_two_teams(tmp.path());
+
+    // Grant record to team_a only
+    store
+        .center(json!({
+            "action": "source_settings_update",
+            "sourceId": "record",
+            "teamIds": [team_a]
+        }))
+        .unwrap();
+
+    let rec = store
+        .publish_projected_source(
+            None,
+            "record",
+            SourceOwner {
+                kind: "record".into(),
+                id: "rec-selfonly-1".into(),
+                revision: 1,
+            },
+            "个人备忘",
+            "只给自己看的个人结论",
+            1_710_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+
+    let kb = store
+        .create(KnowledgeBasePatch {
+            name: Some("个人库".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    store.pin_pool_source_checked(&kb.id, &rec.id, true).unwrap();
+
+    // Tighten rec to self_only, then extract to memory candidate
+    store
+        .center(json!({
+            "action": "source_item_set_visibility",
+            "id": rec.id,
+            "visibility": "self_only"
+        }))
+        .unwrap();
+    let cand = store
+        .center(json!({
+            "action": "kb_extract_to_memory",
+            "kbId": kb.id,
+            "sourceId": rec.id,
+            "proposedText": "从仅自己条目提炼的结论",
+            "proposedOwner": format!("team:{team_a}")
+        }))
+        .unwrap();
+    let cand_id = cand["candidate"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(cand["candidate"]["underlyingSelfOnly"], true);
+
+    // Approving to team_a (even though team_a has record SourceGrant!) without confirmWidenScope MUST fail
+    assert_eq!(
+        store.center(json!({
+            "action": "candidate_approve",
+            "id": cand_id,
+            "owner": format!("team:{team_a}")
+        })),
+        Err(KbAccessDenied)
+    );
+    // Batch approve MUST also fail
+    assert_eq!(
+        store.center(json!({
+            "action": "candidate_batch_approve",
+            "ids": [cand_id],
+            "owner": format!("team:{team_a}")
+        })),
+        Err(KbAccessDenied)
+    );
+    // Explicit single approve with confirmWidenScope: true succeeds
+    store
+        .center(json!({
+            "action": "candidate_approve",
+            "id": cand_id,
+            "owner": format!("team:{team_a}"),
+            "confirmWidenScope": true
+        }))
+        .unwrap();
+
+    // P2-2: quarantined record entry approved to unauthorized team_b without confirmWidenScope MUST fail
+    let rec2 = store
+        .publish_projected_source(
+            None,
+            "record",
+            SourceOwner {
+                kind: "record".into(),
+                id: "rec-quar-1".into(),
+                revision: 1,
+            },
+            "历史隔离条目",
+            "历史迁移来的录音条目",
+            1_710_000_000_000,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .locked(|f, _| {
+            let mut c = f.snapshot()?;
+            let e = c.entries.get_mut(&rec2.id).unwrap();
+            e.scopes = BTreeSet::from([format!("team:{team_b}")]);
+            e.team_confirmed = false;
+            c.publish(f)
+        })
+        .unwrap();
+    assert_eq!(
+        store.center(json!({
+            "action": "approve",
+            "id": rec2.id,
+            "owner": format!("team:{team_b}")
+        })),
+        Err(KbAccessDenied)
+    );
+    store
+        .center(json!({
+            "action": "approve",
+            "id": rec2.id,
+            "owner": format!("team:{team_b}"),
+            "confirmWidenScope": true
+        }))
+        .unwrap();
+}

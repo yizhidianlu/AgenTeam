@@ -572,6 +572,17 @@ impl KnowledgeStore {
         feeds: Vec<String>,
         tags: Vec<String>,
     ) -> StoreResult<KnowledgeBase> {
+        self.set_scope_rules_checked(kb_id, feeds, tags, false)
+    }
+
+    /// Replace the feed and tag rules of a user knowledge base with scope-widening protection.
+    pub fn set_scope_rules_checked(
+        &self,
+        kb_id: &str,
+        feeds: Vec<String>,
+        tags: Vec<String>,
+        confirm_widen_scope: bool,
+    ) -> StoreResult<KnowledgeBase> {
         if feeds
             .iter()
             .any(|feed| !SCOPE_FEEDS.contains(&feed.as_str()))
@@ -591,6 +602,26 @@ impl KnowledgeStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if !feeds.is_empty() {
+            self.locked(|files, _| {
+                let target_teams =
+                    memory::controlled::federation::teams_for_kb(files, kb_id)?;
+                if !target_teams.is_empty() {
+                    for feed in &feeds {
+                        if matches!(feed.as_str(), "record" | "plaud") {
+                            memory::controlled::federation::check_widen_scope(
+                                files,
+                                feed,
+                                false,
+                                &target_teams,
+                                confirm_widen_scope,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         self.write_scope(kb_id, move |scope, _| {
             scope.feeds = feeds;
             scope.tags = tags;
