@@ -310,7 +310,9 @@
       "roundKindMolt": "Memory evolution",
       "roundUndone": "Undone",
       "roundCounts": "Added {{added}} · Updated {{updated}}",
-      "roundRestoredLocks": "Restored locks {{count}}"
+      "roundRestoredLocks": "Restored locks {{count}}",
+      "roleUser": "User",
+      "roleAssistant": "Assistant"
     }
   },
   "toasts": {

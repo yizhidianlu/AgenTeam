@@ -244,7 +244,7 @@ export function Panel({
     );
   }
   return (
-    <section className="h-full overflow-auto px-4 pb-10">
+    <section className="h-full overflow-auto pb-10">
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-3 border-b border-[var(--line)] py-4">
           <span>{l(error)}</span>
@@ -337,7 +337,7 @@ export function Panel({
                     </p>
                   )}
                   {autoUndoReceipt.conflicts.length > 0 && (
-                    <p className="text-xs text-[var(--error)]">
+                    <p className="text-xs err-ink">
                       {l('conflicts')}：{autoUndoReceipt.conflicts.join(' · ')}
                     </p>
                   )}

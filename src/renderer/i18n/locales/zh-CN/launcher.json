@@ -310,7 +310,9 @@
       "roundKindMolt": "记忆进化",
       "roundUndone": "已撤销",
       "roundCounts": "新增 {{added}} · 更新 {{updated}}",
-      "roundRestoredLocks": "恢复锁定 {{count}}"
+      "roundRestoredLocks": "恢复锁定 {{count}}",
+      "roleUser": "用户",
+      "roleAssistant": "助手"
     }
   },
   "toasts": {

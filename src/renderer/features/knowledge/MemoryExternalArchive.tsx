@@ -38,6 +38,13 @@ export function platformDisplayName(platform: string, t: (key: string) => string
   }
 }
 
+function archiveRoleLabel(role: string, t: (key: string) => string): string {
+  const normalized = role.trim().toLowerCase();
+  if (normalized === 'user' || normalized === 'human') return t('memory.ui.roleUser');
+  if (normalized === 'assistant' || normalized === 'model') return t('memory.ui.roleAssistant');
+  return role;
+}
+
 export function ExternalArchiveView({
   data,
   selectedArchiveId,
@@ -265,11 +272,11 @@ export function ExternalArchiveView({
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[180px]">
             <SearchIcon
-              className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-[var(--ink-muted)]"
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]"
               aria-hidden="true"
             />
             <input
-              className="inp pl-8"
+              className="inp inp-srch"
               type="search"
               disabled={data.privacy.locked}
               aria-label={t('memory.ui.searchRaw')}
@@ -351,13 +358,6 @@ export function ExternalArchiveView({
         >
           <div className="flex items-center justify-between gap-2">
             <strong className="text-sm font-semibold">{t('memory.ui.extractConfirmTitle')}</strong>
-            <button
-              type="button"
-              className="btn sm gho"
-              onClick={() => setExtractDryRun(null)}
-            >
-              {t('memory.ui.cancel')}
-            </button>
           </div>
           <p className="sec-ink text-xs num">
             {t('memory.ui.extractDryRunSummary', {
@@ -607,7 +607,7 @@ export function ExternalArchiveDetailDrawerBody({
         <div className="flex flex-col gap-2">
           {detail.messages.map((msg) => (
             <article className="mcard compact flex flex-col gap-1" key={msg.id}>
-              <span className="mut text-xs font-medium">{msg.role}</span>
+              <span className="mut text-xs font-medium">{archiveRoleLabel(msg.role, t)}</span>
               <p className="d-prose">{msg.text}</p>
             </article>
           ))}

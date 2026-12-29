@@ -265,7 +265,11 @@ export default function SourceDetailDrawer({
           {t(`knowledge.drawer.fields.${key}`)}
         </label>
         {isLocked && (
-          <span className="inline-flex items-center gap-1 text-xs text-[var(--accent)]" data-testid={`field-lock-${key}`}>
+          <span
+            className="inline-flex items-center gap-1 text-xs"
+            style={{ color: 'color-mix(in srgb, var(--accent) 72%, var(--ink))' }}
+            data-testid={`field-lock-${key}`}
+          >
             <LockIcon className="h-3 w-3" />
             <span title={t('knowledge.drawer.lockedByUser')}>{t('knowledge.drawer.lockedByUser')}</span>
             <button
