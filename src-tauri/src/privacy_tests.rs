@@ -40,6 +40,7 @@ fn locked_envelope_never_falls_back_to_device_key() {
 
 #[test]
 fn placeholder_only_fields_are_missing_even_after_decryption() {
+    let _vault_guard = TestVaultGuard::new();
     let bytes = encrypted("13800138000 alice@example.org password=secret", "kb/src","r", &["phone".into()], false)
         .unwrap().expect("retained email");
     let data = open(&device_key(None).unwrap(), "kb/src", "r", &bytes).unwrap();
@@ -52,6 +53,7 @@ fn placeholder_only_fields_are_missing_even_after_decryption() {
 fn locked_republish_preserves_existing_ciphertext_until_unlock() {
     use crate::knowledge::store::{KnowledgeStore, SourceOwner};
 
+    let _vault_guard = TestVaultGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let store = KnowledgeStore::new(temp.path().into());
     let kb = store.ensure_pool().unwrap();

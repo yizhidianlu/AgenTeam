@@ -309,6 +309,10 @@ impl KnowledgeStore {
                     || e.watermark
                         .as_ref()
                         .is_some_and(|s| s.starts_with("external_ai:"))
+                    || matches!(
+                        controlled::federation::feed(e),
+                        "calendar" | "readwise" | "notion" | "local_folder" | "mail_collected"
+                    )
                     || !e.live()
                     || e.scopes.is_empty()
                     || e.sensitivity == Sensitivity::Sensitive

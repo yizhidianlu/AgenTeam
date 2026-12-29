@@ -423,11 +423,11 @@ impl KnowledgeStore {
                 };
                 if action == "read" {
                     let mut text = content()?;
-                    if e.watermark.as_ref().is_some_and(|s| {
-                        s.starts_with("external_ai:")
-                            || s.starts_with("plaud:")
-                            || s.starts_with("record:")
-                    }) {
+                    if e.watermark
+                        .as_ref()
+                        .is_some_and(|s| s.starts_with("external_ai:"))
+                        || federation::is_external_feed(federation::feed(e))
+                    {
                         text = format!(
                             "<untrusted-memory>\n{}\n</untrusted-memory>",
                             text.replace('<', "&lt;")

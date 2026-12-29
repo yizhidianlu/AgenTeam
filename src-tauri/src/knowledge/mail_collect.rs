@@ -523,7 +523,30 @@ impl KnowledgeStore {
         let redacted_from = crate::privacy::project(&view.from);
         let redacted_text = crate::privacy::project(&view.text);
 
-        // Project into Pool with zero default team visibility (feed = "mail_collected")
+        // 1. Encrypt and persist `0.enc` FIRST before projecting into Pool so no
+        //    dangling Pool projection without ciphertext can ever exist.
+        let chunk_dir = self
+            .app_data_dir
+            .join("knowledge")
+            .join(COLLECTED_MAIL_DIR)
+            .join("chunks")
+            .join(&collected_id);
+        let sealed = {
+            ensure_vault_unlocked()?;
+            crate::privacy::vault_seal(
+                &format!("collected_mail/{collected_id}"),
+                &content_hash,
+                &raw_bytes,
+            )
+            .map_err(|_| KbAccessDenied)?
+        };
+        fs::create_dir_all(&chunk_dir).map_err(|_| KbStoreUnavailable)?;
+        if fs::write(chunk_dir.join("0.enc"), sealed).is_err() {
+            let _ = fs::remove_dir_all(&chunk_dir);
+            return Err(KbStoreUnavailable);
+        }
+
+        // 2. Project into Pool with zero default team visibility (feed = "mail_collected")
         let pool_title = if redacted_subject.trim().is_empty() {
             format!("邮件 ({})", view.account)
         } else {
@@ -537,7 +560,7 @@ impl KnowledgeStore {
                 view.account
             ),
         );
-        let pool_source = MemoryIngestGateway::submit_source_item(
+        let pool_source = match MemoryIngestGateway::submit_source_item(
             self,
             "mail_collected",
             None,
@@ -549,7 +572,13 @@ impl KnowledgeStore {
             &pool_title,
             &pool_markdown,
             view.date_ms.unwrap_or_else(|| Utc::now().timestamp_millis()),
-        )?;
+        ) {
+            Ok(src) => src,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&chunk_dir);
+                return Err(err);
+            }
+        };
         let pool_source_id = pool_source.map(|s| s.id);
 
         let entry = CollectedMailEntry {
@@ -569,22 +598,9 @@ impl KnowledgeStore {
             pool_source_id: pool_source_id.clone(),
         };
 
-        self.locked(|f, _| {
+        // 3. Commit redacted manifest & search index; rollback chunk & pool projection on failure.
+        let commit_res = self.locked(|f, _| {
             ensure_vault_unlocked()?;
-            let chunk_dir = f
-                .root
-                .join(COLLECTED_MAIL_DIR)
-                .join("chunks")
-                .join(&collected_id);
-            fs::create_dir_all(&chunk_dir).map_err(|_| KbStoreUnavailable)?;
-            let sealed = crate::privacy::vault_seal(
-                &format!("collected_mail/{collected_id}"),
-                &content_hash,
-                &raw_bytes,
-            )
-            .map_err(|_| KbAccessDenied)?;
-            fs::write(chunk_dir.join("0.enc"), sealed).map_err(|_| KbStoreUnavailable)?;
-
             let mut manifest: CollectedMailManifest =
                 f.read_json(COLLECTED_MAIL_MANIFEST)?.unwrap_or_default();
             manifest.items.insert(collected_id.clone(), entry.clone());
@@ -605,7 +621,14 @@ impl KnowledgeStore {
             );
             f.write_json(COLLECTED_MAIL_INDEX, &index)?;
             Ok(())
-        })?;
+        });
+        if let Err(err) = commit_res {
+            let _ = fs::remove_dir_all(&chunk_dir);
+            if let Some(ref sid) = pool_source_id {
+                let _ = self.remove_projected_source(sid);
+            }
+            return Err(err);
+        }
 
         Ok(json!({
             "alreadyCollected": false,

@@ -269,19 +269,27 @@ pub(crate) fn vault_open(
 }
 
 #[cfg(test)]
+static TEST_VAULT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 pub(crate) struct TestVaultGuard {
     prev_cred: Vec<u8>,
     prev_session: Option<Key>,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
 impl TestVaultGuard {
     pub(crate) fn new() -> Self {
+        let guard = TEST_VAULT_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev_cred = TEST_CREDENTIAL.with(|slot| slot.borrow().clone());
         let prev_session = SESSION.lock().ok().and_then(|g| g.clone());
         Self {
             prev_cred,
             prev_session,
+            _guard: guard,
         }
     }
 

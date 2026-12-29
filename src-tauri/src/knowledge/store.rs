@@ -1564,8 +1564,23 @@ impl StoreFiles {
 }
 impl KnowledgeStore {
     pub(crate) fn set_placeholder_fields(&self, feed: String, fields: Vec<String>) -> StoreResult<()> {
-        if !matches!(feed.as_str(),"record"|"plaud"|"url"|"wiki"|"linked"|"file") ||
-            fields.len()>4 || fields.iter().any(|f| !matches!(f.as_str(),"phone"|"email"|"address"|"name")) {
+        if !matches!(
+            feed.as_str(),
+            "record"
+                | "plaud"
+                | "calendar"
+                | "readwise"
+                | "notion"
+                | "local_folder"
+                | "url"
+                | "wiki"
+                | "linked"
+                | "file"
+        ) || fields.len() > 4
+            || fields
+                .iter()
+                .any(|f| !matches!(f.as_str(), "phone" | "email" | "address" | "name"))
+        {
             return Err(KbInvalidInput);
         }
         self.locked(|files,_| {

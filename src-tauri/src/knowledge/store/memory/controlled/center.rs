@@ -359,7 +359,12 @@ impl KnowledgeStore {
             "retention" => self.locked(|f, _| {
                 let feed = req["feed"]
                     .as_str()
-                    .filter(|v| matches!(*v, "record" | "plaud"))
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "record" | "plaud" | "calendar" | "readwise" | "notion" | "local_folder"
+                        )
+                    })
                     .ok_or(KbInvalidInput)?;
                 let days = req["days"]
                     .as_i64()
