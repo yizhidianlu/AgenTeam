@@ -1,4 +1,26 @@
 {
+  "usageBilling": {
+    "rows_one": "{{count}} 条",
+    "rows_other": "{{count}} 条",
+    "io": "输入 + 输出",
+    "ioTotal": "输入 + 输出 {{tokens}} Tokens",
+    "api": "按量估算（API）",
+    "quota": "订阅与官方额度",
+    "health": "缓存与明细",
+    "input": "输入",
+    "output": "输出",
+    "read": "缓存读取",
+    "write": "缓存写入",
+    "thinking": "思考",
+    "excluded": "不计入按量估算",
+    "unpriced": "未定价",
+    "unknown": "渠道未知",
+    "partial": "部分估算",
+    "runtime": "运行时 Token",
+    "empty": "暂无账本明细",
+    "error": "账本明细加载失败",
+    "loading": "正在加载账本…"
+  },
   "capabilities": {
     "title": "插件",
     "navigation": "插件视图",

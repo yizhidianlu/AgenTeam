@@ -1,4 +1,26 @@
 {
+  "usageBilling": {
+    "rows_one": "{{count}} row",
+    "rows_other": "{{count}} rows",
+    "io": "Input + output",
+    "ioTotal": "Input + output {{tokens}} Tokens",
+    "api": "API estimate",
+    "quota": "Plans & quotas",
+    "health": "Cache & details",
+    "input": "Input",
+    "output": "Output",
+    "read": "Cache read",
+    "write": "Cache write",
+    "thinking": "Thinking",
+    "excluded": "Excluded from estimate",
+    "unpriced": "Unpriced",
+    "unknown": "Unknown channel",
+    "partial": "Partial estimate",
+    "runtime": "Tokens by runtime",
+    "empty": "No ledger entries",
+    "error": "Usage ledger unavailable",
+    "loading": "Loading usage…"
+  },
   "capabilities": {
     "title": "Plugins",
     "navigation": "Plugin views",
