@@ -1076,3 +1076,132 @@ it('coalesces knowledge change event storms while a refresh is in flight', async
   await new Promise((r) => setTimeout(r, 30));
   expect(bootstrapCalls).toBe(2);
 });
+
+it('excludes journals, pending, and feed rows from primary counts while keeping journals foldable', async () => {
+  const journalRows = Array.from({ length: 5 }, (_, i) => ({
+    id: `tf:A:journal:${i}`,
+    owner: 'team:A',
+    teamName: 'Alpha',
+    title: `每日日志 ${i + 1}`,
+    text: `日志内容 ${i + 1}`,
+    origin: 'team_file',
+    category: 'journal',
+    state: 'active',
+  }));
+  const rows = [
+    {
+      id: 'tf:A:lt:1',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '长期记忆 1',
+      text: '真实长期规则 1',
+      origin: 'team_file',
+      category: 'long_term',
+      state: 'active',
+    },
+    {
+      id: 'tf:A:lt:2',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '长期记忆 2',
+      text: '真实长期规则 2',
+      origin: 'team_file',
+      category: 'long_term',
+      state: 'active',
+    },
+    {
+      id: 'tf:A:topic:1',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '专题记忆 1',
+      text: '项目专题沉淀',
+      origin: 'team_file',
+      category: 'topic',
+      state: 'active',
+    },
+    ...journalRows,
+    {
+      id: 'pending-1',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '待确认 1',
+      text: '待确认内容 1',
+      origin: 'catalog',
+      state: 'pending',
+    },
+    {
+      id: 'pending-2',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '待确认 2',
+      text: '待确认内容 2',
+      origin: 'catalog',
+      state: 'pending',
+    },
+    {
+      id: 'feed-1',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '外部源 1',
+      text: '外部录音 1',
+      feed: 'plaud',
+      origin: 'catalog',
+      state: 'active',
+    },
+    {
+      id: 'feed-2',
+      owner: 'team:A',
+      teamName: 'Alpha',
+      title: '外部源 2',
+      text: '外部录音 2',
+      feed: 'plaud',
+      origin: 'catalog',
+      state: 'active',
+    },
+  ];
+
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') {
+      return {
+        rows,
+        profiles: [
+          { global: true, identity: 'g', body: '', version: 1, expected: 'e', sections: {} },
+          { identity: 'a', workspaceIds: ['A'], teamName: 'Alpha', body: '', version: 1, expected: 'e', sections: {} },
+        ],
+        proposals: [],
+        candidates: [],
+        privacy: { locked: false, protected: false, hits: 0, fields: {}, retention: {} },
+        feeds: [],
+        access: { grants: {}, knowledgeBases: [] },
+        catalog: [],
+      };
+    }
+    return {};
+  });
+
+  const { container } = render(<MemoryCenter />);
+  const nav = await waitFor(() => {
+    const el = container.querySelector('aside.sub-nav');
+    expect(el).toBeTruthy();
+    return el!;
+  });
+
+  const navButtons = Array.from(nav.querySelectorAll('button.sub-item'));
+  const allNavBtn = navButtons.find((b) => b.textContent?.includes('全部'));
+  const alphaNavBtn = navButtons.find((b) => b.textContent?.includes('Alpha'));
+  expect(allNavBtn?.querySelector('small')?.textContent).toBe('3');
+  expect(alphaNavBtn?.querySelector('small')?.textContent).toBe('3');
+
+  fireEvent.click(allNavBtn!);
+  await waitFor(() => {
+    const badge = container.querySelector('.toolbar-card .chip-tag.num');
+    expect(badge?.textContent).toBe('3');
+  });
+
+  const foldSummary = container.querySelector('summary.fold-btn');
+  expect(foldSummary).toBeTruthy();
+  expect(foldSummary?.querySelector('.cnt')?.textContent).toBe('5');
+  fireEvent.click(foldSummary!);
+  expect(await screen.findByText('每日日志 1')).toBeTruthy();
+  expect(screen.getByText('每日日志 5')).toBeTruthy();
+});

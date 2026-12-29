@@ -250,6 +250,173 @@ fn blocks_with_revisions(
 fn blocks(f: &StoreFiles, t: &Team) -> StoreResult<BTreeMap<String, Block>> {
     Ok(blocks_with_revisions(f, t)?.0)
 }
+fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        if let Some(end) = after_open.find("-->") {
+            rest = &after_open[end + 3..];
+        } else {
+            // Unclosed comment: keep remainder intact conservatively.
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_markdown_hr(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '-' | '*' | '_') && chars.all(|c| c == first || c.is_ascii_whitespace())
+        && trimmed.chars().filter(|&c| c == first).count() >= 3
+}
+
+fn is_template_frontmatter(title: &str, text: &str) -> bool {
+    if !title.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 || lines.first() != Some(&"---") || lines.last() != Some(&"---") {
+        return false;
+    }
+    lines[1..lines.len() - 1].iter().all(|line| {
+        matches!(
+            *line,
+            "summary: \"Curated long-term memory\""
+                | "read_when:"
+                | "- Main session only"
+        )
+    })
+}
+
+fn is_long_term_boilerplate_line(line: &str) -> bool {
+    if line.starts_with("*(") && line.ends_with(")*") && line.len() > 4 {
+        return true;
+    }
+    matches!(
+        line,
+        "*Your curated memories. The distilled essence, not raw logs.*"
+            | "*Update this file as you learn. It's how you persist.*"
+            | "Organize by topic as your lessons grow. A flat list becomes unreadable fast."
+            | "Add the current state of important projects here as short pointers. Put detailed timelines in `memory/topics/`."
+            | "Add cross-project lessons and working principles here when they have repeated value."
+    )
+}
+
+fn is_long_term_template_doc_title(title: &str) -> bool {
+    matches!(
+        title,
+        "MEMORY.md - Long-Term Memory"
+            | "About This File & Memory System"
+            | "Three-Layer Memory"
+            | "Information Flow"
+            | "When to Read What"
+            | "Memory Architecture"
+            | "Rules"
+    )
+}
+
+fn is_long_term_template_doc_line(title: &str, line: &str) -> bool {
+    match title {
+        "MEMORY.md - Long-Term Memory" => matches!(
+            line,
+            "This file is the agent's compact long-term memory. It should hold durable working principles, project indexes, and stable shared context."
+                | "Do not use this file as a transcript. Detailed project history belongs in topic files; daily raw notes belong in dated logs."
+        ),
+        "About This File & Memory System" => {
+            line == "- **Be mindful in shared contexts** — this file contains personal context about your human. In group chats or shared sessions, don't leak private preferences, decisions, or project details"
+        }
+        "Three-Layer Memory" => matches!(
+            line,
+            "Your memory has three layers, each with different responsibilities and access patterns:"
+                | "**Core memory (this file, 04-MEMORY.md)** — Auto-loaded every session"
+                | "- What goes here: cross-project lessons, key decisions, user preferences, technical knowledge, one-line project summaries + pointers"
+                | "- What doesn't: detailed project experience (that's what topic files are for)"
+                | "- **Add a timestamp `(YYYY-MM-DD)` to each entry** — helps trace back, judge recency, clean up"
+                | "**Topic memory (`memory/topics/<name>.md`)** — Read before working on a project"
+                | "**Topic memory (Markdown files in `memory/topics/`)** — Read before working on a project"
+                | "- What goes here: full accumulated experience for one project/topic — status, key facts, what you did, what worked, what didn't, decisions and rationale, next steps"
+                | "- More detailed than core memory (which only has pointers), more synthesized than daily logs (which are raw chronological notes)"
+                | "- Update during memory maintenance or when a project enters a new phase"
+                | "**Daily journal (`memory/YYYY-MM-DD.md`)** — Read today + yesterday at session start"
+                | "- What goes here: what happened that day, raw chronological record"
+                | "- This is the source of all memory, but searching it for specific project info is inefficient (multiple projects mixed in one day)"
+        ),
+        "Information Flow" => matches!(
+            line,
+            "```"
+                | "Daily logs (raw material) → topic files (synthesized per-project) → 04-MEMORY (cross-project essence)"
+                | "- During work: just write the daily log"
+                | "- During maintenance: sync from logs to topics, distill new cross-project lessons to this file"
+                | "- **Information lives in one place only** — don't duplicate between topic files and 04-MEMORY"
+        ),
+        "When to Read What" => matches!(
+            line,
+            "- Just woke up → this file is already loaded + read today/yesterday's logs"
+                | "- About to work on a project → read its `memory/topics/<name>.md`"
+                | "- About to work on a project → read the relevant file in `memory/topics/`"
+                | "- Memory maintenance → read all recent logs + all active topic files"
+        ),
+        "Memory Architecture" => matches!(
+            line,
+            "| Layer | Path | Purpose |"
+                | "|---|---|---|"
+                | "| Core memory | `.claude/rules/04-MEMORY.md` | Compact principles, current project index, durable decisions |"
+                | "| User context | `.claude/rules/03-USER.md` | Stable user preferences and context |"
+                | "| Topic memory | `memory/topics/<name>.md` | Detailed project or theme history |"
+                | "| Daily notes | `memory/YYYY-MM-DD.md` | Raw chronological notes from recent work |"
+                | "Information should flow from raw notes to topic files, then into this file only when it becomes broadly useful."
+        ),
+        "Rules" => matches!(
+            line,
+            "- Store each fact in one place. Link or point to detail instead of duplicating it."
+                | "- Prefer dated, concrete memories over vague impressions."
+                | "- Remove or demote stale context during maintenance."
+                | "- Keep this file short enough to remain useful when automatically loaded."
+                | "- When the memory structure changes, update the relevant instructions and templates together."
+        ),
+        _ => false,
+    }
+}
+
+fn is_long_term_template_or_placeholder(title: &str, text: &str) -> bool {
+    let trimmed_title = title.trim();
+    if is_template_frontmatter(trimmed_title, text) {
+        return true;
+    }
+    let cleaned = strip_html_comments(text);
+    let meaningful: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !is_markdown_hr(line)
+                && !is_long_term_boilerplate_line(line)
+        })
+        .collect();
+    if meaningful.is_empty() {
+        return true;
+    }
+    is_long_term_template_doc_title(trimmed_title)
+        && meaningful
+            .iter()
+            .all(|line| is_long_term_template_doc_line(trimmed_title, line))
+}
+
 fn build_team_rows(
     f: &StoreFiles,
     t: &Team,
@@ -265,6 +432,12 @@ fn build_team_rows(
         let lock = locks.get(&id);
         if !b.path.starts_with(&format!("{}/", t.root)) {
             return Err(KbStoreCorrupt);
+        }
+        if b.category == "long_term"
+            && lock.is_none()
+            && is_long_term_template_or_placeholder(&b.title, &b.text)
+        {
+            continue;
         }
         if !revisions.contains_key(&b.path) {
             revisions.insert(
@@ -1092,5 +1265,237 @@ impl KnowledgeStore {
         }
         Ok(result)
     })
+    }
+}
+
+#[cfg(test)]
+mod template_filter_tests {
+    use super::*;
+
+    const ATMER_TEMPLATE: &str =
+        include_str!("../../../bundled-workspaces/atmer/.claude/rules/04-MEMORY.md");
+    const DEFAULT_MEMORY_TEMPLATE: &str = include_str!("../../../src/shared/default-memory.md");
+
+    fn setup_team_fixture(memory_md: &str) -> (tempfile::TempDir, StoreFiles, Team) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let app = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
+        let knowledge_root = app.join("knowledge");
+        let team_home = app.join("projects").join("team-a");
+        let rules_dir = team_home.join(".claude").join("rules");
+        let profile_dir = app.join("profile");
+        fs::create_dir_all(&knowledge_root).expect("create knowledge dir");
+        fs::create_dir_all(&rules_dir).expect("create rules dir");
+        fs::create_dir_all(&profile_dir).expect("create profile dir");
+        fs::write(profile_dir.join("USER.md"), "# User\n").expect("write global user");
+        fs::write(rules_dir.join("03-USER.md"), "# Team User\n").expect("write team user");
+        fs::write(rules_dir.join("04-MEMORY.md"), memory_md).expect("write 04-MEMORY.md");
+        fs::write(
+            app.join("projects.json"),
+            serde_json::to_vec_pretty(&json!([
+                {
+                    "id": "team-a",
+                    "agentId": "agent-a",
+                    "name": "Alpha",
+                    "path": team_home.to_string_lossy(),
+                    "teamHomePath": team_home.to_string_lossy()
+                }
+            ]))
+            .expect("serialize projects.json"),
+        )
+        .expect("write projects.json");
+        fs::write(
+            app.join("config.json"),
+            serde_json::to_vec_pretty(&json!({
+                "agents": [{ "id": "agent-a", "name": "Alpha", "knowledgeBaseIds": [] }]
+            }))
+            .expect("serialize config.json"),
+        )
+        .expect("write config.json");
+
+        let files = StoreFiles {
+            purge: std::cell::RefCell::new(BTreeSet::new()),
+            app: app.clone(),
+            root: knowledge_root,
+        };
+        let team = Team {
+            bound: vec![],
+            id: "team-a".into(),
+            name: "Alpha".into(),
+            agent: "agent-a".into(),
+            root: "projects/team-a".into(),
+            cwd: team_home,
+        };
+        (dir, files, team)
+    }
+
+    #[test]
+    fn blank_atmer_and_default_memory_templates_produce_zero_long_term_rows() {
+        let (_d1, files1, team1) = setup_team_fixture(ATMER_TEMPLATE);
+        let rows1 = rows(&files1, &team1).expect("rows for atmer template");
+        let lt1: Vec<_> = rows1
+            .iter()
+            .filter(|r| r["category"] == "long_term")
+            .collect();
+        assert_eq!(
+            lt1.len(),
+            0,
+            "fresh atmer 04-MEMORY.md template must yield 0 long_term rows, got {}: {:?}",
+            lt1.len(),
+            lt1.iter().map(|r| r["title"].as_str()).collect::<Vec<_>>()
+        );
+
+        let (_d2, files2, team2) = setup_team_fixture(DEFAULT_MEMORY_TEMPLATE);
+        let rows2 = rows(&files2, &team2).expect("rows for default-memory template");
+        let lt2: Vec<_> = rows2
+            .iter()
+            .filter(|r| r["category"] == "long_term")
+            .collect();
+        assert_eq!(
+            lt2.len(),
+            0,
+            "fresh default-memory.md template must yield 0 long_term rows, got {}: {:?}",
+            lt2.len(),
+            lt2.iter().map(|r| r["title"].as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mixed_template_and_real_memories_keeps_real_and_locked_blocks_only() {
+        let mixed = r#"# MEMORY.md - Long-Term Memory
+
+*Your curated memories. The distilled essence, not raw logs.*
+
+## About This File & Memory System
+
+- **Be mindful in shared contexts** — this file contains personal context about your human. In group chats or shared sessions, don't leak private preferences, decisions, or project details
+
+### Three-Layer Memory
+
+Your memory has three layers, each with different responsibilities and access patterns:
+
+**Core memory (this file, 04-MEMORY.md)** — Auto-loaded every session
+- What goes here: cross-project lessons, key decisions, user preferences, technical knowledge, one-line project summaries + pointers
+- What doesn't: detailed project experience (that's what topic files are for)
+- **Add a timestamp `(YYYY-MM-DD)` to each entry** — helps trace back, judge recency, clean up
+
+**Topic memory (Markdown files in `memory/topics/`)** — Read before working on a project
+- What goes here: full accumulated experience for one project/topic — status, key facts, what you did, what worked, what didn't, decisions and rationale, next steps
+- More detailed than core memory (which only has pointers), more synthesized than daily logs (which are raw chronological notes)
+- Update during memory maintenance or when a project enters a new phase
+
+**Daily journal (`memory/YYYY-MM-DD.md`)** — Read today + yesterday at session start
+- What goes here: what happened that day, raw chronological record
+- This is the source of all memory, but searching it for specific project info is inefficient (multiple projects mixed in one day)
+
+### Information Flow
+
+```
+Daily logs (raw material) → topic files (synthesized per-project) → 04-MEMORY (cross-project essence)
+```
+
+- During work: just write the daily log
+- During maintenance: sync from logs to topics, distill new cross-project lessons to this file
+- **Information lives in one place only** — don't duplicate between topic files and 04-MEMORY
+
+### When to Read What
+
+- Just woke up → this file is already loaded + read today/yesterday's logs
+- About to work on a project → read the relevant file in `memory/topics/`
+- Memory maintenance → read all recent logs + all active topic files
+
+---
+
+## Lessons Learned
+
+Organize by topic as your lessons grow. A flat list becomes unreadable fast.
+
+### Working Style
+
+- (2026-12-28) Always run red-green TDD before patching.
+
+### Communication
+
+*(Lessons about tone, format, language, audience.)*
+
+## Important Decisions
+
+*(Record key decisions and their reasoning here.)*
+- (2026-12-29) Exclude raw daily journals from primary memory counts.
+
+## Ongoing Context
+
+*(Current projects, tasks, and context that matters.)*
+
+---
+
+*Update this file as you learn. It's how you persist.*
+"#;
+
+        let (_dir, files, team) = setup_team_fixture(mixed);
+        let initial_rows = rows(&files, &team).expect("rows for mixed 04-MEMORY.md");
+        let titles: Vec<&str> = initial_rows
+            .iter()
+            .filter_map(|r| r["title"].as_str())
+            .collect();
+        assert_eq!(
+            titles.len(),
+            2,
+            "only real sections should remain, got: {titles:?}"
+        );
+        assert!(titles.contains(&"Working Style"));
+        assert!(titles.contains(&"Important Decisions"));
+
+        // Verify edit + lock via change() still works seamlessly with original tf: IDs
+        let ws_row = initial_rows
+            .iter()
+            .find(|r| r["title"] == "Working Style")
+            .expect("Working Style row");
+        let edit_res = change(
+            &files,
+            &json!({
+                "action": "edit",
+                "id": ws_row["id"],
+                "revision": ws_row["revision"],
+                "text": "- (2026-12-28) Always run red-green TDD before patching (verified).",
+                "locked": true
+            }),
+        )
+        .expect("edit Working Style block");
+        assert_eq!(edit_res["affected"], 1);
+
+        // Explicitly lock a boilerplate block in file-locks and verify it is NOT hidden
+        let raw = profile::disk(&files, "projects/team-a/.claude/rules/04-MEMORY.md")
+            .expect("disk read")
+            .expect("04-MEMORY exists");
+        let rev = sha(&raw);
+        let info_block = split_with_rev(
+            &team,
+            "projects/team-a/.claude/rules/04-MEMORY.md",
+            &raw,
+            "long_term",
+            &rev,
+        )
+        .into_iter()
+        .find(|b| b.title == "Information Flow")
+        .expect("Information Flow block");
+        let mut locks: Locks = files.read_json(&key(&team)).expect("read locks").unwrap_or_default();
+        locks.insert(info_block.id.clone(), info_block.clone());
+        files.write_json(&key(&team), &locks).expect("write locks");
+
+        let rows_with_lock = rows(&files, &team).expect("rows after explicit lock");
+        let titles_with_lock: Vec<&str> = rows_with_lock
+            .iter()
+            .filter_map(|r| r["title"].as_str())
+            .collect();
+        assert!(
+            titles_with_lock.contains(&"Information Flow"),
+            "explicitly locked template block must never be hidden, got: {titles_with_lock:?}"
+        );
+        let locked_row = rows_with_lock
+            .iter()
+            .find(|r| r["id"] == info_block.id)
+            .expect("locked row");
+        assert_eq!(locked_row["locked"], true);
+        assert_eq!(locked_row["state"], "active");
     }
 }

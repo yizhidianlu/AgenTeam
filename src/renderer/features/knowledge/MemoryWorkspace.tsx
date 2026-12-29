@@ -362,6 +362,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         .map((r) => [r.id, r]),
     ).values(),
   );
+  const effectiveMemoryRows = allActiveRows.filter((r) => r.category !== 'journal');
   const rows =
     owner === 'all'
       ? allActiveRows
@@ -742,7 +743,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
               <aside className={`sub-nav${sheet ? ' is-open' : ''}`}>
                 {tab === 0 ? (
                   <>
-                    {rail('all', t('memory.ui.all'), allActiveRows.length)}
+                    {rail('all', t('memory.ui.all'), effectiveMemoryRows.length)}
                     {rail('pending', t('memory.ui.pending'), pending)}
                     {rail('user', t('memory.ui.me'))}
                     <div className="sub-sep" />
@@ -750,7 +751,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       rail(
                         x.value,
                         x.label,
-                        data.rows.filter((r) => r.owner === x.value && r.origin !== 'profile').length,
+                        effectiveMemoryRows.filter((r) => r.owner === x.value).length,
                       ),
                     )}
                     <div className="sub-sep" />
@@ -860,7 +861,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       ) : owner === 'all' ? (
                         <div className="mcard toolbar-card">
                           <h2>{t('memory.ui.all')}</h2>
-                          <span className="chip-tag ro num">{allActiveRows.length}</span>
+                          <span className="chip-tag ro num">{effectiveMemoryRows.length}</span>
                           <div className="sp" />
                           <div className="pills mem-pills">
                             {['all', 'long', 'topics', 'conclusions'].map((c) => (
@@ -950,7 +951,9 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                         })}
                       {!!journals.length && (
                         <details className="sec-block">
-                          <summary className="fold-btn">{t('memory.ui.journals')}</summary>
+                          <summary className="fold-btn">
+                            {t('memory.ui.journals')} <span className="cnt">{journals.length}</span>
+                          </summary>
                           <div className="mem-card-grid mt-2">{journals.map(memoryCard)}</div>
                         </details>
                       )}
