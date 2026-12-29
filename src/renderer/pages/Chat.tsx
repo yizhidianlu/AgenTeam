@@ -213,7 +213,6 @@ import {
   toggleSessionUnifiedPlugin,
 } from '@/api/sessionPlugins';
 import { canManageSessionExtensions } from '../../shared/teamAi';
-import { apiFetch } from '@/api/apiFetch';
 import { HandoffAction, SessionHandoff } from '@/components/chat/SessionHandoffModal';
 import { knowledgeClient } from '@/features/knowledge/knowledgeClient';
 import type { KnowledgeBaseRecord } from '@/features/knowledge/types';
@@ -7425,8 +7424,7 @@ export default function Chat({
       desktop={isTauriEnvironment() && isActive && !!onOpenSession && !!sessionId &&
         !isPendingSessionId(sessionId) && sessionMeta?.id === sessionId}
       bound={sessionDeleteProtected || !!surfaces.channel || !!surfaces.cron || !!activeEmployee}
-      busy={isLoading || isSessionLoading || sessionState !== 'idle' || awaitingSessionAttachment}
-      request={apiFetch}
+      busy={isLoading || isSessionLoading || awaitingSessionAttachment}
       open={id => {
         void taskCenterActions.refreshSessions();
         handleSelectSession(id, '');

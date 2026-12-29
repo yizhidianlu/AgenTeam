@@ -389,10 +389,10 @@ function UnifiedUsageRingView({
                     </button>
                   </Tip>
                 )}
+                {contextUsage.usedPercent >= 70 && !isLoading && <HandoffAction onClose={closeNow} />}
                 <strong>{Math.round(contextUsage.usedPercent)}%</strong>
               </div>
               <UsageBar percent={contextUsage.usedPercent} />
-              {contextUsage.usedPercent >= 70 && !isLoading && <HandoffAction onClose={closeNow} />}
             </section>
           )}
 

@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useTabCoreState, type TabContextValue } from '@/context/TabContext';
+import { isAutomationHistoryOrigin, isLegacyImChannelSource } from '../../../shared/session-origin';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { Z_LAYER } from '@/utils/zLayers';
 
@@ -8,7 +10,6 @@ interface HandoffProps {
   desktop: boolean;
   bound: boolean;
   busy: boolean;
-  request: (path: string, options?: RequestInit) => Promise<Response>;
   open: (id: string) => void;
   children: ReactNode;
 }
@@ -22,54 +23,68 @@ export function HandoffAction({ onClose }: { onClose?: () => void }) {
   return (
     <button
       type="button"
-      className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--ink)] hover:bg-[var(--hover-bg)]"
+      aria-label={t('handoff.title')}
+      className={onClose
+        ? '-mr-1.5 rounded-full px-2 py-0.5 text-xs font-medium usage-muted transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
+        : 'whitespace-nowrap rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'}
       onClick={() => { onClose?.(); start(); }}
     >
-      {t('handoff.title')}
+      {onClose ? t('handoff.short') : t('handoff.title')}
     </button>
   );
 }
 
-async function loadPreview(request: HandoffProps['request'], sessionId: string): Promise<string | number> {
+function errorStatus(error: unknown): number {
+  return error && typeof error === 'object' && 'status' in error && typeof error.status === 'number'
+    ? error.status : 0;
+}
+
+async function loadPreview(apiGet: TabContextValue['apiGet'], sessionId: string): Promise<string | number> {
   try {
-    const response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/handoff-preview`);
-    if (!response.ok) return response.status;
-    const data = await response.json();
+    const data = await apiGet<{ success: boolean; sessionId: string; packetMarkdown: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/handoff-preview`,
+    );
     return data.success && data.sessionId === sessionId && typeof data.packetMarkdown === 'string'
       ? data.packetMarkdown : 0;
-  } catch {
-    return 0;
+  } catch (error) {
+    return errorStatus(error);
   }
 }
 
 export function SessionHandoff({ children, ...props }: HandoffProps) {
   const [preview, setPreview] = useState<{ id: string; response: Promise<string | number> } | null>(null);
-  const { sessionId, desktop, bound, busy, request } = props;
-  const available = desktop && sessionId && !bound && !busy;
+  const { sessionId, desktop, bound, busy } = props;
+  const { apiGet, apiPost, sessionMeta, sessionState } = useTabCoreState();
+  const kind = sessionMeta?.origin?.kind;
+  const nonDesktop = (kind && kind !== 'desktop' && kind !== 'unknown') ||
+    isLegacyImChannelSource(sessionMeta?.source) ||
+    isAutomationHistoryOrigin(sessionMeta?.origin, sessionMeta ?? undefined);
+  const active = sessionState === 'running' || sessionState === 'starting' || sessionState === 'stopping';
+  const available = desktop && sessionId && !bound && !busy && !active && !nonDesktop;
   if (preview && (!available || preview.id !== sessionId)) setPreview(null);
   const start = useCallback(() => {
     setPreview({
       id: sessionId,
-      response: loadPreview(request, sessionId),
+      response: loadPreview(apiGet, sessionId),
     });
-  }, [request, sessionId]);
+  }, [apiGet, sessionId]);
 
   return (
     <HandoffContext.Provider value={available ? start : null}>
       {children}
       {available && preview && (
-        <SessionHandoffModal {...props} preview={preview.response} close={() => setPreview(null)} />
+        <SessionHandoffModal {...props} apiPost={apiPost} preview={preview.response} close={() => setPreview(null)} />
       )}
     </HandoffContext.Provider>
   );
 }
 
-type ModalProps = Pick<HandoffProps, 'sessionId' | 'request' | 'open'> & {
+type ModalProps = Pick<HandoffProps, 'sessionId' | 'open'> & Pick<TabContextValue, 'apiPost'> & {
   preview: Promise<string | number>;
   close: () => void;
 };
 
-function SessionHandoffModal({ sessionId, request, open, preview, close }: ModalProps) {
+function SessionHandoffModal({ sessionId, apiPost, open, preview, close }: ModalProps) {
   const { t } = useTranslation('chat');
   const dialog = useRef<HTMLDialogElement>(null);
   const [packet, setPacket] = useState<string>();
@@ -97,16 +112,9 @@ function SessionHandoffModal({ sessionId, request, open, preview, close }: Modal
     setSaving(true);
     setError(undefined);
     try {
-      const response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/handoff`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ packetMarkdown: packet }),
-      });
-      if (!response.ok) {
-        setError(response.status);
-        return;
-      }
-      const data = await response.json();
+      const data = await apiPost<{ success: boolean; sourceSessionId: string; newSessionId: string }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/handoff`, { packetMarkdown: packet },
+      );
       if (!data.success || data.sourceSessionId !== sessionId ||
           typeof data.newSessionId !== 'string' || !data.newSessionId || data.newSessionId === sessionId) {
         setError(0);
@@ -116,8 +124,8 @@ function SessionHandoffModal({ sessionId, request, open, preview, close }: Modal
         close();
         open(data.newSessionId);
       }
-    } catch {
-      setError(0);
+    } catch (cause) {
+      setError(errorStatus(cause));
     } finally {
       setSaving(false);
     }

@@ -1,5 +1,6 @@
 {
   "handoff": {
+    "short": "Hand off",
     "title": "Hand off to new chat",
     "note": "The original chat stays intact. No extra model tokens are used.",
     "packet": "Handoff summary",
@@ -7,7 +8,7 @@
     "over": " · Shorten the summary",
     "loading": "Preparing preview…",
     "missing": "Chat not found or handoff unavailable in this version",
-    "unsupported": "This chat or summary isn’t eligible for handoff",
+    "unsupported": "This chat doesn’t support handoff",
     "failed": "Handoff failed. Check your connection and try again.",
     "cancel": "Cancel",
     "saving": "Creating chat…",
