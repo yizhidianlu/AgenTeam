@@ -44,13 +44,13 @@ function errorKey(code: string | null | undefined): string {
  * hands authorization to Rust; from then on Rust syncs summaries and
  * transcripts into Records in the background. The Agent has no Plaud tools.
  */
-export function PlaudConnectorSection() {
+export function PlaudConnectorSection({ enabled }: { enabled: boolean }) {
   const { t, i18n } = useTranslation('settings');
   const toast = useToast();
   const { config } = useConfig();
   const cnPreview = Boolean(config.enablePlaudCnPreview);
 
-  const [status, setStatus] = useState<PlaudStatus | null>(null);
+  const [status, setStatus] = useState<(PlaudStatus & { pluginEnabled?: boolean }) | null>(null);
   const [region, setRegion] = useState<PlaudRegion>('ai');
   const [busy, setBusy] = useState(false);
   const [waiting, setWaiting] = useState(false);
@@ -71,7 +71,7 @@ export function PlaudConnectorSection() {
     const controller = new AbortController();
     void onPlaudStatusChanged(() => void refresh(), controller.signal);
     return () => controller.abort();
-  }, [refresh]);
+  }, [refresh, enabled]);
 
   const showError = useCallback(
     (error: unknown) => {
@@ -97,9 +97,12 @@ export function PlaudConnectorSection() {
     [busy, refresh, showError],
   );
 
+  const blocked = !enabled || status?.pluginEnabled === false;
+
   /** Only ever started by a click: an expired authorization never opens a browser. */
   const connect = (target: PlaudRegion) =>
     run(async () => {
+      if (blocked) return;
       const { authorizationUrl } = await beginPlaudConnect(target);
       setWaiting(true);
       try {
@@ -210,7 +213,7 @@ export function PlaudConnectorSection() {
           <button
             type="button"
             className={PRIMARY}
-            disabled={busy}
+            disabled={busy || blocked}
             onClick={() => void connect(activeRegion)}
           >
             {t('plaudConnector.actions.connect')}
@@ -224,7 +227,7 @@ export function PlaudConnectorSection() {
               <button
                 type="button"
                 className={PRIMARY}
-                disabled={busy}
+                disabled={busy || blocked}
                 onClick={() => void connect(activeRegion)}
               >
                 {t('plaudConnector.actions.reconnect')}
@@ -233,7 +236,7 @@ export function PlaudConnectorSection() {
               <button
                 type="button"
                 className={PRIMARY}
-                disabled={syncing}
+                disabled={syncing || blocked}
                 onClick={() => void syncNow()}
               >
                 {syncing && <LoaderIcon className="h-3 w-3 animate-spin" />}

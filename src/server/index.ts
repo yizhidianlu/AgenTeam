@@ -12360,14 +12360,14 @@ description: >
         },
         {
           capability: 'global',
-          run: () => {
+          run: async () => {
             currentInitPhase = 'skill-seed';
             setDeferredInitPhase(currentInitPhase);
             initPhaseStarted = nowMs();
             // Seed bundled skills and plugin dirs once on the singleton Global
             // Sidecar so Session Sidecars skip redundant filesystem walks on
             // every cold boot.
-            void seedBrowserAvailability().catch(err => {
+            await seedBrowserAvailability().catch(err => {
               console.warn('[seed] Browser availability unchanged:', err);
             });
             seedBundledSkills();

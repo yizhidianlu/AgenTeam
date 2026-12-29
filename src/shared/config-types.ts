@@ -703,7 +703,7 @@ export interface Project {
     deny: string[];
   };
   // Workspace-level MCP enabled servers (IDs of globally enabled MCPs that are turned on for this workspace)
-  // null/undefined = none enabled, array of IDs = those MCPs are enabled for this workspace
+  // Missing selection uses the managed browser default. An explicit [] disables all workspace MCPs.
   mcpEnabledServers?: string[];
   /** PRD 0.2.17 — Claude plugins enabled for this workspace (subset of globally
    *  visible plugins). Mirrors mcpEnabledServers semantics exactly. */

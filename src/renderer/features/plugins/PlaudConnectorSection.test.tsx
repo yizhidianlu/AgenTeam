@@ -88,10 +88,10 @@ const CONNECTED: PlaudStatus = {
   importedCount: 3,
 };
 
-function renderDrawer() {
+function renderDrawer(enabled = true) {
   return render(
     <PluginDetailDrawer
-      plugin={PLAUD_PLUGIN}
+      plugin={{ ...PLAUD_PLUGIN, enabled }}
       workspaces={[{ agentId: 'a1', name: 'A', pluginOverrides: undefined } as never]}
       mcpServers={[]}
       onClose={vi.fn()}
@@ -125,6 +125,17 @@ describe('Plaud recording connector', () => {
     expect(document.body.querySelector('[data-plugin-scope-section]')).toBeInTheDocument();
     // Global region only unless the CN preview gate is on.
     expect(document.body.querySelector('[data-plaud-region]')).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])('blocks OAuth when the drawer or native gate is off (drawer=%s)', async (enabled) => {
+    mocks.getPlaudStatus.mockResolvedValue(enabled
+      ? { ...CONNECTED, pluginEnabled: false, reauthorizationRequired: true }
+      : { ...DISCONNECTED, pluginEnabled: true });
+    renderDrawer(enabled);
+    const button = await screen.findByRole('button', { name: enabled ? '重新连接' : '连接' });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(mocks.beginPlaudConnect).not.toHaveBeenCalled();
   });
 
   it('connects through Rust: begin → open browser → complete', async () => {

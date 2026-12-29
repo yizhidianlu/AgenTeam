@@ -51,6 +51,26 @@ pub(super) fn flags(file: &Mutex<StateFile>) -> PlaudResult<(bool, bool)> {
     Ok((enabled, paused))
 }
 
+// Pausing the memory feed stops imports, but still allows sign-in and reauthorization.
+pub(super) fn check_sign_in(file: &Mutex<StateFile>) -> PlaudResult<()> {
+    if !flags(file)?.0 {
+        return Err(err(
+            PlaudErrorCode::PluginDisabled,
+            "the Plaud plugin is disabled",
+        ));
+    }
+    Ok(())
+}
+
+// Re-check at each request, including the token exchange after the browser redirect.
+pub(super) struct SignInTransport<'a>(pub &'a dyn PlaudHttp, pub &'a Mutex<StateFile>);
+impl PlaudHttp for SignInTransport<'_> {
+    fn send(&self, request: Request) -> PlaudResult<Response> {
+        check_sign_in(self.1)?;
+        self.0.send(request)
+    }
+}
+
 pub(super) fn check(file: &Mutex<StateFile>) -> PlaudResult<()> {
     match flags(file)? {
         (false, _) => Err(err(

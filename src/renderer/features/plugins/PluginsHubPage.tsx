@@ -50,6 +50,7 @@ import {
   OFFICIAL_BROWSER_PLUGIN_ID,
   OFFICIAL_PLUGIN_SPECS,
   officialPluginEnabled,
+  isPluginSupportedOnPlatform,
   resolveUnifiedPluginDisplayStatus,
   type PluginStatus,
   type UnifiedPluginFeature,
@@ -87,7 +88,7 @@ import { readTextFile } from '@tauri-apps/plugin-fs';
 import { join } from '@tauri-apps/api/path';
 import { getAgenteamDataDir } from '@/utils/appDataDir';
 import { getPlaudStatus } from '@/config/services/plaudConnectorService';
-import { isLinuxDesktop } from '@/utils/desktopPlatform';
+import { getPlatform } from '@/identity/deviceIdentity';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import {
@@ -246,8 +247,10 @@ function buildFallbackUnifiedPlugins(
     developerMeta: { wrapperKind: 'system' },
   };
 
+  const device = getPlatform();
+  const platform = device.startsWith('darwin-') ? 'darwin' : device.startsWith('linux-') ? 'linux' : 'win32';
   const officialPlugins: UnifiedPluginView[] = OFFICIAL_PLUGIN_SPECS.filter(
-    spec => !spec.platforms || !isLinuxDesktop() || spec.platforms.includes('linux'),
+    spec => isPluginSupportedOnPlatform(spec.platforms, platform),
   ).map((spec) => {
     const enabled = officialPluginEnabled(spec, {
       enabledOfficialToolIds: officialEnabledIds,
@@ -391,9 +394,12 @@ export function PluginsHubPage({
     }
   }, [officialEnabledIds, officialToolNeedsConfig]);
 
+  const disabledOfficial = JSON.stringify(config.disabledOfficialPlugins);
+  const enabledOfficial = JSON.stringify(config.enabledOfficialPlugins);
+  const enabledMcp = JSON.stringify(config.mcpEnabledServers);
   useEffect(() => {
     void loadPlugins();
-  }, [loadPlugins, mcpServers.length, config.mcpEnabledServers?.length]);
+  }, [loadPlugins, mcpServers.length, enabledMcp, disabledOfficial, enabledOfficial]);
 
   useEffect(() => {
     const onChanged = () => {

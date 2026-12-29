@@ -7,7 +7,11 @@ describe('persisted MCP selection compatibility', () => {
     const project = { mcpEnabledServers: ['project-only'] };
     expect(resolveDefaultMcpSelection({ mcpEnabledServers: ['agent-only'] }, project)).toEqual(['agent-only']);
     expect(resolveDefaultMcpSelection({ mcpEnabledServers: [] }, project)).toEqual([]);
-    expect(resolveDefaultMcpSelection({}, project)).toEqual([]);
+    // The Agent owns the missing selection too. Never inherit the stale project-only ID.
+    expect(resolveDefaultMcpSelection({}, project)).toEqual(['agenteam-browser']);
+    expect(resolveDefaultMcpSelection(undefined, {})).toEqual(['agenteam-browser']);
+    expect(resolveDefaultMcpSelection(undefined, undefined)).toEqual(['agenteam-browser']);
+    expect(resolveDefaultMcpSelection(undefined, { mcpEnabledServers: [] })).toEqual([]);
     expect(resolveDefaultMcpSelection(undefined, project)).toEqual(['project-only']);
   });
 

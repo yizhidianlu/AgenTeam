@@ -1,6 +1,6 @@
 //! Plaud connector tests against an in-memory Plaud (OAuth discovery,
 //! registration, token endpoint and MCP read tools) and a real RecordStore in
-//! a temporary directory. No socket, proxy or keychain is touched.
+//! a temporary directory. Only the local OAuth callback uses a socket. No external service or keychain is touched.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,8 @@ struct FakePlaud {
     recordings: Mutex<Vec<Value>>,
     details: Mutex<HashMap<String, Value>>,
     bodies: Mutex<HashMap<String, Value>>,
+    disable_at_token: Mutex<Option<std::path::PathBuf>>,
+    requests: Mutex<Vec<String>>,
     tools_called: Mutex<Vec<String>>,
     token_requests: Mutex<Vec<Vec<(String, String)>>>,
     sse: bool,
@@ -164,6 +166,7 @@ impl FakePlaud {
 
 impl PlaudHttp for FakePlaud {
     fn send(&self, request: Request) -> super::error::PlaudResult<Response> {
+        self.requests.lock().unwrap().push(request.url.clone());
         let url = request.url.as_str();
         match url {
             "https://mcp.plaud.ai/.well-known/oauth-protected-resource/mcp" => {
@@ -190,6 +193,9 @@ impl PlaudHttp for FakePlaud {
                     panic!("token requests are forms")
                 };
                 self.token_requests.lock().unwrap().push(form);
+                if let Some(config) = self.disable_at_token.lock().unwrap().take() {
+                    std::fs::write(config, r#"{"disabledOfficialPlugins":["plaud"]}"#).unwrap();
+                }
                 *self.valid_token.lock().unwrap() = "access-2".into();
                 return Ok(ok(
                     json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600}),
@@ -882,4 +888,110 @@ fn invalid_policy_is_rejected_even_after_a_match() {
             PlaudErrorCode::StateCorrupt
         );
     }
+}
+
+#[tokio::test]
+async fn disabled_sign_in_never_contacts_plaud() {
+    let env = TestEnv::new();
+    let fake = FakePlaud::new();
+    let connector = super::PlaudConnector::new(
+        fake.clone(),
+        Arc::new(MemoryPlaudVault::default()),
+        StateFile::new(env._dir.path().join("plaud_connector.json")),
+    );
+    let result = connector.begin(PlaudRegion::Ai).await;
+    assert_eq!(result.unwrap_err().code, PlaudErrorCode::PluginDisabled);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabling_during_sign_in_invalidates_the_pending_grant() {
+    let env = TestEnv::new();
+    let root = env._dir.path();
+    let fake = FakePlaud::new();
+    let vault = Arc::new(MemoryPlaudVault::default());
+    let connector = Box::leak(Box::new(super::PlaudConnector::new(
+        fake.clone(),
+        vault.clone(),
+        StateFile::new(root.join("plaud_connector.json")),
+    )));
+    let config = root.join("config.json");
+    std::fs::write(&config, r#"{"enabledOfficialPlugins":["plaud"]}"#).unwrap();
+    std::fs::create_dir(root.join("knowledge")).unwrap();
+    std::fs::write(
+        root.join("knowledge/feeds.json"),
+        r#"[{"id":"plaud","enabled":false}]"#,
+    )
+    .unwrap();
+    connector.begin(PlaudRegion::Ai).await.unwrap();
+    assert!(!fake.requests.lock().unwrap().is_empty());
+    std::fs::write(&config, r#"{"disabledOfficialPlugins":["plaud"]}"#).unwrap();
+
+    assert_eq!(
+        connector.complete().await.err().unwrap().code,
+        PlaudErrorCode::PluginDisabled
+    );
+    assert!(connector.pending.lock().unwrap().is_none());
+    assert!(connector.cancel.lock().unwrap().is_none());
+    assert!(vault.load().unwrap().is_none());
+    assert!(!root.join("plaud_connector.json").exists());
+    assert!(fake.token_requests.lock().unwrap().is_empty());
+    assert!(fake.tools_called.lock().unwrap().is_empty());
+    std::fs::write(&config, r#"{"enabledOfficialPlugins":["plaud"]}"#).unwrap();
+    assert_eq!(
+        connector.complete().await.err().unwrap().code,
+        PlaudErrorCode::InvalidRequest
+    );
+}
+
+#[tokio::test]
+async fn sign_in_rechecks_policy_after_token_exchange() {
+    use std::io::Write;
+    let env = TestEnv::new();
+    let root = env._dir.path();
+    let fake = FakePlaud::new();
+    let vault = Arc::new(MemoryPlaudVault::default());
+    let connector = Box::leak(Box::new(super::PlaudConnector::new(
+        fake.clone(),
+        vault.clone(),
+        StateFile::new(root.join("plaud_connector.json")),
+    )));
+    std::fs::create_dir(root.join("knowledge")).unwrap();
+    std::fs::write(
+        root.join("knowledge/feeds.json"),
+        r#"[{"id":"plaud","enabled":false}]"#,
+    )
+    .unwrap();
+    let config = root.join("config.json");
+    *fake.disable_at_token.lock().unwrap() = Some(config.clone());
+    for disabled in [true, false] {
+        std::fs::write(&config, r#"{"enabledOfficialPlugins":["plaud"]}"#).unwrap();
+        let url = connector.begin(PlaudRegion::Ai).await.unwrap();
+        let params: HashMap<_, _> = url::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let redirect = url::Url::parse(&params["redirect_uri"]).unwrap();
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).unwrap();
+        write!(
+            stream,
+            "GET /?state={}&code=test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            params["state"]
+        )
+        .unwrap();
+        let result = connector.complete().await;
+        if disabled {
+            assert_eq!(result.err().unwrap().code, PlaudErrorCode::PluginDisabled);
+            assert!(vault.load().unwrap().is_none());
+            assert!(!root.join("plaud_connector.json").exists());
+        } else {
+            assert!(result.unwrap().connected);
+            assert!(vault.load().unwrap().is_some());
+            assert!(env.state().region.is_some());
+        }
+    }
+    assert_eq!(fake.token_requests.lock().unwrap().len(), 2);
+    assert!(fake.tools_called.lock().unwrap().is_empty());
 }
