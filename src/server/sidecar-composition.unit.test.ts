@@ -97,6 +97,8 @@ describe('Sidecar production composition', () => {
     ['POST', '/api/session-tags/manage', 'global'],
     ['GET', '/sessions/session-1', 'common'],
     ['PATCH', '/sessions/session-1', 'common'],
+    ['GET', '/api/sessions/session-1/handoff-preview', 'session'],
+    ['POST', '/api/sessions/session-1/handoff', 'session'],
     ['POST', '/chat/send', 'session'],
     ['POST', '/cron/execute-sync', 'session'],
     ['POST', '/goal/execute-sync', 'session'],
@@ -172,6 +174,36 @@ describe('Sidecar production composition', () => {
     expect(response.status).toBe(404);
     expect(realHandler).not.toHaveBeenCalled();
     expect(classifySidecarRequest(request('/api/internal/session/future-owner', 'POST'))).toBeNull();
+  });
+
+  it('dispatches offline handoff preview/create to Tab Session Sidecar and blocks Global Sidecar with 404', async () => {
+    const previewReq = new Request('http://127.0.0.1/api/sessions/session-1/handoff-preview', { method: 'GET' });
+    const createReq = new Request('http://127.0.0.1/api/sessions/session-1/handoff', { method: 'POST' });
+
+    const sessionHandler = vi.fn(async () => Response.json({ success: true }));
+    const sessionApp = composeSidecarRequestHandler(
+      resolveSidecarComposition('session', false),
+      sessionHandler,
+    );
+    const previewRes = await sessionApp(previewReq);
+    const createRes = await sessionApp(createReq);
+    expect(previewRes.status).toBe(200);
+    expect(createRes.status).toBe(200);
+    expect(sessionHandler).toHaveBeenCalledTimes(2);
+
+    const globalHandler = vi.fn(async () => Response.json({ success: true }));
+    const globalApp = composeSidecarRequestHandler(
+      resolveSidecarComposition('global', false),
+      globalHandler,
+    );
+    expect((await globalApp(previewReq)).status).toBe(404);
+    expect((await globalApp(createReq)).status).toBe(404);
+    expect(globalHandler).not.toHaveBeenCalled();
+
+    // Non-GET/POST methods remain unowned (null)
+    expect(classifySidecarRequest(new Request('http://127.0.0.1/api/sessions/session-1/handoff-preview', { method: 'POST' }))).toBeNull();
+    expect(classifySidecarRequest(new Request('http://127.0.0.1/api/sessions/session-1/handoff', { method: 'GET' }))).toBeNull();
+    expect(classifySidecarRequest(new Request('http://127.0.0.1/api/sessions/session-1/handoff', { method: 'DELETE' }))).toBeNull();
   });
 
   it('does not grant unknown control routes a default capability', () => {

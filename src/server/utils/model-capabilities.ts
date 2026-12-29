@@ -361,6 +361,12 @@ export function effectiveContextWindow(cap: ModelCapability | undefined): number
 /** Cost-aware soft cap for very large windows: 1M models otherwise compact at 900K. */
 export const COST_AWARE_COMPACT_SOFT_CAP_THRESHOLD = 500_000;
 export const COST_AWARE_COMPACT_SOFT_CAP_WINDOW = 200_000;
+export const EXPLICIT_1M_CONTEXT_WINDOW = 1_000_000;
+
+/** True when a raw model id explicitly requests the `[1m]` context window suffix. */
+export function hasExplicit1mModelTag(modelId: string | undefined | null): boolean {
+  return typeof modelId === 'string' && /\[1m\]/i.test(modelId);
+}
 
 /**
  * Pick the `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value without changing the model's
@@ -369,8 +375,9 @@ export const COST_AWARE_COMPACT_SOFT_CAP_WINDOW = 200_000;
  * Large catalog windows (>=500K) default to a 200K soft cap: the SDK otherwise
  * compacts near 90% of the full window, which makes every compaction read and
  * rewrite hundreds of thousands of tokens. A user-declared `contextLength`
- * (`contextLengthSource: 'custom'`) and an explicit inherited
- * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` both opt out; smaller/unknown windows are
+ * (`contextLengthSource: 'custom'` / `contextLengthExplicit: true`), an explicit
+ * `[1m]` model id tag (`rawModelId`), and an explicit inherited
+ * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` all opt out; smaller/unknown windows are
  * unchanged.
  */
 export function resolveCostAwareCompactWindow(input: {
@@ -378,8 +385,15 @@ export function resolveCostAwareCompactWindow(input: {
   contextLengthSource?: ModelCapabilitySource;
   contextLengthExplicit?: boolean;
   explicitEnvWindow?: number;
+  rawModelId?: string | null;
 }): number | undefined {
   if (input.explicitEnvWindow && input.explicitEnvWindow > 0) return input.explicitEnvWindow;
+  if (hasExplicit1mModelTag(input.rawModelId)) {
+    const base = typeof input.contextLength === 'number' && input.contextLength > 0
+      ? input.contextLength
+      : 0;
+    return Math.max(base, EXPLICIT_1M_CONTEXT_WINDOW);
+  }
   const contextLength = input.contextLength;
   if (typeof contextLength !== 'number' || contextLength <= 0) return contextLength;
   if (input.contextLengthExplicit === true) return contextLength;
@@ -401,6 +415,7 @@ export function lookupProviderModelAutoCompactWindow(
     contextLength: effectiveContextWindow(capability),
     contextLengthSource: capability?.contextLengthSource ?? capability?.source,
     contextLengthExplicit: capability?.contextLengthExplicit === true,
+    rawModelId: modelId,
   });
 }
 

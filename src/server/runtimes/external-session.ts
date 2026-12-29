@@ -620,6 +620,9 @@ import {
   snapshotExternalTurnReplyState,
 } from './external-session/interactive';
 import {
+  normalizeAntigravityAutoCompactOverride,
+} from './antigravity';
+import {
   reportTurnUsage,
   terminalTurnUsageReport,
 } from '../usage/usage-reporter';
@@ -729,10 +732,14 @@ function agyWarmKey(
   const metadata = getExternalSessionMetadata(sessionId);
   const paths = resolveTeamWorkspacePathsForSession(workspacePath, { sessionId, employeeId: metadata?.employeeId });
   const config = resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: true });
+  const agyAutoCompactOverride = normalizeAntigravityAutoCompactOverride(
+    process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE,
+  );
   // Never retain plaintext credentials. Compare the environment inherited by the CLI too.
   const parts = {
     sessionId, workspacePath, scenario, model, permission: permission || undefined, effort: effort || undefined, revision,
     runtimeSource: getCurrentRuntimeSource(), paths, envPolicy, env: process.env,
+    agyAutoCompactOverride,
     enforceReadOnlyGuardrail: shouldEnforceReadOnlyGuardrail({
       sessionId, employeeId: metadata?.employeeId, runtime: 'antigravity',
     }),
@@ -742,6 +749,9 @@ function agyWarmKey(
   };
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
+
+/** Test-only seam to verify `agyWarmKey` isolation across env overrides. */
+export const __computeAgyWarmKeyForTests = agyWarmKey;
 
 // A Claude stream owns exactly one launch projection. Store only a digest:
 // prompts and resolved MCP definitions can contain private material.
@@ -9143,6 +9153,89 @@ export async function readExternalSubscriptionQuota(): Promise<import('../../sha
   return active.runtime.readSubscriptionQuota(active.process);
 }
 
+function hasPositiveCompactionTokenUsage(usage: MessageUsage | undefined): boolean {
+  if (!usage) return false;
+  if (
+    (typeof usage.inputTokens === 'number' && usage.inputTokens > 0)
+    || (typeof usage.outputTokens === 'number' && usage.outputTokens > 0)
+    || (typeof usage.cacheReadTokens === 'number' && usage.cacheReadTokens > 0)
+    || (typeof usage.cacheCreationTokens === 'number' && usage.cacheCreationTokens > 0)
+    || (typeof usage.thinkingTokens === 'number' && usage.thinkingTokens > 0)
+  ) {
+    return true;
+  }
+  return Boolean(usage.modelUsage && Object.keys(usage.modelUsage).length > 0);
+}
+
+/**
+ * Settle token usage accumulated during a Managed Codex native compaction
+ * control turn as an isolated `status: 'compaction'` ledger row and advance
+ * `lastPersistedRuntimeUsageTotals` so the subsequent conversational turn only
+ * bills its own delta (zero double-counting, zero residual leakage).
+ *
+ * When no token usage was observed for the compaction turn (or all token
+ * counts are zero), skips writing a phantom 0-token ledger row.
+ */
+function settleExternalCompactionUsage(): {
+  usage?: MessageUsage;
+  report: ReturnType<typeof terminalTurnUsageReport>;
+  updatedTotals: MessageUsage | null;
+} {
+  const observedUsage = getExternalCurrentTurnUsage();
+  if (!observedUsage) {
+    return {
+      usage: undefined,
+      report: null,
+      updatedTotals: getLastPersistedRuntimeUsageTotals(),
+    };
+  }
+  const compactUsage = consumeExternalTurnUsage();
+  setExternalCurrentTurnUsage(null);
+  if (!hasPositiveCompactionTokenUsage(compactUsage)) {
+    return {
+      usage: undefined,
+      report: null,
+      updatedTotals: getLastPersistedRuntimeUsageTotals(),
+    };
+  }
+  const runtimeType = getExternalActiveRuntime()?.type ?? getCurrentRuntimeType();
+  const report = terminalTurnUsageReport({
+    status: 'compaction',
+    completedAt: new Date().toISOString(),
+    turnId: `codex-compact-${crypto.randomUUID()}`,
+    runtime: runtimeType,
+    providerId: runtimeProviderAnalytics(runtimeType).provider_id,
+    source: 'external-turn',
+    usage: compactUsage,
+    fallbackModel:
+      compactUsage?.model ??
+      getExternalRuntimeLiveReportedModel() ??
+      getExternalRuntimeDesiredModel(),
+  });
+  reportTurnUsage(report);
+  if (report) {
+    recordUsageShadowObservation({
+      sessionId: getExternalLifecycleSessionId() || undefined,
+      turnId: report.turnId,
+      runtime: report.runtime,
+      providerId: report.providerId,
+      status: report.status,
+      source: report.source,
+      granularity: 'cli_result',
+      completeness: 'complete',
+      reportedModels: report.models,
+    });
+  }
+  return {
+    usage: compactUsage,
+    report,
+    updatedTotals: getLastPersistedRuntimeUsageTotals(),
+  };
+}
+
+/** Test-only seam to verify isolated Codex compaction usage settlement. */
+export const __settleExternalCompactionUsageForTests = settleExternalCompactionUsage;
+
 export async function compactExternalContext(): Promise<{
   success: boolean;
   status?: number;
@@ -9186,14 +9279,17 @@ export async function compactExternalContext(): Promise<{
 
     started = true;
     setExternalSessionState('running');
+    setExternalCurrentTurnUsage(null);
     broadcast('chat:system-status', { status: 'compacting' });
     await active.runtime.compactContext(active.process);
+    const { updatedTotals } = settleExternalCompactionUsage();
     const contextUsage = getExternalCurrentTurnContextUsage();
     const sessionId = getExternalLifecycleSessionId();
-    if (contextUsage && sessionId) {
+    if ((contextUsage || updatedTotals) && sessionId) {
       try {
         await updateSessionMetadata(sessionId, {
-          lastContextUsage: contextUsage,
+          ...(contextUsage ? { lastContextUsage: contextUsage } : {}),
+          ...(updatedTotals ? { runtimeUsageTotals: updatedTotals } : {}),
         });
       } catch (error) {
         console.warn(
@@ -9205,6 +9301,18 @@ export async function compactExternalContext(): Promise<{
     broadcast('chat:system-status', { status: null, compactResult: 'success' });
     return { success: true };
   } catch (error) {
+    // If the failed compaction turn already consumed tokens before failing,
+    // still settle and re-anchor the cumulative baseline so the next normal
+    // turn never inherits stale compaction usage.
+    if (started && getExternalCurrentTurnUsage()) {
+      const { updatedTotals } = settleExternalCompactionUsage();
+      const sessionId = getExternalLifecycleSessionId();
+      if (updatedTotals && sessionId) {
+        void updateSessionMetadata(sessionId, {
+          runtimeUsageTotals: updatedTotals,
+        }).catch(() => undefined);
+      }
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.error(
       `[external-session] Runtime context compaction failed: ${message}`,
@@ -9218,6 +9326,19 @@ export async function compactExternalContext(): Promise<{
     }
     return { success: false, status: 500, error: message };
   } finally {
+    // Capture any late compaction usage notification that arrived during the
+    // metadata persistence await window so it advances the baseline instead of
+    // being wiped or double-counted into the next conversational turn.
+    if (started && getExternalCurrentTurnUsage()) {
+      const { updatedTotals } = settleExternalCompactionUsage();
+      const sessionId = getExternalLifecycleSessionId();
+      if (updatedTotals && sessionId) {
+        void updateSessionMetadata(sessionId, {
+          runtimeUsageTotals: updatedTotals,
+        }).catch(() => undefined);
+      }
+    }
+    setExternalCurrentTurnUsage(null);
     setExternalCurrentTurnContextUsage(null);
     if (started) setExternalSessionState('idle');
     lease.release();

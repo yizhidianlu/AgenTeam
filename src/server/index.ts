@@ -4471,6 +4471,53 @@ async function main() {
         return jsonResponse({ success: true, session: toClientSessionMetadata(session), ...(peerProfileOutcome ? { peerProfile: peerProfileOutcome } : {}) });
       }
 
+      // GET /api/sessions/:id/handoff-preview — Deterministic 0-LLM structured handoff packet preview
+      if (
+        pathname.match(/^\/api\/sessions\/[^/]+\/handoff-preview$/) &&
+        request.method === 'GET'
+      ) {
+        const match = pathname.match(/^\/api\/sessions\/([^/]+)\/handoff-preview$/);
+        if (!match) {
+          return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
+        }
+        const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
+        const { handleHandoffPreviewRequest } = await import('./session-engine/handoff-routes');
+        const result = await handleHandoffPreviewRequest(match[1], {
+          getSessionData,
+          isHistoryVisibleSession,
+          findBoundEmployeeId: async (id) =>
+            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
+        });
+        return jsonResponse(result.body, result.status);
+      }
+
+      // POST /api/sessions/:id/handoff — Create continuation session with offline 0-LLM handoff packet
+      if (
+        pathname.match(/^\/api\/sessions\/[^/]+\/handoff$/) &&
+        request.method === 'POST'
+      ) {
+        const match = pathname.match(/^\/api\/sessions\/([^/]+)\/handoff$/);
+        if (!match) {
+          return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
+        }
+        const rawBodyText = await request.text();
+        const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
+        const { handleHandoffCreateRequest } = await import('./session-engine/handoff-routes');
+        const result = await handleHandoffCreateRequest(match[1], rawBodyText, {
+          getSessionData,
+          isHistoryVisibleSession,
+          findBoundEmployeeId: async (id) =>
+            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
+          continuationBirthFields,
+          createSession,
+          publishSessionForHandoff,
+          deleteSessionOnRollback: (id) => {
+            void deleteSession(id, { kind: 'user-delete' });
+          },
+        });
+        return jsonResponse(result.body, result.status);
+      }
+
       // GET /sessions/:id/since/:lastMessageId - Incremental tail fetch
       // Called by the cron:execution-complete handler to pull only the messages
       // appended by a background task, instead of reloading the whole session.

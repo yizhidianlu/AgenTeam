@@ -13,7 +13,11 @@ import {
   updateExternalRuntimeConfig,
 } from '../runtimes/external-session';
 import { prepareDesktopQuery } from './query-reminder';
-import { attachContinuationHandoff } from './continuation-handoff';
+import {
+  attachContinuationHandoff,
+  attachContinuationHandoffToMessage,
+  markContinuationHandoffInjected,
+} from './continuation-handoff';
 import { memoryRefreshTracker, type MemoryRefreshObservation } from './memory-refresh';
 import { appendMemoryRefresh } from '../../shared/memoryRefresh';
 import { createBuiltinSessionEngine } from './builtin-adapter';
@@ -67,7 +71,7 @@ async function withMemoryRefresh<T>(
   return result;
 }
 
-function queryFacade(engine:SessionEngine):SessionEngine {
+export function queryFacade(engine:SessionEngine):SessionEngine {
   return {...engine,
     async sendDesktopMessage(request) {
       // A retry replays the notice stored with the original query.
@@ -105,6 +109,9 @@ function queryFacade(engine:SessionEngine):SessionEngine {
         }
 
         const result = await engine.sendDesktopMessage(prepared.request);
+        if (result.success && withHandoff !== request) {
+          markContinuationHandoffInjected(request.sessionId);
+        }
         if (result.success && pendingRunId && injectedCursorKey) {
           await acknowledgePeerReviewReminderAfterTurn({
             sessionId: request.sessionId,
@@ -196,9 +203,16 @@ function queryFacade(engine:SessionEngine):SessionEngine {
         userText: request.message,
         run: pendingRun,
       });
-      const enrichedRequest = reminderPrep.injected
+      const afterPeerReminder = reminderPrep.injected
         ? { ...request, message: reminderPrep.promptText, channelPrimaryReminder: true }
         : request;
+      const imHandoff = await attachContinuationHandoffToMessage(
+        afterPeerReminder.sessionId,
+        afterPeerReminder.message,
+      );
+      const enrichedRequest = imHandoff.injected
+        ? { ...afterPeerReminder, message: imHandoff.text, channelPrimaryReminder: true }
+        : afterPeerReminder;
 
       const result = await withMemoryRefresh(
         enrichedRequest.workspacePath,
@@ -215,6 +229,9 @@ function queryFacade(engine:SessionEngine):SessionEngine {
           ),
         res => res.success,
       );
+      if (result.success && imHandoff.injected) {
+        markContinuationHandoffInjected(enrichedRequest.sessionId);
+      }
 
       if (result.success && reminderPrep.injected && reminderPrep.cursorKey && pendingRun) {
         await acknowledgePeerReviewReminderAfterTurn({
@@ -228,9 +245,16 @@ function queryFacade(engine:SessionEngine):SessionEngine {
     },
     async enqueueInboxMessage(request) {
       const { ref: peerReviewOutboxRef, cleanText } = extractPeerReviewOutboxHeader(request.text);
-      const normalizedRequest = peerReviewOutboxRef
+      const afterOutbox = peerReviewOutboxRef
         ? { ...request, text: cleanText }
         : request;
+      const inboxHandoff = await attachContinuationHandoffToMessage(
+        afterOutbox.sessionId,
+        afterOutbox.text,
+      );
+      const normalizedRequest = inboxHandoff.injected
+        ? { ...afterOutbox, text: inboxHandoff.text, channelPrimaryReminder: true }
+        : afterOutbox;
       const result = await withMemoryRefresh(
         normalizedRequest.workspacePath,
         observation =>
@@ -247,6 +271,9 @@ function queryFacade(engine:SessionEngine):SessionEngine {
           ),
         res => res.queued && !res.error,
       );
+      if (inboxHandoff.injected && result.queued && !result.error) {
+        markContinuationHandoffInjected(normalizedRequest.sessionId);
+      }
       if (peerReviewOutboxRef && result.queued && !result.error) {
         const rustClient = createManagementPeerReviewClient();
         await rustClient

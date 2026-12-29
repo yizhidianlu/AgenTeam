@@ -1,0 +1,198 @@
+import type { SessionData, SessionMetadata } from '../types/session';
+import {
+  buildOfflineHandoffPacket,
+  validateCustomHandoffPacket,
+  validateHandoffEligibility,
+} from './handoff-packet';
+
+export interface HandoffRouteResult {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export interface HandoffPreviewRouteDeps {
+  getSessionData: (sessionId: string) => Promise<SessionData | null>;
+  isHistoryVisibleSession: (session: SessionMetadata) => boolean;
+  findBoundEmployeeId: (sessionId: string) => Promise<string | undefined>;
+}
+
+export interface HandoffCreateRouteDeps extends HandoffPreviewRouteDeps {
+  continuationBirthFields: (
+    predecessor: SessionMetadata,
+    atIso: string,
+  ) => Partial<SessionMetadata>;
+  createSession: (
+    agentDir: string,
+    snapshot: Partial<SessionMetadata>,
+  ) => Promise<SessionMetadata>;
+  publishSessionForHandoff: (sessionId: string) => Promise<boolean>;
+  deleteSessionOnRollback: (sessionId: string) => void;
+  nowIso?: () => string;
+}
+
+function decodeSessionIdParam(rawEncodedId: string): { ok: true; sessionId: string } | { ok: false; result: HandoffRouteResult } {
+  try {
+    const sessionId = decodeURIComponent(rawEncodedId);
+    if (!sessionId.trim()) {
+      return { ok: false, result: { status: 400, body: { success: false, error: 'Invalid session ID.' } } };
+    }
+    return { ok: true, sessionId };
+  } catch {
+    return { ok: false, result: { status: 400, body: { success: false, error: 'Invalid session ID.' } } };
+  }
+}
+
+/**
+ * Pure route handler for `GET /api/sessions/:id/handoff-preview`.
+ * 0 LLM calls; strictly read-only on the source session.
+ */
+export async function handleHandoffPreviewRequest(
+  rawEncodedSessionId: string,
+  deps: HandoffPreviewRouteDeps,
+): Promise<HandoffRouteResult> {
+  const decoded = decodeSessionIdParam(rawEncodedSessionId);
+  if (!decoded.ok) return decoded.result;
+
+  const sourceData = await deps.getSessionData(decoded.sessionId);
+  if (!sourceData || !deps.isHistoryVisibleSession(sourceData)) {
+    return { status: 404, body: { success: false, error: 'Session not found.' } };
+  }
+
+  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id);
+  const eligibility = validateHandoffEligibility(sourceData, { boundEmployeeId });
+  if (!eligibility.allowed) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        code: eligibility.code ?? 'HANDOFF_UNSUPPORTED',
+        error: eligibility.error ?? 'Session does not support offline handoff.',
+      },
+    };
+  }
+
+  const packet = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      ...packet,
+    },
+  };
+}
+
+/**
+ * Pure route handler for `POST /api/sessions/:id/handoff`.
+ * Creates a continuation session with the bounded 0-LLM state packet while
+ * leaving the source session 100% read-only and unmodified.
+ */
+export async function handleHandoffCreateRequest(
+  rawEncodedSessionId: string,
+  rawBodyText: string,
+  deps: HandoffCreateRouteDeps,
+): Promise<HandoffRouteResult> {
+  const decoded = decodeSessionIdParam(rawEncodedSessionId);
+  if (!decoded.ok) return decoded.result;
+
+  let body: { packetMarkdown?: unknown } = {};
+  if (rawBodyText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawBodyText) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { status: 400, body: { success: false, error: 'Invalid JSON payload.' } };
+      }
+      body = parsed as { packetMarkdown?: unknown };
+    } catch {
+      return { status: 400, body: { success: false, error: 'Invalid JSON payload.' } };
+    }
+  }
+
+  const sourceData = await deps.getSessionData(decoded.sessionId);
+  if (!sourceData || !deps.isHistoryVisibleSession(sourceData)) {
+    return { status: 404, body: { success: false, error: 'Session not found.' } };
+  }
+
+  const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id);
+  const eligibility = validateHandoffEligibility(sourceData, { boundEmployeeId });
+  if (!eligibility.allowed) {
+    return {
+      status: 400,
+      body: {
+        success: false,
+        code: eligibility.code ?? 'HANDOFF_UNSUPPORTED',
+        error: eligibility.error ?? 'Session does not support offline handoff.',
+      },
+    };
+  }
+
+  let resolvedPacketMarkdown: string;
+  if (body.packetMarkdown !== undefined && body.packetMarkdown !== null) {
+    if (typeof body.packetMarkdown !== 'string') {
+      return { status: 400, body: { success: false, error: 'packetMarkdown must be a string.' } };
+    }
+    const customPacket = body.packetMarkdown.trim();
+    if (customPacket.length > 0) {
+      const check = validateCustomHandoffPacket(customPacket);
+      if (!check.ok) {
+        return {
+          status: 400,
+          body: {
+            success: false,
+            code: check.code ?? 'PACKET_TOO_LARGE',
+            error: check.error ?? 'Handoff packet exceeds maximum size.',
+          },
+        };
+      }
+      resolvedPacketMarkdown = customPacket;
+    } else {
+      resolvedPacketMarkdown = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []).packetMarkdown;
+    }
+  } else {
+    resolvedPacketMarkdown = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []).packetMarkdown;
+  }
+
+  const nowIso = (deps.nowIso ?? (() => new Date().toISOString()))();
+  const continuationOf = { sessionId: sourceData.id, at: nowIso };
+  const handoffSnapshot: Partial<SessionMetadata> = {
+    ...deps.continuationBirthFields(sourceData, nowIso),
+    continuationOf,
+    handoffPacketMarkdown: resolvedPacketMarkdown,
+    origin: sourceData.origin ?? { kind: 'desktop', surface: 'unknown' },
+    configSnapshotAt: nowIso,
+    ...(sourceData.runtime ? { runtime: sourceData.runtime } : {}),
+    ...(sourceData.runtimeSource ? { runtimeSource: sourceData.runtimeSource } : {}),
+    ...(sourceData.runtimeBinding ? { runtimeBinding: sourceData.runtimeBinding } : {}),
+    ...(sourceData.providerId ? { providerId: sourceData.providerId } : {}),
+    ...(sourceData.providerRoute ? { providerRoute: sourceData.providerRoute } : {}),
+    ...(sourceData.providerExecutionIdentity ? { providerExecutionIdentity: sourceData.providerExecutionIdentity } : {}),
+    ...(sourceData.providerEnvJson ? { providerEnvJson: sourceData.providerEnvJson } : {}),
+    ...(sourceData.model ? { model: sourceData.model } : {}),
+    ...(sourceData.permissionMode ? { permissionMode: sourceData.permissionMode } : {}),
+    ...(sourceData.reasoningEffort !== undefined ? { reasoningEffort: sourceData.reasoningEffort } : {}),
+    ...(sourceData.codexFastMode !== undefined ? { codexFastMode: sourceData.codexFastMode } : {}),
+    ...(sourceData.mcpEnabledServers ? { mcpEnabledServers: [...sourceData.mcpEnabledServers] } : {}),
+    ...(sourceData.enabledPluginIds ? { enabledPluginIds: [...sourceData.enabledPluginIds] } : {}),
+    ...(sourceData.enabledOfficialToolIds ? { enabledOfficialToolIds: [...sourceData.enabledOfficialToolIds] } : {}),
+    ...(sourceData.pluginOverrides ? { pluginOverrides: sourceData.pluginOverrides } : {}),
+    ...(sourceData.knowledgeBaseIds ? { knowledgeBaseIds: [...sourceData.knowledgeBaseIds] } : {}),
+  };
+
+  const newSession = await deps.createSession(sourceData.agentDir, handoffSnapshot);
+  if (!(await deps.publishSessionForHandoff(newSession.id))) {
+    deps.deleteSessionOnRollback(newSession.id);
+    return {
+      status: 503,
+      body: { success: false, error: 'Unable to publish the new Session target.' },
+    };
+  }
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      sourceSessionId: sourceData.id,
+      newSessionId: newSession.id,
+      continuationOf,
+    },
+  };
+}

@@ -243,6 +243,12 @@ function classifySessionsRoute(pathname: string, method: string): SidecarCapabil
   if (/^\/sessions\/[^/]+\/(?:stats|since\/[^/]+)$/.test(pathname) && method === 'GET') {
     return 'common';
   }
+  if (/^\/api\/sessions\/[^/]+\/handoff-preview$/.test(pathname) && method === 'GET') {
+    return 'session';
+  }
+  if (/^\/api\/sessions\/[^/]+\/handoff$/.test(pathname) && method === 'POST') {
+    return 'session';
+  }
   return null;
 }
 

@@ -3011,6 +3011,7 @@ export async function updateSessionMetadata(
         | 'materializationState'
         | 'materializationSourceSessionId'
         | 'sdkResumeSessionAt'
+        | 'continuationHandoffInjectedAt'
         | 'pendingContinueAfterAbort'
         | 'activeTarget'
         | 'nativeSessions'
