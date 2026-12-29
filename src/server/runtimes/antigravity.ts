@@ -388,7 +388,18 @@ export function applyAntigravityAutoCompactOverrideEnv(
 async function executable(policy?: RuntimeEnvPolicy) {
   await ensureShellPath();
   const env = applyAntigravityAutoCompactOverrideEnv(augmentedProcessEnv('antigravity', policy));
-  return { env, path: resolveCommand("agy", env) };
+  return { env, path: resolveAgy(env) };
+}
+
+export function resolveAgy(env: Record<string, string | undefined>, home = os.homedir()) {
+  const selected = resolveCommand("agy", env);
+  if (selected !== "agy") return selected;
+  const roots = process.platform === "win32"
+    ? [env.LOCALAPPDATA ?? process.env.LOCALAPPDATA].filter((root): root is string => !!root && path.isAbsolute(root))
+        .map(root => path.join(root, "agy", "bin"))
+    : [path.join(home, ".local", "bin"), path.join(home, ".agy", "bin")];
+  const search = roots.join(path.delimiter);
+  return resolveCommand("agy", { Path: search, PATH: search });
 }
 
 async function queryCli(

@@ -16,6 +16,7 @@ pub mod desktop_control_runtime;
 pub mod literature_host;
 pub mod qa_sandbox;
 pub mod cliproxy;
+mod antigravity_cli;
 mod commands;
 pub mod config_io;
 pub mod egress_restriction;
@@ -755,6 +756,7 @@ pub fn run() {
             commands::cmd_create_bot_workspace,
             commands::cmd_remove_bot_workspace,
             // Agent Runtime detection (v0.1.59)
+            antigravity_cli::cmd_antigravity_cli_action,
             commands::cmd_detect_runtimes,
             managed_codex::cmd_managed_codex_status,
             managed_codex::cmd_managed_codex_download,

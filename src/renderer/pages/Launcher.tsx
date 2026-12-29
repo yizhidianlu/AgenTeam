@@ -96,10 +96,10 @@ import {
 } from '../../shared/official-tools';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
+import { useAntigravityCliAction } from '@/config/services/antigravityCliService';
 import { useAntigravityCatalog } from '@/hooks/useAntigravityCatalog';
 import { ANTIGRAVITY_CLI_PROVIDER_ID } from '../../shared/executionTarget';
-import { ANTIGRAVITY_INSTALL_DOCS_URL, resolveAntigravityEffortForSwitch } from '@/utils/antigravityCatalog';
-import { openExternal } from '@/utils/openExternal';
+import { resolveAntigravityEffortForSwitch } from '@/utils/antigravityCatalog';
 import {
   clearLauncherSelectionDraft,
   getLauncherSelectionDraft,
@@ -488,6 +488,7 @@ export default function Launcher({
     externalModels: effectiveLauncherRuntime === 'antigravity' ? runtimeModelCatalog.models : undefined,
     onRedetect: runtimeDetection.retry,
   });
+  const agyActions = useAntigravityCliAction(antigravityCatalog.refresh, toast);
   const launcherRuntimeModels = effectiveLauncherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
   const launcherRuntimePermissionModes: RuntimePermissionMode[] | undefined =
     effectiveLauncherRuntime === 'antigravity' ? ANTIGRAVITY_PERMISSION_MODES
@@ -1657,14 +1658,14 @@ export default function Launcher({
             readiness: antigravityCatalog.readiness,
             models: antigravityCatalog.models,
             version: antigravityCatalog.version,
-            loading: antigravityCatalog.loading,
+            loading: antigravityCatalog.loading || !!agyActions.busyAction,
             error: antigravityCatalog.error,
             onRetry: antigravityCatalog.refresh,
             onLogin: () => {
-              void openExternal(ANTIGRAVITY_INSTALL_DOCS_URL);
+              void agyActions.onAction('login');
             },
             onUpdate: () => {
-              void openExternal(ANTIGRAVITY_INSTALL_DOCS_URL);
+              void agyActions.onAction('update');
             },
           }}
           runtimePermissionModes={

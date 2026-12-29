@@ -1,3 +1,5 @@
+import * as browser from '@/utils/browserMock';
+import * as core from '@tauri-apps/api/core';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +12,8 @@ import RuntimeSelector, {
   CLAUDE_CODE_INSTALL_DOCS_URL,
   CODEX_CLI_INSTALL_DOCS_URL,
 } from './RuntimeSelector';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
 const detections: RuntimeDetections = {
   antigravity: { installed: true },
@@ -190,6 +194,24 @@ describe('RuntimeSelector i18n', () => {
     await user.click(screen.getByRole('button', { name: 'AgenTeam (Claude Agent SDK)' }));
     await user.click(screen.getAllByRole('button', { name: 'AgenTeam (Claude Agent SDK)' })[1]!);
     expect(onChange).toHaveBeenCalledExactlyOnceWith('builtin');
+  });
+
+  it('installs agy on desktop and requests fresh detections', async () => {
+    const user = userEvent.setup();
+    const desktop = vi.spyOn(browser, 'isTauriEnvironment').mockReturnValue(true);
+    const invoke = vi.mocked(core.invoke).mockResolvedValue(undefined);
+    const retry = vi.fn();
+    try {
+      render(<RuntimeSelector value="builtin" onChange={vi.fn()} onDetectAgain={retry}
+        detections={{ ...detections, antigravity: { installed: false } }} />);
+      await user.click(screen.getByTitle('Runtime: AgenTeam (Claude Agent SDK)'));
+      await user.click(screen.getByRole('button', { name: 'Install' }));
+      expect(invoke).toHaveBeenCalledWith('cmd_antigravity_cli_action', { action: 'install' });
+      expect(retry).toHaveBeenCalledOnce();
+    } finally {
+      desktop.mockRestore();
+      invoke.mockReset();
+    }
   });
 
   it('shows clickable setup guide links for uninstalled Antigravity, Codex CLI, and Claude Code CLI', async () => {

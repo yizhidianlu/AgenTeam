@@ -17,6 +17,9 @@ import { RUNTIME_PRESENTATION } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { ANTIGRAVITY_INSTALL_DOCS_URL } from '@/utils/antigravityCatalog';
+import { useAntigravityCliAction } from '@/config/services/antigravityCliService';
+import { isTauriEnvironment } from '@/utils/browserMock';
+import { useToastOptional } from '@/components/Toast';
 import { openExternal } from '@/utils/openExternal';
 import type { RuntimeType, RuntimeDetections } from '../../shared/types/runtime';
 import {
@@ -135,6 +138,9 @@ export default memo(function RuntimeSelector({
   distributionPolicy = AGENT_RUNTIME_DISTRIBUTION_POLICY,
   integratedOnly = false,
 }: RuntimeSelectorProps) {
+  const toast = useToastOptional();
+  const agy = useAntigravityCliAction(() => onDetectAgain?.(), toast);
+
   const { t } = useTranslation('chat');
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
@@ -253,6 +259,7 @@ export default memo(function RuntimeSelector({
           const detection = detections[opt.type];
           const installed = opt.type === 'builtin' || (detection?.installed && detection.reason !== 'protocol-mismatch' && IMPLEMENTED_RUNTIMES.has(opt.type));
           const selected = opt.type === (markedValue ?? value);
+          const canManageAgy = opt.type === 'antigravity' && !!onDetectAgain && isTauriEnvironment();
           const installGuide = !installed && !detecting && !detectionFailed
             ? EXTERNAL_CLI_INSTALL_GUIDES[opt.type]
             : undefined;
@@ -300,14 +307,27 @@ export default memo(function RuntimeSelector({
               </button>
               {installGuide && (
                 <button
+                  disabled={opt.type === 'antigravity' && !!agy.busyAction}
                   type="button"
                   className="ml-[60px] mb-1 rounded px-1.5 py-0.5 text-xs text-[var(--accent)] hover:underline"
                   onClick={(event) => {
                     event.stopPropagation();
-                    void openExternal(installGuide.url);
+                    if (canManageAgy) {
+                      void agy.onAction(detection?.installed ? 'update' : 'install');
+                    } else {
+                      void openExternal(installGuide.url);
+                    }
                   }}
                 >
-                  {t(installGuide.labelKey)}
+                  {canManageAgy
+                    ? t(detection?.installed ? 'settings:providers.antigravityCli.update' : 'settings:providers.antigravityCli.install')
+                    : t(installGuide.labelKey)}
+                </button>
+              )}
+              {installGuide && canManageAgy && agy.showDocs && (
+                <button type="button" className="ml-2 text-xs text-[var(--accent)] hover:underline"
+                  onClick={() => void openExternal(installGuide.url)}>
+                  {t('settings:providers.antigravityCli.docs')}
                 </button>
               )}
             </div>

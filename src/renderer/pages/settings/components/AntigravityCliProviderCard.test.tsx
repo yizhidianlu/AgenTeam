@@ -150,3 +150,13 @@ describe('AntigravityCliProviderCard', () => {
     expect(verifyBlock).not.toContain('line-clamp-2');
   });
 });
+
+it.each([
+  ['install', 'not_installed', '安装中…'],
+  ['update', 'protocol_outdated', '更新中…'],
+  ['login', 'auth_required', '登录中…'],
+] as const)('disables %s while running', async (busyAction, readiness, label) => {
+  await i18n.changeLanguage('zh-CN');
+  render(<AntigravityCliProviderCard catalog={{ readiness, models: [] }} onRefresh={vi.fn()} busyAction={busyAction} />);
+  expect(screen.getByRole('button', { name: label })).toBeDisabled();
+});

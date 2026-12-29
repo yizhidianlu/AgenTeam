@@ -3974,6 +3974,16 @@ pub async fn cmd_detect_runtimes<R: Runtime>(
         .unwrap_or_else(|_| HashMap::new())
 }
 
+// Let a probe started before installation finish before discarding its snapshot.
+pub(crate) fn invalidate_runtime_detection() {
+    let gate = runtime_detection_gate();
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    while state.in_progress {
+        state = gate.done.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    state.cache = None;
+}
+
 fn detect_runtimes_blocking() -> HashMap<String, RuntimeDetectionResult> {
     let now = Instant::now();
     let gate = runtime_detection_gate();
@@ -4019,7 +4029,11 @@ fn detect_runtimes_blocking() -> HashMap<String, RuntimeDetectionResult> {
 }
 
 fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
-    let resolved = crate::system_binary::find(binary_name);
+    let resolved = if binary_name == "agy" {
+        crate::antigravity_cli::resolve()
+    } else {
+        crate::system_binary::find(binary_name)
+    };
     let (result, _cache_hit) =
         detect_cli_with_cache(cli_fingerprint_cache(), binary_name, resolved.as_deref(), |path| {
             let version = detect_cli_output(path, &["--version"]);
@@ -4078,6 +4092,25 @@ fn detect_cli_output(path: &Path, args: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod runtime_detection_cache_tests {
+    #[test]
+    #[cfg(windows)]
+    fn antigravity_cli_off_path() {
+        if let Some(root) = std::env::var_os("AGY_TEST_ROOT") {
+            assert_eq!(
+                crate::antigravity_cli::resolve(),
+                Some(std::path::PathBuf::from(root).join("agy/bin/agy.exe"))
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("agy.exe"), b"fixture").unwrap();
+        assert!(crate::process_cmd::new(std::env::current_exe().unwrap())
+            .arg("antigravity_cli_off_path").env("AGY_TEST_ROOT",dir.path())
+            .env("LOCALAPPDATA",dir.path()).env("PATH","").status().unwrap().success());
+    }
+
     use super::*;
 
     #[test]
