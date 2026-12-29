@@ -592,6 +592,18 @@ export class ClaudeCodeRuntime implements AgentRuntime {
     const ccEnv = augmentedProcessEnv('claude-code', options.envPolicy);
     ccEnv.PWD = effectiveCwd;
     ccEnv.AGENTEAM_SESSION_ID = options.sessionId;
+    // Keep the session credential out of argv, logs and persistent config.
+    if (options.scenario.type === 'desktop' && process.env.AGENTEAM_SIDECAR_ROLE === 'session') {
+      const { reachSession } = await import('../plugins/agent-reach-mcp-session');
+      const { getSessionMetadata } = await import('../SessionStore');
+      const reach = reachSession(getSessionMetadata(options.sessionId));
+      if (reach?.runtime === 'claude-code') {
+        ccEnv.AGENTEAM_REACH_AUTH = reach.server.headers!.Authorization;
+        args.push('--mcp-config', JSON.stringify({ mcpServers: {
+          [reach.server.id]: { type: 'http', url: reach.server.url, headers: { Authorization: '${AGENTEAM_REACH_AUTH}' } },
+        } }));
+      }
+    }
     const spawnStart = benchmarkNow();
     const proc = spawn([resolveCommand('claude', ccEnv), ...args], {
       cwd: effectiveCwd,

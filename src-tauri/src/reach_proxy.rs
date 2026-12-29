@@ -114,8 +114,12 @@ fn validate(action: &str, v: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn scope_key(base: &str, user: &str, team: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("{base}\n{user}\n{team}")))
+}
+
 fn preference(base: &str, user: &str, team: &str) -> Result<std::path::PathBuf> {
-    let key = format!("{:x}", Sha256::digest(format!("{base}\n{user}\n{team}")));
+    let key = scope_key(base, user, team);
     Ok(crate::app_dirs::agenteam_data_dir()
         .ok_or(UNAVAILABLE)?
         .join("hub")
@@ -128,7 +132,14 @@ fn consent(base: &str, user: &str, team: &str) -> (bool, bool) {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .as_deref()
     {
-        Some("on") => (true, true),
+        Some("on") => (
+            true,
+            preference(base, user, "*")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .as_deref()
+                == Some(team),
+        ),
         Some("off") => (true, false),
         _ => (false, false),
     }
@@ -250,36 +261,53 @@ pub async fn cmd_reach_toggle(generation: u64, team_id: String, active: bool) ->
     {
         return Err(DENIED.into());
     }
-    let path = preference(
-        &status.base_url.ok_or(DENIED)?,
-        &status.user_id.ok_or(DENIED)?,
-        &team_id,
-    )?;
+    let base = status.base_url.ok_or(DENIED)?;
+    let user = status.user_id.ok_or(DENIED)?;
+    let path = preference(&base, &user, &team_id)?;
+    let selected = preference(&base, &user, "*")?;
     if m.status().await.generation != generation {
         return Err(DENIED.into());
     }
-    crate::task::write_atomic_text(&path, if active { "on" } else { "off" })
-        .map_err(|_| "无法保存组织授权".into())
+    // The tool arguments never choose a billing organization. Exactly one
+    // organization per account is active, independently of remembered consent.
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE.lock().map_err(|_| UNAVAILABLE)?;
+    if active {
+        crate::task::write_atomic_text(&path, "on").map_err(|_| UNAVAILABLE)?;
+        crate::task::write_atomic_text(&selected, &team_id).map_err(|_| UNAVAILABLE)?;
+    } else if consent(&base, &user, &team_id).1 {
+        crate::task::write_atomic_text(&selected, "").map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
 }
+type Delivery = (StatusCode, Value);
 
-fn delivered(code: u16, v: Value) -> Result<Value> {
+fn delivered(code: u16, v: Value) -> Result<Delivery> {
     match code {
         200 if v["replayed"] == false
             && matches!(v["status"].as_str(), Some("success" | "partial"))
             && v["data"].is_object() =>
         {
-            Ok(v)
+            Ok((StatusCode::OK, v))
         }
         403 => Err(DENIED.into()),
         401 => Err("请检查登录、设备密钥和时钟".into()),
-        429 => Err(v["message"].as_str().unwrap_or("组织额度已用完").into()),
+        429 => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"message":v["message"].as_str().unwrap_or("组织额度已用完")}),
+        )),
         400 => Err("请求参数无效".into()),
         _ => Err(PENDING.into()),
     }
 }
 
 // Only a trusted desktop session adapter may call this. Never expose as a renderer command.
-pub(crate) async fn forward(generation: u64, action: &str, input: Value) -> Result<Value> {
+async fn forward(
+    generation: u64,
+    action: &str,
+    input: Value,
+    still_attended: impl Fn() -> bool,
+) -> Result<Delivery> {
     let bytes = validate(action, &input)?;
     let c = catalog(generation).await?;
     let team = input["team_id"].as_str().ok_or(DENIED)?;
@@ -299,7 +327,10 @@ pub(crate) async fn forward(generation: u64, action: &str, input: Value) -> Resu
     let (hash, message) = canonical(&path, &time, &nonce, &bytes);
     let sig = m.sign_device_pop(&message).await.map_err(|_| DENIED)?;
     admit().await?;
-    if m.status().await.generation != generation || !consent(&c.base, &c.user, team).1 {
+    if !still_attended()
+        || m.status().await.generation != generation
+        || !consent(&c.base, &c.user, team).1
+    {
         return Err(DENIED.into());
     }
     let response = client()?
@@ -315,11 +346,131 @@ pub(crate) async fn forward(generation: u64, action: &str, input: Value) -> Resu
         .await
         .map_err(|_| PENDING)?;
     let code = response.status().as_u16();
-    delivered(code, response.json().await.unwrap_or(Value::Null))
+    let body = response.json().await.unwrap_or(Value::Null);
+    delivered(code, body)
 }
+use axum::{
+    extract::Path,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+
+fn desktop_turn(
+    attended: bool,
+    origin: Option<crate::session_activity::TurnOriginKind>,
+    turn: Option<String>,
+    paid: bool,
+) -> Option<String> {
+    if !attended {
+        return None;
+    }
+    match origin {
+        Some(crate::session_activity::TurnOriginKind::Desktop) => turn.filter(|s| !s.is_empty()),
+        None if !paid => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn caller(headers: &HeaderMap, paid: bool) -> Option<String> {
+    let generation = crate::management_api::request_sidecar_generation(headers).ok()?;
+    let sidecar = headers.get("x-agenteam-sidecar-id")?.to_str().ok()?;
+    let session = headers.get("x-agenteam-session-id")?.to_str().ok()?;
+    let source = crate::management_api::get_sidecar_state()?
+        .lock()
+        .ok()?
+        .resolve_session_process_source(sidecar, generation)?;
+    if source.product_session_id != session
+        || !source.attended_desktop
+        || !crate::session_visibility::session_born_on_desktop(session)
+    {
+        return None;
+    }
+    desktop_turn(
+        source.attended_desktop,
+        source.active_turn_origin,
+        source.active_turn_id,
+        paid,
+    )
+}
+
+async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Delivery> {
+    let paid = action != "catalog";
+    let turn = caller(headers, paid).ok_or(DENIED)?;
+    let status = manager().map_err(|_| UNAVAILABLE)?.status().await;
+    let team = input["team_id"].as_str().ok_or(DENIED)?;
+    let base = status.base_url.ok_or(DENIED)?;
+    let user = status.user_id.ok_or(DENIED)?;
+    if status.state != AccountState::SignedIn
+        || !status.teams.iter().any(|t| t.id == team)
+        || headers.get("x-reach-scope").and_then(|h| h.to_str().ok())
+            != Some(scope_key(&base, &user, team).as_str())
+        || !consent(&base, &user, team).1
+    {
+        return Err(DENIED.into());
+    }
+    if !paid {
+        if input.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(DENIED.into());
+        }
+        let row = catalog(status.generation)
+            .await?
+            .rows
+            .into_iter()
+            .find(|r| r["team_id"] == team && r["active"] == true)
+            .ok_or(DENIED)?;
+        return Ok((StatusCode::OK, json!({"actions":row["actions"]})));
+    }
+    forward(status.generation, action, input, || {
+        caller(headers, true).as_ref() == Some(&turn)
+    })
+    .await
+}
+
+pub(crate) async fn handle(
+    Path(action): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if !matches!(action.as_str(), "catalog" | "search" | "read") {
+        return (StatusCode::NOT_FOUND, Json(Value::Null));
+    }
+    match dispatch(&headers, &action, input).await {
+        Ok((status, body)) => (status, Json(body)),
+        Err(message) => {
+            let status = if message == DENIED {
+                StatusCode::FORBIDDEN
+            } else if message == PENDING {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            (status, Json(json!({"message":message})))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_attended_desktop_turns_can_spend() {
+        use crate::session_activity::TurnOriginKind::*;
+        for origin in [
+            ImPrivate,
+            ImGroup,
+            Automation,
+            SessionInbox,
+            PeerReview,
+            Unknown,
+        ] {
+            assert!(desktop_turn(true, Some(origin), Some("turn".into()), true).is_none());
+        }
+        assert!(desktop_turn(false, Some(Desktop), Some("turn".into()), true).is_none());
+        assert!(desktop_turn(true, None, None, true).is_none());
+        assert!(desktop_turn(true, None, None, false).is_some());
+        assert!(desktop_turn(true, Some(Desktop), Some("turn".into()), true).is_some());
+    }
+
     #[test]
     fn contract() {
         let mut input = serde_json::json!({"team_id":uuid::Uuid::new_v4().to_string(),"client_request_id":uuid::Uuid::new_v4().to_string(),"query":"文"});
@@ -331,11 +482,13 @@ mod tests {
 
     #[test]
     fn no_delivery_on_errors_or_ledger_hits() {
-        for code in [404, 403, 429, 504] {
+        for code in [404, 403, 504] {
             assert!(delivered(code, json!({"message":"成员今日次数已用完"})).is_err());
         }
         assert_eq!(
-            delivered(429, json!({"message":"成员今日次数已用完"})).unwrap_err(),
+            delivered(429, json!({"message":"成员今日次数已用完"}))
+                .unwrap()
+                .1["message"],
             "成员今日次数已用完"
         );
         assert!(delivered(200, json!({"status":"success","data":{},"replayed":true})).is_err());

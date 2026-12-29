@@ -1,3 +1,4 @@
+import { REACH_ID, reachSession } from '../plugins/agent-reach-mcp-session';
 import { broadcast } from "../sse";
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
@@ -1036,7 +1037,15 @@ export function createBuiltinSessionEngine(): SessionEngine {
     },
 
     async updateMcpServers(servers) {
-      setMcpServers(servers);
+      // The desktop tab supplies ordinary MCP choices. The host alone adds
+      // organization capabilities, including on legacy sessions without a snapshot.
+      const effective = servers.filter(server => server.id !== REACH_ID);
+      if (process.env.AGENTEAM_SIDECAR_ROLE === 'session') {
+        const id = getSessionId();
+        const reach = id ? reachSession(getSessionMetadata(id)) : undefined;
+        if (reach?.runtime === 'builtin') effective.push(reach.server);
+      }
+      setMcpServers(effective);
       return { success: true, servers: servers.map(s => s.id) };
     },
 

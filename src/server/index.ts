@@ -3027,6 +3027,12 @@ async function main() {
         return fr;
       }
 
+      if (pathname === '/api/plugins/agent-reach/mcp') {
+        if (sidecarRole !== 'session') return new Response(null, { status: 403 });
+        const { handleReachMcp } = await import('./plugins/agent-reach-mcp');
+        return handleReachMcp(request, () => getSessionEngine().getCurrentSessionContext());
+      }
+
       // Runtime-only Streamable HTTP MCP data plane. The role gate admits
       // this endpoint only on the Global Sidecar, and the Host validates a
       // Rust-issued Session capability before creating any MCP connection or
