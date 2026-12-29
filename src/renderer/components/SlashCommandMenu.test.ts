@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import type { SlashCommand } from '../../shared/slashCommands';
 import {
+  ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS,
   filterAndSortCommands,
+  filterAntigravityLocalSlashCommands,
   mergeLocalSlashCommands,
+  mergeNativePrioritySlashCommands,
   mergeSdkSlashCommands,
 } from './SlashCommandMenu';
 
@@ -114,5 +117,53 @@ describe('slash command source merging', () => {
       name: '中文 总结',
       invocationName: '中文-总结',
     })]);
+  });
+
+  it('prefers native commands on collision while preserving custom/skill provenance for non-colliding local entries', () => {
+    const native = [
+      { ...cmd('/plan', 'sdk'), description: 'Native plan' },
+      { ...cmd('compact', 'sdk'), description: 'Native compact' },
+    ];
+    const local = [
+      { ...cmd('plan', 'skill'), description: 'Local plan skill' },
+      { ...cmd('BOOTSTRAP', 'custom'), description: 'Project command' },
+      { ...cmd('literature', 'skill'), description: 'Global skill' },
+    ];
+    const out = mergeNativePrioritySlashCommands(native, local);
+
+    expect(out.map(({ name, source, description }) => ({ name, source, description }))).toEqual([
+      { name: 'plan', source: 'sdk', description: 'Native plan' },
+      { name: 'compact', source: 'sdk', description: 'Native compact' },
+      { name: 'BOOTSTRAP', source: 'custom', description: 'Project command' },
+      { name: 'literature', source: 'skill', description: 'Global skill' },
+    ]);
+  });
+
+  it('locks Antigravity fallback native slash command list and filters exact reserved / case-insensitive native collisions', () => {
+    expect([...ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS].sort()).toEqual([
+      'boost',
+      'browser',
+      'compact',
+      'goal',
+      'grill-me',
+      'learn',
+      'loop',
+      'plan',
+      'schedule',
+      'teamwork',
+    ]);
+
+    const filtered = filterAntigravityLocalSlashCommands([
+      cmd('Review', 'custom'),
+      cmd('review', 'skill'),
+      cmd('init', 'skill'),
+      cmd('Plan', 'custom'),
+      cmd('COMPACT', 'skill'),
+      cmd('BOOTSTRAP', 'custom'),
+    ]);
+    expect(filtered.map(({ name, source }) => ({ name, source }))).toEqual([
+      { name: 'Review', source: 'custom' },
+      { name: 'BOOTSTRAP', source: 'custom' },
+    ]);
   });
 });

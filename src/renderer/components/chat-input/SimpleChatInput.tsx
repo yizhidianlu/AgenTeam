@@ -42,7 +42,9 @@ import { resolveEnterKeyAction, sendKeyHint } from '@/utils/chatSendKey';
 import SlashCommandMenu, {
   type SlashCommand,
   filterAndSortCommands,
+  filterAntigravityLocalSlashCommands,
   mergeLocalSlashCommands,
+  mergeNativePrioritySlashCommands,
   mergeSdkSlashCommands,
 } from '../SlashCommandMenu';
 import {
@@ -902,7 +904,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   );
   const mergedSlashCommands = useMemo(
     () => withClientActionCommands(
-      mergeSdkSlashCommands(runtime === 'antigravity' ? [] : runtimeVisibleSlashCommands, runtimeVisibleSdkSlashCommands),
+      runtime === 'antigravity'
+        ? mergeNativePrioritySlashCommands(
+          runtimeVisibleSdkSlashCommands,
+          filterAntigravityLocalSlashCommands(runtimeVisibleSlashCommands),
+        )
+        : mergeSdkSlashCommands(runtimeVisibleSlashCommands, runtimeVisibleSdkSlashCommands),
       clientActionsEnabled,
       clientActionSlashCommands ?? [],
     ),
@@ -1020,8 +1027,13 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       requestId === slashCommandLoadIdRef.current && setSlashCommands(list);
     if (workspaceSlashCommands !== undefined) {
       // Product builtins own their reserved names; disk-backed capabilities
-      // fill only the remaining namespace.
-      apply(mergeLocalSlashCommands(localizedFallbackSlashCommands, workspaceSlashCommands));
+      // fill only the remaining namespace. Under Antigravity, filter out
+      // exact-case reserved and fallback-native collisions before case-insensitive
+      // deduplication so a hidden `review` skill cannot shadow a valid `Review` command.
+      const effectiveWorkspaceCommands = runtime === 'antigravity'
+        ? filterAntigravityLocalSlashCommands(workspaceSlashCommands)
+        : workspaceSlashCommands;
+      apply(mergeLocalSlashCommands(localizedFallbackSlashCommands, effectiveWorkspaceCommands));
       return;
     }
     if (!fileService.isAvailable) {
@@ -1043,7 +1055,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         apply(localizedFallbackSlashCommands);
       }
     }
-  }, [fileService, localizedFallbackSlashCommands, workspaceSlashCommands]);
+  }, [fileService, localizedFallbackSlashCommands, runtime, workspaceSlashCommands]);
 
   // Fetch slash commands on mount or when workspacePath changes (so launcher
   // workspace switching reloads project-level skills).

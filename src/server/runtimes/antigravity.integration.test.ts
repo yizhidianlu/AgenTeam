@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as catalogCache from "./runtime-model-catalog-cache";
 import * as subprocess from "../utils/subprocess";
 import type { UnifiedEvent } from "./types";
@@ -2181,4 +2181,311 @@ it("widens retireChild kill budget beyond 1s for slow Windows tree teardown whil
   const stopElapsedMs = Date.now() - stopStartedAt;
   processHandle = undefined;
   expect(stopElapsedMs).toBeLessThan(1500);
+});
+
+describe("available_commands_update during and after session restore (#140)", () => {
+  const quotaJson = (reset: number, used: number) => JSON.stringify({
+    version: 1,
+    readings: [["gemini-5h", used, reset]].map(([windowKey, utilization, resetsAt]) => ({
+      provider: "antigravity",
+      windowKey,
+      utilization,
+      resetsAt,
+      observedAt: reset - 1000,
+      source: "antigravity-cli",
+      status: "allowed",
+    })),
+  });
+
+  it("buffers available_commands_update while restoring=true and emits runtime_commands once restore completes", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        if (f.method === 'session/resume') {
+          live = true;
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'native',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [
+                  { name: 'plan', description: 'Plan mode', input: { hint: '[goal]' } },
+                  { name: 'compact', description: 'Compact context' },
+                ],
+              },
+            },
+          });
+          setTimeout(() => send({ id: f.id, result: { configOptions: configOptions() } }), 40);
+          return;
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    // Trigger recycleChild -> restoring = true -> session/resume emits available_commands_update before resolving.
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    let emittedDuringRestore = false;
+    const setModelPromise = client.setModel(handle, "gemini-2.5-pro");
+    await new Promise((r) => setTimeout(r, 15));
+    emittedDuringRestore = events.some((e) => e.kind === "runtime_commands");
+    await setModelPromise;
+
+    expect(emittedDuringRestore).toBe(false);
+    const commandEvents = events.filter((e) => e.kind === "runtime_commands");
+    expect(commandEvents).toHaveLength(1);
+    expect(commandEvents[0]).toEqual({
+      kind: "runtime_commands",
+      commands: [
+        { name: "plan", description: "Plan mode", argumentHint: "[goal]", source: "sdk" },
+        { name: "compact", description: "Compact context", source: "sdk" },
+      ],
+    });
+  });
+
+  it("drops available_commands_update for a mismatched sessionId during restore without cross-session leak", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        if (f.method === 'session/resume') {
+          live = true;
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'foreign-session',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'leaked', description: 'Wrong session' }],
+              },
+            },
+          });
+          return send({ id: f.id, result: { configOptions: configOptions() } });
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    await client.setModel(handle, "gemini-2.5-pro");
+
+    expect(events.filter((e) => e.kind === "runtime_commands")).toHaveLength(0);
+  });
+
+  it("clears buffered commands on restore failure so a later restore does not replay stale commands", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        const fs = require('node:fs');
+        if (f.method === 'session/resume') {
+          if (!fs.existsSync('failed-once')) {
+            fs.writeFileSync('failed-once', '1');
+            send({
+              method: 'session/update',
+              params: {
+                sessionId: 'native',
+                update: {
+                  sessionUpdate: 'available_commands_update',
+                  availableCommands: [{ name: 'stale-cmd', description: 'Must not leak' }],
+                },
+              },
+            });
+            return send({ id: f.id, error: { code: -32000, message: 'login required' } });
+          }
+          live = true;
+          return send({ id: f.id, result: { configOptions: configOptions() } });
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    await expect(client.setModel(handle, "gemini-2.5-pro")).rejects.toThrow();
+    expect(events.filter((e) => e.kind === "runtime_commands")).toHaveLength(0);
+
+    // Second restore succeeds without pushing commands; stale commands from the failed restore must not emit.
+    await client.setModel(handle, "gemini-2.5-pro");
+    expect(events.filter((e) => e.kind === "runtime_commands")).toHaveLength(0);
+  });
+
+  it("still publishes available_commands_update immediately when it arrives after restore finishes", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        if (f.method === 'session/resume') {
+          live = true;
+          return send({ id: f.id, result: { configOptions: configOptions() } });
+        }
+        if (f.method === 'session/prompt') {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'native',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'grill-me', description: 'Post-restore command' }],
+              },
+            },
+          });
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'native',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } },
+            },
+          });
+          return send({ id: f.id, result: { stopReason: 'end_turn' } });
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    await client.setModel(handle, "gemini-2.5-pro");
+    expect(events.filter((e) => e.kind === "runtime_commands")).toHaveLength(0);
+
+    await client.sendMessage(handle, "hello after restore");
+    await expect.poll(() => events.filter((e) => e.kind === "turn_complete").length, { timeout: 5000 }).toBe(1);
+
+    const commandEvents = events.filter((e) => e.kind === "runtime_commands");
+    expect(commandEvents).toHaveLength(1);
+    expect(commandEvents[0]).toEqual({
+      kind: "runtime_commands",
+      commands: [{ name: "grill-me", description: "Post-restore command", source: "sdk" }],
+    });
+  });
+
+  it("preserves current-session buffered commands when a foreign-session update arrives later during restore (#140 r1 P2-1)", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        if (f.method === 'session/resume') {
+          live = true;
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'native',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'plan', description: 'Own session plan' }],
+              },
+            },
+          });
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'foreign-session',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'leaked', description: 'Foreign session command' }],
+              },
+            },
+          });
+          return send({ id: f.id, result: { configOptions: configOptions() } });
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    await client.setModel(handle, "gemini-2.5-pro");
+
+    const commandEvents = events.filter((e) => e.kind === "runtime_commands");
+    expect(commandEvents).toHaveLength(1);
+    expect(commandEvents[0]).toEqual({
+      kind: "runtime_commands",
+      commands: [{ name: "plan", description: "Own session plan", source: "sdk" }],
+    });
+  });
+
+  it("clears buffered commands directly on stopSession during restore without emitting (#140 r1 P2-3)", async () => {
+    const reset = Date.now() + 1_000_000;
+    const script = fixture.replaceAll("model-b", "gemini-2.5-pro").replace(
+      "const f = JSON.parse(line);",
+      `
+        const f = JSON.parse(line);
+        if (f.method === 'session/resume') {
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: 'native',
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: [{ name: 'stopped-cmd', description: 'Must be cleared on stop' }],
+              },
+            },
+          });
+          return;
+        }
+      `,
+    );
+    const { options, events, receive } = await setupWithFixture(script);
+    const quotaPath = join(options.workspacePath, "subscription-quota.json");
+    await writeFile(quotaPath, quotaJson(reset, 10));
+    const client = new AntigravityRuntime(quotaPath);
+    const handle = processHandle = await client.startSession(
+      { ...options, model: "gemini-2.5-pro", permissionMode: "plan" },
+      receive,
+    );
+    events.length = 0;
+
+    await writeFile(quotaPath, quotaJson(reset + 120_000, 1));
+    const pendingRestore = client.setModel(handle, "gemini-2.5-pro").catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 80));
+    await client.stopSession(handle);
+    await pendingRestore;
+    processHandle = undefined;
+
+    expect(events.filter((e) => e.kind === "runtime_commands")).toHaveLength(0);
+    expect((handle as unknown as { earlyCommands?: unknown }).earlyCommands).toBeUndefined();
+  });
 });

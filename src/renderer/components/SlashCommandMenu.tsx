@@ -10,7 +10,10 @@ import { useTranslation } from 'react-i18next';
 import { isClientActionCommand } from '@/utils/slashActions';
 
 // Import SlashCommand type from shared module to avoid duplication
-import type { SlashCommand } from '../../shared/slashCommands';
+import {
+    isReservedSlashCommandName,
+    type SlashCommand,
+} from '../../shared/slashCommands';
 
 // Re-export for consumers that import from this file
 export type { SlashCommand };
@@ -200,4 +203,70 @@ export function mergeSdkSlashCommands(
     sdkCommands: SlashCommand[],
 ): SlashCommand[] {
     return appendUniqueSlashCommands(localCommands, sdkCommands, 'sdk');
+}
+
+/**
+ * Mirror of `ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS` in
+ * `src/server/runtimes/external-session.ts` (authoritative source: Antigravity
+ * ACP native `available_commands_update`). Kept in sync by contract tests so
+ * the composer never advertises a local command/skill that the backend passes
+ * through as an Antigravity native command before live `runtime_commands` arrives.
+ */
+export const ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+    'compact',
+    'plan',
+    'grill-me',
+    'teamwork',
+    'learn',
+    'boost',
+    'schedule',
+    'browser',
+    'goal',
+    'loop',
+]);
+
+/**
+ * Filter local workspace/global custom commands and skills for Antigravity so
+ * every visible menu item aligns with backend `expandAntigravitySlashInvocation`:
+ * - exact-case product reserved names (`review`, `init`, `cost`, ...) are hidden
+ *   (while `Review` stays visible and expands, matching `compiler.ts` / Codex);
+ * - case-insensitive Antigravity fallback native names (`plan`/`Plan`, `compact`,
+ *   ...) are hidden until/unless live native `sdkSlashCommands` supplies them.
+ */
+export function filterAntigravityLocalSlashCommands(
+    localCommands: SlashCommand[],
+): SlashCommand[] {
+    return localCommands.filter((command) => {
+        const rawName = command.name.trim().replace(/^\/+/, '');
+        const rawInvocation = (command.invocationName ?? command.name).trim().replace(/^\/+/, '');
+        if (
+            isReservedSlashCommandName(rawName)
+            || isReservedSlashCommandName(rawInvocation)
+        ) {
+            return false;
+        }
+        if (
+            ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS.has(rawName.toLowerCase())
+            || ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS.has(rawInvocation.toLowerCase())
+        ) {
+            return false;
+        }
+        return true;
+    });
+}
+
+/**
+ * Merge runtime-native slash commands (e.g. Antigravity ACP) ahead of local
+ * workspace/global custom commands and skills.
+ *
+ * Native commands win on name collisions and keep `source: 'sdk'` so the menu
+ * displays the runtime badge, while non-colliding local commands and skills
+ * retain their original `custom` / `skill` provenance.
+ */
+export function mergeNativePrioritySlashCommands(
+    nativeCommands: SlashCommand[],
+    localCommands: SlashCommand[],
+): SlashCommand[] {
+    const normalizedNative = appendUniqueSlashCommands([], nativeCommands, 'sdk');
+    return appendUniqueSlashCommands(normalizedNative, localCommands);
 }

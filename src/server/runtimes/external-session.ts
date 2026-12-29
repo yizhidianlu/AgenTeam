@@ -6,7 +6,7 @@ const externalCuseBridge = new ExternalCuseBridgeTracker();
 import { loadHostSystemSkill, withHostSkill } from '../host-system-skill';
 import { joinAssistantTextBlocks } from '../../shared/silentReply';
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { trackInboxDelivery } from '../inbox/delivery-tracker';
@@ -315,7 +315,14 @@ import type {
   ManagedCodexExtensionSnapshot,
   ManagedCodexExtensionUpdateResult,
 } from './managed-codex/extensions/contracts';
-import { expandManualSkillInvocation } from './product-extensions/compiler';
+import {
+  compileProductCommand,
+  expandManualSkillInvocation,
+} from './product-extensions/compiler';
+import {
+  isReservedSlashCommandName,
+  parseFullCommandContent,
+} from '../../shared/slashCommands';
 import { attachProductHostTools } from './product-extensions/host-dispatcher';
 import {
   getManagedCodexDesiredSnapshot,
@@ -816,6 +823,91 @@ async function currentClaudeLaunchKey(
 // Store only selection intent. Resolve definitions and credentials from the
 // current Product catalog when creating or replacing the native session.
 let antigravityMcpIds: string[] | null = null;
+// Authoritative backend static fallback of known Antigravity ACP native slash
+// commands (from upstream `available_commands_update`). Prevents user-defined
+// commands/skills from hijacking native slash commands before the live
+// `runtime_commands` snapshot arrives. Mirrored in
+// `src/renderer/components/SlashCommandMenu.tsx` (kept in sync by tests).
+export const ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS: ReadonlySet<string> = new Set<string>([
+  'compact',
+  'plan',
+  'grill-me',
+  'teamwork',
+  'learn',
+  'boost',
+  'schedule',
+  'browser',
+  'goal',
+  'loop',
+]);
+let antigravityLiveNativeCommands = new Set<string>();
+
+function normalizeSlashCommandToken(name: string): string {
+  return name.trim().replace(/^\/+/, '').toLowerCase();
+}
+
+function expandAntigravitySlashInvocation(
+  rawText: string,
+  skillAdmission: ExternalSkillAdmission,
+  liveNativeCommands: ReadonlySet<string>,
+): string | null {
+  const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(rawText);
+  if (!match) return null;
+  const requested = match[1]!;
+  const normalizedRequested = requested.toLowerCase();
+  if (
+    isReservedSlashCommandName(requested)
+    || ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS.has(normalizedRequested)
+    || liveNativeCommands.has(normalizedRequested)
+  ) {
+    return null;
+  }
+
+  // Command takes precedence over same-named skill (matching Codex semantics).
+  const commandCandidate = skillAdmission.capabilitySnapshot.enabledCommands.find(
+    (candidate) => candidate.canonicalName === requested,
+  );
+  if (commandCandidate) {
+    let rawContent: string;
+    try {
+      rawContent = readFileSync(commandCandidate.path, 'utf8');
+    } catch {
+      return null;
+    }
+    const body = parseFullCommandContent(rawContent).body.trim();
+    if (!body) return null;
+    const compiled = compileProductCommand(rawText, {
+      revision: skillAdmission.capabilitySnapshot.revision,
+      commands: [
+        {
+          name: commandCandidate.canonicalName,
+          sourceLocalId: commandCandidate.sourceLocalId,
+          description: commandCandidate.description,
+          body,
+          scope: commandCandidate.source === 'project' ? 'project' : 'user',
+          sourceId: commandCandidate.source === 'project' ? 'workspace' : 'user',
+        },
+      ],
+    });
+    return compiled?.runtimeText ?? null;
+  }
+
+  const globalContentByPath = new Map(
+    skillAdmission.globalSkillInventory.projectableEntries.map((entry) => [
+      entry.skillPath,
+      entry.content,
+    ]),
+  );
+  const skillCandidates = skillAdmission.capabilitySnapshot.enabledSkills.map((entry) => ({
+    name: entry.canonicalName,
+    sourceLocalId: entry.sourceLocalId,
+    path: entry.path,
+    ...(entry.source === 'global' && globalContentByPath.has(entry.path)
+      ? { content: globalContentByPath.get(entry.path) }
+      : {}),
+  }));
+  return expandManualSkillInvocation(rawText, skillCandidates)?.runtimeText ?? null;
+}
 let pendingAntigravityMcpRestart = false;
 let externalProcessConfigInvalidationInFlight: Promise<void> | null = null;
 function clearPendingExternalProcessConfigRestarts(): void {
@@ -1819,6 +1911,7 @@ function resetModuleState(): void {
   activeExternalEnvPolicy = undefined;
   clearPendingExternalProcessConfigRestarts();
   antigravityMcpIds = null;
+  antigravityLiveNativeCommands.clear();
   resetManagedCodexExtensionState();
   currentTurnAnalyticsSource = null;
   currentTurnAnalyticsOrigin = null;
@@ -4842,6 +4935,9 @@ async function _doStartExternalSession(options: {
   const runtime = getExternalRuntime(runtimeType);
   setExternalActiveRuntime(runtime);
   resetExternalStopInProgress();
+  if (runtimeType === 'antigravity') {
+    antigravityLiveNativeCommands.clear();
+  }
 
   // Issue #194 — resolve agent envPolicy from disk if caller didn't pass it
   // explicitly. Most call sites (sendExternalMessage, prewarm) don't have
@@ -6366,17 +6462,13 @@ async function dispatchExternalMessageOperation(
       };
     }
   } else if (getCurrentRuntimeType() === 'antigravity') {
-    const manualSkills = skillAdmission.globalSkillInventory.projectableEntries
-      .filter((entry) => entry.disableModelInvocation)
-      .map((entry) => ({
-        name: entry.name,
-        sourceLocalId: entry.folderName,
-        path: entry.skillPath,
-        content: entry.content,
-      }));
-    const expanded = expandManualSkillInvocation(text, manualSkills);
-    if (expanded) {
-      runtimeText = expanded.runtimeText;
+    const expanded = expandAntigravitySlashInvocation(
+      text,
+      skillAdmission,
+      antigravityLiveNativeCommands,
+    );
+    if (expanded !== null) {
+      runtimeText = expanded;
     }
   }
 
@@ -8839,6 +8931,7 @@ async function performExternalSessionStop(options?: ExternalStopOptions): Promis
   clearExternalPrewarmingSession();
   clearExternalPermissionSuggestions();
   drainPendingInteractiveRequestsAsExpired('stop');
+  antigravityLiveNativeCommands.clear();
   setExternalSystemInitPayload(null);
   if (!isConfigRestart && !turnWasCompleted) {
     if (isFailure) fireExternalImCallback('error', buildImErrorPayload(failureMessage));
@@ -12004,6 +12097,13 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       break;
     }
     case 'runtime_commands': {
+      if (getCurrentRuntimeType() === 'antigravity') {
+        antigravityLiveNativeCommands = new Set(
+          event.commands
+            .map((command) => normalizeSlashCommandToken(command.name))
+            .filter(Boolean),
+        );
+      }
       broadcast('chat:slash-commands', { sessionId: getExternalLifecycleSessionId(), runtime: getCurrentRuntimeType(), commands: event.commands });
       break;
     }
@@ -12584,6 +12684,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       }
       clearExternalPermissionSuggestions();
       drainPendingInteractiveRequestsAsExpired('error'); // PRD #131 — runtime crash/watchdog kill: clear stale modals
+      antigravityLiveNativeCommands.clear();
       setExternalSystemInitPayload(null);
       // Only set idle synchronously when persistTurnResult is NOT going to
       // do it itself. Otherwise we'd race chat:status idle ahead of
