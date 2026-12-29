@@ -2925,6 +2925,7 @@
     "schoolSectionAria": "School settings",
     "schoolLabel": "School",
     "statusLogged": "Signed in",
+    "statusConfigured": "Configured",
     "statusRelogin": "Sign-in required",
     "statusUnset": "Not set",
     "loginSchool": "Sign in to school",

@@ -33,7 +33,7 @@ import type {
   LiteratureZoteroStatus,
 } from '../../../shared/literatureV3';
 
-type SchoolVisualState = 'unset' | 'logged' | 'relogin_needed';
+type SchoolVisualState = 'configured' | 'unset' | 'logged' | 'relogin_needed';
 
 const QUICK_FILL_SCHOOLS = ['北京大学', '清华大学', '复旦大学', '浙江大学'] as const;
 
@@ -349,13 +349,20 @@ export function LiteraturePluginConfigSection() {
       config.institution?.openUrlResolver,
   );
 
+  // OpenURL resolves individual articles and is not a standalone sign-in portal.
+  const portalLoginUrl = resolveInstitutionLoginUrl({
+    ...config.institution,
+    openUrlResolver: undefined,
+  });
   const effectiveSessionReady = Boolean(browserSessionReady || sessionStatus?.sessionReady);
 
   const schoolVisualState: SchoolVisualState = effectiveSessionReady
     ? 'logged'
-    : hasSchoolConfigured
+    : portalLoginUrl
       ? 'relogin_needed'
-      : 'unset';
+      : hasSchoolConfigured
+        ? 'configured'
+        : 'unset';
 
   const recognizedLibrary = useMemo(
     () => recognizeLiteratureLibraryDomain(libraryUrlDraft),
@@ -429,17 +436,13 @@ export function LiteraturePluginConfigSection() {
 
   const handleOpenSchoolLogin = useCallback(async () => {
     setLoginError('');
-    const targetUrl = resolveInstitutionLoginUrl(config.institution);
-    if (!targetUrl) {
-      toast.error(t('invalidSchoolUrl'));
-      return;
-    }
+    if (!portalLoginUrl) return;
 
     try {
       const resp = await openInstitutionLogin({
         schoolId: currentSchoolId,
         persistence: config.institution?.sessionPersistence ?? 'shared',
-        loginUrl: targetUrl,
+        loginUrl: portalLoginUrl,
       });
       if (resp.success) {
         setSavedHint(t('loginWindowOpened'));
@@ -460,7 +463,7 @@ export function LiteraturePluginConfigSection() {
       setLoginError(msg);
       toast.error(msg);
     }
-  }, [config.institution, currentSchoolId, refreshInstitutionSession, t, toast]);
+  }, [config.institution, currentSchoolId, portalLoginUrl, refreshInstitutionSession, t, toast]);
 
   const handleResolveAccessPlan = useCallback(async () => {
     setResolvingAccess(true);
@@ -698,7 +701,9 @@ export function LiteraturePluginConfigSection() {
       ? t('statusLogged')
       : schoolVisualState === 'relogin_needed'
         ? t('statusRelogin')
-        : t('statusUnset');
+        : schoolVisualState === 'configured'
+          ? t('statusConfigured')
+          : t('statusUnset');
 
   const pickerButtonLabel = schoolPickerOpen
     ? t('collapse')
@@ -766,7 +771,7 @@ export function LiteraturePluginConfigSection() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {hasSchoolConfigured && schoolVisualState !== 'logged' && (
+            {portalLoginUrl && schoolVisualState !== 'logged' && (
               <button
                 type="button"
                 disabled={saving}
@@ -1242,7 +1247,7 @@ export function LiteraturePluginConfigSection() {
                   <button
                     type="button"
                     data-testid="literature-open-login-window-btn"
-                    disabled={saving}
+                    disabled={saving || !portalLoginUrl}
                     onClick={() => void handleOpenSchoolLogin()}
                     className="inline-flex h-7 items-center rounded-lg bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)] disabled:opacity-45"
                   >

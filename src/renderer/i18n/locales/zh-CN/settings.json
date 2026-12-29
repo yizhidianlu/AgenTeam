@@ -2925,6 +2925,7 @@
     "schoolSectionAria": "学校设置",
     "schoolLabel": "学校",
     "statusLogged": "已登录",
+    "statusConfigured": "已设置",
     "statusRelogin": "需要重新登录",
     "statusUnset": "未设置",
     "loginSchool": "登录学校",

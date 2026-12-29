@@ -283,6 +283,63 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     }
   });
 
+  it('keeps name-only Fudan neutral and enables pre-login after saving WebVPN', async () => {
+    mocks.openInstitutionLogin.mockResolvedValue({ success: true });
+    render(<LiteraturePluginConfigSection />);
+    fireEvent.click(await screen.findByRole('button', { name: '选择学校' }));
+    fireEvent.click(screen.getByRole('button', { name: '复旦大学' }));
+    const status = screen.getByTestId('literature-school-status');
+    await waitFor(() => expect(status).not.toHaveAttribute('data-school-state', 'unset'));
+    expect(status).not.toHaveTextContent('需要重新登录');
+    expect(status).toHaveTextContent('已设置');
+    expect(screen.queryByRole('button', { name: '登录学校' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+    const open = screen.getByTestId('literature-open-login-window-btn');
+    expect(open).toBeDisabled();
+    fireEvent.click(open);
+    expect(mocks.openInstitutionLogin).not.toHaveBeenCalled();
+    expect(mocks.toastError).not.toHaveBeenCalled();
+
+    const loginUrl = 'https://webvpn.fudan.edu.cn';
+    const input = screen.getByTestId('literature-webvpn-input');
+    fireEvent.change(input, { target: { value: loginUrl } });
+    fireEvent.blur(input);
+    const login = await screen.findByRole('button', { name: '登录学校' });
+    await waitFor(() => expect(login).toBeEnabled());
+    expect(open).toBeEnabled();
+    fireEvent.click(login);
+    await waitFor(() => expect(mocks.openInstitutionLogin).toHaveBeenCalledWith(
+      expect.objectContaining({ schoolId: '复旦大学', loginUrl }),
+    ));
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it('keeps a shared login without a portal and clears it back to configured', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true, config: { institution: { schoolName: '复旦大学' } },
+    });
+    mocks.fetchInstitutionSession.mockResolvedValueOnce({
+      success: true, session: { authEpoch: 2, sessionReady: true },
+    }).mockResolvedValue({ success: true, session: { authEpoch: 3, sessionReady: false } });
+    render(<LiteraturePluginConfigSection />);
+    expect(await screen.findByText('已登录')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+    expect(screen.getByTestId('literature-open-login-window-btn')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('literature-clear-login-btn'));
+    expect(await screen.findByText('认证代次 #3')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-school-status')).toHaveTextContent('已设置');
+  });
+
+  it('does not use an OpenURL resolver as a drawer login portal', async () => {
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true,
+      config: { institution: { openUrlResolver: 'https://example.edu/resolve' } },
+    });
+    render(<LiteraturePluginConfigSection />);
+    expect(await screen.findByText('已设置')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登录学校' })).toBeNull();
+  });
+
   it('L1-14 refreshes the epoch after opening school login', async () => {
     mocks.tauri = true;
     mocks.fetchLiteratureConfig.mockResolvedValueOnce({
@@ -433,16 +490,10 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
 
     render(<LiteraturePluginConfigSection />);
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: '登录学校' })).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: '登录学校' }));
-    await waitFor(() => {
-      expect(mocks.toastError).toHaveBeenCalledWith(
-        '学校链接格式无效，请检查以 https:// 开头的完整网址',
-      );
-    });
+    expect(await screen.findByText('复旦大学')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登录学校' })).toBeNull();
+    expect(mocks.toastError).not.toHaveBeenCalled();
+    expect(mocks.openInstitutionLogin).not.toHaveBeenCalled();
     expect(mocks.shellOpen).not.toHaveBeenCalled();
   });
 
