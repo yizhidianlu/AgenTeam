@@ -71,6 +71,7 @@ interface SourceDetailDrawerProps {
   approvedCategories: string[];
   initialTab?: DrawerTab;
   highlightChunkId?: string;
+  onExtractToMemory?: (draft: { sourceId: string; chunkId?: string; text: string }) => void;
   onClose: () => void;
   onMutated: () => Promise<void>;
 }
@@ -81,6 +82,7 @@ export default function SourceDetailDrawer({
   approvedCategories,
   initialTab = 'metadata',
   highlightChunkId,
+  onExtractToMemory,
   onClose,
   onMutated,
 }: SourceDetailDrawerProps) {
@@ -383,6 +385,20 @@ export default function SourceDetailDrawer({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {onExtractToMemory && (
+              <button
+                type="button"
+                onClick={() =>
+                  onExtractToMemory({
+                    sourceId: source.id,
+                    text: form.summary.trim() || title,
+                  })
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--paper-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:bg-[var(--hover-bg)]"
+              >
+                {t('memory.ui.extractToMemory')}
+              </button>
+            )}
             <button
               type="button"
               data-testid="drawer-open-original"
@@ -590,6 +606,21 @@ export default function SourceDetailDrawer({
                             {t('knowledge.drawer.chunkOrdinal', { ordinal: chunk.ordinal + 1 })}
                           </span>
                           <div className="flex items-center gap-2">
+                            {onExtractToMemory && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onExtractToMemory({
+                                    sourceId: source.id,
+                                    chunkId: chunk.chunkId,
+                                    text: chunk.text,
+                                  })
+                                }
+                                className="rounded px-2 py-0.5 text-xs text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                              >
+                                {t('memory.ui.extractToMemory')}
+                              </button>
+                            )}
                             {typeof chunk.page === 'number' && (
                               <span className="rounded bg-[var(--paper-inset)] px-1.5 py-0.5 text-[var(--ink-secondary)]">
                                 {t('knowledge.drawer.chunkPage', { page: chunk.page })}

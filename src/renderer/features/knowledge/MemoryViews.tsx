@@ -24,10 +24,42 @@ import {
   type Data,
   type Row,
   type Run,
+  type SourceEffectiveStatus,
+  type SourceSetting,
+  type SourceSettingUpdateResult,
   type Team,
 } from './memoryModel';
 import { plugins, openMailGrants } from './memoryNavigation';
-import { knowledgeClient } from './knowledgeClient';
+import { knowledgeClient, knowledgeErrorCode } from './knowledgeClient';
+
+function sourceStatusDotClass(status: SourceEffectiveStatus): 'ok' | 'warn' | 'off' {
+  if (status === 'flowing' || status === 'connected') return 'ok';
+  if (status === 'paused' || status === 'reauthorization_required') return 'warn';
+  return 'off';
+}
+
+function sourceStatusChipClass(status: SourceEffectiveStatus): string {
+  if (status === 'flowing' || status === 'connected') return 'chip-tag ok';
+  if (status === 'paused' || status === 'reauthorization_required') return 'chip-tag warn';
+  return 'chip-tag';
+}
+
+function sourceStatusLabel(status: SourceEffectiveStatus, t: (k: string) => string): string {
+  switch (status) {
+    case 'flowing':
+      return t('memory.ui.flow');
+    case 'connected':
+      return t('memory.ui.statusConnected');
+    case 'paused':
+      return t('memory.ui.paused');
+    case 'reauthorization_required':
+      return t('memory.ui.reauth');
+    case 'plugin_disabled':
+      return t('memory.ui.disabled');
+    default:
+      return t('memory.ui.statusDisconnected');
+  }
+}
 
 function MailProviderLogo({ provider }: { provider: MailSettingsAccount['provider'] }) {
   if (provider === 'gmail') {
@@ -372,34 +404,49 @@ export function FeedHeader({
 
   if (source === 'mail') return null;
 
+  const findSetting = (id: string): SourceSetting | undefined =>
+    data.sourceSettings.find((s) => s.id === id);
+
   if (source === 'all') {
     const plaudFeed = data.feeds.find((x) => x.id === 'plaud');
     const recordFeed = data.feeds.find((x) => x.id === 'record');
+    const plaudSetting = findSetting('plaud');
+    const recordSetting = findSetting('record');
+    const mailSetting = findSetting('mail');
     const plaudCount = data.rows.filter((r) => isFeed(r) && r.feed === 'plaud').length;
     const recordCount = data.rows.filter((r) => isFeed(r) && r.feed === 'record').length;
+    const plaudStatus: SourceEffectiveStatus =
+      plaudSetting?.effectiveStatus ?? (plaudFeed?.enabled ? 'flowing' : 'paused');
+    const recordStatus: SourceEffectiveStatus =
+      recordSetting?.effectiveStatus ?? (recordFeed ? (recordFeed.enabled ? 'flowing' : 'paused') : 'flowing');
+    const mailStatus: SourceEffectiveStatus =
+      mailSetting?.effectiveStatus ?? ((mailCount ?? 0) > 0 ? 'connected' : 'disconnected');
     const cards = [
       {
         id: 'plaud',
         title: t('memory.ui.plaud'),
         icon: <MicIcon className="h-4 w-4" />,
-        active: plaudFeed ? plaudFeed.enabled : false,
-        status: plaudFeed ? (plaudFeed.enabled ? t('memory.ui.flow') : t('memory.ui.paused')) : t('memory.ui.paused'),
+        effectiveStatus: plaudStatus,
+        status: sourceStatusLabel(plaudStatus, t),
+        actionTarget: plaudSetting?.actionTarget,
         meta: t('memory.ui.pluginCount', { count: plaudCount }),
       },
       {
         id: 'record',
         title: t('memory.ui.record'),
         icon: <NotebookIcon className="h-4 w-4" />,
-        active: recordFeed ? recordFeed.enabled : true,
-        status: recordFeed ? (recordFeed.enabled ? t('memory.ui.flow') : t('memory.ui.paused')) : t('memory.ui.flow'),
+        effectiveStatus: recordStatus,
+        status: sourceStatusLabel(recordStatus, t),
+        actionTarget: recordSetting?.actionTarget,
         meta: t('memory.ui.pluginCount', { count: recordCount }),
       },
       {
         id: 'mail',
         title: t('memory.ui.mail'),
         icon: <MailIcon className="h-4 w-4" />,
-        active: (mailCount ?? 0) > 0,
-        status: t('memory.ui.direct'),
+        effectiveStatus: mailStatus,
+        status: mailSetting ? sourceStatusLabel(mailStatus, t) : t('memory.ui.direct'),
+        actionTarget: mailSetting?.actionTarget ?? 'team_settings',
         meta: mailCount !== null ? t('memory.ui.mailSummary', { count: mailCount }) : t('memory.ui.mail'),
       },
     ];
@@ -422,8 +469,8 @@ export function FeedHeader({
                   <div className="acct-name truncate">{card.title}</div>
                   <div className="mut text-xs num">{card.meta}</div>
                 </div>
-                <span className={`chip-tag${card.active ? ' ok' : ''}`}>
-                  <i className={`sdot ${card.active ? 'ok' : 'off'}`} />
+                <span className={sourceStatusChipClass(card.effectiveStatus)}>
+                  <i className={`sdot ${sourceStatusDotClass(card.effectiveStatus)}`} />
                   {card.status}
                 </span>
               </div>
@@ -435,7 +482,11 @@ export function FeedHeader({
   }
 
   const f = data.feeds.find((x) => x.id === source);
-  const allowed = data.access.grants[source]?.teamIds ?? [];
+  const setting = findSetting(source);
+  const effectiveStatus: SourceEffectiveStatus =
+    setting?.effectiveStatus ?? (f?.enabled ? 'flowing' : 'paused');
+  const enabled = setting ? setting.enabled : Boolean(f?.enabled);
+  const allowed = setting?.teamIds ?? data.access.grants[source]?.teamIds ?? [];
   return (
     <section className="mcard hero-card">
       <div className="hero-top">
@@ -444,21 +495,33 @@ export function FeedHeader({
         </span>
         <div className="hero-title-blk">
           <h2>{t('memory.ui.' + sources[source])}</h2>
-          {f && (
-            <span className={`chip-tag${f.enabled ? ' ok' : ''}`}>
-              <i className={`sdot ${f.enabled ? 'ok' : 'off'}`} />
-              {f.enabled ? t('memory.ui.flow') : t('memory.ui.paused')}
+          {(f || setting) && (
+            <span className={sourceStatusChipClass(effectiveStatus)}>
+              <i className={`sdot ${sourceStatusDotClass(effectiveStatus)}`} />
+              {sourceStatusLabel(effectiveStatus, t)}
             </span>
           )}
         </div>
-        {f && (
+        {(f || setting) && (
           <div className="hero-actions">
-            <button
-              className="btn sm"
-              onClick={() => void run(() => knowledgeClient.setFeedEnabled(f.id, !f.enabled))}
-            >
-              {f.enabled ? t('memory.ui.pause') : t('memory.ui.resume')}
-            </button>
+            {setting?.actionTarget === 'plugin_center' && (
+              <button type="button" className="btn sm" onClick={plugins}>
+                {t('memory.ui.pluginCenter')}
+              </button>
+            )}
+            {setting?.actionTarget === 'team_settings' && (
+              <button type="button" className="btn sm" onClick={openMailGrants}>
+                {t('memory.ui.grants')}
+              </button>
+            )}
+            {f && (
+              <button
+                className="btn sm"
+                onClick={() => void run(() => knowledgeClient.setFeedEnabled(f.id, !enabled))}
+              >
+                {enabled ? t('memory.ui.pause') : t('memory.ui.resume')}
+              </button>
+            )}
             <button className="btn sm" onClick={settings}>
               <SettingsIcon className="h-3.5 w-3.5" aria-hidden="true" />
               {t('memory.ui.settings')}
@@ -466,7 +529,7 @@ export function FeedHeader({
           </div>
         )}
       </div>
-      {f && (
+      {(f || setting) && (
         <div className="hero-meta-bar">
           <span>{t('memory.ui.canSearch')}</span>
           {allowed.length ? (
@@ -488,49 +551,185 @@ export function FeedHeader({
 
 export function Grants({ data, source, run }: { data: Data; source: string; run: Run }) {
   const { t } = useTranslation('launcher');
-  const allowed = data.access.grants[source]?.teamIds ?? [];
+  const [liveSetting, setLiveSetting] = useState<SourceSetting | undefined>(undefined);
+  const [activeSessionNotice, setActiveSessionNotice] = useState(false);
+
+  const fromData = data.sourceSettings.find((s) => s.id === source);
+  const setting =
+    liveSetting && liveSetting.id === source && liveSetting.revision >= (fromData?.revision ?? -1)
+      ? liveSetting
+      : fromData;
+  const feed = data.feeds.find((f) => f.id === source);
+  const enabled = setting ? setting.enabled : Boolean(feed?.enabled ?? true);
+  const allowed = setting?.teamIds ?? data.access.grants[source]?.teamIds ?? [];
+  const retentionDays = setting?.retentionDays ?? 0;
+  const redactionFields = setting?.redactionFields ?? [];
+  const viaKnowledgeBases = setting?.viaKnowledgeBases ?? [];
+
+  async function updateSourceSetting(patch: {
+    enabled?: boolean;
+    teamIds?: string[];
+    retentionDays?: number;
+    redactionFields?: string[];
+  }) {
+    if (setting) {
+      await run(async () => {
+        const res = await center<SourceSettingUpdateResult>('source_settings_update', {
+          sourceId: source,
+          enabled: patch.enabled ?? enabled,
+          teamIds: patch.teamIds ?? allowed,
+          retentionDays: patch.retentionDays ?? retentionDays,
+          redactionFields: patch.redactionFields ?? redactionFields,
+        });
+        if (res?.source) setLiveSetting(res.source);
+        if (res?.activeSessionNoticeRequired) {
+          setActiveSessionNotice(true);
+        }
+      });
+      return;
+    }
+    if (patch.teamIds) {
+      await run(() =>
+        center('set_source_grant', {
+          sourceId: source,
+          teamIds: patch.teamIds,
+        }),
+      );
+    } else if (patch.enabled !== undefined && feed) {
+      await run(() => knowledgeClient.setFeedEnabled(feed.id, patch.enabled!));
+    }
+  }
+
   return (
-    <div className="d-card">
-      <div className="d-card-hd">
-        <span>{t('memory.ui.settings')}</span>
-      </div>
-      <div className="flex flex-col gap-2">
-        {data.teams.map((team) => {
-          const id = team.value.slice(5);
-          const checked = allowed.includes(id);
-          return (
-            <article key={id} className="mem-grant set-row">
-              <span className="truncate">{team.label}</span>
-              <button
-                className="settings-switch"
-                role="switch"
-                aria-label={team.label}
-                aria-checked={checked}
-                onClick={() =>
-                  void run(() =>
-                    center('set_source_grant', {
-                      sourceId: source,
+    <div className="flex flex-col gap-3">
+      <div className="d-card">
+        <div className="d-card-hd">
+          <span>{t('memory.ui.settings')}</span>
+          {setting && (
+            <span className={sourceStatusChipClass(setting.effectiveStatus)}>
+              <i className={`sdot ${sourceStatusDotClass(setting.effectiveStatus)}`} />
+              {sourceStatusLabel(setting.effectiveStatus, t)}
+            </span>
+          )}
+        </div>
+        {setting && (
+          <article className="mem-grant set-row">
+            <span>{enabled ? t('memory.ui.flow') : t('memory.ui.paused')}</span>
+            <button
+              type="button"
+              className="settings-switch"
+              role="switch"
+              aria-label={enabled ? t('memory.ui.pause') : t('memory.ui.resume')}
+              aria-checked={enabled}
+              onClick={() => void updateSourceSetting({ enabled: !enabled })}
+            >
+              <span />
+            </button>
+          </article>
+        )}
+        <div className="flex flex-col gap-2">
+          {data.teams.map((team) => {
+            const id = team.value.slice(5);
+            const checked = allowed.includes(id);
+            return (
+              <article key={id} className="mem-grant set-row">
+                <span className="truncate">{team.label}</span>
+                <button
+                  type="button"
+                  className="settings-switch"
+                  role="switch"
+                  aria-label={team.label}
+                  aria-checked={checked}
+                  onClick={() =>
+                    void updateSourceSetting({
                       teamIds: checked ? allowed.filter((i) => i !== id) : [...allowed, id],
-                    }),
-                  )
-                }
-              >
-                <span />
-              </button>
-            </article>
-          );
-        })}
-      </div>
-      {data.access.knowledgeBases
-        ?.filter((b) => b.includedFeeds.includes(source))
-        .map((b) => (
-          <p className="mut text-xs" key={b.name}>
-            {t('memory.ui.granted', { name: b.name, teams: b.teamIds.length })}
+                    })
+                  }
+                >
+                  <span />
+                </button>
+              </article>
+            );
+          })}
+        </div>
+        {activeSessionNotice && (
+          <p role="status" className="mcard compact warn-accent text-xs">
+            {t('memory.ui.activeSessionRevokeNotice')}
           </p>
-        ))}
-      <button className="btn sm" onClick={plugins}>
-        {t('memory.ui.connection')}
-      </button>
+        )}
+      </div>
+
+      {setting && (
+        <div className="d-card">
+          <div className="d-card-hd">
+            <span>{t('memory.retention')}</span>
+          </div>
+          <CustomSelect
+            ariaLabel={t('memory.retention')}
+            value={String(retentionDays)}
+            options={[0, 7, 30, 90, 365].map((n) => ({
+              value: String(n),
+              label: n ? `${n} ${t('memory.days')}` : t('memory.forever'),
+            }))}
+            onChange={(days) => void updateSourceSetting({ retentionDays: Number(days) })}
+          />
+          <fieldset className="flex w-full flex-wrap gap-2 pt-1">
+            <legend className="py-1 text-xs text-[var(--ink-muted)]">{t('memory.redact')}</legend>
+            {['phone', 'email', 'address'].map((field) => (
+              <label key={field} className="mem-privacy-pill">
+                <input
+                  type="checkbox"
+                  checked={redactionFields.includes(field)}
+                  onChange={(e) =>
+                    void updateSourceSetting({
+                      redactionFields: e.target.checked
+                        ? [...redactionFields, field]
+                        : redactionFields.filter((x) => x !== field),
+                    })
+                  }
+                />{' '}
+                {t('memory.' + field)}
+              </label>
+            ))}
+          </fieldset>
+        </div>
+      )}
+
+      {(viaKnowledgeBases.length > 0 ||
+        (data.access.knowledgeBases?.some((b) => b.includedFeeds.includes(source)) ?? false)) && (
+        <div className="d-card">
+          <div className="d-card-hd">
+            <span>{t('memory.ui.viaKnowledgeBasesTitle')}</span>
+          </div>
+          {viaKnowledgeBases.length > 0
+            ? viaKnowledgeBases.map((kb) => (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs" key={kb.id}>
+                  <span className="font-medium text-[var(--ink)]">{kb.name}</span>
+                  <span className="mut">
+                    {kb.teamNames.length > 0 ? kb.teamNames.join(' · ') : t('memory.ui.noTeams')}
+                  </span>
+                </div>
+              ))
+            : data.access.knowledgeBases
+                ?.filter((b) => b.includedFeeds.includes(source))
+                .map((b) => (
+                  <p className="mut text-xs" key={b.name}>
+                    {t('memory.ui.granted', { name: b.name, teams: b.teamIds.length })}
+                  </p>
+                ))}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn sm" onClick={plugins}>
+          {t('memory.ui.connection')}
+        </button>
+        {setting?.actionTarget === 'team_settings' && (
+          <button type="button" className="btn sm" onClick={openMailGrants}>
+            {t('memory.ui.grants')}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -822,7 +1021,15 @@ export function MailView({
   );
 }
 
-export function FeedActions({ row, run }: { row: Row; run: Run }) {
+export function FeedActions({
+  row,
+  run,
+  onWidenScope,
+}: {
+  row: Row;
+  run: Run;
+  onWidenScope?: (retry: () => Promise<unknown>) => void;
+}) {
   const { t } = useTranslation('launcher');
   const [bases, set] = useState<Team[]>([]);
   const [failed, fail] = useState(false);
@@ -849,7 +1056,19 @@ export function FeedActions({ row, run }: { row: Row; run: Run }) {
           value=""
           options={bases}
           placeholder={t('memory.ui.pin')}
-          onChange={(v) => void run(() => knowledgeClient.pinSource(v, row.id))}
+          onChange={(v) =>
+            void run(async () => {
+              try {
+                await knowledgeClient.pinSource(v, row.id);
+              } catch (err) {
+                if (knowledgeErrorCode(err) === 'KB_ACCESS_DENIED' && onWidenScope) {
+                  onWidenScope(() => knowledgeClient.pinSource(v, row.id, true));
+                  return;
+                }
+                throw err;
+              }
+            })
+          }
         />
       )}
     </>

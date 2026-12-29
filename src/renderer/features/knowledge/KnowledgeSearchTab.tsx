@@ -11,12 +11,14 @@ interface KnowledgeSearchTabProps {
   kbId: string;
   approvedCategories: string[];
   onInspectHit: (sourceId: string, chunkId: string) => void;
+  onExtractHit?: (hit: KnowledgeSearchHit) => void;
 }
 
 export default function KnowledgeSearchTab({
   kbId,
   approvedCategories,
   onInspectHit,
+  onExtractHit,
 }: KnowledgeSearchTabProps) {
   const { t } = useTranslation('launcher');
   const [queryText, setQueryText] = useState('');
@@ -115,13 +117,24 @@ export default function KnowledgeSearchTab({
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="truncate font-mono text-[var(--ink-subtle)]">{hit.reference}</span>
-        <button
-          type="button"
-          onClick={() => onInspectHit(hit.sourceId, hit.chunkId)}
-          className="rounded-md bg-[var(--button-secondary-bg)] px-2.5 py-1 text-xs text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
-        >
-          {t('knowledge.search.openSource')}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {onExtractHit && (
+            <button
+              type="button"
+              onClick={() => onExtractHit(hit)}
+              className="rounded-md bg-[var(--button-secondary-bg)] px-2.5 py-1 text-xs text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+            >
+              {t('memory.ui.extractToMemory')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onInspectHit(hit.sourceId, hit.chunkId)}
+            className="rounded-md bg-[var(--button-secondary-bg)] px-2.5 py-1 text-xs text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+          >
+            {t('knowledge.search.openSource')}
+          </button>
+        </div>
       </div>
     </li>
   );

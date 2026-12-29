@@ -215,6 +215,15 @@ export interface ChunkPosition {
   byteOffset: number;
 }
 
+export type KnowledgeFreshnessStatus = 'ready' | 'original_missing' | 'needs_review';
+
+export type KnowledgeFreshnessReason =
+  | 'linked_file_missing'
+  | 'managed_original_missing'
+  | 'source_file_updated'
+  | 'review_due'
+  | 'low_quality_ocr';
+
 export interface KnowledgeSourceView {
   id: string;
   displayName?: string;
@@ -230,6 +239,41 @@ export interface KnowledgeSourceView {
   ingestSuggestion?: string;
   ingestPosition?: ChunkPosition;
   searchStatus: KnowledgeSearchStatus;
+  freshnessStatus?: KnowledgeFreshnessStatus;
+  freshnessReason?: KnowledgeFreshnessReason;
+}
+
+export interface KnowledgeTeamBindingItem {
+  workspaceId: string;
+  agentId: string;
+  teamName: string;
+  bound: boolean;
+  knowledgeBaseIds: string[];
+}
+
+export interface KnowledgeTeamBindingsResponse {
+  kbId: string;
+  kbName: string;
+  effectiveTiming: 'next_session' | string;
+  teams: KnowledgeTeamBindingItem[];
+}
+
+export interface KbExtractToMemoryResult {
+  candidate: {
+    id: string;
+    text: string;
+    flags: string[];
+    status: string;
+    sourceKind?: string;
+    evidenceRef?: string;
+    kbEvidence?: {
+      evidenceRef: string;
+      kbId: string;
+      sourceId: string;
+      sourceContentHash?: string;
+      capturedAtMs?: number;
+    };
+  };
 }
 
 export interface IngestJob {

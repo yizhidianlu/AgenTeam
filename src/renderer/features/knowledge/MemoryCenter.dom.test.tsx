@@ -234,20 +234,65 @@ it('undoes a round preserving locks', async () => {
   expect(await screen.findByText(/保留 1 条锁定项/)).toBeTruthy();
 });
 it.each(['Claude', '其他'])('previews %s imports', async (name) => {
+  const backend = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'memory_center' && args?.request?.action === 'external_archive_import') {
+      return args.request.previewOnly
+        ? {
+            previewOnly: true,
+            conversations: [
+              {
+                archiveId: 'arch_0123456789abcdef',
+                platform: 'claude',
+                title: 'Claude 对话',
+                startedAtMs: 1,
+                updatedAtMs: 1,
+                messageCount: 2,
+              },
+            ],
+            diagnostics: [],
+          }
+        : {
+            importId: 'imp-1',
+            addedConversations: 1,
+            updatedConversations: 0,
+            unchangedConversations: 0,
+            totalConversations: 1,
+            archiveIds: ['arch_0123456789abcdef'],
+            diagnostics: [],
+          };
+    }
+    if (cmd === 'memory_center' && args?.request?.action === 'external_archive_list') {
+      return { items: [], nextCursor: null, total: 0, platformCounts: {} };
+    }
+    return backend(cmd, args);
+  });
   render(<MemoryCenter />);
   await click('＋ 导入');
   await click(name);
-  if (name === 'Claude') await click('导出文件');
-  else {
+  if (name === 'Claude') {
+    await click('导出文件');
+    await click('选择导出文件');
+    await click('预览');
+    await action('external_archive_import');
+    await click('存入归档');
+    await waitFor(() =>
+      expect(
+        invoke.mock.calls.some(
+          ([, a]) => a?.request?.action === 'external_archive_import' && a.request.previewOnly === false,
+        ),
+      ).toBe(true),
+    );
+  } else {
     expect(screen.queryByText('导出文件')).toBeNull();
     fireEvent.change(screen.getByLabelText('粘贴记忆'), {
       target: { value: 'tea' },
     });
+    await click('预览');
+    await action('external_preview');
+    await click('加入待确认');
+    await action('external_stage');
   }
-  await click('预览');
-  await action('external_preview');
-  await click('加入待确认');
-  await action('external_stage');
 });
 it('filters Plaud and resumes a paused feed', async () => {
   render(<MemoryCenter />);
@@ -346,8 +391,8 @@ it('preflights forget and sends the file revision only after confirmation', asyn
 });
 it('keeps mail direct-only and gates archive search while locked', async () => {
   render(<MemoryCenter />);
-  await click('导入记录');
-  expect((screen.getByPlaceholderText('搜索原文') as HTMLInputElement).disabled).toBe(true);
+  await click('其他 AI');
+  expect((screen.getByLabelText('搜索原文') as HTMLInputElement).disabled).toBe(true);
   await click('外部插件');
   await click('Plaud');
   await screen.findByText('录音');
@@ -357,7 +402,7 @@ it('keeps mail direct-only and gates archive search while locked', async () => {
   await screen.findByText('实时直查 · 不落本地');
   expect(screen.queryByText('录音')).toBeNull();
   await click('智能体记忆');
-  expect(screen.getByPlaceholderText('搜索原文')).toBeTruthy();
+  expect(screen.getByLabelText('搜索原文')).toBeTruthy();
 });
 
 it('allows no team for ungranted sources', async () => {
@@ -419,13 +464,19 @@ it('keeps unlocked profile sections unlocked', async () => {
     request: expect.objectContaining({ action: 'edit', locked: false }),
   });
 });
-it('does not offer impossible team feed scope changes', async () => {
+it('toggles single feed item self_only via source_item_set_visibility without calling scope', async () => {
   render(<MemoryCenter />);
   await click('外部插件');
   await click('Plaud');
   await click('录音');
   await screen.findByText('存入知识库');
-  expect(screen.queryByText('仅自己')).toBeNull();
+  const selfOnlySwitch = screen.getByRole('switch', { name: '仅自己' });
+  fireEvent.click(selfOnlySwitch);
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith('memory_center', {
+      request: { action: 'source_item_set_visibility', id: 'feed', visibility: 'self_only' },
+    }),
+  );
   expect(invoke.mock.calls.some(([, a]) => a?.request?.action === 'scope')).toBe(false);
 });
 it('keeps catalog rows without editable metadata read-only', async () => {
@@ -847,6 +898,23 @@ it('clears SWR cache and hides unlocked content immediately upon vault lock', as
     if (blockRefresh) {
       return new Promise(() => {});
     }
+    if (cmd === 'memory_center' && args?.request?.action === 'external_archive_list') {
+      return {
+        items: [
+          {
+            archiveId: 'arch_0123456789abcdef',
+            platform: 'chatgpt',
+            title: '普通文本',
+            startedAtMs: 1,
+            updatedAtMs: 1,
+            messageCount: 1,
+          },
+        ],
+        nextCursor: null,
+        total: 1,
+        platformCounts: { chatgpt: 1 },
+      };
+    }
     const res = await backend(cmd, args);
     if (cmd === 'memory_center' && args?.request?.action === 'privacy') {
       return { ...res, locked: vaultLocked, protected: true };
@@ -855,7 +923,7 @@ it('clears SWR cache and hides unlocked content immediately upon vault lock', as
   });
 
   const first = render(<MemoryCenter />);
-  await click('导入记录');
+  await click('其他 AI');
   expect(await screen.findByText('普通文本')).toBeTruthy();
 
   await click('⋯');
@@ -910,11 +978,28 @@ it('ignores a stale in-flight unlocked bootstrap that resolves after vault lock'
       }
       return unlockedPayload;
     }
+    if (cmd === 'memory_center' && args?.request?.action === 'external_archive_list') {
+      return {
+        items: [
+          {
+            archiveId: 'arch_0123456789abcdef',
+            platform: 'chatgpt',
+            title: '普通文本',
+            startedAtMs: 1,
+            updatedAtMs: 1,
+            messageCount: 1,
+          },
+        ],
+        nextCursor: null,
+        total: 1,
+        platformCounts: { chatgpt: 1 },
+      };
+    }
     return {};
   });
 
   render(<MemoryCenter />);
-  await click('导入记录');
+  await click('其他 AI');
   expect(await screen.findByText('普通文本')).toBeTruthy();
 
   // Trigger a second in-flight bootstrap while unlocked

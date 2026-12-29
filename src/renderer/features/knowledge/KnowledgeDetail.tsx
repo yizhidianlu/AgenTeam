@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useTranslation } from 'react-i18next';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 
+import CustomSelect from '@/components/CustomSelect';
 import {
   ArrowLeftIcon,
   FolderIcon,
@@ -12,6 +13,7 @@ import {
   UploadIcon,
 } from '@/components/icons';
 import { useToast } from '@/components/Toast';
+import { useConfigDataOptional } from '@/config/useConfigData';
 
 import { knowledgeClient, knowledgeErrorCode } from './knowledgeClient';
 import KnowledgeOrganizeTab from './KnowledgeOrganizeTab';
@@ -20,7 +22,13 @@ import KnowledgeSettingsTab from './KnowledgeSettingsTab';
 import KnowledgeSourcesTab from './KnowledgeSourcesTab';
 import KnowledgeWikiTab from './KnowledgeWikiTab';
 import SourceDetailDrawer from './SourceDetailDrawer';
-import type { KnowledgeBaseRecord, KnowledgeChangeEvent, KnowledgeSourceView, OrganizePlan } from './types';
+import type {
+  KnowledgeBaseRecord,
+  KnowledgeChangeEvent,
+  KnowledgeSourceView,
+  KnowledgeTeamBindingsResponse,
+  OrganizePlan,
+} from './types';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 export type KnowledgeDetailTab = 'sources' | 'search' | 'wiki' | 'organize' | 'settings';
@@ -53,6 +61,7 @@ export default function KnowledgeDetail({
   onDeleted,
 }: KnowledgeDetailProps) {
   const { t } = useTranslation('launcher');
+  const config = useConfigDataOptional();
   const toast = useToast();
   const toastRef = useRef(toast);
   useLayoutEffect(() => {
@@ -69,6 +78,18 @@ export default function KnowledgeDetail({
   const [sources, setSources] = useState<KnowledgeSourceView[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [organizePlans, setOrganizePlans] = useState<OrganizePlan[]>([]);
+  const [teamBindings, setTeamBindings] = useState<KnowledgeTeamBindingsResponse | null>(null);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
+  const [draftWorkspaceIds, setDraftWorkspaceIds] = useState<string[]>([]);
+  const [savingTeams, setSavingTeams] = useState(false);
+  const [pendingWidenWorkspaceIds, setPendingWidenWorkspaceIds] = useState<string[] | null>(null);
+  const [extractDraft, setExtractDraft] = useState<{
+    sourceId: string;
+    chunkId?: string;
+    text: string;
+    owner: string;
+  } | null>(null);
+  const [extracting, setExtracting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -87,12 +108,13 @@ export default function KnowledgeDetail({
   const reload = useCallback(async () => {
     const seq = ++loadSeq.current;
     try {
-      const [bases, sourceList, categoryList, planList, wikiPages] = await Promise.all([
+      const [bases, sourceList, categoryList, planList, wikiPages, bindingsRes] = await Promise.all([
         knowledgeClient.list(),
         knowledgeClient.listSourceViews(kbId),
         knowledgeClient.listCategories(kbId),
         knowledgeClient.listOrganizePlans(kbId).catch(() => [] as OrganizePlan[]),
         embedded ? knowledgeClient.listWikiPages(kbId).catch(() => []) : [],
+        knowledgeClient.getTeamBindings(kbId).catch(() => null),
       ]);
       if (!mounted.current || loadSeq.current !== seq) return;
       const found = bases.find((item) => item.id === kbId) ?? null;
@@ -105,6 +127,9 @@ export default function KnowledgeDetail({
       setSources(sourceList);
       setCategories(categoryList);
       setOrganizePlans(Array.isArray(planList) ? planList : []);
+      if (bindingsRes && Array.isArray(bindingsRes.teams)) {
+        setTeamBindings(bindingsRes);
+      }
       setLoadFailed(false);
       setLoading(false);
     } catch {
@@ -256,6 +281,84 @@ export default function KnowledgeDetail({
     }
     for (const folder of folders) await knowledgeClient.scanLinkedFolder(kbId, folder.path);
   }
+  const ownerOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: 'user', label: t('memory.ui.user') },
+    ];
+    const seen = new Set<string>(['user']);
+    for (const team of teamBindings?.teams ?? []) {
+      const value = `team:${team.workspaceId}`;
+      if (!seen.has(value)) {
+        seen.add(value);
+        opts.push({ value, label: team.teamName });
+      }
+    }
+    for (const project of config?.projects ?? []) {
+      const value = `team:${project.id}`;
+      if (!seen.has(value)) {
+        seen.add(value);
+        const agentName = config?.config.agents?.find((a) => a.id === project.agentId)?.name;
+        opts.push({ value, label: agentName || project.name });
+      }
+    }
+    return opts;
+  }, [teamBindings, config, t]);
+
+  async function saveTeamBindings(workspaceIds: string[], confirmWidenScope: boolean) {
+    setSavingTeams(true);
+    try {
+      const res = await knowledgeClient.setTeamBindings(kbId, {
+        workspaceIds,
+        confirmWidenScope,
+      });
+      if (!mounted.current) return;
+      if (res && Array.isArray(res.teams)) {
+        setTeamBindings(res);
+      }
+      setTeamModalOpen(false);
+      setPendingWidenWorkspaceIds(null);
+      toastRef.current.success(t('memory.ui.next'));
+    } catch (error) {
+      if (!mounted.current) return;
+      const code = knowledgeErrorCode(error);
+      if (code === 'KB_ACCESS_DENIED' && !confirmWidenScope) {
+        setPendingWidenWorkspaceIds(workspaceIds);
+        return;
+      }
+      toastRef.current.error(
+        t(`knowledge.errors.${code}`, { defaultValue: t('knowledge.errors.unknown') }),
+      );
+    } finally {
+      if (mounted.current) setSavingTeams(false);
+    }
+  }
+
+  async function submitExtractToMemory() {
+    if (!extractDraft || !extractDraft.text.trim() || extracting) return;
+    setExtracting(true);
+    try {
+      await knowledgeClient.extractToMemory({
+        kbId,
+        sourceId: extractDraft.sourceId,
+        ...(extractDraft.chunkId ? { chunkId: extractDraft.chunkId } : {}),
+        proposedText: extractDraft.text.trim(),
+        proposedOwner: extractDraft.owner,
+      });
+      if (!mounted.current) return;
+      setExtractDraft(null);
+      toastRef.current.success(t('memory.ui.kbExtractSuccess'));
+    } catch (error) {
+      if (!mounted.current) return;
+      toastRef.current.error(
+        t(`knowledge.errors.${knowledgeErrorCode(error)}`, {
+          defaultValue: t('knowledge.errors.unknown'),
+        }),
+      );
+    } finally {
+      if (mounted.current) setExtracting(false);
+    }
+  }
+
   const tabs: Array<{
     id: KnowledgeDetailTab;
     label: string;
@@ -412,7 +515,35 @@ export default function KnowledgeDetail({
           )}
         </div>
 
-        {bindings}
+        {bindings ??
+          (teamBindings && (
+            <div className="hero-meta-bar" data-testid="kb-team-bindings-bar">
+              <span>{t('memory.ui.useTeams')}</span>
+              {teamBindings.teams.filter((item) => item.bound).length > 0 ? (
+                teamBindings.teams
+                  .filter((item) => item.bound)
+                  .map((item) => (
+                    <span className="team-pill" key={item.workspaceId}>
+                      {item.teamName}
+                    </span>
+                  ))
+              ) : (
+                <span className="mut">{t('memory.ui.kbNoBindings')}</span>
+              )}
+              <button
+                type="button"
+                className="btn sm ml-auto"
+                onClick={() => {
+                  setDraftWorkspaceIds(
+                    teamBindings.teams.filter((item) => item.bound).map((item) => item.workspaceId),
+                  );
+                  setTeamModalOpen(true);
+                }}
+              >
+                {t('memory.ui.manageTeams')}
+              </button>
+            </div>
+          ))}
         <div
           role="tablist"
           aria-label={t('knowledge.detail.tabsLabel')}
@@ -485,6 +616,14 @@ export default function KnowledgeDetail({
             onInspectHit={(sourceId, chunkId) =>
               setDrawer({ sourceId, initialTab: 'chunks', highlightChunkId: chunkId })
             }
+            onExtractHit={(hit) =>
+              setExtractDraft({
+                sourceId: hit.sourceId,
+                chunkId: hit.chunkId,
+                text: hit.snippet,
+                owner: 'user',
+              })
+            }
           />
         ) : tab === 'wiki' ? (
           <KnowledgeWikiTab kb={kb} onMutated={reload} />
@@ -502,9 +641,164 @@ export default function KnowledgeDetail({
           approvedCategories={categories}
           initialTab={drawer.initialTab}
           highlightChunkId={drawer.highlightChunkId}
+          onExtractToMemory={(draft) =>
+            setExtractDraft({
+              sourceId: draft.sourceId,
+              chunkId: draft.chunkId,
+              text: draft.text,
+              owner: 'user',
+            })
+          }
           onClose={() => setDrawer(null)}
           onMutated={reload}
         />
+      )}
+
+      {teamModalOpen && teamBindings && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('memory.ui.manageTeams')}
+        >
+          <div className="mcard w-full max-w-md space-y-3 bg-[var(--paper-elevated)] p-5 shadow-xl">
+            <h2 className="text-base font-semibold text-[var(--ink)]">{t('memory.ui.manageTeams')}</h2>
+            <div className="flex max-h-60 flex-col gap-2 overflow-y-auto">
+              {teamBindings.teams.length === 0 ? (
+                <p className="mut text-xs">{t('memory.ui.noTeams')}</p>
+              ) : (
+                teamBindings.teams.map((team) => {
+                  const checked = draftWorkspaceIds.includes(team.workspaceId);
+                  return (
+                    <label
+                      key={team.workspaceId}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]"
+                    >
+                      <span className="truncate">{team.teamName}</span>
+                      <input
+                        type="checkbox"
+                        aria-label={team.teamName}
+                        checked={checked}
+                        onChange={(e) =>
+                          setDraftWorkspaceIds((prev) =>
+                            e.target.checked
+                              ? [...prev, team.workspaceId]
+                              : prev.filter((id) => id !== team.workspaceId),
+                          )
+                        }
+                      />
+                    </label>
+                  );
+                })
+              )}
+            </div>
+            <p className="mut text-xs">{t('memory.ui.next')}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={savingTeams}
+                onClick={() => setTeamModalOpen(false)}
+              >
+                {t('memory.ui.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn sm pri"
+                disabled={savingTeams}
+                onClick={() => void saveTeamBindings(draftWorkspaceIds, false)}
+              >
+                {t('memory.ui.saveTeams')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingWidenWorkspaceIds && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('memory.ui.widenScopeTitle')}
+        >
+          <div className="mcard w-full max-w-md space-y-3 bg-[var(--paper-elevated)] p-5 shadow-xl">
+            <h2 className="text-base font-semibold text-[var(--ink)]">{t('memory.ui.widenScopeTitle')}</h2>
+            <p className="text-sm text-[var(--ink-secondary)]">{t('memory.ui.widenScopeDesc')}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={savingTeams}
+                onClick={() => setPendingWidenWorkspaceIds(null)}
+              >
+                {t('memory.ui.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn sm pri"
+                disabled={savingTeams}
+                onClick={() => void saveTeamBindings(pendingWidenWorkspaceIds, true)}
+              >
+                {t('memory.ui.widenScopeConfirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {extractDraft && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('memory.ui.extractToMemory')}
+        >
+          <div className="mcard w-full max-w-lg space-y-3 bg-[var(--paper-elevated)] p-5 shadow-xl">
+            <h2 className="text-base font-semibold text-[var(--ink)]">
+              {t('memory.ui.extractToMemory')}
+            </h2>
+            <p className="font-mono text-xs text-[var(--ink-muted)]">
+              kb://{kbId}/{extractDraft.sourceId}
+            </p>
+            <textarea
+              rows={4}
+              value={extractDraft.text}
+              onChange={(e) =>
+                setExtractDraft((prev) => (prev ? { ...prev, text: e.target.value } : null))
+              }
+              className="w-full rounded-lg border border-[var(--line-strong)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            />
+            <div className="flex items-center justify-between gap-3">
+              <CustomSelect
+                ariaLabel={t('memory.ui.chooseOwner')}
+                value={extractDraft.owner}
+                options={ownerOptions}
+                onChange={(owner) =>
+                  setExtractDraft((prev) => (prev ? { ...prev, owner } : null))
+                }
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={extracting}
+                  onClick={() => setExtractDraft(null)}
+                >
+                  {t('memory.ui.cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn sm pri"
+                  disabled={extracting || !extractDraft.text.trim()}
+                  onClick={() => void submitExtractToMemory()}
+                >
+                  {t('memory.ui.stage')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

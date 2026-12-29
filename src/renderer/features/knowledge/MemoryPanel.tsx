@@ -5,7 +5,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { knowledgeClient } from './knowledgeClient';
 import { memoryCurator, type MemoryUndoReceipt } from './memoryCurator';
-import { lockMemoryVault } from './memoryModel';
+import {
+  lockMemoryVault,
+  type AutoRoundItem,
+  type AutoRoundUndoReceipt,
+} from './memoryModel';
 import { useKnowledgeChangeSubscription } from './useKnowledgeEvents';
 
 type Tab = 'activity' | 'privacy';
@@ -101,6 +105,8 @@ export function Panel({
   const { t } = useTranslation('launcher');
   const l = useLabels();
   const [history, setHistory] = useState<History>();
+  const [autoRounds, setAutoRounds] = useState<AutoRoundItem[]>([]);
+  const [autoUndoReceipt, setAutoUndoReceipt] = useState<AutoRoundUndoReceipt>();
   const [privacy, setPrivacy] = useState<Privacy>();
   const [feeds, setFeeds] = useState<Awaited<ReturnType<typeof knowledgeClient.listFeeds>>>([]);
   const [busy, wait] = useState(false);
@@ -115,8 +121,23 @@ export function Panel({
     show(undefined);
     try {
       if (tab === 'activity') {
-        const h = await memoryCurator.history();
-        if (seq === generation.current) setHistory(h);
+        const [h, recent] = await Promise.all([
+          memoryCurator.history().catch(() => undefined),
+          policy
+            ? Promise.resolve(undefined)
+            : command<{ items?: AutoRoundItem[] }>({ action: 'recent_changes' }).catch(
+                () => undefined,
+              ),
+        ]);
+        if (seq === generation.current) {
+          if (h) setHistory(h);
+          setAutoRounds(Array.isArray(recent?.items) ? recent.items : []);
+          if (!h && !recent) {
+            ready(false);
+            fail('failed');
+            return;
+          }
+        }
       } else if (tab === 'privacy') {
         const [p, f] = await Promise.all([
           command<Privacy>({ action: 'privacy' }),
@@ -138,7 +159,7 @@ export function Panel({
         fail('failed');
       }
     }
-  }, [tab]);
+  }, [tab, policy]);
   useEffect(() => {
     const token = generation;
     void refresh();
@@ -247,9 +268,9 @@ export function Panel({
           <p className="whitespace-pre-wrap break-words">{detail}</p>
         </dialog>
       )}
-      {loaded && history && (
+      {loaded && (history || autoRounds.length > 0) && (
         <>
-          {policy ? (
+          {policy && history ? (
             <div className={row}>
               <label>
                 {l('budget')} {history.used} /{' '}
@@ -294,6 +315,100 @@ export function Panel({
             </div>
           ) : (
             <>
+              {autoUndoReceipt && (
+                <div role="status" className="mcard compact mb-3 flex flex-col gap-1.5">
+                  <p className="text-sm font-medium num">
+                    {t('memory.ui.autoRoundUndoSummary', {
+                      undone: autoUndoReceipt.undoneBlocks,
+                      locked: autoUndoReceipt.skippedUserLocked.length,
+                      external: autoUndoReceipt.skippedExternalEdits.length,
+                      conflicts: autoUndoReceipt.conflicts.length,
+                    })}
+                  </p>
+                  {autoUndoReceipt.skippedUserLocked.length > 0 && (
+                    <p className="text-xs text-[var(--ink-secondary)]">
+                      {l('skippedUserLocked')}：{autoUndoReceipt.skippedUserLocked.join(' · ')}
+                    </p>
+                  )}
+                  {autoUndoReceipt.skippedExternalEdits.length > 0 && (
+                    <p className="text-xs text-[var(--ink-secondary)]">
+                      {t('memory.ui.skippedExternalEdits')}：
+                      {autoUndoReceipt.skippedExternalEdits.join(' · ')}
+                    </p>
+                  )}
+                  {autoUndoReceipt.conflicts.length > 0 && (
+                    <p className="text-xs text-[var(--error)]">
+                      {l('conflicts')}：{autoUndoReceipt.conflicts.join(' · ')}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {autoRounds.length > 0 && (
+                <div className="card-stack mb-4">
+                  {autoRounds.map((round) => {
+                    const kindLabel =
+                      round.kind === 'memory_gardener'
+                        ? t('memory.ui.roundKindGardener')
+                        : round.kind === 'memory_molt'
+                          ? t('memory.ui.roundKindMolt')
+                          : t('memory.ui.roundKindAutoUpdate');
+                    return (
+                      <article className="mcard compact flex flex-col gap-2" key={round.roundId}>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <strong className="text-sm font-semibold">{round.teamName}</strong>
+                          <span className="chip-tag">{kindLabel}</span>
+                          {round.undone && (
+                            <span className="chip-tag ro">{t('memory.ui.roundUndone')}</span>
+                          )}
+                          <div className="sp flex-1" />
+                          <span className="mut text-xs num">
+                            {new Date(round.finishedAt ?? round.startedAt).toLocaleString()}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={busy || round.undone}
+                            onClick={() =>
+                              void change(async () => {
+                                const res = await command<AutoRoundUndoReceipt>({
+                                  action: 'undo_auto_round',
+                                  roundId: round.roundId,
+                                });
+                                setAutoUndoReceipt(res);
+                              })
+                            }
+                          >
+                            {l('undo')}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)] num">
+                          <span>
+                            {t('memory.ui.roundCounts', {
+                              added: round.addedCount,
+                              updated: round.updatedCount,
+                            })}
+                          </span>
+                          <span>
+                            {t('memory.ui.roundRestoredLocks', { count: round.restoredLocks })}
+                          </span>
+                        </div>
+                        {round.undoReceipt && (
+                          <p className="mut text-xs num">
+                            {t('memory.ui.autoRoundUndoSummary', {
+                              undone: round.undoReceipt.undoneBlocks,
+                              locked: round.undoReceipt.skippedUserLocked.length,
+                              external: round.undoReceipt.skippedExternalEdits.length,
+                              conflicts: round.undoReceipt.conflicts.length,
+                            })}
+                          </p>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
               {receipt && <p>{t('memory.ui.receipt', { locked: receipt.skippedUserLocked.length })}</p>}
               {receipt && (
                 <div role="status">
@@ -305,7 +420,7 @@ export function Panel({
                           {receipt[key]
                             .map(
                               (id) =>
-                                history.rounds.flatMap((r) => r.changes).find((c) => c.id === id)?.after
+                                history?.rounds.flatMap((r) => r.changes).find((c) => c.id === id)?.after
                                   .text ?? l('unavailable'),
                             )
                             .join(' · ')}
@@ -314,8 +429,8 @@ export function Panel({
                   )}
                 </div>
               )}
-              {!history.rounds.length && <p>{l('empty')}</p>}
-              {history.rounds.map((r) => (
+              {!autoRounds.length && !(history?.rounds.length ?? 0) && <p>{l('empty')}</p>}
+              {history?.rounds.map((r) => (
                 <article key={r.roundId}>
                   <div className={row}>
                     <strong className="flex-1">{new Date(r.at).toLocaleString()}</strong>

@@ -1,4 +1,3 @@
-import { patchAgentConfig } from '@/config/services/agentConfigService';
 import { curatorAgentOptions } from './curatorAgentOptions';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -36,7 +35,7 @@ export default function KnowledgeHome({
   closeSheet,
 }: KnowledgeHomeProps) {
   const { t, i18n } = useTranslation('launcher');
-  const { config, projects, refreshConfig } = useConfig();
+  const { config, projects } = useConfig();
   const toast = useToast();
   const toastRef = useRef(toast);
   useLayoutEffect(() => {
@@ -264,41 +263,7 @@ export default function KnowledgeHome({
               </div>
             </div>
           ) : current ? (
-            detail(
-              current.id,
-              <div className="mem-bindings flex max-h-24 shrink-0 flex-wrap items-center gap-2 overflow-auto py-1 text-xs">
-                <span>{t('memory.ui.useTeams')}</span>
-                {available.map((team) => {
-                  const ids = agents.find((agent) => agent.id === team.id)?.knowledgeBaseIds ?? [];
-                  const bound = ids.includes(current.id);
-                  return (
-                    <button
-                      key={team.id}
-                      aria-pressed={bound}
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          await patchAgentConfig(team.id, {
-                            knowledgeBaseIds: bound
-                              ? ids.filter((id) => id !== current.id)
-                              : [...ids, current.id],
-                          });
-                          await refreshConfig();
-                        } catch {
-                          toast.error(t('knowledge.errors.unknown'));
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {team.name}
-                    </button>
-                  );
-                })}
-                <span className="mut text-xs">{t('memory.ui.next')}</span>
-              </div>,
-            )
+            detail(current.id)
           ) : bases && bases.length > 0 ? (
             <div className="mem-scroll">
               <div className="mem-wrap">

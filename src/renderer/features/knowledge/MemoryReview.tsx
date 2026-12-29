@@ -8,13 +8,16 @@ import {
   profile,
   sections,
   type Data,
+  type ExternalArchiveImportPreview,
   type Preview,
   type Profile,
   type Row,
   type Run,
 } from './memoryModel';
+import { knowledgeErrorCode } from './knowledgeClient';
 // Official provider marks from the bundled model-icons collection.
 import claude from '@/assets/model-icons/claude-color.svg';
+import deepseek from '@/assets/model-icons/deepseek-color.svg';
 import gemini from '@/assets/model-icons/gemini-color.svg';
 import doubao from '@/assets/model-icons/doubao-color.svg';
 import qwen from '@/assets/model-icons/qwen-color.svg';
@@ -23,50 +26,146 @@ import openai from '@/assets/model-icons/openai.svg';
 const models: Record<string, string> = {
   ChatGPT: openai,
   Claude: claude,
+  'Chat Memo': '',
+  DeepSeek: deepseek,
   Gemini: gemini,
   qwen: qwen,
   doubao: doubao,
   other: '',
 };
 
-export function ImportWizard({ run }: { run: Run }) {
+const EXPORT_PACKAGE_PLATFORMS: Record<string, 'chatgpt' | 'claude' | 'chat_memo' | 'deepseek'> = {
+  ChatGPT: 'chatgpt',
+  Claude: 'claude',
+  'Chat Memo': 'chat_memo',
+  DeepSeek: 'deepseek',
+};
+
+function detectArchiveFormat(filePath: string): 'json' | 'md' {
+  return filePath.toLowerCase().endsWith('.md') ? 'md' : 'json';
+}
+
+export function ImportWizard({
+  run,
+  onArchiveImported,
+}: {
+  run: Run;
+  onArchiveImported?: () => void;
+}) {
   const { t } = useTranslation('launcher');
   const [source, choose] = useState('');
+  const [mode, setMode] = useState<'paste' | 'archive'>('paste');
   const [text, set] = useState('');
   const [path, file] = useState('');
   const [preview, show] = useState<Preview>();
+  const [archivePreview, setArchivePreview] = useState<ExternalArchiveImportPreview>();
   const [message, report] = useState('');
+  const exportPlatform = EXPORT_PACKAGE_PLATFORMS[source];
   const input = path ? { filePath: path } : { text };
   const fresh = preview?.items.filter((i) => !i.duplicateOf) ?? [];
+  const hasPreview = Boolean(preview || archivePreview);
+
   async function attempt(task: () => Promise<void>) {
     report('');
     try {
       await task();
-    } catch {
-      report(t('memory.ui.readError'));
+    } catch (err) {
+      const code = knowledgeErrorCode(err);
+      if (code === 'KB_ACCESS_DENIED') report(t('memory.ui.archiveLockedHint'));
+      else if (code === 'KB_LIMIT_EXCEEDED') report(t('knowledge.errors.KB_LIMIT_EXCEEDED'));
+      else report(t('memory.ui.readError'));
     }
   }
+
   return (
     <div className="flex flex-col gap-3">
       <div className="steps-bar">
         <span className={!source ? 'cur' : ''}>{t('memory.ui.choose')}</span>
         <span>→</span>
-        <span className={source && !preview ? 'cur' : ''}>{t('memory.ui.content')}</span>
+        <span className={source && !hasPreview ? 'cur' : ''}>{t('memory.ui.content')}</span>
         <span>→</span>
-        <span className={preview ? 'cur' : ''}>{t('memory.ui.previewTitle')}</span>
+        <span className={hasPreview ? 'cur' : ''}>{t('memory.ui.previewTitle')}</span>
       </div>
       <h2>
-        {!source ? t('memory.ui.choose') : !preview ? t('memory.ui.content') : t('memory.ui.previewTitle')}
+        {!source
+          ? t('memory.ui.choose')
+          : !hasPreview
+            ? t('memory.ui.content')
+            : t('memory.ui.previewTitle')}
       </h2>
       {!source ? (
         <div className="src-grid">
           {Object.entries(models).map(([name, icon]) => (
-            <button className="src-card" key={name} onClick={() => choose(name)}>
+            <button
+              className="src-card"
+              key={name}
+              onClick={() => {
+                choose(name);
+                setMode('paste');
+                file('');
+                set('');
+                show(undefined);
+                setArchivePreview(undefined);
+                report('');
+              }}
+            >
               {icon && <img width={22} height={22} alt="" src={icon} />}
               <span>{['qwen', 'doubao', 'other'].includes(name) ? t('memory.ui.' + name) : name}</span>
             </button>
           ))}
         </div>
+      ) : archivePreview ? (
+        <>
+          <p className="mut text-xs num">
+            {t('memory.ui.archiveImportPreviewStats', {
+              count: archivePreview.conversations.length,
+              diagnostics: archivePreview.diagnostics.length,
+            })}
+          </p>
+          {archivePreview.diagnostics.length > 0 && (
+            <div className="mcard compact warn-accent text-xs">
+              {archivePreview.diagnostics.map((d, idx) => (
+                <p key={idx}>
+                  {d.code}
+                  {d.fileName ? ` · ${d.fileName}` : ''}
+                </p>
+              ))}
+            </div>
+          )}
+          <div className="card-stack max-h-64 overflow-y-auto">
+            {archivePreview.conversations.map((conv) => (
+              <article className="mcard compact" key={conv.archiveId}>
+                <div className="flex items-center justify-between gap-2">
+                  <strong className="truncate text-sm font-medium">{conv.title}</strong>
+                  <span className="mut text-xs num">
+                    {t('memory.ui.archiveMessagesCount', { count: conv.messageCount })}
+                  </span>
+                </div>
+              </article>
+            ))}
+          </div>
+          <div className="flex justify-end gap-2">
+            <button className="btn sm" onClick={() => setArchivePreview(undefined)}>
+              {t('memory.ui.back')}
+            </button>
+            <button
+              disabled={!archivePreview.conversations.length || !exportPlatform}
+              className="btn sm pri mem-primary"
+              onClick={() =>
+                void run(async () => {
+                  await center('external_archive_import', {
+                    ...(path ? { filePath: path, format: detectArchiveFormat(path) } : { text, format: 'json' }),
+                    platform: exportPlatform,
+                    previewOnly: false,
+                  });
+                  onArchiveImported?.();
+                })
+              }
+            >
+              {t('memory.ui.saveToArchive')}
+            </button>
+          </div>
+        </>
       ) : preview ? (
         <>
           <p className="mut text-xs num">
@@ -109,13 +208,14 @@ export function ImportWizard({ run }: { run: Run }) {
         </>
       ) : (
         <>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               className="btn sm"
               onClick={() => {
                 choose('');
                 file('');
                 set('');
+                setMode('paste');
                 report('');
               }}
             >
@@ -124,30 +224,80 @@ export function ImportWizard({ run }: { run: Run }) {
             <span className="chip-tag ro">
               {['qwen', 'doubao', 'other'].includes(source) ? t('memory.ui.' + source) : source}
             </span>
-            {source === 'Claude' && (
-              <button
-                className="btn sm"
-                onClick={() =>
-                  void attempt(async () => {
-                    const p = await open({
-                      multiple: false,
-                      filters: [{ name: 'Claude', extensions: ['zip', 'json', 'md'] }],
-                    });
-                    if (typeof p === 'string') file(p);
-                  })
-                }
-              >
-                {t('memory.ui.file')}
-              </button>
+            {exportPlatform && (
+              <div className="pills mem-pills ml-auto" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'paste'}
+                  aria-pressed={mode === 'paste'}
+                  className="pill"
+                  onClick={() => {
+                    setMode('paste');
+                    file('');
+                    report('');
+                  }}
+                >
+                  {t('memory.ui.paste')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'archive'}
+                  aria-pressed={mode === 'archive'}
+                  className="pill"
+                  onClick={() => {
+                    setMode('archive');
+                    report('');
+                  }}
+                >
+                  {t('memory.ui.file')}
+                </button>
+              </div>
             )}
           </div>
-          {path ? (
-            <div className="mcard compact flex items-center justify-between gap-2">
-              <span className="mem-card-src">{path}</span>
-              <button className="btn sm" onClick={() => file('')}>
-                {t('memory.ui.pasteInstead')}
-              </button>
-            </div>
+          {mode === 'archive' && exportPlatform ? (
+            <>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() =>
+                    void attempt(async () => {
+                      const p = await open({
+                        multiple: false,
+                        filters: [{ name: source, extensions: ['zip', 'json', 'md'] }],
+                      });
+                      if (typeof p === 'string') file(p);
+                    })
+                  }
+                >
+                  {t('memory.ui.chooseExportFile')}
+                </button>
+                {path && <span className="mem-card-src">{path}</span>}
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="btn pri mem-primary"
+                  disabled={!path}
+                  onClick={() =>
+                    void attempt(async () =>
+                      setArchivePreview(
+                        await center<ExternalArchiveImportPreview>('external_archive_import', {
+                          filePath: path,
+                          format: detectArchiveFormat(path),
+                          platform: exportPlatform,
+                          previewOnly: true,
+                        }),
+                      ),
+                    )
+                  }
+                >
+                  {t('memory.ui.preview')}
+                </button>
+              </div>
+            </>
           ) : (
             <>
               <button
@@ -168,19 +318,19 @@ export function ImportWizard({ run }: { run: Run }) {
                 value={text}
                 onChange={(e) => set(e.target.value)}
               />
+              <div className="flex justify-end">
+                <button
+                  className="btn pri mem-primary"
+                  disabled={!text.trim()}
+                  onClick={() =>
+                    void attempt(async () => show(await center<Preview>('external_preview', { text })))
+                  }
+                >
+                  {t('memory.ui.preview')}
+                </button>
+              </div>
             </>
           )}
-          <div className="flex justify-end">
-            <button
-              className="btn pri mem-primary"
-              disabled={!path && !text.trim()}
-              onClick={() =>
-                void attempt(async () => show(await center<Preview>('external_preview', input)))
-              }
-            >
-              {t('memory.ui.preview')}
-            </button>
-          </div>
         </>
       )}
       {message && (
@@ -200,10 +350,11 @@ export function queue(data: Data) {
       text: c.text,
       kind: 'external',
       unsafe: c.flags.length > 0,
-      decide: (yes: boolean, owner: string) =>
+      decide: (yes: boolean, owner: string, confirmWidenScope?: boolean) =>
         center(yes ? 'candidate_approve' : 'candidate_dismiss', {
           id: c.id,
           owner,
+          ...(confirmWidenScope ? { confirmWidenScope: true } : {}),
         }),
     })),
     ...data.rows
@@ -213,7 +364,12 @@ export function queue(data: Data) {
         text: r.text || r.title,
         kind: 'source',
         unsafe: false,
-        decide: (yes: boolean, owner: string) => center(yes ? 'approve' : 'dismiss', { id: r.id, owner }),
+        decide: (yes: boolean, owner: string, confirmWidenScope?: boolean) =>
+          center(yes ? 'approve' : 'dismiss', {
+            id: r.id,
+            owner,
+            ...(confirmWidenScope ? { confirmWidenScope: true } : {}),
+          }),
       })),
     ...(global && !global.rolledBack && !global.conflict
       ? data.proposals.map(({ operationId, section, text }) => ({
@@ -243,6 +399,7 @@ export function Review({
   inspect,
   filter,
   setFilter,
+  onWidenScope,
 }: {
   data: Data;
   run: Run;
@@ -250,6 +407,7 @@ export function Review({
   inspect: (value: string) => void;
   filter: string;
   setFilter: (v: string) => void;
+  onWidenScope?: (retry: () => Promise<unknown>) => void;
 }) {
   const { t } = useTranslation('launcher');
   const [owners, assign] = useState<Record<string, string>>({});
@@ -335,7 +493,19 @@ export function Review({
                   <button
                     disabled={!valid(i)}
                     className="btn sm pri mem-primary"
-                    onClick={() => void run(() => i.decide(true, owners[i.id]))}
+                    onClick={() =>
+                      void run(async () => {
+                        try {
+                          await i.decide(true, owners[i.id]);
+                        } catch (err) {
+                          if (knowledgeErrorCode(err) === 'KB_ACCESS_DENIED' && onWidenScope) {
+                            onWidenScope(() => i.decide(true, owners[i.id], true));
+                            return;
+                          }
+                          throw err;
+                        }
+                      })
+                    }
                   >
                     {t('memory.ui.approve')}
                   </button>

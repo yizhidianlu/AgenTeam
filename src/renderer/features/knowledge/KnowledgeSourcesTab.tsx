@@ -523,6 +523,18 @@ export default function KnowledgeSourcesTab({
                           </span>
                         )}
 
+                        {source.freshnessStatus === 'original_missing' && (
+                          <span className="chip-tag err">
+                            {t('knowledge.sources.freshness.original_missing')}
+                          </span>
+                        )}
+
+                        {source.freshnessStatus === 'needs_review' && (
+                          <span className="chip-tag warn">
+                            {t('knowledge.sources.freshness.needs_review')}
+                          </span>
+                        )}
+
                         {cat && (
                           <span className="inline-flex items-center gap-1 rounded-md bg-[var(--paper-inset)] px-1.5 py-0.5 text-[var(--ink-secondary)]">
                             {categoryLocked && (
