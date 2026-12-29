@@ -1,15 +1,13 @@
 import {
   DEFAULT_APPEARANCE_MODE,
   DEFAULT_THEME_ID,
+  FIRST_RUN_APPEARANCE_MODE,
+  FIRST_RUN_THEME_ID,
   type AppearanceMode,
   type ThemeId,
 } from './theme';
 
-/** Default theme for brand-new installations entering first-run onboarding. */
-export const FIRST_RUN_THEME_ID: ThemeId = 'agenteam-light';
-
-/** Default appearance mode for brand-new installations entering first-run onboarding. */
-export const FIRST_RUN_APPEARANCE_MODE: AppearanceMode = 'light';
+export { FIRST_RUN_APPEARANCE_MODE, FIRST_RUN_THEME_ID } from './theme';
 
 /**
  * Keys that startup maintenance may write automatically before a fresh user
@@ -22,21 +20,30 @@ const SYSTEM_BOOTSTRAP_CONFIG_KEYS = new Set<string>([
   'themeOnboardingCompleted',
 ]);
 
-// The sidecar can migrate runtime preferences before the renderer seeds
-// onboarding. Only the exact empty v1 migration (including theme normalization)
-// is bootstrap data. A real agent, changed preference or extra key is history.
+// Only accept complete groups of automatic writes. A theme alone can be
+// history from an older install, so require a known startup writer too.
 const EMPTY_MIGRATION_KEYS = new Set([
   ...SYSTEM_BOOTSTRAP_CONFIG_KEYS,
+  'agentChannelIndependenceMigrationV1', 'mcpEnabledServers',
   'agentRuntimePreferenceSchemaVersion', 'agents', 'themeId', 'appearanceMode', 'themeSelectionExplicit',
 ]);
 
 function isEmptyRuntimeMigration(raw: Record<string, unknown>): boolean {
-  return raw.agentRuntimePreferenceSchemaVersion === 1
-    && Array.isArray(raw.agents) && raw.agents.length === 0
-    && raw.themeId === DEFAULT_THEME_ID
+  if (!Object.keys(raw).every(key => EMPTY_MIGRATION_KEYS.has(key))) return false;
+  if ('agentChannelIndependenceMigrationV1' in raw && raw.agentChannelIndependenceMigrationV1 !== true) return false;
+  const servers = raw.mcpEnabledServers;
+  if ('mcpEnabledServers' in raw && !(Array.isArray(servers)
+    && (servers.length === 0 || (servers.length === 1 && servers[0] === 'browser')))) return false;
+
+  const runtime = 'agentRuntimePreferenceSchemaVersion' in raw || 'agents' in raw;
+  if (runtime && !(raw.agentRuntimePreferenceSchemaVersion === 1
+    && Array.isArray(raw.agents) && raw.agents.length === 0)) return false;
+  const automatic = raw.agentChannelIndependenceMigrationV1 === true || Array.isArray(servers);
+  if (!automatic && !runtime) return false;
+  if (automatic && !('themeId' in raw || 'appearanceMode' in raw || 'themeSelectionExplicit' in raw)) return true;
+  return raw.themeId === DEFAULT_THEME_ID
     && raw.appearanceMode === DEFAULT_APPEARANCE_MODE
-    && raw.themeSelectionExplicit === false
-    && Object.keys(raw).every(key => EMPTY_MIGRATION_KEYS.has(key));
+    && raw.themeSelectionExplicit === false;
 }
 
 export interface LoadedThemeOnboardingState {

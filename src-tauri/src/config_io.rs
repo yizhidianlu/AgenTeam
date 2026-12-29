@@ -33,6 +33,8 @@ impl Default for ThemeBootstrapSelection {
 /// Mirrors isHistoricalDefault / DEFAULT_THEME_ID in src/shared/theme.ts.
 const HISTORICAL_DEFAULT_IDS: [&str; 2] = ["myagents-default", "agenteam-default"];
 const DEFAULT_THEME_ID: &str = "agenteam-warm";
+const FIRST_RUN_THEME_ID: &str = "agenteam-light";
+
 fn normalize_theme_fields(config: &mut serde_json::Value) {
     let Some(object) = config.as_object_mut() else {
         return;
@@ -46,7 +48,6 @@ fn normalize_theme_fields(config: &mut serde_json::Value) {
         .get("theme")
         .and_then(serde_json::Value::as_str)
         .filter(|value| matches!(*value, "system" | "light" | "dark"));
-    let appearance_mode = current_mode.or(legacy_mode).unwrap_or("system").to_owned();
 
     // Legacy and retired Theme IDs map to their current IDs;
     // keep in step with LEGACY_THEME_IDS in src/shared/theme.ts.
@@ -70,7 +71,20 @@ fn normalize_theme_fields(config: &mut serde_json::Value) {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(!HISTORICAL_DEFAULT_IDS.contains(&theme_id))
     });
-    let theme_id = if theme_selection_explicit {
+    let pending = !theme_selection_explicit
+        && object
+            .get("themeOnboardingCompleted")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    let appearance_mode = if pending {
+        current_mode.unwrap_or("light")
+    } else {
+        current_mode.or(legacy_mode).unwrap_or("system")
+    }
+    .to_owned();
+    let theme_id = if pending {
+        FIRST_RUN_THEME_ID.to_owned()
+    } else if theme_selection_explicit {
         stored_theme_id.unwrap_or_else(|| DEFAULT_THEME_ID.to_owned())
     } else {
         DEFAULT_THEME_ID.to_owned()
@@ -178,6 +192,57 @@ fn opts_for_fsync() -> OpenOptions {
     #[cfg(windows)]
     opts.write(true);
     opts
+}
+
+/// Publish the first-run choice before any startup migration can create config.json.
+/// Never parse or repair existing files here, even when a previous write was interrupted.
+pub(crate) fn seed_fresh_install_theme_onboarding(data_dir: &Path) -> Result<bool, String> {
+    fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
+    with_file_lock_blocking(
+        &data_dir.join("config.json.lock"),
+        FileLockOptions::default(),
+        || {
+            for name in [
+                "config.json",
+                "projects.json",
+                "config.json.bak",
+                "projects.json.bak",
+            ] {
+                if data_dir
+                    .join(name)
+                    .try_exists()
+                    .map_err(FileLockError::Io)?
+                {
+                    return Ok(false);
+                }
+            }
+            for name in ["sessions", "sessions-v2"] {
+                let dir = data_dir.join(name);
+                if dir.try_exists().map_err(FileLockError::Io)?
+                    && fs::read_dir(dir)
+                        .map_err(FileLockError::Io)?
+                        .next()
+                        .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            let seed = serde_json::json!({
+                "themeId": FIRST_RUN_THEME_ID,
+                "appearanceMode": "light",
+                "themeSelectionExplicit": false,
+                "themeOnboardingCompleted": false
+            });
+            let path = data_dir.join("config.json");
+            let tmp = data_dir.join("config.json.tmp.rust");
+            let io_error = |msg: String| FileLockError::Io(std::io::Error::other(msg));
+            write_all_synced(&tmp, &seed.to_string()).map_err(io_error)?;
+            fs::rename(tmp, &path).map_err(FileLockError::Io)?;
+            fsync_parent_dir(&path).map_err(io_error)?;
+            Ok(true)
+        },
+    )
+    .map_err(String::from)
 }
 
 /// Re-read `config.json` under lock, apply `mutator`, and atomically publish it.
@@ -334,7 +399,10 @@ pub async fn cmd_fsync_path(path: String, directory: bool) -> Result<(), String>
 
 #[cfg(test)]
 mod theme_tests {
-    use super::{normalize_theme_fields, read_theme_bootstrap_selection};
+    use super::{
+        normalize_theme_fields, read_config_json, read_theme_bootstrap_selection,
+        seed_fresh_install_theme_onboarding, with_config_lock,
+    };
     use serde_json::json;
     use std::fs;
 
@@ -432,5 +500,76 @@ mod theme_tests {
 
         assert_eq!(selection.appearance_mode, "dark");
         assert_eq!(fs::read_to_string(path).expect("read config"), original);
+    }
+
+    #[test]
+    fn seed_once_before_native_theme_bootstrap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        assert_eq!(seed_fresh_install_theme_onboarding(dir.path()), Ok(true));
+        assert_eq!(
+            read_config_json(&path).expect("seed"),
+            json!({
+                "themeId":"agenteam-light", "appearanceMode":"light",
+                "themeSelectionExplicit":false, "themeOnboardingCompleted":false
+            })
+        );
+        assert_eq!(
+            read_theme_bootstrap_selection(&path).appearance_mode,
+            "light"
+        );
+        assert_eq!(seed_fresh_install_theme_onboarding(dir.path()), Ok(false));
+    }
+
+    #[test]
+    fn seed_skips_existing_data_without_parsing_or_rewriting() {
+        for name in [
+            "config.json",
+            "projects.json",
+            "config.json.bak",
+            "sessions/old.json",
+            "sessions-v2/old.json",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let existing = dir.path().join(name);
+            fs::create_dir_all(existing.parent().expect("parent")).expect("mkdir");
+            fs::write(&existing, "original").expect("fixture");
+            assert_eq!(seed_fresh_install_theme_onboarding(dir.path()), Ok(false));
+            assert_eq!(fs::read_to_string(existing).expect("original"), "original");
+            assert_eq!(
+                dir.path().join("config.json").exists(),
+                name == "config.json"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_defaults_respect_explicit_modes_and_completed_installs() {
+        for mode in [None, Some("dark"), Some("system"), Some("light")] {
+            let mut config = json!({"themeOnboardingCompleted":false, "appearanceMode":mode});
+            normalize_theme_fields(&mut config);
+            assert_eq!(config["appearanceMode"], mode.unwrap_or("light"));
+            assert_eq!(config["themeId"], "agenteam-light");
+        }
+        let mut completed = json!({"themeOnboardingCompleted":true, "themeId":"agenteam-light", "themeSelectionExplicit":false});
+        normalize_theme_fields(&mut completed);
+        assert_eq!(completed["themeId"], "agenteam-warm");
+        assert_eq!(completed["appearanceMode"], "system");
+    }
+
+    #[test]
+    fn pending_theme_survives_channel_migration() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"themeOnboardingCompleted":false,"themeSelectionExplicit":false,"themeId":"agenteam-light","appearanceMode":"light"}"#).expect("fixture");
+        with_config_lock(&path, false, |config| {
+            config["agentChannelIndependenceMigrationV1"] = serde_json::json!(true);
+            Ok(())
+        })
+        .expect("migration");
+        let config = read_config_json(&path).expect("read back");
+        assert_eq!(config["themeId"], "agenteam-light");
+        assert_eq!(config["appearanceMode"], "light");
+        assert_eq!(config["themeOnboardingCompleted"], false);
     }
 }

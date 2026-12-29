@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getAllMcpServers, getEffectiveMcpServers, resolveWorkspaceConfig } from './admin-config';
+import { atomicModifyConfig, getAllMcpServers, getEffectiveMcpServers, resolveWorkspaceConfig } from './admin-config';
 
 const scratchDirs: string[] = [];
 
@@ -114,4 +114,17 @@ describe('server MCP catalogue merge', () => {
     expect(resolveWorkspaceConfig('/workspace', metadata, { includeMcp: true }).mcpServers)
       .toEqual([]);
   });
+});
+
+it('preserves pending onboarding when seeding the browser server', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agenteam-theme-'));
+  scratchDirs.push(dir);
+  vi.stubEnv('AGENTEAM_DATA_DIR', dir);
+  const path = join(dir, 'config.json');
+  const seed = {
+    themeId: 'agenteam-light', appearanceMode: 'light', themeSelectionExplicit: false, themeOnboardingCompleted: false,
+  };
+  writeFileSync(path, JSON.stringify(seed));
+  await atomicModifyConfig(config => ({ ...config, mcpEnabledServers: ['browser'] }));
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ ...seed, mcpEnabledServers: ['browser'] });
 });

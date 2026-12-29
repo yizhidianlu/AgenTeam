@@ -1296,8 +1296,22 @@ pub fn run() {
             // calls (extremely early startup) fall back to a synchronous
             // append protected by a mutex.
             logger::init_buffered_writer();
-            updater::initialize_runtime(app.handle());
             let qa_sandbox_mode = qa_sandbox::is_qa_sandbox();
+            // ISS-022 Q-01: In QA sandbox mode, acquire the sandbox exclusive
+            // lock BEFORE building or showing the main window (never kills PIDs;
+            // exits immediately if another QA instance holds the sandbox lock).
+            let qa_early_lock_state = if qa_sandbox_mode {
+                Some(app_dirs::acquire_lock())
+            } else {
+                None
+            };
+            // Seed before background writers and the native window's first paint.
+            if let Some(dir) = app_dirs::agenteam_data_dir() {
+                if let Err(err) = config_io::seed_fresh_install_theme_onboarding(&dir) {
+                    ulog_warn!("[App] Could not seed first-run theme: {}", err);
+                }
+            }
+            updater::initialize_runtime(app.handle());
             if !qa_sandbox_mode {
                 desktop_control_runtime::global_coordinator().start_cuse_observer(app.handle().clone());
             }
@@ -1509,14 +1523,6 @@ pub fn run() {
                 );
                 inbox::retirement::remote::resume();
             }
-            // ISS-022 Q-01: In QA sandbox mode, acquire the sandbox exclusive
-            // lock BEFORE building or showing the main window (never kills PIDs;
-            // exits immediately if another QA instance holds the sandbox lock).
-            let qa_early_lock_state = if qa_sandbox_mode {
-                Some(app_dirs::acquire_lock())
-            } else {
-                None
-            };
             // Main window: programmatic creation so we can attach
             // `on_navigation` to block external top-frame navigation. The
             // native WKWebView context menu's "Open Link" entry triggers a

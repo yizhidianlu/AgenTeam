@@ -118,3 +118,18 @@ describe('Theme selection semantics', () => {
     expect(normalizeThemeConfigRecord(once)).toEqual(once);
   });
 });
+
+it.each([undefined, 'light', 'system', 'dark'] as const)('keeps pending Light with mode %s', appearanceMode => {
+  expect(normalizeThemeConfigRecord({
+    themeId: 'agenteam-light', themeSelectionExplicit: false, themeOnboardingCompleted: false, appearanceMode,
+  })).toMatchObject({
+    themeId: 'agenteam-light', themeSelectionExplicit: false, themeOnboardingCompleted: false,
+    appearanceMode: appearanceMode ?? 'light',
+  });
+});
+
+it('keeps completed implicit selections on the product default', () => {
+  expect(normalizeThemeConfigRecord({
+    themeId: 'agenteam-light', themeSelectionExplicit: false, themeOnboardingCompleted: true,
+  })).toMatchObject({ themeId: DEFAULT_THEME_ID, appearanceMode: 'system' });
+});

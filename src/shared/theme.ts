@@ -62,6 +62,12 @@ export interface ThemeConfigSelection extends ThemeSelection {
   themeSelectionExplicit: boolean;
 }
 
+/** Default theme for brand-new installations entering first-run onboarding. */
+export const FIRST_RUN_THEME_ID: ThemeId = 'agenteam-light';
+
+/** Default appearance mode for brand-new installations entering first-run onboarding. */
+export const FIRST_RUN_APPEARANCE_MODE: AppearanceMode = 'light';
+
 export function normalizeAppearanceMode(value: unknown): AppearanceMode {
   return value === 'light' || value === 'dark' || value === 'system'
     ? value
@@ -97,14 +103,6 @@ export function resolveColorScheme(
  */
 export function normalizeThemeConfigRecord<T extends object>(value: T): T & ThemeConfigSelection {
   const record = value as Record<string, unknown>;
-  const appearanceMode = (
-    record.appearanceMode === 'light'
-    || record.appearanceMode === 'dark'
-    || record.appearanceMode === 'system'
-  )
-    ? record.appearanceMode
-    : normalizeAppearanceMode(record.theme);
-
   const storedThemeId = typeof record.themeId === 'string' && record.themeId.trim().length > 0
     ? migrateLegacyThemeId(record.themeId.trim())
     : undefined;
@@ -116,10 +114,16 @@ export function normalizeThemeConfigRecord<T extends object>(value: T): T & Them
     )
   );
 
+  const pending = record.themeOnboardingCompleted === false && !themeSelectionExplicit;
+  const mode = record.appearanceMode;
+  const appearanceMode = mode === 'light' || mode === 'dark' || mode === 'system'
+    ? mode
+    : pending ? FIRST_RUN_APPEARANCE_MODE : normalizeAppearanceMode(record.theme);
+  const implicitThemeId = pending ? FIRST_RUN_THEME_ID : DEFAULT_THEME_ID;
   const normalized = {
     ...value,
     appearanceMode,
-    themeId: themeSelectionExplicit ? storedThemeId : DEFAULT_THEME_ID,
+    themeId: themeSelectionExplicit ? storedThemeId : implicitThemeId,
     themeSelectionExplicit,
   } as T & ThemeConfigSelection & { theme?: unknown };
   delete normalized.theme;
