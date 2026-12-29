@@ -1,3 +1,4 @@
+import type { Provider } from '@/config/types';
 import { render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import UsageStatsPanel from '@/components/UsageStatsPanel';
@@ -35,4 +36,12 @@ it('shows missing prices without inventing a zero bill', async () => {
   expect(await screen.findByText('未定价')).toBeVisible();
   expect(screen.getAllByText('—').length).toBeGreaterThan(0);
   expect(screen.queryByText('$0.00')).toBeNull();
+});
+
+it('does not recategorize an unknown historical channel from current API settings', async () => {
+  invoke.mockResolvedValue([{ runtime: 'builtin', providerId: 'reused', inputTokens: 1000000, model: 'm' }]);
+  render(<UsageStatsPanel providers={[{ id: 'reused', type: 'api' } as Provider]} />);
+  await screen.findByText('按量估算（API）');
+  expect(screen.queryByText('$2.00')).toBeNull();
+  expect(screen.getByText('1.0M Tokens')).toBeVisible();
 });

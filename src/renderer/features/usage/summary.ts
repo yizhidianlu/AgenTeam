@@ -1,7 +1,5 @@
 import type { CatalogModelPricing } from '@/config/services/modelDiscoveryService';
-import { PRESET_PROVIDERS, type Provider } from '@/config/types';
 
-export type Channel = Pick<Provider, 'id' | 'type' | 'orgQuota'>;
 export interface LedgerRow {
   providerId?: string | null;
   model: string;
@@ -14,19 +12,22 @@ export interface LedgerRow {
   costUsd?: number | null;
 }
 
-// These presets use API credentials but draw from a plan balance.
-const plans = new Set(['moonshot-coding', 'zhipu', 'xiaomi-mimo-token-plan', 'volcengine', 'aliyun-bailian-coding']);
+// API credentials alone are not proof of metered billing. In particular,
+// Coding/Token Plans use API keys too. Never infer history from live settings.
+const metered = new Set([
+  'anthropic-api', 'deepseek', 'moonshot', 'zhipu-ai', 'minimax', 'xiaomi-mimo',
+  'google-gemini', 'volcengine-api', 'siliconflow', 'zenmux', 'openrouter',
+  'openai', 'anthropic', 'google', 'gemini',
+]);
+const plans = new Set([
+  'anthropic-sub', 'codex-sub', 'xai-sub', 'antigravity-sub', 'antigravity-cli',
+  'moonshot-coding', 'zhipu', 'xiaomi-mimo-token-plan', 'volcengine', 'aliyun-bailian-coding',
+]);
 
-export function classifier(providers: Channel[]) {
-  const channels = new Map([...PRESET_PROVIDERS, ...providers].map(p => [p.id, p]));
-  return ({ providerId, runtime }: LedgerRow) => {
-    const channel = providerId ? channels.get(providerId) : undefined;
-    if (runtime === 'antigravity' || (runtime === 'codex' && !providerId)
-      || providerId?.startsWith('org:') || providerId === 'antigravity-cli'
-      || ['anthropic-sub', 'codex-sub', 'xai-sub', 'antigravity-sub'].includes(providerId ?? '')
-      || plans.has(providerId ?? '') || channel?.type === 'subscription' || channel?.orgQuota) return 'quota';
-    return channel?.type === 'api' ? 'api' : 'unknown';
-  };
+export function classify({ providerId, runtime }: LedgerRow) {
+  if (runtime === 'antigravity' || (runtime === 'codex' && !providerId)
+    || providerId?.startsWith('org:') || plans.has(providerId ?? '')) return 'quota';
+  return providerId && metered.has(providerId) ? 'api' : 'unknown';
 }
 
 export type Prices = Map<string, Map<string, CatalogModelPricing>>;
@@ -63,8 +64,7 @@ function bucket() {
   return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thinking: 0, total: 0 };
 }
 
-export function summarize(rows: LedgerRow[], providers: Channel[], prices: Prices = new Map()) {
-  const classify = classifier(providers);
+export function summarize(rows: LedgerRow[], prices: Prices = new Map()) {
   const api = bucket();
   const quota = bucket();
   const runtimes = new Map<string, number>();

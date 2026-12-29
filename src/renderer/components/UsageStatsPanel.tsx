@@ -22,7 +22,6 @@ import { formatTokens } from '@/utils/formatTokens';
 
 type TimeRange = '7d' | '30d' | '60d';
 
-const EMPTY_PROVIDERS: Provider[] = [];
 const TIME_RANGES: TimeRange[] = ['7d', '30d', '60d'];
 
 type ProviderDisplayInfo = {
@@ -37,7 +36,7 @@ type LoadedStats = {
 
 type LoadError = 'no-data' | 'request';
 
-export default function UsageStatsPanel({ providers = EMPTY_PROVIDERS }: { providers?: Provider[] }) {
+export default function UsageStatsPanel({ providers = [] }: { providers?: Provider[] }) {
     const { t } = useTranslation('app');
     const [loadedStats, setLoadedStats] = useState<LoadedStats | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -150,7 +149,7 @@ export default function UsageStatsPanel({ providers = EMPTY_PROVIDERS }: { provi
             ) : stats ? (
                 <>
                     {/* Summary Cards */}
-                    <UsageBilling key={`ledger-${loadedStats?.range}`} range={loadedStats?.range ?? range} providers={providers} />
+                    <UsageBilling key={`ledger-${loadedStats?.range}`} range={loadedStats?.range ?? range} />
                     <SummaryCards stats={stats} totalTokens={totalTokens} />
 
                     {/* Daily Trend Chart */}

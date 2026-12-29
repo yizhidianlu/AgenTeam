@@ -3,13 +3,12 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { attachCatalogInfo } from '@/config/services/modelDiscoveryService';
 import { formatTokens } from '@/utils/formatTokens';
-import { classifier, summarize, type Channel, type LedgerRow, type Prices } from './summary';
+import { classify, summarize, type LedgerRow, type Prices } from './summary';
 
-async function load(range: string, providers: Channel[]) {
+async function load(range: string) {
   const toMs = Date.now();
   const fromMs = toMs - Number.parseInt(range, 10) * 86400000;
   const rows = await invoke<LedgerRow[]>('cmd_usage_ledger_rows', { fromMs, toMs });
-  const classify = classifier(providers);
   const requests = new Map<string, Set<string>>();
   for (const row of rows) {
     if (!row.providerId || classify(row) !== 'api' || row.costUsd != null) continue;
@@ -23,7 +22,7 @@ async function load(range: string, providers: Channel[]) {
     prices.set(provider, new Map(models.flatMap(({ id, catalog }) =>
       catalog?.match === 'exact' && catalog.pricing ? [[id, catalog.pricing] as const] : [])));
   }));
-  return rows.length ? summarize(rows, providers, prices) : null;
+  return rows.length ? summarize(rows, prices) : null;
 }
 
 function money(value?: number) {
@@ -32,22 +31,18 @@ function money(value?: number) {
   return '$' + value.toFixed(2);
 }
 
-export function UsageBilling({ range, providers }: { range: string; providers: Channel[] }) {
+export function UsageBilling({ range }: { range: string }) {
   const { t } = useTranslation('settings', { keyPrefix: 'usageBilling' });
-  const [loaded, setLoaded] = useState<{
-    providers: Channel[];
-    data: ReturnType<typeof summarize> | null | 'error';
-  }>();
-  const summary = loaded?.providers === providers ? loaded.data : undefined;
+  const [summary, setSummary] = useState<ReturnType<typeof summarize> | null | 'error'>();
   useEffect(() => {
     let cancelled = false;
-    load(range, providers).then(result => {
-      if (!cancelled) setLoaded({ providers, data: result });
+    load(range).then(result => {
+      if (!cancelled) setSummary(result);
     }).catch(() => {
-      if (!cancelled) setLoaded({ providers, data: 'error' });
+      if (!cancelled) setSummary('error');
     });
     return () => { cancelled = true; };
-  }, [range, providers]);
+  }, [range]);
 
   if (!summary || summary === 'error') {
     return <div className="rounded-lg border border-[var(--line)] p-4 text-sm text-[var(--ink)]">

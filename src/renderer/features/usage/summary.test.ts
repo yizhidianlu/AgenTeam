@@ -6,16 +6,15 @@ const api = { runtime: 'builtin', providerId: 'deepseek', model: 'm', inputToken
 describe('usage ledger', () => {
   it('keeps quotas out of the API estimate even with a supplied cost', () => {
     const summary = summarize([api, ...['org:a', 'codex-sub', 'anthropic-sub', 'xai-sub', 'custom'].map(providerId => ({ ...api, providerId })),
-      { ...api, runtime: 'antigravity' }, { ...api, runtime: 'codex', providerId: null }],
-      [{ id: 'custom', type: 'subscription' }]);
+      { ...api, runtime: 'antigravity' }, { ...api, runtime: 'codex', providerId: null }]);
     expect(summary.usd).toBe(2);
     expect(summary.quota.input).toBe(700);
     expect(summary.api.input).toBe(100);
   });
 
   it('distinguishes unknown prices from zero and excludes unknown channels', () => {
-    expect(summarize([{ ...api, costUsd: 0 }], []).usd).toBe(0);
-    const result = summarize([{ ...api, costUsd: undefined }, { ...api, providerId: 'deleted' }], []);
+    expect(summarize([{ ...api, costUsd: 0 }]).usd).toBe(0);
+    const result = summarize([{ ...api, costUsd: undefined }, { ...api, providerId: 'deleted' }]);
     expect(result.usd).toBeUndefined();
     expect(result.unpriced).toBe(1);
     expect(result.quota.input).toBe(100);
@@ -23,7 +22,7 @@ describe('usage ledger', () => {
   });
 
   it('counts cache reads once in the input mix and groups by runtime', () => {
-    const result = summarize([{ ...api, runtime: 'claude-code', cacheReadTokens: 200, cacheWriteTokens: 100 }], []);
+    const result = summarize([{ ...api, runtime: 'claude-code', cacheReadTokens: 200, cacheWriteTokens: 100 }]);
     expect(result.hit).toBe(0.5);
     expect(result.runtimes.get('claude-code')).toBe(400);
   });
@@ -32,7 +31,7 @@ describe('usage ledger', () => {
 it('keeps API-key plans in quota and distinguishes metered siblings', () => {
   const rows = ['moonshot-coding', 'zhipu', 'volcengine', 'xiaomi-mimo-token-plan', 'aliyun-bailian-coding',
     'volcengine-api', 'zhipu-ai', 'xiaomi-mimo', 'moonshot'].map(providerId => ({ ...api, providerId }));
-  expect(summarize(rows, [])).toMatchObject({ usd: 8, quota: { input: 500 }, unknown: 0 });
+  expect(summarize(rows)).toMatchObject({ usd: 8, quota: { input: 500 }, unknown: 0 });
 });
 
 it('requires every consumed price and applies input tiers and cache rates', () => {
@@ -40,6 +39,6 @@ it('requires every consumed price and applies input tiers and cache rates', () =
   const prices = new Map([['deepseek', new Map([['m', {
     source: 'custom' as const, input: 2, cacheRead: 1, cacheWrite: 5, tiers: [{ aboveInputTokens: 400, input: 4 }],
   }]])]]);
-  expect(summarize([row], [], prices).usd).toBeCloseTo(0.0012, 7);
-  expect(summarize([{ ...row, outputTokens: 1 }], [], prices).usd).toBeUndefined();
+  expect(summarize([row], prices).usd).toBeCloseTo(0.0012, 7);
+  expect(summarize([{ ...row, outputTokens: 1 }], prices).usd).toBeUndefined();
 });
