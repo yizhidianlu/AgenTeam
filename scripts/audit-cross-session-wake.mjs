@@ -66,6 +66,10 @@ function scanUnifiedLogs(dataDir) {
     sessionWatchRegisteredCount: 0,
     sessionWatchEventCount: 0,
     inboxCoalesceFlushedCount: 0,
+    inboxBatchFlushedCount: 0,
+    inboxBatchMergedMessages: 0,
+    silentNoActionAckCount: 0,
+    offloadedReplyRefCount: 0,
     coalescedNotificationSignals: 0,
     taskWakeDecisions: {
       fold: 0,
@@ -104,6 +108,20 @@ function scanUnifiedLogs(dataDir) {
       }
       if (line.includes('[session-watch]')) {
         stats.sessionWatchEventCount += 1;
+      }
+
+      if (line.includes('[inbox] batch_flushed ')) {
+        stats.inboxBatchFlushedCount += 1;
+        const cm = line.match(/\bcount=(\d+)\b/);
+        if (cm && cm[1]) {
+          stats.inboxBatchMergedMessages += Number(cm[1]);
+        }
+      }
+      if (line.includes('[inbox] silent_no_action_ack ')) {
+        stats.silentNoActionAckCount += 1;
+      }
+      if (line.includes('[inbox] offloaded_reply_ref ')) {
+        stats.offloadedReplyRefCount += 1;
       }
 
       if (line.includes('[inbox/coalesce] flushed')) {
@@ -168,7 +186,11 @@ function scanInboxRequests(dataDir) {
       } else {
         modeCounts.unspecified += 1;
       }
-      const kind = typeof parsed?.kind === 'string' ? parsed.kind : 'unspecified';
+      const kind = typeof parsed?.kind === 'string' && parsed.kind
+        ? parsed.kind
+        : (typeof parsed?.sourceKind === 'string' && parsed.sourceKind) || typeof parsed?.replyBack === 'boolean'
+          ? 'request'
+          : 'unspecified';
       kindCounts[kind] = (kindCounts[kind] || 0) + 1;
 
       if (parsed?.replyBack === true || parsed?.reply_back === true) {
@@ -330,9 +352,13 @@ export function auditCrossSessionWake({ dataDir }) {
       taskWakeFoldedCount: logs.taskWakeDecisions.fold,
       taskWakeFoldedRatioPct: foldedRatioPct,
       inboxCoalesceFlushedCount: logs.inboxCoalesceFlushedCount,
+      inboxBatchFlushedCount: logs.inboxBatchFlushedCount,
+      inboxBatchMergedMessages: logs.inboxBatchMergedMessages,
+      silentNoActionAckCount: logs.silentNoActionAckCount,
+      offloadedReplyRefCount: logs.offloadedReplyRefCount,
       sdkCoalescedSignals: logs.coalescedNotificationSignals,
       refOrReceiptRatioPct,
-      wakePolicyDirectNote: 'src-tauri/src/wake_policy.rs:189-197 forces Direct whenever has_inbox_meta==true or reply_type!="passive".',
+      wakePolicyDirectNote: 'src-tauri/src/wake_policy.rs supports bounded 2-3s short-window batching for internal non-blocking replies while preserving zero-delay Direct delivery for human/IM/request/error/Goal-dependency traffic.',
     },
   };
 }
@@ -355,6 +381,8 @@ export function formatCrossSessionWakeMarkdown(report) {
   lines.push(`- 账本去重后总模型 Turn 行数（作为模型唤醒代理口径，非精确唤醒事件计数）: ${fmtNum(report.auxTitle.totalLedgerRows)}`);
   lines.push(`- \`[task-wake]\` 策略决策总数: ${fmtNum(report.summary.taskWakeTotalDecisions)}（fold=${fmtNum(report.logs.taskWakeDecisions.fold)}, defer=${fmtNum(report.logs.taskWakeDecisions.defer)}, park=${fmtNum(report.logs.taskWakeDecisions.park)}, drop=${fmtNum(report.logs.taskWakeDecisions.drop)}, reject=${fmtNum(report.logs.taskWakeDecisions.reject)}）`);
   lines.push(`- 宿主 \`[inbox/coalesce] flushed\` 收件箱合批次数: ${fmtNum(report.logs.inboxCoalesceFlushedCount)}`);
+  lines.push(`- Rust 短窗合批 \`[inbox] batch_flushed\` 次数: ${fmtNum(report.logs.inboxBatchFlushedCount)}（合并回执条数: ${fmtNum(report.logs.inboxBatchMergedMessages)}）`);
+  lines.push(`- 显式无动作静默 \`[inbox] silent_no_action_ack\` 次数: ${fmtNum(report.logs.silentNoActionAckCount)} | 默认 Ref 卸载 \`[inbox] offloaded_reply_ref\` 次数: ${fmtNum(report.logs.offloadedReplyRefCount)}`);
   lines.push(`- 其余 SDK/事件 \`coalesc\` 通知合批信号数: ${fmtNum(report.logs.coalescedNotificationSignals)}`);
   lines.push(`- 机制核验注记: ${report.summary.wakePolicyDirectNote}`);
   lines.push('');

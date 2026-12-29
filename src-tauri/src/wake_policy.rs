@@ -106,6 +106,12 @@ pub struct WakeInput {
     pub discardable: Option<bool>,
     pub current: Option<EventIdentity>,
     pub previous: Option<EventIdentity>,
+    #[serde(default)]
+    pub internal_non_blocking_reply: Option<bool>,
+    #[serde(default)]
+    pub urgent_or_error: Option<bool>,
+    #[serde(default)]
+    pub has_goal_dependency: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,8 +178,21 @@ impl WakeInput {
             discardable: None,
             current: None,
             previous: None,
+            internal_non_blocking_reply: None,
+            urgent_or_error: None,
+            has_goal_dependency: None,
         }
     }
+}
+
+const INTERNAL_REPLY_DEFAULT_QUIET_MS: u64 = 2500;
+const INTERNAL_REPLY_DEFAULT_MAX_WAIT_MS: u64 = 5000;
+
+fn is_batchable_internal_reply_type(reply_type: Option<&str>) -> bool {
+    matches!(
+        reply_type,
+        None | Some("passive" | "send.result" | "watch.completed" | "watch.already_idle")
+    )
 }
 
 fn reply(i: &WakeInput) -> Decision {
@@ -183,24 +202,38 @@ fn reply(i: &WakeInput) -> Decision {
     } else {
         inbox.idle
     };
+    let is_internal_reply = i.internal_non_blocking_reply == Some(true)
+        && is_batchable_internal_reply_type(i.reply_type.as_deref());
+    let default_max_wait = if is_internal_reply {
+        defaults.max_wait_ms.max(INTERNAL_REPLY_DEFAULT_MAX_WAIT_MS)
+    } else {
+        defaults.max_wait_ms
+    };
+    let default_quiet = if is_internal_reply {
+        INTERNAL_REPLY_DEFAULT_QUIET_MS
+    } else {
+        defaults.quiet_ms
+    };
     let max = i
         .max_wait_ms
-        .unwrap_or(defaults.max_wait_ms)
+        .unwrap_or(default_max_wait)
         .min(inbox.hard_limit_ms)
         .min(15000);
     let left = max.saturating_sub(i.window_age_ms.unwrap_or_default());
     let pending = i.pending_count.unwrap_or_default();
-    if i.has_inbox_meta == Some(true)
-        || i.reply_type.as_deref() != Some("passive")
+    let forced_direct = i.urgent_or_error == Some(true)
+        || i.has_goal_dependency == Some(true)
+        || (!is_internal_reply
+            && (i.has_inbox_meta == Some(true) || i.reply_type.as_deref() != Some("passive")))
         || max == 0
         || i.remaining_ms
-            .is_some_and(|ms| ms < i.reserve_ms.unwrap_or_default().saturating_add(left))
-    {
+            .is_some_and(|ms| ms < i.reserve_ms.unwrap_or_default().saturating_add(left));
+    if forced_direct {
         return Decision::Direct {
             flush_pending_before: pending > 0,
         };
     }
-    let wait_ms = left.min(i.quiet_ms.unwrap_or(defaults.quiet_ms));
+    let wait_ms = left.min(i.quiet_ms.unwrap_or(default_quiet));
     if pending >= inbox.max_batch.saturating_sub(1) || wait_ms == 0 {
         return Decision::Flush {
             flush_pending_before: false,
@@ -263,6 +296,9 @@ pub(crate) fn park_continuation(busy: bool, blocked: bool) -> bool {
         discardable: None,
         current: None,
         previous: None,
+        internal_non_blocking_reply: None,
+        urgent_or_error: None,
+        has_goal_dependency: None,
     };
     matches!(evaluate(&signal), Decision::Park { .. })
 }
@@ -362,5 +398,59 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn internal_non_blocking_reply_batches_within_short_window() {
+        let mut input = WakeInput::new(Signal::Reply, 100);
+        input.has_inbox_meta = Some(true);
+        input.reply_type = Some("send.result".to_string());
+        input.internal_non_blocking_reply = Some(true);
+        let decision = evaluate(&input);
+        assert!(
+            matches!(decision, Decision::Batch { wait_ms, flush_pending_before: false } if (2000..=3000).contains(&wait_ms)),
+            "expected internal send.result to enter 2-3s short-window batch, got {:?}",
+            decision
+        );
+
+        // Hard redlines: Human, send.request, urgent/error, and Goal dependency stay Direct/Deliver.
+        assert!(matches!(
+            evaluate(&WakeInput::new(Signal::Human, 100)),
+            Decision::Deliver
+        ));
+
+        let mut req = WakeInput::new(Signal::Reply, 100);
+        req.reply_type = Some("send.request".to_string());
+        req.internal_non_blocking_reply = Some(false);
+        req.pending_count = Some(2);
+        assert!(matches!(
+            evaluate(&req),
+            Decision::Direct {
+                flush_pending_before: true
+            }
+        ));
+
+        let mut err = input;
+        err.pending_count = Some(2);
+        err.urgent_or_error = Some(true);
+        assert!(matches!(
+            evaluate(&err),
+            Decision::Direct {
+                flush_pending_before: true
+            }
+        ));
+
+        let mut goal = WakeInput::new(Signal::Reply, 100);
+        goal.has_inbox_meta = Some(true);
+        goal.reply_type = Some("send.result".to_string());
+        goal.internal_non_blocking_reply = Some(true);
+        goal.has_goal_dependency = Some(true);
+        goal.pending_count = Some(1);
+        assert!(matches!(
+            evaluate(&goal),
+            Decision::Direct {
+                flush_pending_before: true
+            }
+        ));
     }
 }

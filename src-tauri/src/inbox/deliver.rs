@@ -145,14 +145,21 @@ pub async fn cmd_inbox_deliver(
     Ok(deliver_with_resume(&app_handle, &state, message, None).await)
 }
 
-/// HTTP POST the message to target sidecar's `/api/inbox/drain`.
-async fn http_post_drain(port: u16, message: &PendingInboxMessage, network_handoff: bool, receipt: bool, merged: &mut bool) -> DeliverOutcome {
+/// HTTP POST a single message (`messages.length == 1`) to target sidecar's
+/// `/api/inbox/drain`. Each request owns its own HTTP status, `DrainResponse`,
+/// and `x-agenteam-receipt-merged` header.
+async fn http_post_drain_single(
+    port: u16,
+    message: &PendingInboxMessage,
+    network_handoff: bool,
+    receipt: bool,
+) -> (DeliverOutcome, bool) {
     let url = format!("http://127.0.0.1:{}/api/inbox/drain", port);
     let client = crate::local_http::json_client(Duration::from_secs(30));
-    let message_id = message.message_id.clone();
-
     let mut wire = serde_json::json!(message);
-    if receipt { wire["matterReceipt"] = serde_json::Value::Bool(true); }
+    if receipt {
+        wire["matterReceipt"] = serde_json::Value::Bool(true);
+    }
     match client
         .post(&url)
         .header(
@@ -165,19 +172,44 @@ async fn http_post_drain(port: u16, message: &PendingInboxMessage, network_hando
     {
         Ok(resp) => {
             let status = resp.status();
-            *merged = receipt && resp.headers().get("x-agenteam-receipt-merged").is_some_and(|v| v == "1");
+            let merged = receipt
+                && resp
+                    .headers()
+                    .get("x-agenteam-receipt-merged")
+                    .is_some_and(|v| v == "1");
             let acknowledgement = resp
                 .json::<DrainResponse>()
                 .await
                 .map_err(|error| error.to_string());
-            let outcome = drain_ack_outcome_for_handoff(message, status.as_u16(), acknowledgement, network_handoff);
+            let outcome = drain_ack_outcome_for_handoff(
+                message,
+                status.as_u16(),
+                acknowledgement,
+                network_handoff,
+            );
             match &outcome {
-                DeliverOutcome::Delivered { .. } => ulog_info!("[inbox] delivered msg_id={} (port {})", message_id, port),
-                DeliverOutcome::Rejected { reason } => ulog_warn!("[inbox] target rejected message {} with HTTP {}: {}", message_id, status.as_u16(), reason),
-                DeliverOutcome::Unconfirmed { reason } | DeliverOutcome::DeliveryFailed { reason, .. } => ulog_warn!("[inbox] {} (msg_id={})", reason, message_id),
+                DeliverOutcome::Delivered { .. } => {
+                    ulog_info!(
+                        "[inbox] delivered msg_id={} (port {})",
+                        message.message_id,
+                        port
+                    );
+                }
+                DeliverOutcome::Rejected { reason } => {
+                    ulog_warn!(
+                        "[inbox] target rejected message {} with HTTP {}: {}",
+                        message.message_id,
+                        status.as_u16(),
+                        reason
+                    );
+                }
+                DeliverOutcome::Unconfirmed { reason }
+                | DeliverOutcome::DeliveryFailed { reason, .. } => {
+                    ulog_warn!("[inbox] {} (msg_id={})", reason, message.message_id);
+                }
                 DeliverOutcome::SessionNotFound => {}
             }
-            outcome
+            (outcome, merged)
         }
         Err(e) => {
             let reason = format!("network error: {}", e);
@@ -186,9 +218,59 @@ async fn http_post_drain(port: u16, message: &PendingInboxMessage, network_hando
                 "[inbox] HTTP POST to {} failed: {} (msg_id={})",
                 url,
                 e,
-                message_id
+                message.message_id
             );
-            ambiguous_handoff_outcome(message, reason, network_handoff, ambiguous)
+            (
+                ambiguous_handoff_outcome(message, reason, network_handoff, ambiguous),
+                false,
+            )
+        }
+    }
+}
+
+/// Dispatch a flushed batch of messages concurrently as independent
+/// `messages.length == 1` requests to `/api/inbox/drain`.
+///
+/// The burst arrives within milliseconds so Node's `InboxEventCoalescer` merges
+/// them into a single aggregated model Turn, while every message preserves its
+/// own per-message acceptance/rejection outcome and `x-agenteam-receipt-merged`
+/// header (eliminating partial-rejection message loss and delegation leaks).
+pub(crate) async fn http_post_drain_batch(
+    port: u16,
+    messages: &[PendingInboxMessage],
+    network_handoff: bool,
+    receipt: bool,
+) -> Vec<(DeliverOutcome, bool)> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    futures_util::future::join_all(
+        messages
+            .iter()
+            .map(|msg| http_post_drain_single(port, msg, network_handoff, receipt)),
+    )
+    .await
+}
+
+/// HTTP POST a single message to target sidecar's `/api/inbox/drain`.
+#[cfg(test)]
+async fn http_post_drain(
+    port: u16,
+    message: &PendingInboxMessage,
+    network_handoff: bool,
+    receipt: bool,
+    merged: &mut bool,
+) -> DeliverOutcome {
+    let mut results =
+        http_post_drain_batch(port, std::slice::from_ref(message), network_handoff, receipt).await;
+    if let Some((outcome, was_merged)) = results.pop() {
+        *merged = was_merged;
+        outcome
+    } else {
+        *merged = false;
+        DeliverOutcome::DeliveryFailed {
+            reason: "empty drain batch".to_string(),
+            ambiguous: false,
         }
     }
 }
@@ -468,6 +550,17 @@ impl PreparedFreshSession {
         };
         if result.status == "rejected" {
             super::retirement::rejected(&self.message, self.process_generation);
+            super::offload::settle_persisted_request_if_failed_in_default_dir(
+                &self.message,
+                "rejected",
+                result.reason.as_deref().unwrap_or("target_rejected"),
+            );
+        } else if result.status == "delivery_failed" {
+            super::offload::settle_persisted_request_if_failed_in_default_dir(
+                &self.message,
+                "failed",
+                result.reason.as_deref().unwrap_or("delivery_failed"),
+            );
         }
         // The ordinary BackgroundCompletion owner now covers accepted work.
         if let Some(owner) = self.owner.take() {
@@ -579,6 +672,10 @@ pub(crate) async fn prepare_fresh_session(
 
     prepared.port = port;
     prepared.process_generation = process_generation;
+    super::offload::persist_request_result_mode_in_default_dir(
+        &prepared.message,
+        prepared.request.result_mode,
+    );
     Ok(prepared)
 }
 
@@ -709,7 +806,7 @@ pub async fn deliver_with_resume(
 pub(crate) async fn deliver_with_resume_and_delegation(
     app_handle: &AppHandle,
     manager: &ManagedSidecarManager,
-    message: PendingInboxMessage,
+    mut message: PendingInboxMessage,
     resume_workspace_path: Option<std::path::PathBuf>,
     delegation: Option<crate::session_activity::InboxAuthority>,
 ) -> DeliverOutcome {
@@ -719,6 +816,62 @@ pub(crate) async fn deliver_with_resume_and_delegation(
     };
     let reply_keys = claimed.as_ref().map(|_| crate::matter::ownership::extract(&message.text)).unwrap_or_default();
     let receipt = crate::session_goal::dependencies::Receipt::capture(&message);
+
+    let request_snapshot_for_settle = (message.kind == InboxMessageKind::Request).then(|| {
+        super::offload::persist_request_result_mode_in_default_dir(&message, None);
+        message.clone()
+    });
+
+    // Four-gate explicit no-action acknowledgement silencing (never guesses from free-form text).
+    // Short-circuit synchronously so normal replies incur 0 extra Goal lookups.
+    if message.kind == InboxMessageKind::Reply
+        && super::no_action::passes_sync_no_action_gates(&message)
+    {
+        let admission_err = if crate::employee_store::is_session_deleted(&message.to_session_id) {
+            Some("SESSION_DELETED".to_string())
+        } else {
+            super::archive_guard::check_delivery(&message).err()
+        };
+        if let Some(reason) = admission_err {
+            let outcome = DeliverOutcome::Rejected { reason };
+            if let Some(request) = claimed {
+                super::retirement::finish_reply(&request, &outcome, &reply_keys);
+            }
+            if let Some(receipt) = receipt {
+                receipt.settle(&outcome).await;
+            }
+            return outcome;
+        }
+        let has_goal_dep =
+            super::no_action::target_has_pending_goal_dependency(&message.to_session_id).await;
+        if super::no_action::should_silence_no_action(&message, has_goal_dep) {
+            ulog_info!(
+                "[inbox] silent_no_action_ack msg_id={} from={} to={}",
+                message.message_id,
+                message.from_session_id.as_deref().unwrap_or("unknown"),
+                message.to_session_id
+            );
+            let outcome = DeliverOutcome::Delivered {
+                message_id: message.message_id.clone(),
+            };
+            if let Some(request) = claimed {
+                super::retirement::finish_reply(&request, &outcome, &reply_keys);
+            }
+            if let Some(receipt) = receipt {
+                receipt.settle(&outcome).await;
+            }
+            return outcome;
+        }
+    }
+
+    // Default Ref/Receipt offload for oversized internal replies (> 1.5 KB unless explicit `full`).
+    if matches!(
+        message.kind,
+        InboxMessageKind::Reply | InboxMessageKind::Event
+    ) {
+        let _ = super::offload::maybe_offload_internal_reply_in_default_dir(&mut message, None);
+    }
+
     let tracked = record_inbox_work_before_dispatch(&message, resume_workspace_path.as_ref());
     let outcome = deliver_with_resume_policy(
         app_handle,
@@ -731,6 +884,32 @@ pub(crate) async fn deliver_with_resume_and_delegation(
     )
     .await;
     reconcile_inbox_work_after_dispatch(tracked, &outcome);
+    if let Some(ref req) = request_snapshot_for_settle {
+        match &outcome {
+            DeliverOutcome::Rejected { reason } => {
+                super::offload::settle_persisted_request_if_failed_in_default_dir(
+                    req,
+                    "rejected",
+                    reason,
+                );
+            }
+            DeliverOutcome::DeliveryFailed { reason, .. } => {
+                super::offload::settle_persisted_request_if_failed_in_default_dir(
+                    req,
+                    "failed",
+                    reason,
+                );
+            }
+            DeliverOutcome::SessionNotFound => {
+                super::offload::settle_persisted_request_if_failed_in_default_dir(
+                    req,
+                    "failed",
+                    "session_not_found",
+                );
+            }
+            _ => {}
+        }
+    }
     if let Some(request) = claimed {
         // Management API delivery is detached from the sender process. Even
         // if it dies mid-push, the normal Outbox now owns retries.
@@ -793,6 +972,32 @@ where
         Ok(prepared)=>prepared.admit(app_handle,None,||Ok(())).await,
         Err(outcome)=>outcome,
     }
+}
+
+/// Release the per-session lifecycle mutex BEFORE entering the short-window
+/// batcher so concurrent replies and urgent direct deliveries targeting the
+/// same session are never serialized behind a 2.5s quiet window. The caller's
+/// transient `SidecarOwner` keeps the sidecar alive until delivery completes.
+pub(crate) async fn release_lifecycle_and_submit_batch(
+    lifecycle: &mut Option<std::sync::Arc<crate::sidecar::SessionLifecycleGuard>>,
+    batcher: &super::batcher::ReplyBatcher,
+    target_endpoint: (u16, u64),
+    message: PendingInboxMessage,
+    network_handoff: bool,
+    receipt: bool,
+    has_goal_dep: bool,
+) -> (DeliverOutcome, bool) {
+    lifecycle.take();
+    batcher
+        .submit(
+            target_endpoint.0,
+            target_endpoint.1,
+            message,
+            network_handoff,
+            receipt,
+            has_goal_dep,
+        )
+        .await
 }
 
 /// Original Inbox ownership split at the cold preparation boundary. A network
@@ -887,9 +1092,19 @@ impl PreparedDelivery {
                 false
             };
             let receipt = attached_delegation && !is_request;
-            let mut merged = false;
             super::retirement::register(&self.manager, self.process_generation, &self.message);
-            let outcome=http_post_drain(self.port,&self.message,network_handoff,receipt,&mut merged).await;
+            let has_goal_dep =
+                super::no_action::target_has_pending_goal_dependency(&to_sid).await;
+            let (outcome, merged) = release_lifecycle_and_submit_batch(
+                &mut self.lifecycle,
+                super::batcher::global_reply_batcher(),
+                (self.port, self.process_generation),
+                self.message.clone(),
+                network_handoff,
+                receipt,
+                has_goal_dep,
+            )
+            .await;
             if is_request && !should_start_headless_completion(&outcome) {
                 super::retirement::rejected(&self.message, self.process_generation);
             }
@@ -1351,5 +1566,683 @@ mod tests {
         })
         .unwrap();
         assert_eq!(serialized["ambiguous"], serde_json::Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_short_window_batching_merges_multiple_replies_into_one_drain_post() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::post, Json, Router};
+
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let msg_count = Arc::new(AtomicUsize::new(0));
+        let pc = post_count.clone();
+        let mc = msg_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let pc = pc.clone();
+                let mc = mc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let n = body["messages"].as_array().map(|a| a.len()).unwrap_or(0);
+                    assert_eq!(n, 1, "each drain POST must carry exactly 1 message for per-message ACK");
+                    mc.fetch_add(n, Ordering::SeqCst);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 80,
+                max_wait_ms: 300,
+                max_batch: 20,
+            },
+        );
+        let mut handles = Vec::new();
+        for idx in 0..3 {
+            let b = batcher.clone();
+            handles.push(tauri::async_runtime::spawn(async move {
+                let mut msg = PendingInboxMessage::new_reply(
+                    format!("worker-{idx}"),
+                    format!("Worker {idx}"),
+                    "parent-session".into(),
+                    format!("ok {idx}"),
+                    format!("req-{idx}"),
+                );
+                msg.session_event = Some(serde_json::json!({
+                    "version": 1,
+                    "type": "send.result",
+                    "eventId": msg.message_id,
+                    "requestEventId": format!("req-{idx}"),
+                    "sourceSessionId": format!("worker-{idx}"),
+                    "targetSessionId": "parent-session",
+                    "status": "ok",
+                    "payload": format!("ok {idx}"),
+                }));
+                let (outcome, _) = b.submit(port, 1, msg, false, false, false).await;
+                assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+            }));
+        }
+        // During the quiet window (after 25ms < 80ms), 0 HTTP posts have been sent yet.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            0,
+            "replies must be held during quiet window with 0 HTTP wakes"
+        );
+        for h in handles {
+            h.await.unwrap();
+        }
+        server.abort();
+        assert_eq!(msg_count.load(Ordering::SeqCst), 3);
+        assert_eq!(post_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_direct_request_and_error_preempt_pending_batch_in_order() {
+        use std::sync::{Arc, Mutex};
+        use axum::{routing::post, Json, Router};
+
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = batches.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let ids = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m["text"].as_str().unwrap_or_default().to_string())
+                        .collect::<Vec<_>>();
+                    recorded.lock().unwrap().push(ids);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 2000,
+                max_wait_ms: 5000,
+                max_batch: 20,
+            },
+        );
+
+        let b1 = batcher.clone();
+        let h1 = tauri::async_runtime::spawn(async move {
+            let mut reply = PendingInboxMessage::new_reply(
+                "w1".into(),
+                "W1".into(),
+                "parent-order".into(),
+                "reply-1".into(),
+                "req-1".into(),
+            );
+            reply.session_event = Some(serde_json::json!({
+                "type": "send.result",
+                "status": "ok",
+                "targetSessionId": "parent-order",
+            }));
+            b1.submit(port, 1, reply, false, false, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // A direct send.request (reply_back=true) MUST flush reply-1 first, then deliver itself immediately.
+        let req = PendingInboxMessage::new_request(
+            "caller".into(),
+            "Caller".into(),
+            "parent-order".into(),
+            "urgent-request".into(),
+            true,
+        );
+        let (req_outcome, _) = batcher.submit(port, 1, req, false, false, false).await;
+        assert!(matches!(req_outcome, DeliverOutcome::Delivered { .. }));
+        let (r1_outcome, _) = h1.await.unwrap();
+        assert!(matches!(r1_outcome, DeliverOutcome::Delivered { .. }));
+
+        // Error reply and Goal-dependency reply MUST also bypass short window immediately.
+        let mut err_reply = PendingInboxMessage::new_reply(
+            "w2".into(),
+            "W2".into(),
+            "parent-order".into(),
+            "[ERROR E_FAIL] boom".into(),
+            "req-2".into(),
+        );
+        err_reply.session_event = Some(serde_json::json!({
+            "type": "send.result",
+            "status": "error",
+            "terminalStatus": "error",
+        }));
+        let (err_outcome, _) = batcher.submit(port, 1, err_reply, false, false, false).await;
+        assert!(matches!(err_outcome, DeliverOutcome::Delivered { .. }));
+
+        let goal_reply = PendingInboxMessage::new_reply(
+            "w3".into(),
+            "W3".into(),
+            "parent-order".into(),
+            "goal-dep-reply".into(),
+            "req-3".into(),
+        );
+        let (goal_outcome, _) = batcher.submit(port, 1, goal_reply, false, false, true).await;
+        assert!(matches!(goal_outcome, DeliverOutcome::Delivered { .. }));
+
+        server.abort();
+        let captured = batches.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![
+                vec!["reply-1".to_string()],
+                vec!["urgent-request".to_string()],
+                vec!["[ERROR E_FAIL] boom".to_string()],
+                vec!["goal-dep-reply".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn iss049_w1b_large_internal_reply_defaults_to_short_receipt_ref_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        let large_body = "A".repeat(2400);
+        let mut msg = PendingInboxMessage::new_reply(
+            "worker-1".into(),
+            "Worker 1".into(),
+            "parent-1".into(),
+            large_body.clone(),
+            "req-1".into(),
+        );
+        let ref_path = super::super::offload::maybe_offload_internal_reply(
+            dir.path(),
+            &mut msg,
+            None,
+            super::super::offload::DEFAULT_INLINE_REPLY_MAX_BYTES,
+        )
+        .expect("expected >1500B internal reply to offload");
+        assert_eq!(std::fs::read_to_string(&ref_path).unwrap(), large_body);
+        assert!(
+            msg.text.contains("[SHORT RECEIPT — full content saved to ref]")
+                && msg.text.len() <= 1500,
+            "expected >1500B internal reply to be offloaded to short receipt, got {} bytes",
+            msg.text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_explicit_no_action_ack_triggers_zero_drain_wakes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::post, Json, Router};
+
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pc = post_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut msg = PendingInboxMessage::new_reply(
+            "worker-1".into(),
+            "Worker 1".into(),
+            "parent-1".into(),
+            "<NO_REPLY>".into(),
+            "req-no-action".into(),
+        );
+        msg.session_event = Some(serde_json::json!({
+            "version": 1,
+            "type": "send.result",
+            "eventId": msg.message_id,
+            "requestEventId": "req-no-action",
+            "sourceSessionId": "worker-1",
+            "targetSessionId": "parent-1",
+            "status": "ok",
+            "noAction": true,
+            "payload": "<NO_REPLY>",
+        }));
+        if !super::super::no_action::should_silence_no_action(&msg, false) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            0,
+            "expected explicit noAction ok reply to silence without waking target"
+        );
+
+        // With error status, even noAction=true MUST wake target!
+        let mut err_msg = msg.clone();
+        err_msg.session_event = Some(serde_json::json!({
+            "version": 1,
+            "type": "send.result",
+            "status": "error",
+            "noAction": true,
+            "payload": "failed",
+        }));
+        if !super::super::no_action::should_silence_no_action(&err_msg, false) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &err_msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            1,
+            "error reply with noAction=true must still wake target"
+        );
+
+        // With active Goal dependency, even ok noAction=true MUST wake target!
+        if !super::super::no_action::should_silence_no_action(&msg, true) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            2,
+            "ok reply with pending Goal dependency must still wake target"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rework_p1_2_batch_partial_rejection_never_marks_rejected_message_delivered() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Mirrors Node `drain-handler.ts:377-381`: if a single POST contains multiple
+        // messages and at least one succeeds, Node returns 200 `{ accepted: true }`!
+        // Only when each message is sent as its own `messages.length == 1` request does
+        // the rejected message receive its own `409 { accepted: false, reason: "Queue full" }`.
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                let mut accepted_any = false;
+                let mut reject_reason: Option<String> = None;
+                for m in &msgs {
+                    if m["text"].as_str() == Some("reject-me") {
+                        reject_reason = Some("Queue full".to_string());
+                    } else {
+                        accepted_any = true;
+                    }
+                }
+                if accepted_any {
+                    (StatusCode::OK, Json(serde_json::json!({ "accepted": true })))
+                } else {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "accepted": false,
+                            "reason": reject_reason.unwrap_or_else(|| "rejected".into())
+                        })),
+                    )
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 40,
+                max_wait_ms: 200,
+                max_batch: 20,
+            },
+        );
+        let texts = ["ok-1", "reject-me", "ok-3"];
+        let mut handles = Vec::new();
+        for (idx, text) in texts.iter().enumerate() {
+            let b = batcher.clone();
+            let text = (*text).to_string();
+            handles.push(tauri::async_runtime::spawn(async move {
+                let mut msg = PendingInboxMessage::new_reply(
+                    format!("worker-{idx}"),
+                    format!("Worker {idx}"),
+                    "parent-partial".into(),
+                    text.clone(),
+                    format!("req-{idx}"),
+                );
+                msg.session_event = Some(serde_json::json!({
+                    "version": 1,
+                    "type": "send.result",
+                    "targetSessionId": "parent-partial",
+                    "status": "ok",
+                    "payload": text,
+                }));
+                b.submit(port, 1, msg, false, false, false).await.0
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for h in handles {
+            outcomes.push(h.await.unwrap());
+        }
+        server.abort();
+        assert!(matches!(outcomes[0], DeliverOutcome::Delivered { .. }));
+        assert!(
+            matches!(&outcomes[1], DeliverOutcome::Rejected { reason } if reason == "Queue full"),
+            "rejected message in batch must remain Rejected, got {:?}",
+            outcomes[1]
+        );
+        assert!(matches!(outcomes[2], DeliverOutcome::Delivered { .. }));
+    }
+
+    #[tokio::test]
+    async fn rework_p2_1_stale_bucket_timer_does_not_flush_newer_bucket_early() {
+        use std::sync::{Arc, Mutex};
+        use axum::{routing::post, Json, Router};
+
+        let flushed_at: Arc<Mutex<Vec<(String, std::time::Instant)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec = flushed_at.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rec = rec.clone();
+                async move {
+                    let now = std::time::Instant::now();
+                    for m in body["messages"].as_array().cloned().unwrap_or_default() {
+                        rec.lock()
+                            .unwrap()
+                            .push((m["text"].as_str().unwrap_or_default().to_string(), now));
+                    }
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 120,
+                max_wait_ms: 500,
+                max_batch: 20,
+            },
+        );
+        // Bucket A enters at t=0 (timer fires around t=120ms).
+        let b1 = batcher.clone();
+        let h_a = tauri::async_runtime::spawn(async move {
+            let mut msg = PendingInboxMessage::new_reply(
+                "w1".into(),
+                "W1".into(),
+                "target-stale".into(),
+                "bucket-A".into(),
+                "r-a".into(),
+            );
+            msg.session_event = Some(serde_json::json!({
+                "type": "send.result",
+                "targetSessionId": "target-stale",
+                "status": "ok"
+            }));
+            b1.submit(port, 1, msg, false, false, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Direct request preempts and flushes bucket A at ~t=25ms.
+        let req = PendingInboxMessage::new_request(
+            "caller".into(),
+            "Caller".into(),
+            "target-stale".into(),
+            "direct-preempt".into(),
+            true,
+        );
+        let _ = batcher.submit(port, 1, req, false, false, false).await;
+        let _ = h_a.await.unwrap();
+
+        // Wait until ~t=85ms, then enqueue Bucket B (version resets to 1; its own quiet_ms is 120ms).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let b_start = std::time::Instant::now();
+        let b2 = batcher.clone();
+        let h_b = tauri::async_runtime::spawn(async move {
+            let mut msg = PendingInboxMessage::new_reply(
+                "w2".into(),
+                "W2".into(),
+                "target-stale".into(),
+                "bucket-B".into(),
+                "r-b".into(),
+            );
+            msg.session_event = Some(serde_json::json!({
+                "type": "send.result",
+                "targetSessionId": "target-stale",
+                "status": "ok"
+            }));
+            b2.submit(port, 1, msg, false, false, false).await
+        });
+        let _ = h_b.await.unwrap();
+        server.abort();
+
+        let b_elapsed = flushed_at
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _)| t == "bucket-B")
+            .map(|(_, ts)| ts.saturating_duration_since(b_start))
+            .expect("bucket-B should have flushed");
+        assert!(
+            b_elapsed >= Duration::from_millis(90),
+            "stale timer from bucket A flushed bucket B early after {:?}",
+            b_elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn rework_p1_1_task_result_event_must_not_enter_reply_batcher() {
+        use axum::{routing::post, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(|| async { Json(serde_json::json!({ "accepted": true })) }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 10_000,
+                max_wait_ms: 20_000,
+                max_batch: 20,
+            },
+        );
+        let mut task_evt = PendingInboxMessage::new_request(
+            "task-runner".into(),
+            "Task".into(),
+            "parent-task".into(),
+            "task done".into(),
+            false,
+        );
+        task_evt.kind = InboxMessageKind::Event;
+        task_evt.session_event = Some(serde_json::json!({
+            "type": "task.result",
+            "targetSessionId": "parent-task",
+            "status": "ok"
+        }));
+        let started = std::time::Instant::now();
+        let (outcome, _) = batcher.submit(port, 1, task_evt, false, false, false).await;
+        server.abort();
+        assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+        assert!(
+            started.elapsed() < Duration::from_millis(4500),
+            "task.result event must stay Direct (never wait for 10s quiet window), waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn rework_p1_1_released_lifecycle_allows_concurrent_batch_and_direct_preempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use axum::{routing::post, Json, Router};
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = received.clone();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pc = post_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rec = rec.clone();
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    for m in body["messages"].as_array().cloned().unwrap_or_default() {
+                        rec.lock()
+                            .unwrap()
+                            .push(m["text"].as_str().unwrap_or_default().to_string());
+                    }
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Part A: verify two concurrent replies routed through the production
+        // `release_lifecycle_and_submit_batch` helper release their lifecycle
+        // locks before waiting and batch together (0 HTTP posts during window,
+        // then both flushed together).
+        let short_batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 120,
+                max_wait_ms: 400,
+                max_batch: 20,
+            },
+        );
+        let batch_target = format!("sess-lifecycle-batch-{}", uuid::Uuid::new_v4());
+        let sb1 = short_batcher.clone();
+        let bt1 = batch_target.clone();
+        let hb1 = tauri::async_runtime::spawn(async move {
+            let mut lc = Some(Arc::new(crate::sidecar::acquire_session_lifecycle(&[&bt1]).await));
+            let mut m = PendingInboxMessage::new_reply("w1".into(), "W1".into(), bt1.clone(), "batch-1".into(), "q1".into());
+            m.session_event = Some(serde_json::json!({"type":"send.result","targetSessionId":bt1,"status":"ok"}));
+            let res = release_lifecycle_and_submit_batch(&mut lc, &sb1, (port, 1), m, false, false, false).await;
+            assert!(lc.is_none(), "production helper must release lifecycle lock");
+            res
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sb2 = short_batcher.clone();
+        let bt2 = batch_target.clone();
+        let hb2 = tauri::async_runtime::spawn(async move {
+            let mut lc = Some(Arc::new(crate::sidecar::acquire_session_lifecycle(&[&bt2]).await));
+            let mut m = PendingInboxMessage::new_reply("w2".into(), "W2".into(), bt2.clone(), "batch-2".into(), "q2".into());
+            m.session_event = Some(serde_json::json!({"type":"send.result","targetSessionId":bt2,"status":"ok"}));
+            let res = release_lifecycle_and_submit_batch(&mut lc, &sb2, (port, 1), m, false, false, false).await;
+            assert!(lc.is_none(), "production helper must release lifecycle lock");
+            res
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            0,
+            "both concurrent replies must be held in the quiet window with 0 HTTP wakes"
+        );
+        assert!(matches!(hb1.await.unwrap().0, DeliverOutcome::Delivered { .. }));
+        assert!(matches!(hb2.await.unwrap().0, DeliverOutcome::Delivered { .. }));
+        assert_eq!(post_count.load(Ordering::SeqCst), 2);
+
+        // Part B: Direct urgent request preempts a 10s quiet window immediately via
+        // the same production `release_lifecycle_and_submit_batch` helper.
+        received.lock().unwrap().clear();
+        let long_batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 10_000,
+                max_wait_ms: 20_000,
+                max_batch: 20,
+            },
+        );
+        let target = format!("sess-lifecycle-preempt-{}", uuid::Uuid::new_v4());
+        let b1 = long_batcher.clone();
+        let t1 = target.clone();
+        let h1 = tauri::async_runtime::spawn(async move {
+            let mut lc = Some(Arc::new(crate::sidecar::acquire_session_lifecycle(&[&t1]).await));
+            let mut m = PendingInboxMessage::new_reply("w1".into(), "W1".into(), t1.clone(), "r1".into(), "q1".into());
+            m.session_event = Some(serde_json::json!({"type":"send.result","targetSessionId":t1,"status":"ok"}));
+            let res = release_lifecycle_and_submit_batch(&mut lc, &b1, (port, 1), m, false, false, false).await;
+            assert!(lc.is_none());
+            res
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let started = std::time::Instant::now();
+        let mut lc2 = Some(Arc::new(crate::sidecar::acquire_session_lifecycle(&[&target]).await));
+        let req = PendingInboxMessage::new_request("caller".into(), "C".into(), target.clone(), "direct-now".into(), true);
+        let (outcome, _) =
+            release_lifecycle_and_submit_batch(&mut lc2, &long_batcher, (port, 1), req, false, false, false)
+                .await;
+        assert!(lc2.is_none());
+        let _ = h1.await.unwrap();
+        server.abort();
+
+        assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+        assert!(
+            started.elapsed() < Duration::from_millis(4500),
+            "direct request must preempt without waiting for 10s quiet window, elapsed {:?}",
+            started.elapsed()
+        );
+        let log = received.lock().unwrap().clone();
+        assert_eq!(log, vec!["r1".to_string(), "direct-now".to_string()]);
+    }
+
+    #[test]
+    fn rework_p2_2_silent_no_action_rejected_for_deleted_and_archived_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("employees.json"),
+            r#"{"version":1,"employees":[{"id":"emp-1","teamAgentId":"team-1","name":"E","activeSessionId":"s-new","archivedSessionIds":["s-old"],"createdAt":1,"updatedAt":1}],"deletedEmployeeIds":[],"deletedSessionIds":["s-del"]}"#,
+        )
+        .unwrap();
+
+        let mut deleted_reply = PendingInboxMessage::new_reply(
+            "worker".into(),
+            "Worker".into(),
+            "s-del".into(),
+            "<NO_REPLY>".into(),
+            "req-del".into(),
+        );
+        deleted_reply.session_event = Some(serde_json::json!({
+            "type": "send.result",
+            "status": "ok",
+            "noAction": true,
+        }));
+        assert!(super::super::no_action::passes_sync_no_action_gates(&deleted_reply));
+        assert_eq!(
+            super::super::no_action::check_silence_admission_in_dir(&deleted_reply, dir.path()),
+            Err("SESSION_DELETED".to_string())
+        );
+
+        let mut archived_reply = deleted_reply.clone();
+        archived_reply.to_session_id = "s-old".into();
+        assert_eq!(
+            super::super::no_action::check_silence_admission_in_dir(&archived_reply, dir.path()),
+            Err("SESSION_ARCHIVED".to_string())
+        );
     }
 }

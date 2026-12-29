@@ -18,7 +18,10 @@
 //     `/api/inbox/drain` → 包裹 send.result session event 注入
 
 pub mod archive_guard;
+pub mod batcher;
 pub mod deliver;
+pub mod no_action;
+pub mod offload;
 pub(crate) mod retirement;
 pub mod types;
 pub mod watch;

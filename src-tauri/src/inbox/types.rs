@@ -209,7 +209,7 @@ impl PendingInboxMessage {
 }
 
 /// Local result projection. Remote returns carry full text only.
-#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InboxResultMode {
     Full,
