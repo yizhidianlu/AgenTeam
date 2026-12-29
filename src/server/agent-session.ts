@@ -465,6 +465,7 @@ import {
 import {
   accumulateCurrentTurnUsage,
   updateCurrentTurnModelUsage,
+  recordCurrentTurnUnmeteredAssistantMessage,
   appendCurrentTurnTextBlock,
   finishCurrentTurnTextBlock,
   clearCurrentTurnTextBlocks,
@@ -13216,6 +13217,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     builtinTurnLifecycle.beginSdkQueryUsage({
       resumed: sdkQueryResumed,
       previous: sdkQueryResumed ? priorTurnSnapshot ?? priorAssistant?.usage?.sdkCumulativeModelUsage : undefined,
+      currentProcessGenerationId: `${process.pid}:${getQueryGeneration()}`,
     });
 
     if (activeQuery) {
@@ -14585,15 +14587,25 @@ async function startStreamingSession(preWarm = false): Promise<void> {
             cache_creation_input_tokens?: number;
           };
         }).usage;
+        const assistantMessageModel = (assistantMessage as { model?: string }).model || configState.currentModel;
         const assistantUsage = rawUsage ? {
           inputTokens: rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? 0,
           outputTokens: rawUsage.output_tokens ?? rawUsage.completion_tokens ?? 0,
           cacheReadTokens: rawUsage.cache_read_input_tokens ?? 0,
           cacheCreationTokens: rawUsage.cache_creation_input_tokens ?? 0,
         } : undefined;
+        const activeTurnAllowsUsageObservation = !productPresentation
+          || (belongsToCurrentProductTurn && productPresentation.content.currentTurn?.status === 'running');
         if (assistantUsage) {
-          if (!productPresentation) accumulateCurrentTurnUsage(assistantUsage);
-          else if (belongsToCurrentProductTurn && productPresentation.content.currentTurn?.status === 'running') updateCurrentTurnModelUsage(assistantMessage.id, assistantUsage);
+          if (activeTurnAllowsUsageObservation) {
+            if (assistantMessage.id) {
+              updateCurrentTurnModelUsage(assistantMessage.id, assistantUsage, assistantMessageModel);
+            } else if (!productPresentation) {
+              accumulateCurrentTurnUsage(assistantUsage);
+            }
+          }
+        } else if (activeTurnAllowsUsageObservation) {
+          recordCurrentTurnUnmeteredAssistantMessage(assistantMessageModel);
         }
         const subagentUsage = assistantUsage ? {
           input_tokens: assistantUsage.inputTokens,

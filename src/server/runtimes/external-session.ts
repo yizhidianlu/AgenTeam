@@ -623,6 +623,7 @@ import {
   reportTurnUsage,
   terminalTurnUsageReport,
 } from '../usage/usage-reporter';
+import { recordUsageShadowObservation } from '../usage/shadow-observer';
 import type {
   ExternalConfigApplyResult,
   ExternalConfigSource,
@@ -3139,7 +3140,7 @@ function notifyFailedExternalTurn(
     product.writer.requestCommit();
   }
   const completionTerminal = recordExternalCompletionTerminal('error');
-  reportTurnUsage(terminalTurnUsageReport({
+  const failedUsageReport = terminalTurnUsageReport({
     status: 'failed',
     completedAt: new Date().toISOString(),
     turnId: completionTerminal?.turnId ?? getExternalExecutionTurnId() ?? undefined,
@@ -3148,7 +3149,21 @@ function notifyFailedExternalTurn(
     source: 'external-turn',
     usage: metrics.usage,
     fallbackModel: metrics.usage?.model ?? getExternalRuntimeLiveReportedModel(),
-  }));
+  });
+  reportTurnUsage(failedUsageReport);
+  if (failedUsageReport) {
+    recordUsageShadowObservation({
+      sessionId: getExternalLifecycleSessionId() || undefined,
+      turnId: failedUsageReport.turnId,
+      runtime: failedUsageReport.runtime,
+      providerId: failedUsageReport.providerId,
+      status: failedUsageReport.status,
+      source: failedUsageReport.source,
+      granularity: failedUsageReport.runtime === 'antigravity' ? 'acp_prompt' : 'cli_result',
+      completeness: 'complete',
+      reportedModels: failedUsageReport.models,
+    });
+  }
   const activityFacts = getExternalTurnActivityFacts();
   const finalization = persistExternalTerminalActivity(activityFacts, text)
     .finally(() => clearExternalTurnActivityFacts(activityFacts));
@@ -3233,7 +3248,7 @@ function finalizeStoppedExternalTurn(
   const completionTerminal = publishCompletion
     ? recordExternalCompletionTerminal('stopped')
     : null;
-  reportTurnUsage(terminalTurnUsageReport({
+  const abortedUsageReport = terminalTurnUsageReport({
     status: 'aborted',
     completedAt: new Date().toISOString(),
     turnId: completionTerminal?.turnId ?? getExternalExecutionTurnId() ?? undefined,
@@ -3242,7 +3257,21 @@ function finalizeStoppedExternalTurn(
     source: 'external-turn',
     usage: metrics.usage,
     fallbackModel: metrics.usage?.model ?? getExternalRuntimeLiveReportedModel(),
-  }));
+  });
+  reportTurnUsage(abortedUsageReport);
+  if (abortedUsageReport) {
+    recordUsageShadowObservation({
+      sessionId: getExternalLifecycleSessionId() || undefined,
+      turnId: abortedUsageReport.turnId,
+      runtime: abortedUsageReport.runtime,
+      providerId: abortedUsageReport.providerId,
+      status: abortedUsageReport.status,
+      source: abortedUsageReport.source,
+      granularity: abortedUsageReport.runtime === 'antigravity' ? 'acp_prompt' : 'cli_result',
+      completeness: 'complete',
+      reportedModels: abortedUsageReport.models,
+    });
+  }
   const activityFacts = getExternalTurnActivityFacts();
   const finalization = persistExternalTerminalActivity(
     activityFacts,
@@ -10483,7 +10512,7 @@ async function persistTurnResult(
     // Usage ledger: every real terminal consumes tokens. External runtimes do
     // not expose a distinct abort terminal here, so non-success is `failed`;
     // the row still records the tokens instead of dropping them silently.
-    reportTurnUsage(terminalTurnUsageReport({
+    const settledUsageReport = terminalTurnUsageReport({
       status: effectiveTurnSucceeded && !persistFailed ? 'completed' : 'failed',
       completedAt: completedAt ?? new Date().toISOString(),
       turnId: completionTerminal?.turnId,
@@ -10492,7 +10521,21 @@ async function persistTurnResult(
       source: 'external-turn',
       usage: usageData,
       fallbackModel: turnModel,
-    }));
+    });
+    reportTurnUsage(settledUsageReport);
+    if (settledUsageReport) {
+      recordUsageShadowObservation({
+        sessionId: lifecycleSessionId || undefined,
+        turnId: settledUsageReport.turnId,
+        runtime: settledUsageReport.runtime,
+        providerId: settledUsageReport.providerId,
+        status: settledUsageReport.status,
+        source: settledUsageReport.source,
+        granularity: runtimeType === 'antigravity' ? 'acp_prompt' : 'cli_result',
+        completeness: 'complete',
+        reportedModels: settledUsageReport.models,
+      });
+    }
     if (effectiveTurnSucceeded && !persistFailed) {
       trackServer('ai_turn_complete', {
         source: turnAnalyticsSource,
