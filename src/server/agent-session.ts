@@ -13217,7 +13217,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     builtinTurnLifecycle.beginSdkQueryUsage({
       resumed: sdkQueryResumed,
       previous: sdkQueryResumed ? priorTurnSnapshot ?? priorAssistant?.usage?.sdkCumulativeModelUsage : undefined,
-      currentProcessGenerationId: getQueryGeneration(),
+      currentProcessGenerationId: `${process.pid}:${getQueryGeneration()}`,
     });
 
     if (activeQuery) {

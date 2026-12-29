@@ -72,6 +72,7 @@ describe('read-only cross-session wake audit script (#145-W0A)', () => {
       [
         '[inbox] delivered msg_id=m1 (port 1234)',
         '[inbox] delivered msg_id=m2 (port 1234)',
+        '[inbox/coalesce] flushed 2 event(s) to=s1 ids=[m1,m2]',
         '[task-wake] task=t1 action=fold reason=equivalentPoll count=1 untilMs=None',
         '[session-watch] registered watch_id=w1 target=s1 watcher=s2 state=running',
       ].join('\n'),
@@ -100,6 +101,8 @@ describe('read-only cross-session wake audit script (#145-W0A)', () => {
 
     const report = auditCrossSessionWake({ dataDir });
     expect(report.logs.inboxDeliveredCount).toBe(2);
+    expect(report.logs.inboxCoalesceFlushedCount).toBe(1);
+    expect(report.logs.coalescedNotificationSignals).toBe(0);
     expect(report.logs.taskWakeDecisions.fold).toBe(1);
     expect(report.inboxRequests.modeCounts.receipt).toBe(1);
     expect(report.inboxRequests.modeCounts.full).toBe(1);

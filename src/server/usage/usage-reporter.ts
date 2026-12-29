@@ -86,11 +86,15 @@ function toModelTokens(
  * cache-inclusive); it never changes the model attribution.
  */
 export function buildTurnModelUsage(
-  usage: (UsageLike & { model?: string; modelUsage?: Record<string, UsageLike> }) | null | undefined,
+  usage: (UsageLike & {
+    model?: string;
+    modelUsage?: Record<string, UsageLike>;
+    unconfirmedLedgerUsage?: boolean;
+  }) | null | undefined,
   fallbackModel?: string,
   runtime?: string,
 ): ModelTokenUsage[] {
-  if (!usage) return [];
+  if (!usage || usage.unconfirmedLedgerUsage === true) return [];
   const perModel = usage.modelUsage
     ? Object.entries(usage.modelUsage).filter(([model]) => model.length > 0)
     : [];
@@ -117,6 +121,7 @@ export function terminalTurnUsageReport(input: {
   fallbackModel?: string | null;
 }): TurnUsageReport | null {
   if (!input.completedAt || !input.turnId) return null;
+  if (input.usage?.unconfirmedLedgerUsage === true) return null;
   const completedAtMs = Date.parse(input.completedAt);
   if (!Number.isFinite(completedAtMs)) return null;
   const models = buildTurnModelUsage(

@@ -65,6 +65,7 @@ function scanUnifiedLogs(dataDir) {
     inboxRejectedOrFailedCount: 0,
     sessionWatchRegisteredCount: 0,
     sessionWatchEventCount: 0,
+    inboxCoalesceFlushedCount: 0,
     coalescedNotificationSignals: 0,
     taskWakeDecisions: {
       fold: 0,
@@ -105,7 +106,9 @@ function scanUnifiedLogs(dataDir) {
         stats.sessionWatchEventCount += 1;
       }
 
-      if (line.includes('coalesc')) {
+      if (line.includes('[inbox/coalesce] flushed')) {
+        stats.inboxCoalesceFlushedCount += 1;
+      } else if (line.includes('coalesc')) {
         stats.coalescedNotificationSignals += 1;
       }
 
@@ -326,6 +329,7 @@ export function auditCrossSessionWake({ dataDir }) {
       taskWakeTotalDecisions: totalWakeDecisions,
       taskWakeFoldedCount: logs.taskWakeDecisions.fold,
       taskWakeFoldedRatioPct: foldedRatioPct,
+      inboxCoalesceFlushedCount: logs.inboxCoalesceFlushedCount,
       sdkCoalescedSignals: logs.coalescedNotificationSignals,
       refOrReceiptRatioPct,
       wakePolicyDirectNote: 'src-tauri/src/wake_policy.rs:189-197 forces Direct whenever has_inbox_meta==true or reply_type!="passive".',
@@ -348,9 +352,10 @@ export function formatCrossSessionWakeMarkdown(report) {
   lines.push('');
   lines.push(`- \`[inbox] delivered\` 成功投递次数: ${fmtNum(report.logs.inboxDeliveredCount)}（拒收/失败: ${fmtNum(report.logs.inboxRejectedOrFailedCount)}）`);
   lines.push(`- \`[session-watch]\` 注册数: ${fmtNum(report.logs.sessionWatchRegisteredCount)} | 关联事件日志数: ${fmtNum(report.logs.sessionWatchEventCount)}`);
-  lines.push(`- 账本去重后总模型 Turn 行数: ${fmtNum(report.auxTitle.totalLedgerRows)}`);
+  lines.push(`- 账本去重后总模型 Turn 行数（作为模型唤醒代理口径，非精确唤醒事件计数）: ${fmtNum(report.auxTitle.totalLedgerRows)}`);
   lines.push(`- \`[task-wake]\` 策略决策总数: ${fmtNum(report.summary.taskWakeTotalDecisions)}（fold=${fmtNum(report.logs.taskWakeDecisions.fold)}, defer=${fmtNum(report.logs.taskWakeDecisions.defer)}, park=${fmtNum(report.logs.taskWakeDecisions.park)}, drop=${fmtNum(report.logs.taskWakeDecisions.drop)}, reject=${fmtNum(report.logs.taskWakeDecisions.reject)}）`);
-  lines.push(`- SDK 侧 \`coalesc\` 通知合批信号数: ${fmtNum(report.logs.coalescedNotificationSignals)}`);
+  lines.push(`- 宿主 \`[inbox/coalesce] flushed\` 收件箱合批次数: ${fmtNum(report.logs.inboxCoalesceFlushedCount)}`);
+  lines.push(`- 其余 SDK/事件 \`coalesc\` 通知合批信号数: ${fmtNum(report.logs.coalescedNotificationSignals)}`);
   lines.push(`- 机制核验注记: ${report.summary.wakePolicyDirectNote}`);
   lines.push('');
 

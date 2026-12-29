@@ -177,6 +177,7 @@ export interface SdkUsagePreviewDiagnostic {
   vanishedModels?: string[];
   recoveredModels?: string[];
   unobservableRegressedModels?: string[];
+  unverifiedCrossGenerationModels?: string[];
   crossGenerationResetModels?: string[];
   crossGenerationUnverifiedAggregate?: boolean;
   cumulativeDelta?: Record<string, ModelUsageEntryLike>;
@@ -192,6 +193,8 @@ export interface TurnUsageBreakdown {
   model: string | undefined;
   /** Per-model breakdown, undefined when SDK only emits aggregate `usage`. */
   modelUsage: Record<string, ModelUsageEntryLike> | undefined;
+  /** Internal control flag: all snapshot models were unconfirmed; never fabricate a ledger row. */
+  unconfirmedLedgerUsage?: boolean;
 }
 
 export function extractTurnUsageFromSdkResult(input: SdkResultUsageRaw): TurnUsageBreakdown {
@@ -374,6 +377,36 @@ export function createSdkCumulativeUsageTracker(seed: {
       );
   };
 
+  const stripContextWindowTag = (modelKey: string): string =>
+    modelKey.replace(/\[\d+[mk]\]$/i, '');
+
+  const resolveObservedModelEntry = (
+    key: string,
+    snapshot: Record<string, ModelUsageEntryLike>,
+    observed?: ObservedTurnModelUsageInput,
+  ): ModelUsageEntryLike | undefined => {
+    const byModel = observed?.byModel;
+    if (!byModel) return undefined;
+    if (key in byModel) return byModel[key];
+    const baseKey = stripContextWindowTag(key);
+    if (baseKey !== key && !(baseKey in snapshot) && baseKey in byModel) {
+      return byModel[baseKey];
+    }
+    return undefined;
+  };
+
+  const isModelUnmetered = (
+    key: string,
+    observed?: ObservedTurnModelUsageInput,
+  ): boolean => {
+    if (observed?.sawAssistantMessagesWithoutUsage) return true;
+    const unmetered = observed?.unmeteredModels;
+    if (!unmetered?.length) return false;
+    if (unmetered.includes(key)) return true;
+    const baseKey = stripContextWindowTag(key);
+    return baseKey !== key && unmetered.includes(baseKey);
+  };
+
   const readCumulative = (result: SdkResultUsageRaw) => {
     const extracted = extractTurnUsageFromSdkResult(result);
     if (!extracted.modelUsage || Object.keys(extracted.modelUsage).length === 0) return null;
@@ -431,9 +464,15 @@ export function createSdkCumulativeUsageTracker(seed: {
       const regressedModels: string[] = [];
       const recoveredModels: string[] = [];
       const unobservableRegressedModels: string[] = [];
+      const unverifiedCrossGenerationModels: string[] = [];
       const crossGenerationResetModels: string[] = [];
       let crossGenerationUnverifiedAggregate = false;
       let anyPartialRecovery = false;
+
+      const snapshotKeys = Object.keys(snapshot);
+      const singleModelFlatUsage = snapshotKeys.length === 1 && result.usage !== undefined
+        ? extractTurnUsageFromSdkResult({ usage: result.usage })
+        : undefined;
 
       const cumulativeDeltaMap: Record<string, ModelUsageEntryLike> = {};
       const modelUsage: Record<string, ModelUsageEntry> = {};
@@ -446,18 +485,22 @@ export function createSdkCumulativeUsageTracker(seed: {
 
       for (const [key, next] of Object.entries(snapshot)) {
         const prior = previous[key];
-        const obs = observed?.byModel?.[key];
+        const obs = resolveObservedModelEntry(key, snapshot, observed);
         const hasObs = obs !== undefined;
-        const unmeteredForModel = Boolean(
-          observed?.sawAssistantMessagesWithoutUsage
-          || observed?.unmeteredModels?.includes(key),
-        );
+        const unmeteredForModel = isModelUnmetered(key, observed);
 
         const regressed = Boolean(prior && isCounterRegressed(prior, next));
         let entry: ModelUsageEntry | undefined;
 
         if (regressed) {
           regressedModels.push(key);
+          // P2-6: preserve raw snapshot counters in cumulativeDelta for shadow comparison.
+          cumulativeDeltaMap[key] = {
+            inputTokens: next.inputTokens,
+            outputTokens: next.outputTokens,
+            cacheReadTokens: next.cacheReadTokens ?? 0,
+            cacheCreationTokens: next.cacheCreationTokens ?? 0,
+          };
           if (hasObs) {
             entry = {
               inputTokens: obs.inputTokens,
@@ -480,21 +523,48 @@ export function createSdkCumulativeUsageTracker(seed: {
           cumulativeDeltaMap[key] = cumDelta;
 
           if (prior && hasNonZero(prior) && crossGenerationPendingModels.has(key)) {
-            if (hasObs && looksLikeFreshZeroBasedCounter(prior, next, obs)) {
-              entry = {
-                inputTokens: obs.inputTokens,
-                outputTokens: obs.outputTokens,
-                cacheReadTokens: obs.cacheReadTokens ?? 0,
-                cacheCreationTokens: obs.cacheCreationTokens ?? 0,
-              };
-              crossGenerationResetModels.push(key);
-              recoveredModels.push(key);
-              if (unmeteredForModel) anyPartialRecovery = true;
-            } else {
-              if (!hasObs) {
-                crossGenerationUnverifiedAggregate = true;
+            if (hasObs) {
+              if (looksLikeFreshZeroBasedCounter(prior, next, obs)) {
+                entry = {
+                  inputTokens: obs.inputTokens,
+                  outputTokens: obs.outputTokens,
+                  cacheReadTokens: obs.cacheReadTokens ?? 0,
+                  cacheCreationTokens: obs.cacheCreationTokens ?? 0,
+                };
+                crossGenerationResetModels.push(key);
+                recoveredModels.push(key);
+                if (unmeteredForModel) anyPartialRecovery = true;
+              } else {
+                entry = cumDelta;
               }
-              entry = cumDelta;
+            } else if (singleModelFlatUsage && hasNonZero(singleModelFlatUsage)) {
+              // Route 2 (P1-B): single-model turn corroborated by flat `result.usage` (e.g. /compact or aggregate provider).
+              if (
+                singleModelFlatUsage.inputTokens === cumDelta.inputTokens
+                && singleModelFlatUsage.outputTokens === cumDelta.outputTokens
+              ) {
+                entry = cumDelta;
+              } else if (looksLikeFreshZeroBasedCounter(prior, next, singleModelFlatUsage)) {
+                entry = {
+                  inputTokens: singleModelFlatUsage.inputTokens,
+                  outputTokens: singleModelFlatUsage.outputTokens,
+                  cacheReadTokens: singleModelFlatUsage.cacheReadTokens,
+                  cacheCreationTokens: singleModelFlatUsage.cacheCreationTokens,
+                };
+                crossGenerationResetModels.push(key);
+                recoveredModels.push(key);
+                const missingCacheDetail =
+                  (result.usage?.cache_read_input_tokens === undefined && (next.cacheReadTokens ?? 0) > 0)
+                  || (result.usage?.cache_creation_input_tokens === undefined && (next.cacheCreationTokens ?? 0) > 0);
+                if (missingCacheDetail || unmeteredForModel) anyPartialRecovery = true;
+              } else {
+                crossGenerationUnverifiedAggregate = true;
+                unverifiedCrossGenerationModels.push(key);
+              }
+            } else {
+              // Route 3 (P1-B): unverified cross-generation aggregate — never fabricate a confirmed ledger delta.
+              crossGenerationUnverifiedAggregate = true;
+              unverifiedCrossGenerationModels.push(key);
             }
           } else {
             entry = cumDelta;
@@ -515,14 +585,17 @@ export function createSdkCumulativeUsageTracker(seed: {
       }
 
       const hasAnyConfirmedModel = Object.keys(modelUsage).length > 0;
-      const completeness: UsageCompleteness = !hasAnyConfirmedModel && unobservableRegressedModels.length > 0
+      const hasUnconfirmedModels =
+        unobservableRegressedModels.length > 0 || unverifiedCrossGenerationModels.length > 0;
+      const completeness: UsageCompleteness = !hasAnyConfirmedModel && hasUnconfirmedModels
         ? 'unknown'
-        : (unobservableRegressedModels.length > 0 || anyPartialRecovery)
+        : (hasUnconfirmedModels || anyPartialRecovery)
           ? 'partial'
           : 'complete';
       const granularity: UsageSourceGranularity = recoveredModels.length > 0
         ? 'per_message_delta'
         : 'cumulative_delta';
+      const unconfirmedLedgerUsage = !hasAnyConfirmedModel && hasUnconfirmedModels ? true : undefined;
 
       const mergedBaseline: Record<string, ModelUsageEntry> = {
         ...previous,
@@ -536,6 +609,7 @@ export function createSdkCumulativeUsageTracker(seed: {
         ...(vanishedModels.length > 0 ? { vanishedModels } : {}),
         ...(recoveredModels.length > 0 ? { recoveredModels } : {}),
         ...(unobservableRegressedModels.length > 0 ? { unobservableRegressedModels } : {}),
+        ...(unverifiedCrossGenerationModels.length > 0 ? { unverifiedCrossGenerationModels } : {}),
         ...(crossGenerationResetModels.length > 0 ? { crossGenerationResetModels } : {}),
         ...(crossGenerationUnverifiedAggregate ? { crossGenerationUnverifiedAggregate: true } : {}),
         ...(Object.keys(cumulativeDeltaMap).length > 0 ? { cumulativeDelta: cumulativeDeltaMap } : {}),
@@ -552,6 +626,7 @@ export function createSdkCumulativeUsageTracker(seed: {
           cacheCreationTokens,
           model,
           modelUsage: hasAnyConfirmedModel ? modelUsage : undefined,
+          ...(unconfirmedLedgerUsage ? { unconfirmedLedgerUsage: true } : {}),
         },
         cumulative: mergedBaseline,
         diagnostic,
@@ -560,6 +635,13 @@ export function createSdkCumulativeUsageTracker(seed: {
     commit(result) {
       const cumulative = readCumulative(result);
       if (!cumulative?.modelUsage) return; // Startup/crash results can be zeroed.
+      // P2-4: any previously seen model absent from this snapshot must be re-verified
+      // against zero-based counters if it reappears on a later turn.
+      for (const priorKey of Object.keys(previous)) {
+        if (!(priorKey in cumulative.modelUsage)) {
+          crossGenerationPendingModels.add(priorKey);
+        }
+      }
       previous = {
         ...previous,
         ...cumulative.modelUsage,

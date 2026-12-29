@@ -236,6 +236,8 @@ export type BuiltinTurnUsage = {
   model?: string;
   modelUsage?: MessageUsage['modelUsage'];
   sdkCumulativeModelUsage?: MessageUsage['sdkCumulativeModelUsage'];
+  /** Internal control flag: unconfirmed usage must not fabricate a ledger row. */
+  unconfirmedLedgerUsage?: boolean;
 };
 
 export type BuiltinLifecycleSnapshot = {

@@ -137,6 +137,24 @@ describe('successfulTurnUsageReport', () => {
     expect(Object.keys(report).sort()).toEqual(['completedAtMs', 'models', 'providerId', 'runtime', 'source', 'status', 'turnId']);
     expect(text).not.toMatch(/key|token"|secret|bearer|authorization/i);
   });
+
+  it('refuses to fabricate a zero ledger row when usage is marked unconfirmedLedgerUsage (P1-A)', () => {
+    const report = terminalTurnUsageReport({
+      ...base,
+      status: 'completed',
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        model: undefined,
+        modelUsage: undefined,
+        unconfirmedLedgerUsage: true,
+      } as Parameters<typeof terminalTurnUsageReport>[0]['usage'],
+      fallbackModel: 'claude-sonnet-4-6',
+    });
+    expect(report).toBeNull();
+  });
 });
 
 it.each(['builtin', 'claude-code', 'antigravity', 'codex'])('prices cache once for %s', runtime => {

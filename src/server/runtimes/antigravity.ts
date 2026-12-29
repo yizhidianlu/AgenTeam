@@ -865,6 +865,7 @@ class AntigravitySession implements RuntimeProcess {
   private dispatched?: { resolve(): void; reject(reason: unknown): void };
   private stream: "text" | "thinking" | null = null;
   private turnId = "";
+  cliVersion?: string;
   private thinkingIndex = 0;
   private readonly tools = new Map<string, { snapshot: ToolCallUpdate; visibleOutput: string }>();
   private readonly pendingReadResults = new Map<string, Extract<UnifiedEvent, { kind: "tool_result" }>>();
@@ -1704,6 +1705,7 @@ class AntigravitySession implements RuntimeProcess {
             };
             if (isAcpUsageProbeEnabled()) {
               void maybeRecordAcpUsageProbe({
+                cliVersion: this.cliVersion,
                 model: this.getCurrentModel(),
                 sessionId: this.sessionId,
                 turnId: this.turnId,
@@ -2594,6 +2596,10 @@ export class AntigravityRuntime implements AgentRuntime {
         traceRuntimePhase("antigravity", "handshake", handshakeStart);
         if (hello.protocolVersion !== 1)
           throw new Error("Antigravity 需要 ACP v1");
+        const agentInfoVersion = (hello as { agentInfo?: { version?: unknown } }).agentInfo?.version;
+        if (typeof agentInfoVersion === "string" && agentInfoVersion.trim()) {
+          s.cliVersion = agentInfoVersion.trim();
+        }
         const caps = hello.agentCapabilities ?? {};
         s.image = caps.promptCapabilities?.image === true;
         if (resume && !caps.sessionCapabilities?.resume)

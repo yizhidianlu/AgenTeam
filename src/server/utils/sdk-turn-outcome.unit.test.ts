@@ -158,6 +158,120 @@ describe('SDK cumulative result usage', () => {
     expect(preview.usage.outputTokens).toBe(30);
     expect(preview.diagnostic?.granularity).toBe('per_message_delta');
   });
+
+  it('marks unconfirmedLedgerUsage when all models regress without per-message observation (P1-A)', () => {
+    const tracker = createSdkCumulativeUsageTracker({
+      resumed: true,
+      previous: { opus: { inputTokens: 500, outputTokens: 100 } },
+    });
+    const preview = tracker.preview({
+      modelUsage: { opus: { inputTokens: 200, outputTokens: 40 } },
+    });
+    expect(preview.usage.modelUsage).toBeUndefined();
+    expect((preview.usage as { unconfirmedLedgerUsage?: boolean }).unconfirmedLedgerUsage).toBe(true);
+    expect(preview.diagnostic.completeness).toBe('unknown');
+    expect(preview.diagnostic.unobservableRegressedModels).toEqual(['opus']);
+    // P2-6: cumulativeDelta retains regressed model snapshot for shadow comparison
+    expect(preview.diagnostic.cumulativeDelta?.opus).toBeDefined();
+  });
+
+  it('rejects unverified cross-generation aggregate when next >= prior without observed or flat usage (P1-B)', () => {
+    const tracker = createSdkCumulativeUsageTracker({
+      resumed: true,
+      previous: { opus: { inputTokens: 100, outputTokens: 20 } },
+      previousProcessGenerationId: '100:1',
+      currentProcessGenerationId: '100:2',
+    });
+    const preview = tracker.preview({
+      modelUsage: { opus: { inputTokens: 120, outputTokens: 30 } },
+    });
+    expect(preview.usage.modelUsage).toBeUndefined();
+    expect((preview.usage as { unconfirmedLedgerUsage?: boolean }).unconfirmedLedgerUsage).toBe(true);
+    expect(preview.diagnostic.completeness).toBe('unknown');
+    expect(preview.diagnostic.crossGenerationUnverifiedAggregate).toBe(true);
+    expect((preview.diagnostic as { unverifiedCrossGenerationModels?: string[] }).unverifiedCrossGenerationModels).toEqual(['opus']);
+  });
+
+  it('corroborates single-model cross-generation turn via flat result.usage for /compact and zero-reset (P1-B)', () => {
+    // Case 1: /compact or resumed subprocess continued cumulative counter (flat usage === cumDelta)
+    const continued = createSdkCumulativeUsageTracker({
+      resumed: true,
+      previous: { 'test-model': { inputTokens: 8, outputTokens: 5 } },
+      currentProcessGenerationId: '100:2',
+    });
+    const pContinued = continued.preview({
+      modelUsage: { 'test-model': { inputTokens: 12, outputTokens: 10 } },
+      usage: { input_tokens: 4, output_tokens: 5 },
+    });
+    expect(pContinued.usage.inputTokens).toBe(4);
+    expect(pContinued.usage.outputTokens).toBe(5);
+    expect(pContinued.diagnostic.completeness).toBe('complete');
+
+    // Case 2: fresh subprocess started at 0 and flat usage matches next (120/30)
+    const resetSubproc = createSdkCumulativeUsageTracker({
+      resumed: true,
+      previous: { opus: { inputTokens: 100, outputTokens: 20 } },
+      currentProcessGenerationId: '100:2',
+    });
+    const pReset = resetSubproc.preview({
+      modelUsage: { opus: { inputTokens: 120, outputTokens: 30 } },
+      usage: { input_tokens: 120, output_tokens: 30 },
+    });
+    expect(pReset.usage.inputTokens).toBe(120);
+    expect(pReset.usage.outputTokens).toBe(30);
+    expect(pReset.diagnostic.crossGenerationResetModels).toEqual(['opus']);
+  });
+
+  it('matches observed bare model name against [1m]-suffixed SDK modelUsage key (P2-5)', () => {
+    const tracker = createSdkCumulativeUsageTracker({
+      resumed: true,
+      previous: { 'deepseek-flash[1m]': { inputTokens: 500, outputTokens: 100 } },
+      previousProcessGenerationId: '100:1',
+      currentProcessGenerationId: '100:2',
+    });
+    const preview = tracker.preview(
+      { modelUsage: { 'deepseek-flash[1m]': { inputTokens: 200, outputTokens: 40 } } },
+      { byModel: { 'deepseek-flash': { inputTokens: 80, outputTokens: 15 } } },
+    );
+    expect(preview.usage.inputTokens).toBe(80);
+    expect(preview.usage.outputTokens).toBe(15);
+    expect(preview.usage.modelUsage?.['deepseek-flash[1m]']).toMatchObject({ inputTokens: 80, outputTokens: 15 });
+    expect(preview.diagnostic.granularity).toBe('per_message_delta');
+    expect(preview.diagnostic.completeness).toBe('complete');
+  });
+
+  it('re-verifies a vanished model when it reappears with a zero-based counter (P2-4)', () => {
+    const tracker = createSdkCumulativeUsageTracker({ resumed: false });
+    tracker.commit({
+      modelUsage: {
+        'model-a': { inputTokens: 1000, outputTokens: 200 },
+        'model-b': { inputTokens: 100, outputTokens: 20 },
+      },
+    });
+    // Turn 2: model-b vanishes
+    tracker.commit({
+      modelUsage: {
+        'model-a': { inputTokens: 1100, outputTokens: 220 },
+      },
+    });
+    // Turn 3: model-b reappears from 0 with 120/30 (>= prior 100/20)
+    const p3 = tracker.preview(
+      {
+        modelUsage: {
+          'model-a': { inputTokens: 1150, outputTokens: 230 },
+          'model-b': { inputTokens: 120, outputTokens: 30 },
+        },
+      },
+      {
+        byModel: {
+          'model-a': { inputTokens: 50, outputTokens: 10 },
+          'model-b': { inputTokens: 120, outputTokens: 30 },
+        },
+      },
+    );
+    expect(p3.usage.modelUsage?.['model-a']).toMatchObject({ inputTokens: 50, outputTokens: 10 });
+    expect(p3.usage.modelUsage?.['model-b']).toMatchObject({ inputTokens: 120, outputTokens: 30 });
+  });
 });
 
 describe('coalesced task notification receipt', () => {

@@ -10,8 +10,8 @@
  *   replies, or secrets) are appended asynchronously to the configured shadow file.
  */
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
+import { resolveAgenteamDataPath } from '../utils/data-root';
 import type {
   ModelUsageEntryLike,
   UsageCompleteness,
@@ -28,6 +28,7 @@ export interface UsageShadowComparison {
   vanishedModels?: string[];
   recoveredModels?: string[];
   unobservableRegressedModels?: string[];
+  unverifiedCrossGenerationModels?: string[];
   crossGenerationResetModels?: string[];
   crossGenerationUnverifiedAggregate?: boolean;
 }
@@ -126,6 +127,7 @@ function sanitizeComparison(comp: UsageShadowComparison | undefined): UsageShado
     ...(comp.vanishedModels?.length ? { vanishedModels: comp.vanishedModels.slice(0, 32) } : {}),
     ...(comp.recoveredModels?.length ? { recoveredModels: comp.recoveredModels.slice(0, 32) } : {}),
     ...(comp.unobservableRegressedModels?.length ? { unobservableRegressedModels: comp.unobservableRegressedModels.slice(0, 32) } : {}),
+    ...(comp.unverifiedCrossGenerationModels?.length ? { unverifiedCrossGenerationModels: comp.unverifiedCrossGenerationModels.slice(0, 32) } : {}),
     ...(comp.crossGenerationResetModels?.length ? { crossGenerationResetModels: comp.crossGenerationResetModels.slice(0, 32) } : {}),
     ...(comp.crossGenerationUnverifiedAggregate ? { crossGenerationUnverifiedAggregate: true } : {}),
   };
@@ -137,9 +139,7 @@ function resolveShadowFilePath(): string | null {
   if (explicitPath) return explicitPath;
   if (process.env.AGENTEAM_USAGE_SHADOW_OBSERVE !== '1') return null;
   const dateStamp = new Date().toISOString().slice(0, 10);
-  const baseDir = process.env.AGENTEAM_DATA_DIR?.trim()
-    || path.join(os.homedir(), '.agenteam');
-  return path.join(baseDir, 'logs', `usage-shadow-${dateStamp}.jsonl`);
+  return resolveAgenteamDataPath('logs', `usage-shadow-${dateStamp}.jsonl`);
 }
 
 export function buildUsageShadowObservation(input: RecordUsageShadowInput): UsageShadowObservation | null {
