@@ -71,7 +71,7 @@ import { useUpdater } from '@/hooks/useUpdater';
 import { useTrayEvents } from '@/hooks/useTrayEvents';
 import { useConfig } from '@/hooks/useConfig';
 import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot } from '@/hooks/taskCenterStore';
-import { isProjectVisibleToUser, type Project } from '@/config/types';
+import { isProjectActiveForUser, isProjectVisibleToUser, type Project } from '@/config/types';
 import { setThemePreviewOverride } from '@/theme';
 import { shouldShowFirstRunThemeOnboarding } from '../shared/themeOnboarding';
 import {
@@ -3610,8 +3610,18 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     handleNewTab();
   }, [handleNewTab, setActiveTabId, tabWorkspaceController]);
 
+  const [createdWorkspace, setCreatedWorkspace] = useState<{
+    path: string;
+    waitForHome: boolean;
+    sourceTabId: string | null;
+  } | null>(null);
+  const handleWorkspaceCreated = useCallback((project: Project, opensSession: boolean) => {
+    setCreatedWorkspace({ path: project.path, waitForHome: opensSession, sourceTabId: activeTabId });
+  }, [activeTabId]);
+
   const handleNewTaskInWorkspace = useCallback(
     async (project: Project): Promise<boolean> => {
+      setCreatedWorkspace(null);
       const result = tabWorkspaceController.open('launcher', {
         reuseExisting: true,
         workspacePath: project.path,
@@ -3630,6 +3640,25 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     },
     [tabWorkspaceController],
   );
+
+  useEffect(() => {
+    if (!createdWorkspace) return;
+    // A template opens its lead session first. Apply the selection on the next Launcher.
+    if (createdWorkspace.waitForHome &&
+        (activeTab?.view !== 'launcher' || activeTab.id === createdWorkspace.sourceTabId)) return;
+    // addProject can resolve before React commits the catalog. Launcher would
+    // otherwise replace the unknown path with the pinned default.
+    const project = configProjects.find((item) =>
+      workspacePathsEqual(item.path, createdWorkspace.path) &&
+      isProjectVisibleToUser(item) && isProjectActiveForUser(item));
+    if (!project) return;
+    if (activeTab?.view === 'launcher') {
+      setCreatedWorkspace(null);
+      handleLauncherWorkspaceSelectionChange(activeTab.id, project.path);
+    } else {
+      void handleNewTaskInWorkspace(project);
+    }
+  }, [activeTab, configProjects, createdWorkspace, handleLauncherWorkspaceSelectionChange, handleNewTaskInWorkspace]);
 
   const handleOpenWorkspaceFromSidebar = useCallback(
     async (
@@ -5477,6 +5506,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         <div className="flex h-full bg-[var(--paper)]" data-app-shell>
           <GlobalSidebar
             newAgentPanelOpen={newAgentPanelOpen}
+            onWorkspaceCreated={handleWorkspaceCreated}
             onNewAgentPanelOpenChange={setNewAgentPanelOpen}
             tabs={tabs}
             activeTab={activeTab}

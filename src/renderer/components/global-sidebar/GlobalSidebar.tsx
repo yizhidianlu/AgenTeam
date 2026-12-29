@@ -383,6 +383,7 @@ interface GlobalSidebarProps {
   /** The single New Agent panel is owned here but opened from App-level entry
    *  points too (launcher workspace selector), so its open state is lifted. */
   newAgentPanelOpen: boolean;
+  onWorkspaceCreated?: (project: Project, opensSession: boolean) => void;
   onNewAgentPanelOpenChange: (open: boolean) => void;
 }
 
@@ -619,6 +620,7 @@ export default memo(function GlobalSidebar({
   historyTagIntent,
   onHistoryTagIntentConsumed,
   newAgentPanelOpen,
+  onWorkspaceCreated,
   onNewAgentPanelOpenChange,
 }: GlobalSidebarProps) {
   const { t, i18n } = useTranslation('app');
@@ -1610,11 +1612,12 @@ export default memo(function GlobalSidebar({
 
   const handleNewAgentCreated = useCallback((project: Project, meta?: NewAgentCreatedMeta) => {
     setRecentlyCreatedWorkspaceKey(normalizeWorkspacePathIdentity(project.path));
+    onWorkspaceCreated?.(project, Boolean(meta?.leadSession));
     if (meta?.leadSession) {
       childLayerReturnFocusRef.current = null;
       void handleOpenSession(meta.leadSession, project);
     }
-  }, [handleOpenSession]);
+  }, [handleOpenSession, onWorkspaceCreated]);
 
   const handleConfirmDeleteSession = useCallback(async () => {
     if (!pendingDeleteSession) return;

@@ -826,10 +826,12 @@ describe('GlobalSidebar rail flyout', () => {
   it('flashes the workspace created from the New Agent panel', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     const onNewAgentPanelOpenChange = vi.fn();
-    renderSidebar({ newAgentPanelOpen: true, onNewAgentPanelOpenChange });
+    const onWorkspaceCreated = vi.fn();
+    renderSidebar({ newAgentPanelOpen: true, onNewAgentPanelOpenChange, onWorkspaceCreated });
     fireEvent.click(screen.getByRole('button', { name: '团队管理' }));
 
     fireEvent.click(screen.getByTestId('fake-new-agent-panel'));
+    expect(onWorkspaceCreated).toHaveBeenCalledWith(expect.objectContaining({ path: '/work/project-one' }), false);
 
     const row = screen.getByText('Project one').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
     expect(row).toHaveAttribute('data-recently-created');
@@ -844,9 +846,11 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.projects.push({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
     const onOpenSession = vi.fn().mockResolvedValue(true);
     const onNewAgentPanelOpenChange = vi.fn();
-    renderSidebar({ newAgentPanelOpen: true, onNewAgentPanelOpenChange, onOpenSession });
+    const onWorkspaceCreated = vi.fn();
+    renderSidebar({ newAgentPanelOpen: true, onNewAgentPanelOpenChange, onWorkspaceCreated, onOpenSession });
 
     fireEvent.click(screen.getByTestId('fake-new-agent-panel-template'));
+    expect(onWorkspaceCreated).toHaveBeenCalledWith(expect.objectContaining({ path: '/work/project-one' }), true);
 
     expect(onOpenSession).toHaveBeenCalledWith(
       expect.objectContaining({
