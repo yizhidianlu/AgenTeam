@@ -1,4 +1,19 @@
 {
+  "handoff": {
+    "short": "开新会话接力",
+    "title": "开新会话接力",
+    "note": "原会话完整保留，不消耗额外模型 Token",
+    "packet": "接力内容",
+    "size": "{{chars}} 字 · {{bytes}} B / 4 KB",
+    "over": "，请缩短内容",
+    "loading": "正在生成预览…",
+    "missing": "会话不存在或当前版本不支持接力",
+    "unsupported": "当前会话不支持接力",
+    "failed": "接力失败，请检查连接后重试",
+    "cancel": "取消",
+    "saving": "正在接力…",
+    "confirm": "确认接力并打开新会话"
+  },
   "retryOlderPage": "重新加载更早的消息",
   "scrollToBottom": "回到底部",
   "transcriptSave": {
