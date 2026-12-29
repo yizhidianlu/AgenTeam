@@ -283,7 +283,28 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     }
   });
 
-  it('shows logged-in status when browserSessionReady is true and clears login via clearInstitutionSession', async () => {
+  it('L1-14 refreshes the epoch after opening school login', async () => {
+    mocks.tauri = true;
+    mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+      success: true, config: { institution: { schoolId: 'pku', schoolName: '北京大学', webvpnUrl: 'https://webvpn.pku.edu.cn' } },
+      secrets: {}, browserSessionReady: false,
+    });
+    mocks.openInstitutionLogin.mockResolvedValueOnce({ success: true });
+    mocks.fetchInstitutionSession
+      .mockResolvedValueOnce({ success: true, session: { authEpoch: 2, sessionReady: false } })
+      .mockResolvedValue({ success: true, session: { authEpoch: 3, sessionReady: true } });
+    render(<LiteraturePluginConfigSection />);
+    fireEvent.click(await screen.findByRole('button', { name: /高级/ }));
+    expect(await screen.findByText('认证代次 #2')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('literature-open-login-window-btn'));
+    expect(await screen.findByText('认证代次 #3')).toBeInTheDocument();
+    expect(screen.getByTestId('literature-school-status')).toHaveTextContent('已登录');
+  });
+
+  it('L1-14 shows logged-in status when browserSessionReady is true and clears login via clearInstitutionSession', async () => {
+    mocks.fetchInstitutionSession
+      .mockResolvedValueOnce({ success: true, session: { authEpoch: 2, sessionReady: true } })
+      .mockResolvedValue({ success: true, session: { authEpoch: 3, sessionReady: false } });
     mocks.fetchLiteratureConfig.mockResolvedValueOnce({
       success: true,
       config: {
@@ -315,6 +336,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     expect(screen.getByTestId('literature-school-status')).toHaveTextContent('已登录');
 
     fireEvent.click(screen.getByRole('button', { name: /高级/ }));
+    expect(await screen.findByText('认证代次 #2')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '清除登录' }));
 
     await waitFor(() => {
@@ -328,6 +350,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       'data-school-state',
       'relogin_needed',
     );
+    expect(await screen.findByText('认证代次 #3')).toBeInTheDocument();
     expect(screen.getByTestId('literature-school-status')).toHaveTextContent('需要重新登录');
   });
 

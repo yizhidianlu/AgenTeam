@@ -1,3 +1,5 @@
+import { resolveLiteratureEffectiveEnabled, useLiteratureEnabled } from './literatureEnabled';
+import type { AgentPluginOverrides } from '../../../shared/unifiedPlugin';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { LiteratureHost, LiteratureCards, LiteraturePane, LiteraturePill } from './LiteratureHost';
@@ -8,12 +10,14 @@ import * as configApi from '@/api/literatureConfig';
 import type { Message } from '@/types/chat';
 
 const services = vi.hoisted(() => ({
+  unified: vi.fn(),
   readPreview: vi.fn(async () => ({ content: 'Body from disk' })),
   downloadFileBytes: vi.fn(async () => new ArrayBuffer(42)),
   readFileAsBlobUrl: vi.fn(async () => ({ blobUrl: 'blob:unsupported', revoke: vi.fn() })),
   invoke: vi.fn(async () => ({})),
   openExternal: vi.fn(async (_url: string) => {}),
 }));
+vi.mock('@/api/unifiedPlugins', () => ({ fetchUnifiedPlugins: services.unified }));
 vi.mock('@/hooks/useWorkspaceFileService', () => ({ useWorkspaceFileService: () => services }));
 vi.mock('@/utils/openExternal', () => ({
   openExternal: (url: string) => services.openExternal(url),
@@ -635,4 +639,81 @@ it('P2-20: does not open scholar.google.com when institution only has schoolName
     expect(screen.getByTestId('literature-login-notice')).toHaveTextContent('配置学校');
   });
   expect(v3Api.openInstitutionLogin).not.toHaveBeenCalled();
+});
+
+const skill = 'skill:literature';
+function ChatRelay({ overrides, legacy = [] }: { overrides?: AgentPluginOverrides; legacy?: string[] }) {
+  const enabled = useLiteratureEnabled({
+    sessionId: props.session,
+    workspacePath: props.workspace,
+    agentId: 'team',
+    sessionOverrides: overrides,
+    legacyEnabledPluginIds: legacy,
+  });
+  return <LiteratureHost {...props} enabled={enabled}><LiteratureCards /></LiteratureHost>;
+}
+
+it.each([
+  ['global enabled', true, undefined, true],
+  ['session enabled', false, { enabled: [skill] }, true],
+  ['global disabled', false, undefined, false],
+  ['team disabled', false, undefined, false],
+  ['session disabled', true, { disabled: [skill] }, false],
+] satisfies [string, boolean, AgentPluginOverrides | undefined, boolean][])('DEF-034 relay actions follow %s', async (_, effectiveEnabled, overrides, expected) => {
+  jobs({});
+  services.unified.mockResolvedValue({ success: true, plugins: [{ id: skill, effectiveEnabled }] });
+  services.openExternal.mockClear();
+  vi.mocked(v3Api.openInstitutionLogin).mockClear();
+  vi.mocked(configApi.fetchLiteratureConfig).mockClear();
+  const view = render(<ChatRelay overrides={overrides} />);
+  const login = await screen.findByRole('button', { name: '登录学校' });
+  const browser = screen.getByRole('button', { name: '用我的浏览器打开' });
+  if (!expected) {
+    expect(login).toBeDisabled();
+    expect(browser).toBeDisabled();
+    expect(configApi.fetchLiteratureConfig).not.toHaveBeenCalled();
+    return;
+  }
+  expect(login).toBeEnabled();
+  expect(browser).toBeEnabled();
+  await waitFor(() => expect(configApi.fetchLiteratureConfig).toHaveBeenCalled());
+  view.rerender(<ChatRelay overrides={{ disabled: [skill] }} />);
+  expect(screen.getByRole('button', { name: '登录学校' })).toBeDisabled();
+  view.rerender(<ChatRelay overrides={{ enabled: [skill] }} />);
+  expect(screen.getByRole('button', { name: '登录学校' })).toBeEnabled();
+  fireEvent.click(screen.getByRole('button', { name: '登录学校' }));
+  fireEvent.click(screen.getByRole('button', { name: '用我的浏览器打开' }));
+  await waitFor(() => expect(v3Api.openInstitutionLogin).toHaveBeenCalled());
+  expect(services.openExternal).toHaveBeenCalledWith('https://publisher.example/p');
+});
+
+it('falls back to legacy IDs only when no unified literature entry exists', () => {
+  expect(resolveLiteratureEffectiveEnabled(undefined, undefined, [])).toBe(false);
+  expect(resolveLiteratureEffectiveEnabled([], { enabled: [skill] }, [])).toBe(false);
+  for (const id of ['literature', 'plugin:literature', skill]) {
+    expect(resolveLiteratureEffectiveEnabled([], undefined, [id])).toBe(true);
+    expect(resolveLiteratureEffectiveEnabled([{ id: skill, effectiveEnabled: false }], undefined, [id])).toBe(false);
+  }
+});
+
+it('refreshes both actions on plugin changes and fails closed on a failed focus refresh', async () => {
+  jobs({});
+  services.unified.mockClear().mockResolvedValue({
+    success: true, plugins: [{ id: skill, effectiveEnabled: false }],
+  });
+  render(<ChatRelay />);
+  const login = () => screen.getByRole('button', { name: '登录学校' });
+  const browser = () => screen.getByRole('button', { name: '用我的浏览器打开' });
+  await waitFor(() => expect(login()).toBeDisabled());
+  expect(services.unified).toHaveBeenCalledWith({ agentId: 'team', workspacePath: props.workspace });
+  services.unified.mockResolvedValue({
+    success: true, plugins: [{ id: skill, effectiveEnabled: true }],
+  });
+  fireEvent(window, new Event('agenteam:plugins-changed'));
+  await waitFor(() => expect(browser()).toBeEnabled());
+  expect(login()).toBeEnabled();
+  services.unified.mockRejectedValueOnce(new Error('offline'));
+  fireEvent(window, new Event('focus'));
+  await waitFor(() => expect(login()).toBeDisabled());
+  expect(browser()).toBeDisabled();
 });

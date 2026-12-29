@@ -443,7 +443,7 @@ export function LiteraturePluginConfigSection() {
       });
       if (resp.success) {
         setSavedHint(t('loginWindowOpened'));
-        void refreshInstitutionSession(currentSchoolId);
+        await refreshInstitutionSession(currentSchoolId);
         return;
       }
       if (resp.code === 'BROWSER_KERNEL_UNAVAILABLE' || resp.status === 503) {
@@ -644,7 +644,8 @@ export function LiteraturePluginConfigSection() {
       prev ? { ...prev, sessionReady: false, activeContextOpen: false } : prev,
     );
     setBrowserSessionReady(false);
-  }, [config, currentSchoolId, persistUpdate, t]);
+    await refreshInstitutionSession(currentSchoolId);
+  }, [config, currentSchoolId, persistUpdate, refreshInstitutionSession, t]);
 
   const formatEngineName = (engine: LiteratureBrowserEngineKind): string => {
     switch (engine) {
