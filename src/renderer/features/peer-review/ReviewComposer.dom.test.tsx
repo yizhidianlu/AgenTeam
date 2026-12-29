@@ -95,7 +95,7 @@ it('creates a persistent team with two reviewers without rendering their prompts
   expect(screen.getByText('Claude 顾问').closest('.overflow-y-auto')).toBeTruthy();
   expect(screen.getByText('2 轮交叉互挑')).toBeVisible();
   expect(screen.getByText(/每次提问/)).toBeVisible();
-  expect(screen.getAllByText('model')).toHaveLength(2);
+  expect(screen.getAllByText('model')).toHaveLength(3);
   expect(screen.queryByRole('textbox')).toBeNull();
   fireEvent.click(screen.getByLabelText('Claude 顾问'));
   expect(screen.getByText(/每次提问 7 次/)).toBeVisible();
@@ -141,7 +141,7 @@ it('keeps review armed through menu and configuration changes', async () => {
   fireEvent.click(screen.getByText(/添加席位/));
   fireEvent.click(screen.getByRole('menuitem',{name:'Claude'}));
   expect(screen.queryByRole('textbox')).toBeNull();
-  expect(screen.getAllByText('model')).toHaveLength(3);
+  expect(screen.getAllByText('model')).toHaveLength(4);
   fireEvent.keyDown(document, {key:'Escape'});
   expect(trigger).toHaveFocus();
   fireEvent.click(trigger);

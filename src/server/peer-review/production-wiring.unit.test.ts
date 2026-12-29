@@ -404,4 +404,115 @@ describe('ISS-041 Wave 3B real production wiring', () => {
     expect(utf8ByteLength(prep.promptText.split('\n\n请按方案 A 开始实现')[0])).toBeLessThanOrEqual(2048);
     expect(prep.promptText.endsWith('请按方案 A 开始实现')).toBe(true);
   });
+
+  it('synthesis seat runner materializes synthesizerSeat runtime/provider/model/reasoningEffort onto SessionMetadata without falling back', async () => {
+    const savedMetadata = new Map<string, SessionMetadata>();
+    const dataDir = makeTempDir('agenteam-pr-synth-data-');
+    const currentRun = makeSampleRun({ phase: 'synthesizing' });
+
+    const fakeRustClient: PeerReviewRustClient = {
+      createOrGetRun: vi.fn(),
+      getRun: vi.fn(async () => currentRun),
+      listSessionRuns: vi.fn(async () => [currentRun]),
+      updateSeatState: vi.fn(async () => currentRun),
+      ingestSink: vi.fn(),
+      advanceRun: vi.fn(async () => currentRun),
+      cancelRun: vi.fn(),
+      submitDecision: vi.fn(async () => currentRun),
+      ackOutbox: vi.fn(async () => currentRun),
+    };
+
+    const runner = createPeerReviewSeatRunner({
+      rustClient: fakeRustClient,
+      managementPort: '19999',
+      pollIntervalMs: 10,
+      dataDir,
+      headers: () => ({ 'Content-Type': 'application/json' }),
+      saveMetadata: async (meta) => {
+        savedMetadata.set(meta.id, structuredClone(meta));
+      },
+      updateMetadata: async (sid, patch) => {
+        const existing = savedMetadata.get(sid);
+        if (!existing) return null;
+        const merged = { ...existing, ...patch } as SessionMetadata;
+        savedMetadata.set(sid, merged);
+        return merged;
+      },
+      getMetadata: (sid) => savedMetadata.get(sid) ?? null,
+      fetchImpl: (async (_url: string | URL, init?: RequestInit) => {
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as {
+          message: { toSessionId: string };
+        };
+        setTimeout(() => {
+          void deliverPeerReviewTurnSink(
+            parsedBody.message.toSessionId,
+            {
+              text: '综合结论正文',
+              terminalStatus: 'complete',
+            },
+            {
+              getMetadata: (sid) => savedMetadata.get(sid) ?? null,
+              rustClient: fakeRustClient,
+              dataDir,
+              collectToolCalls: async () => [],
+            },
+          );
+        }, 15);
+        return new Response(
+          JSON.stringify({ ok: true, outcome: { status: 'delivered' } }),
+          { status: 200 },
+        );
+      }) as typeof import('../utils/cancellation').cancellableFetch,
+    });
+
+    const controller = new AbortController();
+    const res = await runner({
+      runId: 'pr-wire-1',
+      fence: 1,
+      target: 'synthesis',
+      seat: {
+        seatId: 'lead-0',
+        employeeId: 'lead-0',
+        displayName: '顾问团队负责人',
+        runtime: 'builtin',
+        providerId: 'anthropic-api',
+        modelId: 'claude-opus-4-6',
+        reasoningEffort: 'high',
+        votingEnabled: false,
+      },
+      attempt: 1,
+      prompt: '请汇总评审意见',
+      callerWorkspacePath: 'C:/repo/caller',
+      captureOnly: true,
+      lockedConfig: {
+        employeeId: 'lead-0',
+        runtime: 'builtin',
+        cwd: 'C:/teams/advisory',
+        permissionMode: 'plan',
+        enforceReadOnlyGuardrail: true,
+        additionalDirectories: ['C:/repo/caller'],
+        origin: { kind: 'desktop', surface: 'peer_review' },
+      },
+      signal: controller.signal,
+      callbacks: {
+        onDispatched: vi.fn(),
+        onActivity: vi.fn(),
+        onWaitingUserAction: () => ({ behavior: 'deny', message: 'auto-deny', interrupt: false }),
+      },
+    });
+
+    expect(res.status).toBe('succeeded');
+    expect(savedMetadata.size).toBe(1);
+    const [matMeta] = [...savedMetadata.values()];
+    expect(matMeta.runtime).toBe('builtin');
+    expect(matMeta.providerId).toBe('anthropic-api');
+    expect(matMeta.model).toBe('claude-opus-4-6');
+    expect(matMeta.reasoningEffort).toBe('high');
+    expect(matMeta.activeTarget).toMatchObject({
+      executor: 'claude-sdk',
+      providerId: 'anthropic-api',
+      modelId: 'claude-opus-4-6',
+      reasoningEffort: 'high',
+    });
+  });
 });

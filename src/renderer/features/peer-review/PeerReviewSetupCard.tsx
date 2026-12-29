@@ -185,6 +185,29 @@ export function PeerReviewSetupCard({
   const creating = mode === 'create';
   const [expanded, setExpanded] = useState(false);
   const [checked, setChecked] = useState(() => new Set(team ? selectedReviewIds(team) : []));
+  const [leadSeat, setLeadSeat] = useState<SeatEditState | null>(() => {
+    const mod = team?.moderatorEmployee;
+    if (!mod) return null;
+    return {
+      employeeId: mod.id,
+      dirty: false,
+      draft: {
+        localId: mod.id,
+        roleKind: 'lead',
+        avatarBadge: '',
+        imDefaultReceiver: true,
+        removable: false,
+        name: mod.name,
+        roleTitle: mod.roleTitle ?? '',
+        runtime: mod.defaultTarget?.runtime ?? 'builtin',
+        providerId: mod.defaultTarget?.providerId ?? '',
+        model: mod.defaultTarget?.model ?? '',
+        reasoningEffort: mod.defaultTarget?.reasoningEffort ?? 'default',
+        permissionMode: 'plan',
+        identityPrompt: '',
+      },
+    };
+  });
   const [seats, setSeats] = useState<SeatEditState[]>(() =>
     (team?.employees ?? [])
       .filter((e) => e.id !== team?.moderatorEmployee?.id)
@@ -214,6 +237,29 @@ export function PeerReviewSetupCard({
     void getSessions(team.workspacePath)
       .then((sessions) => {
         if (!current || !Array.isArray(sessions)) return;
+        const mod = team.moderatorEmployee;
+        if (mod) {
+          const modTarget = resolveEffectiveEmployeeTarget(
+            mod,
+            sessions.find((s) => s.id === mod.activeSessionId),
+          );
+          if (modTarget) {
+            setLeadSeat((prev) =>
+              prev && !prev.dirty
+                ? {
+                    ...prev,
+                    draft: {
+                      ...prev.draft,
+                      runtime: modTarget.runtime ?? prev.draft.runtime,
+                      providerId: modTarget.providerId ?? '',
+                      model: modTarget.model ?? '',
+                      reasoningEffort: modTarget.reasoningEffort ?? 'default',
+                    },
+                  }
+                : prev,
+            );
+          }
+        }
         setSeats((prev) =>
           prev.map((seat) => {
             const emp = team.employees.find((e) => e.id === seat.employeeId);
@@ -252,7 +298,9 @@ export function PeerReviewSetupCard({
     setBusy(true);
     try {
       const active = seats.filter((s) => checked.has(s.employeeId));
-      const ids = configure ? await saveReviewSeats(team, active) : active.map((s) => s.employeeId);
+      const ids = configure
+        ? await saveReviewSeats(team, active, leadSeat)
+        : active.map((s) => s.employeeId);
       onLinked(team.teamId, roundMode, ids);
     } catch (err) {
       setError(peerReviewErrorMessage(err, t('peerReview.failed')));
@@ -267,20 +315,121 @@ export function PeerReviewSetupCard({
         prev.map((s) => (s.employeeId === id ? { ...s, dirty: true, draft: { ...s.draft, ...patch } } : s)),
       );
   };
-  const row = (m: TemplateMemberDraft) => {
-    const id = m.localId;
-    const enabled = (creating ? selected : checked).has(id);
+  const editLead = (patch: Partial<TemplateMemberDraft>) => {
+    if (creating) {
+      setDraftMembers((prev) =>
+        prev.map((m, idx) => (idx === 0 ? { ...m, ...patch } : m)),
+      );
+    } else {
+      setLeadSeat((prev) =>
+        prev ? { ...prev, dirty: true, draft: { ...prev.draft, ...patch } } : prev,
+      );
+    }
+  };
+  const effortLabel = (level: string) =>
+    t('peerReview.setup.thinking') +
+    ' ' +
+    t('peerReview.setup.effort.' + level, { defaultValue: formatReasoningEffortLabel(level, t) });
+  const renderPickers = (
+    m: TemplateMemberDraft,
+    onEdit: (patch: Partial<TemplateMemberDraft>) => void,
+    ariaName = m.name,
+  ) => {
     const effort = m.reasoningEffort || 'default';
-    const label = (level: string) =>
-      t('peerReview.setup.thinking') +
-      ' ' +
-      t('peerReview.setup.effort.' + level, { defaultValue: formatReasoningEffortLabel(level, t) });
     const choices = reasoningEffortChoices(
       m.runtime,
       availableProviders.find((p) => p.id === m.providerId)?.apiProtocol,
       m.providerId,
       m.model,
     );
+    return (
+      <div className="pr-pickers">
+        <MemberModelPicker
+          member={m}
+          onOpenChange={onPickerOpen}
+          availableProviders={availableProviders}
+          runtimeDetections={catalogs.runtimeDetections}
+          antigravityCatalog={catalogs.antigravityCatalog}
+          codexCliCatalog={catalogs.codexCliCatalog}
+          disabled={busy}
+          onSelect={(sel) =>
+            onEdit({
+              runtime: sel.runtime,
+              providerId: sel.providerId,
+              model: sel.model,
+              reasoningEffort: sel.defaultReasoningEffort ?? effort,
+            })
+          }
+          onReasoningEffortChange={(reasoningEffort) => onEdit({ reasoningEffort })}
+        />
+        <ReviewSelect
+          ariaLabel={ariaName + ' ' + t('peerReview.setup.thinking')}
+          value={effort}
+          disabled={busy}
+          options={Array.from(new Set(['default', ...(choices ?? []), effort])).map((value) => ({
+            value,
+            label: effortLabel(value),
+          }))}
+          onChange={(reasoningEffort) => onEdit({ reasoningEffort })}
+        />
+      </div>
+    );
+  };
+  const renderLeadRow = () => {
+    if (creating) {
+      const lead = draftMembers[0];
+      if (!lead) return null;
+      const leadName = t('peerReview.setup.lead');
+      return (
+        <div className="sr sr-lead">
+          <div className="pr-lead-label min-w-0">
+            <UserIcon className="ic size-4 shrink-0" />
+            <b className="truncate">{leadName}</b>
+            <span className="pr-lead-tag">{t('peerReview.setup.leadBadge')}</span>
+          </div>
+          <span className="sp" />
+          {renderPickers(lead, editLead, leadName)}
+        </div>
+      );
+    }
+    if (configure) {
+      if (!team?.moderatorEmployee || !leadSeat) return null;
+      const leadName = leadSeat.draft.name || t('peerReview.setup.lead');
+      return (
+        <div className="sr sr-lead">
+          <div className="pr-lead-label min-w-0">
+            <UserIcon className="ic size-4 shrink-0" />
+            <b className="truncate">{leadName}</b>
+            <span className="pr-lead-tag">{t('peerReview.setup.leadBadge')}</span>
+          </div>
+          <span className="sp" />
+          {renderPickers(leadSeat.draft, editLead, leadName)}
+        </div>
+      );
+    }
+    const leadDraft = leadSeat?.draft;
+    const leadName = leadDraft?.name || t('peerReview.setup.lead');
+    const leadModel = leadDraft?.model?.trim();
+    const leadEffort = leadDraft?.reasoningEffort || 'default';
+    return (
+      <div className="sr sr-lead">
+        <div className="pr-lead-label min-w-0">
+          <UserIcon className="ic size-4 shrink-0" />
+          <b className="truncate">{leadName}</b>
+        </div>
+        <span className="sp" />
+        <small className="truncate">
+          {leadModel
+            ? `${t('peerReview.setup.leadBadge')} · ${leadModel} · ${effortLabel(leadEffort)}`
+            : t('peerReview.setup.leadHint')}
+        </small>
+      </div>
+    );
+  };
+  const row = (m: TemplateMemberDraft) => {
+    const id = m.localId;
+    const enabled = (creating ? selected : checked).has(id);
+    const effort = m.reasoningEffort || 'default';
     return (
       <div className="sr" key={id}>
         <label className="min-w-0">
@@ -304,39 +453,10 @@ export function PeerReviewSetupCard({
           <small>{t('peerReview.setup.skip')}</small>
         ) : !configure && !creating ? (
           <small className="truncate">
-            {m.model} · {label(effort)}
+            {m.model} · {effortLabel(effort)}
           </small>
         ) : (
-          <div className="pr-pickers">
-            <MemberModelPicker
-              member={m}
-              onOpenChange={onPickerOpen}
-              availableProviders={availableProviders}
-              runtimeDetections={catalogs.runtimeDetections}
-              antigravityCatalog={catalogs.antigravityCatalog}
-              codexCliCatalog={catalogs.codexCliCatalog}
-              disabled={busy}
-              onSelect={(sel) =>
-                edit(id, {
-                  runtime: sel.runtime,
-                  providerId: sel.providerId,
-                  model: sel.model,
-                  reasoningEffort: sel.defaultReasoningEffort ?? effort,
-                })
-              }
-              onReasoningEffortChange={(reasoningEffort) => edit(id, { reasoningEffort })}
-            />
-            <ReviewSelect
-              ariaLabel={m.name + ' ' + t('peerReview.setup.thinking')}
-              value={effort}
-              disabled={busy}
-              options={Array.from(new Set(['default', ...(choices ?? []), effort])).map((value) => ({
-                value,
-                label: label(value),
-              }))}
-              onChange={(reasoningEffort) => edit(id, { reasoningEffort })}
-            />
-          </div>
+          renderPickers(m, (patch) => edit(id, patch))
         )}
       </div>
     );
@@ -387,14 +507,7 @@ export function PeerReviewSetupCard({
         </button>
       </header>
       <div className="sl">
-        {!configure && (
-          <div className="sr">
-            <UserIcon className="size-4" />
-            <b>{t('peerReview.setup.lead')}</b>
-            <span className="sp" />
-            <small>{t('peerReview.setup.leadHint')}</small>
-          </div>
-        )}
+        {renderLeadRow()}
         {creating
           ? draftMembers.slice(1).map(row)
           : seats.filter((s) => !others.includes(s)).map((s) => row(s.draft))}

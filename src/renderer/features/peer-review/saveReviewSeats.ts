@@ -5,7 +5,7 @@ import {
 } from '../../../shared/advisoryTeamPolicy';
 import type { RuntimeType } from '../../../shared/types/runtime';
 import { deleteSession, updateSession } from '@/api/sessionClient';
-import { createEmployee } from '@/config/services/employeeService';
+import { createEmployee, updateEmployee } from '@/config/services/employeeService';
 import type { TemplateMemberDraft } from '@/features/team-templates/builtinTemplates';
 import type { AdvisoryTeamCandidate } from './peerReviewConfig';
 
@@ -16,21 +16,38 @@ export interface SeatEditState {
   isNew?: boolean;
 }
 
-// Keep existing employee records intact. The active session is authoritative at dispatch.
-export async function saveReviewSeats(candidate: AdvisoryTeamCandidate, seats: SeatEditState[]) {
-  let ids = seats.map((s) => s.employeeId);
-  const dirtySeats = seats.filter((item) => item.dirty && !item.isNew);
+// Keep existing employee soul/rule files intact; persist only explicit target edits.
+// Moderator/lead edits are persisted to the moderator employee & active session,
+// while the returned voting seat IDs strictly exclude `candidate.moderatorEmployee.id`.
+export async function saveReviewSeats(
+  candidate: AdvisoryTeamCandidate,
+  seats: SeatEditState[],
+  moderatorSeat?: SeatEditState | null,
+) {
+  const moderatorId = candidate.moderatorEmployee?.id;
+  let ids = seats
+    .filter((s) => s.employeeId !== moderatorId)
+    .map((s) => s.employeeId);
+  const dirtyById = new Map<string, SeatEditState>();
+  for (const item of seats) {
+    if (item.dirty && !item.isNew) dirtyById.set(item.employeeId, item);
+  }
+  if (moderatorSeat?.dirty && !moderatorSeat.isNew) {
+    dirtyById.set(moderatorSeat.employeeId, moderatorSeat);
+  }
   await Promise.all(
-    dirtySeats.map(async (item) => {
+    Array.from(dirtyById.values()).map(async (item) => {
       const { runtime, providerId, model, reasoningEffort } = item.draft;
       const defaultTarget = { runtime, providerId, model, reasoningEffort };
+      const persistedTarget = buildEmployeeDefaultTarget(item.draft) ?? null;
+      await updateEmployee(item.employeeId, { defaultTarget: persistedTarget });
       const emp = candidate.employees.find((e) => e.id === item.employeeId);
       if (emp?.activeSessionId) {
         const { buildEmployeeSessionTargetPatch } = await import(
           '@/components/AgentSettings/TeamEmployeesTab'
         );
         await updateSession(emp.activeSessionId, buildEmployeeSessionTargetPatch(defaultTarget));
-      } else throw new Error();
+      }
     }),
   );
   const added = seats.find((item) => item.isNew);
