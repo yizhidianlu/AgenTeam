@@ -1,5 +1,5 @@
 import { CUSTOM_EVENTS } from '../../../shared/constants';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -619,7 +619,7 @@ describe('composer popovers', () => {
   it('switches toolbar menus exclusively and dismisses each outside or with Escape', async () => {
     const user = userEvent.setup();
     const menus = [
-      [i18n.t('chat:input.addContext'), i18n.t('chat:input.filesAndFolders')],
+      [i18n.t('chat:input.addContext'), i18n.t('chat:input.chooseFile')],
       [i18n.t('chat:input.permissionModeTitle'), i18n.t('chat:input.permissionModeHeader')],
       ['切换模型', null],
       ['使用插件', '管理插件'],
@@ -698,12 +698,13 @@ describe('composer attachments', () => {
     const user = userEvent.setup();
     renderChatInput({ mode: directory ? 'launcher' : 'chat', onCronButtonClick: vi.fn() });
     await user.click(screen.getByTitle(i18n.t('chat:input.addContext')));
-    expect(screen.getAllByText('文件和文件夹')).toHaveLength(1);
-    expect(screen.queryByText(/^(上传文件|选文件夹|选择文件夹?|定时任务)$/)).toBeNull();
-    expect(screen.getByText('自动化任务')).toBeVisible();
-    const trigger = screen.getByText('文件和文件夹');
-    if (directory) await user.hover(trigger);
-    else fireEvent.click(trigger);
+    const menu = screen.getByText('自动化任务').closest<HTMLElement>('.composer-toolbar-menu-enter')!;
+    expect(screen.queryByText('文件和文件夹')).toBeNull();
+    expect(menu.querySelector('[aria-expanded], .app-icon-chevron-right')).toBeNull();
+    expect(within(menu).getAllByRole('button').map(button => button.textContent)).toEqual([
+      ...(directory ? ['新建团队'] : []),
+      '选择文件', '选择文件夹', '使用技能', '自动化任务',
+    ]);
     expect(screen.getByText('选择文件夹')).toHaveAttribute('data-composer-reference-folder');
     vi.stubGlobal('__TAURI__', {});
     try {
@@ -714,34 +715,6 @@ describe('composer attachments', () => {
       vi.unstubAllGlobals();
     }
     expect(screen.queryByText('选择文件')).toBeNull();
-    expect(screen.queryByText('文件和文件夹')).toBeNull();
-  });
-
-  it('supports keyboard navigation, Escape and outside dismissal', async () => {
-    const user = userEvent.setup();
-    renderChatInput({});
-    const plus = screen.getByTitle(i18n.t('chat:input.addContext'));
-    await user.click(plus);
-    const trigger = screen.getByText('文件和文件夹');
-    trigger.focus();
-    for (const key of ['{ArrowRight}', '{Enter}', ' ']) {
-      await user.keyboard(key);
-      expect(screen.getByText('选择文件')).toHaveFocus();
-      await user.keyboard('{ArrowLeft}');
-      expect(trigger).toHaveFocus();
-      expect(screen.queryByText('选择文件')).toBeNull();
-    }
-    await user.keyboard('{ArrowRight}{Escape}');
-    expect(trigger).not.toBeInTheDocument();
-    expect(screen.queryByText('选择文件')).toBeNull();
-    await user.click(plus);
-    await user.hover(screen.getByText('文件和文件夹'));
-    expect(screen.getByText('选择文件')).toBeVisible();
-    await user.hover(screen.getByText('使用技能'));
-    await waitFor(() => expect(screen.queryByText('选择文件')).toBeNull());
-    await user.hover(screen.getByText('文件和文件夹'));
-    await user.click(document.body);
-    expect(screen.queryByText('文件和文件夹')).toBeNull();
-    expect(screen.queryByText('选择文件')).toBeNull();
+    expect(screen.queryByText('选择文件夹')).toBeNull();
   });
 });
