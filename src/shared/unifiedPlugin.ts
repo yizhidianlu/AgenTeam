@@ -229,6 +229,33 @@ export const AGENTEAM_OPTIONAL_FEATURE_SPECS: readonly SystemFeatureSpec[] = [
   },
 ] as const;
 
+export interface OfficialPluginChoices {
+  enabledOfficialToolIds?: readonly string[];
+  enabledMcpServerIds?: readonly string[];
+  disabledGlobalSkills?: readonly string[];
+  disabledOfficialPlugins?: readonly string[];
+  enabledOfficialPlugins?: readonly string[];
+  plaudLegacyConnected?: boolean;
+}
+
+export function officialPluginEnabled(spec: OfficialPluginSpec, choices: OfficialPluginChoices): boolean {
+  if (spec.officialToolId) {
+    return choices.enabledOfficialToolIds?.includes(spec.officialToolId) ?? spec.defaultEnabled;
+  }
+  if (spec.mcpServerIds.length) {
+    const ids = choices.enabledMcpServerIds;
+    return ids == null ? spec.defaultEnabled : Array.isArray(ids) && spec.mcpServerIds.some(id => ids.includes(id));
+  }
+  if (spec.skills.length) {
+    const disabled = choices.disabledGlobalSkills;
+    return disabled ? spec.skills.every(skill => !disabled.includes(skill)) : spec.defaultEnabled;
+  }
+  if (choices.disabledOfficialPlugins?.includes(spec.id)) return false;
+  return choices.enabledOfficialPlugins?.includes(spec.id)
+    || (spec.id === OFFICIAL_PLAUD_PLUGIN_ID && choices.plaudLegacyConnected === true)
+    || spec.defaultEnabled;
+}
+
 export interface OfficialPluginSpec {
   id: string;
   name: string;
@@ -253,7 +280,7 @@ export const OFFICIAL_PLUGIN_SPECS: readonly OfficialPluginSpec[] = [
     id: OFFICIAL_BROWSER_PLUGIN_ID,
     name: '浏览器自动化',
     description: '网页浏览、截图、表单交互与自动化操作',
-    defaultEnabled: false,
+    defaultEnabled: true,
     skills: [],
     mcpServerIds: ['agenteam-browser', 'playwright'],
     cliTools: [],
@@ -275,7 +302,7 @@ export const OFFICIAL_PLUGIN_SPECS: readonly OfficialPluginSpec[] = [
     name: '桌面操控',
     description: '原生屏幕视觉定位与键鼠操作',
     platforms: ['win32', 'darwin'],
-    defaultEnabled: false,
+    defaultEnabled: true,
     skills: ['cuse'],
     mcpServerIds: [],
     cliTools: ['cuse'],
@@ -314,7 +341,7 @@ export const OFFICIAL_PLUGIN_SPECS: readonly OfficialPluginSpec[] = [
     id: OFFICIAL_PLAUD_PLUGIN_ID,
     name: 'Plaud 录音连接器',
     description: '同步 Plaud 录音的摘要与转写到记录',
-    defaultEnabled: true,
+    defaultEnabled: false,
     skills: [],
     mcpServerIds: [],
     cliTools: [],

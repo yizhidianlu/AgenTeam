@@ -30,7 +30,9 @@ export function resolveDefaultMcpSelection(
   agent: { mcpEnabledServers?: string[] } | undefined,
   project: { mcpEnabledServers?: string[] } | undefined,
 ): string[] {
-  return (agent ? agent.mcpEnabledServers : project?.mcpEnabledServers) ?? [];
+  // A missing Agent choice uses the product default, never the Project mirror.
+  const selection = agent ? agent.mcpEnabledServers : project?.mcpEnabledServers;
+  return selection === undefined ? [MANAGED_BROWSER_MCP_ID] : Array.isArray(selection) ? selection : [];
 }
 
 export function normalizeMcpSelection(value: unknown): string[] | undefined {

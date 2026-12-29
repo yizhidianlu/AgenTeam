@@ -5,6 +5,7 @@ import { withProjectsLock } from './configStore';
 import { loadAppConfig, atomicModifyConfig } from './appConfigService';
 import { loadProjects, saveProjects } from './projectService';
 import { apiPostJson } from '@/api/apiFetch';
+import { resolveDefaultMcpSelection } from '../../../shared/mcpSelection';
 import { applyMcpServerConfigAdditions } from '../../../shared/mcpConfig';
 import {
     DEFAULT_STANDARD_PLAYWRIGHT_ARGS,
@@ -271,7 +272,7 @@ export async function updateProjectMcpServers(projectId: string, enabledServerId
 export async function getEffectiveMcpServers(projectId: string): Promise<McpServerDefinition[]> {
     const projects = await loadProjects();
     const project = projects.find(p => p.id === projectId);
-    const workspaceEnabledIds = Array.isArray(project?.mcpEnabledServers) ? project.mcpEnabledServers : [];
+    const workspaceEnabledIds = resolveDefaultMcpSelection(undefined, project);
 
     if (workspaceEnabledIds.length === 0) {
         return [];

@@ -49,12 +49,15 @@ import {
   AGENTEAM_SYSTEM_PLUGIN_ID,
   OFFICIAL_BROWSER_PLUGIN_ID,
   OFFICIAL_PLUGIN_SPECS,
+  officialPluginEnabled,
+  isPluginSupportedOnPlatform,
   resolveUnifiedPluginDisplayStatus,
   type PluginStatus,
   type UnifiedPluginFeature,
   type UnifiedPluginView,
 } from '../../../shared/unifiedPlugin';
 import {
+  type AppConfig,
   isProjectArchived,
   isProjectVisibleToUser,
 } from '../../../shared/config-types';
@@ -81,6 +84,11 @@ import {
   type HubAccountStatus,
   type HubSkillsState,
 } from '@/config/services/hubAccountService';
+import { readTextFile } from '@tauri-apps/plugin-fs';
+import { join } from '@tauri-apps/api/path';
+import { getAgenteamDataDir } from '@/utils/appDataDir';
+import { getPlaudStatus } from '@/config/services/plaudConnectorService';
+import { getPlatform } from '@/identity/deviceIdentity';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
 import {
@@ -186,8 +194,11 @@ const BUILTIN_BOT_SEARCH_ITEMS: ReadonlyArray<{ key: string; name: string }> = [
  * endpoint is temporarily unreachable (e.g. cold boot or isolated unit tests).
  */
 function buildFallbackUnifiedPlugins(
+  config: AppConfig,
   officialEnabledIds: readonly OfficialToolId[],
   officialToolNeedsConfig?: Partial<Record<OfficialToolId, boolean>>,
+  disabledSkills?: string[],
+  plaudLegacyConnected = false,
 ): UnifiedPluginView[] {
   const enabledOfficial = new Set(officialEnabledIds);
   const coreFeatures: UnifiedPluginFeature[] = AGENTEAM_CORE_FEATURE_SPECS.map((spec) => ({
@@ -236,8 +247,19 @@ function buildFallbackUnifiedPlugins(
     developerMeta: { wrapperKind: 'system' },
   };
 
-  const officialPlugins: UnifiedPluginView[] = OFFICIAL_PLUGIN_SPECS.map((spec) => {
-    const enabled = spec.officialToolId ? enabledOfficial.has(spec.officialToolId) : spec.defaultEnabled;
+  const device = getPlatform();
+  const platform = device.startsWith('darwin-') ? 'darwin' : device.startsWith('linux-') ? 'linux' : 'win32';
+  const officialPlugins: UnifiedPluginView[] = OFFICIAL_PLUGIN_SPECS.filter(
+    spec => isPluginSupportedOnPlatform(spec.platforms, platform),
+  ).map((spec) => {
+    const enabled = officialPluginEnabled(spec, {
+      enabledOfficialToolIds: officialEnabledIds,
+      enabledMcpServerIds: config.mcpEnabledServers,
+      disabledGlobalSkills: disabledSkills,
+      plaudLegacyConnected,
+      enabledOfficialPlugins: config.enabledOfficialPlugins,
+      disabledOfficialPlugins: config.disabledOfficialPlugins,
+    });
     const needsConfig = spec.officialToolId ? Boolean(officialToolNeedsConfig?.[spec.officialToolId]) : false;
     return {
       id: spec.id,
@@ -263,6 +285,16 @@ function buildFallbackUnifiedPlugins(
   });
 
   return [systemPlugin, ...officialPlugins];
+}
+
+async function fallbackDisabledSkills(): Promise<string[] | undefined> {
+  try {
+    const path = await join(await getAgenteamDataDir(), 'skills-config.json');
+    const { disabled } = JSON.parse(await readTextFile(path));
+    return Array.isArray(disabled) ? disabled.filter(id => typeof id === 'string') : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function statusTextForPlugin(
@@ -319,8 +351,10 @@ export function PluginsHubPage({
     }
   }, [initialCategory, navigationNonce]);
 
+  const configRef = useRef(config);
+  configRef.current = config;
   const [plugins, setPlugins] = useState<UnifiedPluginView[]>(() =>
-    buildFallbackUnifiedPlugins(officialEnabledIds, officialToolNeedsConfig),
+    buildFallbackUnifiedPlugins(configRef.current, officialEnabledIds, officialToolNeedsConfig),
   );
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
@@ -335,24 +369,37 @@ export function PluginsHubPage({
     };
   }, []);
 
+  const pluginRequest = useRef(0);
   const loadPlugins = useCallback(async () => {
+    const request = ++pluginRequest.current;
     try {
       const resp = await fetchUnifiedPlugins();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== pluginRequest.current) return;
       if (resp.success && Array.isArray(resp.plugins) && resp.plugins.length > 0) {
         setPlugins(resp.plugins);
-      } else {
-        setPlugins(buildFallbackUnifiedPlugins(officialEnabledIds, officialToolNeedsConfig));
+        return;
       }
     } catch {
-      if (!mountedRef.current) return;
-      setPlugins(buildFallbackUnifiedPlugins(officialEnabledIds, officialToolNeedsConfig));
+      // The global Sidecar can still be starting. Native settings remain available.
+    }
+    if (!mountedRef.current) return;
+    const [disabled, connected] = isTauriEnvironment()
+      ? await Promise.all([
+        fallbackDisabledSkills(),
+        getPlaudStatus().then(status => Boolean(status.region)).catch(() => false),
+      ])
+      : [undefined, false] as const;
+    if (mountedRef.current && request === pluginRequest.current) {
+      setPlugins(buildFallbackUnifiedPlugins(configRef.current, officialEnabledIds, officialToolNeedsConfig, disabled, connected));
     }
   }, [officialEnabledIds, officialToolNeedsConfig]);
 
+  const disabledOfficial = JSON.stringify(config.disabledOfficialPlugins);
+  const enabledOfficial = JSON.stringify(config.enabledOfficialPlugins);
+  const enabledMcp = JSON.stringify(config.mcpEnabledServers);
   useEffect(() => {
     void loadPlugins();
-  }, [loadPlugins, mcpServers.length, config.mcpEnabledServers?.length]);
+  }, [loadPlugins, mcpServers.length, enabledMcp, disabledOfficial, enabledOfficial]);
 
   useEffect(() => {
     const onChanged = () => {

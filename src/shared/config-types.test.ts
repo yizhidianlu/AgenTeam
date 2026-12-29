@@ -41,7 +41,7 @@ describe('MCP presets', () => {
       name: '浏览器',
       command: '__browser_host__',
     });
-    expect(DEFAULT_CONFIG.mcpEnabledServers ?? []).not.toContain('agenteam-browser');
+    expect(DEFAULT_CONFIG.mcpEnabledServers).toEqual(['agenteam-browser']);
   });
 
   it('keeps Tavily credentials out of the URL and projects them through an auth header', () => {

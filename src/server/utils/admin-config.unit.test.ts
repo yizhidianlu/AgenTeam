@@ -37,6 +37,14 @@ describe('server MCP catalogue merge', () => {
     config.agents[0].mcpEnabledServers = [];
     writeFileSync(configPath, JSON.stringify(config));
     expect(getEffectiveMcpServers('/workspace')).toEqual([]);
+    config.mcpEnabledServers.push('agenteam-browser');
+    writeFileSync(configPath, JSON.stringify(config));
+    expect(getEffectiveMcpServers('/workspace')).toEqual([]);
+    writeFileSync(configPath, JSON.stringify({
+      ...config, agents: [{ ...config.agents[0], mcpEnabledServers: undefined }],
+    }));
+    expect(getEffectiveMcpServers('/workspace').map(server => server.id)).toEqual(['agenteam-browser']);
+    expect(resolveWorkspaceConfig('/workspace').mcpServers.map(server => server.id)).toEqual(['agenteam-browser']);
   });
 
   it('preserves explicit Playwright args on the generic stdio preset', () => {

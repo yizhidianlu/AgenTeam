@@ -1,6 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { AppConfig, McpServerDefinition } from '../types';
-import { addCustomMcpServer, applyMcpServerToggleToConfig, getAllMcpServersFromConfig } from './mcpService';
+import { loadProjects } from './projectService';
+import { loadAppConfig } from './appConfigService';
+import { getEffectiveMcpServers, addCustomMcpServer, applyMcpServerToggleToConfig, getAllMcpServersFromConfig } from './mcpService';
 
 // Issue #303: mineru-mcp subprocess started without MINERU_API_KEY even though
 // the user set it in Settings. Root cause was renderer→sidecar propagation, not
@@ -172,4 +174,19 @@ describe('Plaud is a recording connector, not an MCP preset', () => {
       expect(ids).not.toContain('plaud-cn');
     }
   });
+});
+
+vi.mock('./projectService', () => ({ loadProjects: vi.fn() }));
+vi.mock('./appConfigService', () => ({ loadAppConfig: vi.fn() }));
+
+it('intersects the browser default with global availability and preserves explicit opt-outs', async () => {
+  const project = { id: 'p', name: 'P', path: '/workspace', providerId: null, permissionMode: null };
+  vi.mocked(loadProjects).mockResolvedValue([project]);
+  vi.mocked(loadAppConfig).mockResolvedValue(baseConfig({ mcpEnabledServers: ['agenteam-browser'] }));
+  expect((await getEffectiveMcpServers('p')).map(s => s.id)).toEqual(['agenteam-browser']);
+  vi.mocked(loadAppConfig).mockResolvedValue(baseConfig());
+  expect(await getEffectiveMcpServers('p')).toEqual([]);
+  vi.mocked(loadProjects).mockResolvedValue([{ ...project, mcpEnabledServers: [] }]);
+  vi.mocked(loadAppConfig).mockResolvedValue(baseConfig({ mcpEnabledServers: ['agenteam-browser'] }));
+  expect(await getEffectiveMcpServers('p')).toEqual([]);
 });

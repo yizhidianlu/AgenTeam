@@ -479,7 +479,7 @@ export function PluginDetailDrawer({
             )}
 
             {/* Plaud recording connector — Rust-owned sync into Records */}
-            {isPlaud && <PlaudConnectorSection />}
+            {isPlaud && <PlaudConnectorSection enabled={plugin.enabled} />}
 
             {isIndustryBrief && <IndustryBriefTopicsSection />}
             {isIndustryBrief && <IndustryBriefSourcesSection />}

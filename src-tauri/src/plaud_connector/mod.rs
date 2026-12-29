@@ -217,13 +217,18 @@ impl PlaudConnector {
     /// Start a sign-in and return the URL the Renderer opens. A previous
     /// unfinished sign-in is cancelled.
     pub async fn begin(&self, region: PlaudRegion) -> PlaudResult<String> {
+        self.cancel();
+        gate::check_sign_in(&self.state)?;
         region.ensure_enabled()?;
         self.load_state()?;
-        self.cancel();
         let http = self.http.clone();
-        let pending = tokio::task::spawn_blocking(move || oauth::begin(http.as_ref(), region))
-            .await
-            .map_err(|_| err(PlaudErrorCode::Internal, "sign-in worker failed"))??;
+        let state = self.state.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            oauth::begin(&gate::SignInTransport(http.as_ref(), &state), region)
+        })
+        .await
+        .map_err(|_| err(PlaudErrorCode::Internal, "sign-in worker failed"))??;
+        gate::check_sign_in(&self.state)?;
         let url = pending.authorization_url().to_string();
         *self.cancel.lock().unwrap() = Some(pending.canceller());
         *self.pending.lock().unwrap() = Some(pending);
@@ -232,6 +237,10 @@ impl PlaudConnector {
 
     /// Wait for the browser redirect, store the credential and start a sync.
     pub async fn complete(&'static self) -> PlaudResult<PlaudStatus> {
+        if let Err(error) = gate::check_sign_in(&self.state) {
+            self.cancel();
+            return Err(error);
+        }
         let pending = self.pending.lock().unwrap().take().ok_or_else(|| {
             err(
                 PlaudErrorCode::InvalidRequest,
@@ -242,18 +251,30 @@ impl PlaudConnector {
         region.ensure_enabled()?;
         self.load_state()?;
         let http = self.http.clone();
-        let credential = tokio::task::spawn_blocking(move || {
-            pending.complete(http.as_ref(), AUTHORIZATION_TIMEOUT, now_ms)
+        let state = self.state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            pending.complete(
+                &gate::SignInTransport(http.as_ref(), &state),
+                AUTHORIZATION_TIMEOUT,
+                now_ms,
+            )
         })
-        .await
-        .map_err(|_| err(PlaudErrorCode::Internal, "sign-in worker failed"))??;
-        region.ensure_enabled()?;
+        .await;
         *self.cancel.lock().unwrap() = None;
+        gate::check_sign_in(&self.state)?;
+        let credential =
+            result.map_err(|_| err(PlaudErrorCode::Internal, "sign-in worker failed"))??;
+        region.ensure_enabled()?;
         let vault = self.vault.clone();
         let account = credential.account_id.clone();
-        tokio::task::spawn_blocking(move || vault.save(&credential))
-            .await
-            .map_err(|_| err(PlaudErrorCode::Internal, "keychain worker failed"))??;
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            gate::check_sign_in(&state)?;
+            vault.save(&credential)
+        })
+        .await
+        .map_err(|_| err(PlaudErrorCode::Internal, "keychain worker failed"))??;
+        gate::check_sign_in(&self.state)?;
         self.update_state(|state| {
             state.account_id = account;
             state.region = Some(region);
@@ -263,6 +284,7 @@ impl PlaudConnector {
         })?;
         ulog_info!("[plaud] connected region={}", region.as_str());
         self.notify();
+        gate::check_sign_in(&self.state)?;
         tauri::async_runtime::spawn(async move {
             let _ = self.sync_now().await;
         });
