@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   buildWindowsAuthenticodeScript,
@@ -767,7 +768,7 @@ function main() {
   console.log(`[managed-codex] upload ${runtimeSetOutDir}/ to R2 path runtimes/codex/sets/${args.runtimeSet}/`);
 }
 
-if (import.meta.main) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     main();
   } catch (err) {
