@@ -1,0 +1,38 @@
+{
+  "id": "agenteam.mail",
+  "name": "邮箱",
+  "version": "1.0.0",
+  "icon": "mail",
+  "facets": [
+    "sensor"
+  ],
+  "mode": "live",
+  "kind": "mail",
+  "delivery": "poll",
+  "permissions": [
+    "mail.read"
+  ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "messageId",
+    "revisionStrategy": "immutable"
+  },
+  "deletion": "remote_only",
+  "complianceNote": "平时实时直查邮件服务器，不自动落地正文；仅用户主动点击收录的单封邮件加密归档。",
+  "sensor": {
+    "runtime": "builtin",
+    "feeds": [
+      {
+        "id": "mail",
+        "kind": "mail",
+        "defaultAdmission": "inbox",
+        "maxBytes": 1048576,
+        "maxItems": 10000
+      }
+    ],
+    "readsMemory": false
+  }
+}

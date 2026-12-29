@@ -19,6 +19,10 @@ pub mod pool;
 pub(crate) mod memory;
 #[path = "kb_bridge.rs"]
 pub(crate) mod kb_bridge;
+#[path = "mail_collect.rs"]
+pub(crate) mod mail_collect;
+#[path = "watched_folders.rs"]
+pub mod watched_folders;
 pub(crate) use wiki::MAX_WIKI_PAGE_BYTES;
 pub use wiki::{LintItem, LintKind, LintReport, LintReportEntry, WikiPageEntry};
 pub mod ingest;
@@ -1560,8 +1564,23 @@ impl StoreFiles {
 }
 impl KnowledgeStore {
     pub(crate) fn set_placeholder_fields(&self, feed: String, fields: Vec<String>) -> StoreResult<()> {
-        if !matches!(feed.as_str(),"record"|"plaud"|"url"|"wiki"|"linked"|"file") ||
-            fields.len()>4 || fields.iter().any(|f| !matches!(f.as_str(),"phone"|"email"|"address"|"name")) {
+        if !matches!(
+            feed.as_str(),
+            "record"
+                | "plaud"
+                | "calendar"
+                | "readwise"
+                | "notion"
+                | "local_folder"
+                | "url"
+                | "wiki"
+                | "linked"
+                | "file"
+        ) || fields.len() > 4
+            || fields
+                .iter()
+                .any(|f| !matches!(f.as_str(), "phone" | "email" | "address" | "name"))
+        {
             return Err(KbInvalidInput);
         }
         self.locked(|files,_| {

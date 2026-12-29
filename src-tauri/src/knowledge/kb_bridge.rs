@@ -30,7 +30,7 @@ pub(crate) struct KbEvidenceLink {
 
 pub(crate) type KbEvidenceLinksMap = BTreeMap<String, Vec<KbEvidenceLink>>;
 
-pub(super) fn load_evidence_links(f: &StoreFiles) -> StoreResult<KbEvidenceLinksMap> {
+pub(in crate::knowledge::store) fn load_evidence_links(f: &StoreFiles) -> StoreResult<KbEvidenceLinksMap> {
     Ok(f.read_json(KB_EVIDENCE_LINKS_FILE)?.unwrap_or_default())
 }
 
@@ -147,7 +147,7 @@ pub(super) fn evaluate_source_freshness(
 
 /// Pure factual evidence status probe for a memory entry.
 /// Never modifies or rewrites memory text.
-pub(super) fn evaluate_memory_evidence_status(
+pub(in crate::knowledge::store) fn evaluate_memory_evidence_status(
     f: &StoreFiles,
     registry: &BTreeSet<KnowledgeBaseId>,
     entry_id: &str,
@@ -333,7 +333,7 @@ impl KnowledgeStore {
                 .provenance
                 .as_ref()
                 .map(|p| p.feed.clone())
-                .filter(|feed| matches!(feed.as_str(), "record" | "plaud"));
+                .filter(|feed| memory::controlled::federation::is_external_feed(feed));
             let underlying_self_only = if underlying_feed.is_some() {
                 let catalog = f.snapshot()?;
                 catalog.entries.get(source_id).is_some_and(|e| e.self_only)
@@ -548,7 +548,7 @@ impl KnowledgeStore {
 
             let prev_bound_teams =
                 memory::controlled::federation::teams_for_kb(f, kb_id)?;
-            let (desired_agents, desired_bound_teams): (BTreeMap<String, bool>, BTreeSet<String>) =
+            let desired_agents: BTreeMap<String, bool> =
                 if let Some(list) = workspace_ids {
                     for ws in &list {
                         if !ws_map.contains_key(ws) {
@@ -563,23 +563,29 @@ impl KnowledgeStore {
                             .and_modify(|v| *v = *v || want)
                             .or_insert(want);
                     }
-                    (map, wanted)
+                    map
                 } else if let (Some(ws), Some(bound)) = (single_workspace_id, single_bound) {
                     let agent = ws_map.get(&ws).ok_or(KbInvalidInput)?;
                     let mut map = BTreeMap::new();
                     map.insert(agent.clone(), bound);
-                    let mut next_teams = prev_bound_teams.clone();
-                    if bound {
-                        next_teams.insert(ws);
-                    } else {
-                        next_teams.remove(&ws);
-                    }
-                    (map, next_teams)
+                    map
                 } else {
                     return Err(KbInvalidInput);
                 };
 
-            let newly_added_teams: BTreeSet<String> = desired_bound_teams
+            // Recompute effective bound teams from resulting per-agent bindings so
+            // multiple workspaces sharing the same `agentId` are all accounted for.
+            let mut effective_bound_teams: BTreeSet<String> = BTreeSet::new();
+            for (ws, agent) in &ws_map {
+                let is_bound = match desired_agents.get(agent) {
+                    Some(&b) => b,
+                    None => prev_bound_teams.contains(ws),
+                };
+                if is_bound {
+                    effective_bound_teams.insert(ws.clone());
+                }
+            }
+            let newly_added_teams: BTreeSet<String> = effective_bound_teams
                 .difference(&prev_bound_teams)
                 .cloned()
                 .collect();
@@ -587,7 +593,7 @@ impl KnowledgeStore {
                 && (!kb.scope.feeds.is_empty() || !kb.scope.pinned.is_empty())
             {
                 for feed in &kb.scope.feeds {
-                    if matches!(feed.as_str(), "record" | "plaud") {
+                    if memory::controlled::federation::is_external_feed(feed) {
                         memory::controlled::federation::check_widen_scope(
                             f,
                             feed,
@@ -607,7 +613,7 @@ impl KnowledgeStore {
                                     .provenance
                                     .as_ref()
                                     .map(|p| p.feed.as_str())
-                                    .filter(|fd| matches!(*fd, "record" | "plaud"))
+                                    .filter(|fd| memory::controlled::federation::is_external_feed(fd))
                                 {
                                     let self_only = catalog
                                         .entries

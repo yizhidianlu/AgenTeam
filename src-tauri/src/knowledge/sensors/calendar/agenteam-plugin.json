@@ -1,0 +1,38 @@
+{
+  "id": "agenteam.calendar",
+  "name": "日历",
+  "version": "1.0.0",
+  "icon": "calendar",
+  "facets": [
+    "sensor"
+  ],
+  "mode": "archive",
+  "kind": "event",
+  "delivery": "file",
+  "permissions": [
+    "calendar.read"
+  ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "uid",
+    "revisionStrategy": "sequence"
+  },
+  "deletion": "mark_removed",
+  "complianceNote": "支持标准 RFC 5545 .ics 日历文件导入与受管目录增量同步。",
+  "sensor": {
+    "runtime": "builtin",
+    "feeds": [
+      {
+        "id": "calendar",
+        "kind": "event",
+        "defaultAdmission": "auto",
+        "maxBytes": 1048576,
+        "maxItems": 10000
+      }
+    ],
+    "readsMemory": false
+  }
+}

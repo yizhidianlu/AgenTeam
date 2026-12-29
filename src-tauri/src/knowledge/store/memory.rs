@@ -2,6 +2,8 @@
 //! Source directories are recoverable projections for legacy KB readers.
 use super::*;
 pub(crate) mod controlled;
+#[path = "../evidence_review.rs"]
+pub(crate) mod evidence_review;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;

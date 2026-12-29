@@ -2,9 +2,6 @@ use super::*;
 use crate::privacy::TestVaultGuard;
 use serde_json::json;
 use std::io::{Cursor, Write};
-use std::sync::Mutex;
-
-static VAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn zip_entries(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
     let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -65,7 +62,7 @@ fn setup_two_teams(tmp: &Path) -> (KnowledgeStore, String, String) {
 
 #[test]
 fn w2a_external_archive_chatgpt_parent_only_claude_chatmemo_dedup_and_security() {
-    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, _, _) = setup_two_teams(tmp.path());
 
@@ -272,7 +269,6 @@ fn w2a_external_archive_chatgpt_parent_only_claude_chatmemo_dedup_and_security()
 
 #[test]
 fn w2a_vault_encryption_lock_search_extract_injection_and_export() {
-    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, team_a, team_b) = setup_two_teams(tmp.path());
@@ -473,6 +469,7 @@ fn w2a_vault_encryption_lock_search_extract_injection_and_export() {
 
 #[test]
 fn w2a_source_grants_settings_self_only_group_block_and_widen_confirm() {
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, team_a, team_b) = setup_two_teams(tmp.path());
 
@@ -608,6 +605,7 @@ fn w2a_source_grants_settings_self_only_group_block_and_widen_confirm() {
 
 #[test]
 fn w2a_kb_extract_evidence_freshness_and_team_bindings() {
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, team_a, team_b) = setup_two_teams(tmp.path());
 
@@ -813,7 +811,7 @@ fn w2a_auto_round_multi_lock_restore_and_three_way_undo_preserves_locks_and_exte
 
 #[test]
 fn w2a_rework_p0_archive_delete_rejects_traversal_and_absolute_paths_without_deletion() {
-    let _guard = VAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, _, _) = setup_two_teams(tmp.path());
 
@@ -852,6 +850,7 @@ fn w2a_rework_p0_archive_delete_rejects_traversal_and_absolute_paths_without_del
 
 #[test]
 fn w2a_rework_p1_scope_rules_reverse_bindings_and_self_only_denial() {
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, team_a, team_b) = setup_two_teams(tmp.path());
     let pool_id = store.pool_id().unwrap().unwrap();
@@ -944,6 +943,7 @@ fn w2a_rework_p1_scope_rules_reverse_bindings_and_self_only_denial() {
 
 #[test]
 fn w2a_rework_p1_self_only_candidate_and_p2_quarantined_approve_guards() {
+    let _vault_guard = TestVaultGuard::new();
     let tmp = tempfile::tempdir().unwrap();
     let (store, team_a, team_b) = setup_two_teams(tmp.path());
 

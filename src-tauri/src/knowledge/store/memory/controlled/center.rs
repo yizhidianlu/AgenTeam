@@ -64,6 +64,12 @@ impl KnowledgeStore {
                     let archive_summary = external_ai::archive_summary(f)?;
                     let source_settings =
                         federation::source_settings_list_with(f, registry, &teams)?;
+                    let collected_mail_summary =
+                        crate::knowledge::store::mail_collect::collected_mail_summary(f)?;
+                    let watched_folders_summary =
+                        crate::knowledge::watched_folders::watched_folders_summary(f)?;
+                    let review_summary =
+                        crate::knowledge::evidence_review::review_summary(f)?;
                     Ok(json!({
                         "rows": rows,
                         "profiles": profile_res["profiles"],
@@ -81,6 +87,9 @@ impl KnowledgeStore {
                         "catalog": catalog_items,
                         "archiveSummary": archive_summary,
                         "sourceSettings": source_settings,
+                        "collectedMailSummary": collected_mail_summary,
+                        "watchedFoldersSummary": watched_folders_summary,
+                        "reviewSummary": review_summary,
                     }))
                 })
             }
@@ -118,6 +127,46 @@ impl KnowledgeStore {
             "source_item_set_visibility" => {
                 self.locked(|f, _| federation::source_item_set_visibility(f, &req))
             }
+            "mail_live_search" => self.mail_live_search(&req),
+            "mail_collect" => self.mail_collect(&req),
+            "mail_collected_list" => self.mail_list_collected(&req),
+            "mail_collected_get" => {
+                let cid = req["collectedId"]
+                    .as_str()
+                    .or_else(|| req["id"].as_str())
+                    .ok_or(KbInvalidInput)?;
+                self.mail_get_collected(cid)
+            }
+            "mail_collected_search" => self.mail_search_collected(&req),
+            "mail_uncollect" => {
+                let cid = req["collectedId"]
+                    .as_str()
+                    .or_else(|| req["id"].as_str())
+                    .ok_or(KbInvalidInput)?;
+                self.mail_uncollect(cid)
+            }
+            "mail_extract_to_memory" => self.mail_extract_to_memory(&req),
+            "watched_folder_add" => self.watched_folder_add(&req),
+            "watched_folder_list" => self.watched_folder_list(),
+            "watched_folder_set_enabled" => {
+                let fid = req["folderId"].as_str().ok_or(KbInvalidInput)?;
+                let enabled = req["enabled"].as_bool().ok_or(KbInvalidInput)?;
+                self.watched_folder_set_enabled(fid, enabled)
+            }
+            "watched_folder_scan" => {
+                let fid = req["folderId"].as_str().filter(|s| !s.is_empty());
+                self.watched_folder_scan(fid)
+            }
+            "watched_folder_remove" => {
+                let fid = req["folderId"].as_str().ok_or(KbInvalidInput)?;
+                let retain = req["retainArchived"].as_bool().unwrap_or(true);
+                self.watched_folder_remove(fid, retain)
+            }
+            "source_import" => crate::knowledge::adapters::import_source(self, &req),
+            "memory_evidence_audit" => self.memory_evidence_audit(&req),
+            "review_schedule_get" => self.get_review_schedule(),
+            "review_schedule_set" => self.set_review_schedule(&req),
+            "memory_confirm_evidence_review" => self.memory_confirm_evidence_review(&req),
             "kb_extract_to_memory" => self.kb_extract_to_memory(&req),
             "kb_team_bindings" => {
                 let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
@@ -310,7 +359,12 @@ impl KnowledgeStore {
             "retention" => self.locked(|f, _| {
                 let feed = req["feed"]
                     .as_str()
-                    .filter(|v| matches!(*v, "record" | "plaud"))
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "record" | "plaud" | "calendar" | "readwise" | "notion" | "local_folder"
+                        )
+                    })
                     .ok_or(KbInvalidInput)?;
                 let days = req["days"]
                     .as_i64()

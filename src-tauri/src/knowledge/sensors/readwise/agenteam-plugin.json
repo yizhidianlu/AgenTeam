@@ -1,0 +1,38 @@
+{
+  "id": "agenteam.readwise",
+  "name": "Readwise",
+  "version": "1.0.0",
+  "icon": "book-open",
+  "facets": [
+    "sensor"
+  ],
+  "mode": "archive",
+  "kind": "article",
+  "delivery": "file",
+  "permissions": [
+    "readwise.read"
+  ],
+  "limits": {
+    "maxBytes": 1048576,
+    "maxItems": 10000
+  },
+  "identity": {
+    "externalIdField": "bookId",
+    "revisionStrategy": "content_hash"
+  },
+  "deletion": "retain",
+  "complianceNote": "支持 Readwise 官方 CSV/JSON/Markdown 导出包与受管目录增量同步。",
+  "sensor": {
+    "runtime": "builtin",
+    "feeds": [
+      {
+        "id": "readwise",
+        "kind": "article",
+        "defaultAdmission": "auto",
+        "maxBytes": 1048576,
+        "maxItems": 10000
+      }
+    ],
+    "readsMemory": false
+  }
+}
