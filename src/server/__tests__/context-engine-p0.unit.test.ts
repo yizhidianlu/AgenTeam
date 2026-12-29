@@ -262,11 +262,11 @@ describe('#154-P0 ISS-050 Phase 0 context engine', () => {
   });
 
   describe('5. Offline 0-LLM handoff endpoints & sidecar composition', () => {
-    it('classifies GET /api/sessions/:id/handoff-preview and POST /api/sessions/:id/handoff as common', () => {
+    it('classifies GET /api/sessions/:id/handoff-preview and POST /api/sessions/:id/handoff as session', () => {
       expect(classifySidecarRequest(new Request('http://127.0.0.1:31415/api/sessions/sess-1/handoff-preview', { method: 'GET' })))
-        .toBe('common');
+        .toBe('session');
       expect(classifySidecarRequest(new Request('http://127.0.0.1:31415/api/sessions/sess-1/handoff', { method: 'POST' })))
-        .toBe('common');
+        .toBe('session');
     });
 
     it('validates desktop vs IM/employee handoff eligibility and packet byte ceiling', () => {

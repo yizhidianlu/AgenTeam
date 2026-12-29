@@ -244,10 +244,10 @@ function classifySessionsRoute(pathname: string, method: string): SidecarCapabil
     return 'common';
   }
   if (/^\/api\/sessions\/[^/]+\/handoff-preview$/.test(pathname) && method === 'GET') {
-    return 'common';
+    return 'session';
   }
   if (/^\/api\/sessions\/[^/]+\/handoff$/.test(pathname) && method === 'POST') {
-    return 'common';
+    return 'session';
   }
   return null;
 }
