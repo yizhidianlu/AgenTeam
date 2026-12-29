@@ -993,7 +993,8 @@ describe('SimpleChatInput send paths', () => {
     await user.click(screen.getByTitle('添加上下文'));
 
     // The menu is open in both modes; only the team-creation entry differs.
-    expect(screen.getByRole('button', { name: '文件和文件夹' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '选择文件' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '选择文件夹' })).toBeInTheDocument();
     if (expected) {
       expect(screen.getByRole('button', { name: '新建团队' })).toBeInTheDocument();
     } else {
@@ -1024,7 +1025,7 @@ describe('SimpleChatInput send paths', () => {
     try {
       renderInput({ mode: 'launcher' });
       await user.click(screen.getByTitle('添加上下文'));
-      expect(screen.getByRole('button', { name: '文件和文件夹' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '选择文件' })).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: '新建团队' }));
       expect(onOpenNewProject).toHaveBeenCalledTimes(1);
       expect(document.querySelectorAll('.composer-toolbar-menu-enter')).toHaveLength(0);
@@ -1820,7 +1821,7 @@ describe('SimpleChatInput send paths', () => {
     await user.click(screen.getByTitle('Add context'));
     expect(screen.queryByText('Reference file')).not.toBeInTheDocument();
     expect(screen.getByText('Automation')).toBeVisible();
-    await user.click(screen.getByText('Files and folders'));
+    expect(screen.queryByText('Files and folders')).not.toBeInTheDocument();
     expect(screen.getByText('Choose folder')).toBeInTheDocument();
     expect(screen.getByText('Use skill')).toBeInTheDocument();
     expect(screen.getByText('Choose files')).toBeInTheDocument();

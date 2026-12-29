@@ -88,7 +88,6 @@
     "removeReference": "移除引用 {{name}}",
     "addContext": "添加上下文",
     "useSkill": "使用技能",
-    "filesAndFolders": "文件和文件夹",
     "chooseFile": "选择文件",
     "chooseFolder": "选择文件夹",
     "uploadFile": "上传文件",
