@@ -3147,7 +3147,7 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
-  it('delivers a successful Session Inbox reply to the bound channel without mirroring the hidden input', async () => {
+  it('keeps a successful Session Inbox reply and its hidden input off the bound channel', async () => {
     const harness = await createHarness([
       { kind: 'success', text: 'answer after send.result' },
     ]);
@@ -3171,19 +3171,10 @@ describe('external SessionEngine with fake runtime', () => {
       }),
     ).resolves.toMatchObject({ queued: true });
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
-    await waitFor(
-      () => harness.mirrorCalls.length === 1,
-      'Session Inbox assistant channel delivery',
-    );
-
-    expect(harness.mirrorCalls).toEqual([
-      {
-        sessionId,
-        role: 'assistant',
-        messageId: expect.any(String),
-        text: 'answer after send.result',
-      },
-    ]);
+    const history = await harness.sessionStore.getSessionData(sessionId);
+    expect(history?.messages.some(message => message.role === 'assistant'
+      && JSON.stringify(message.content).includes('answer after send.result'))).toBe(true);
+    expect(harness.mirrorCalls).toEqual([]);
   });
 
 
@@ -9155,8 +9146,8 @@ describe('external SessionEngine with fake runtime', () => {
     expect(delivery.mock.calls.find(call => call[1].text.includes('B result'))?.[2]).toEqual([]);
   });
 
-  it.each(['codex'] as const)('keeps %s Inbox realtime when manual query mode is realtime', async runtimeType => {
-    const harness = await createHarness([{ kind: 'success', text: 'A result', completeDelayMs: 350 }],
+  it.each(['codex'] as const)('keeps %s Inbox isolated when manual query mode is realtime', async runtimeType => {
+    const harness = await createHarness([{ kind: 'success', text: 'A result', completeDelayMs: 350 }, { kind: 'success', text: 'C result' }],
       { runtimeType, realtimeSteering: true, config: { chatQueueResponseMode: 'realtime' } });
     const sessionId = `realtime-inbox-${runtimeType}`;
     const workspacePath = join(harness.home, 'workspace');
@@ -9167,13 +9158,13 @@ describe('external SessionEngine with fake runtime', () => {
     await b.dispatchAcceptance;
     const c = await harness.engine.enqueueInboxMessage({ text: 'C', sessionId, workspacePath });
     await c.dispatchAcceptance;
-    expect(harness.runtime.steeredMessages.map(input => input.message)).toEqual(['B', 'C']);
+    expect(harness.runtime.steeredMessages.map(input => input.message)).toEqual(['B']);
     for (const input of harness.runtime.steeredMessages) harness.runtime.emitUserMessageAccepted(input.clientUserMessageId);
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
-    expect(harness.runtime.sentMessages).toEqual(['A']);
+    expect(harness.runtime.sentMessages).toEqual(['A', 'C']);
   });
 
-  it('demotes a definitely rejected Inbox steer without replacing or replaying its admission', async () => {
+  it('avoids attempting an Inbox steer without replacing or replaying its admission', async () => {
     const harness = await createHarness([
       { kind: 'success', text: 'A result', completeDelayMs: 250 },
       { kind: 'success', text: 'C result' },
@@ -9184,7 +9175,7 @@ describe('external SessionEngine with fake runtime', () => {
     const c = await harness.engine.enqueueInboxMessage({ text: 'C', queueId: 'inbox-C', sessionId, workspacePath });
     await c.dispatchAcceptance;
     await harness.engine.waitIdle(2_000, 10);
-    expect(harness.runtime.steeredMessages.map(input => input.message)).toEqual(['C']);
+    expect(harness.runtime.steeredMessages.map(input => input.message)).toEqual([]);
     expect(harness.runtime.sentMessages).toEqual(['A', 'C']);
     expect(broadcastEvents.filter(item => item.event === 'queue:started' && (item.data as { queueId: string }).queueId === 'inbox-C')).toHaveLength(1);
   });
@@ -9233,8 +9224,10 @@ describe('external SessionEngine with fake runtime', () => {
     await harness.engine.waitIdle(2000, 10);
     harness.mirrorCalls.length = 0;
     const { renderSessionEventPrompt } = await import('../inbox/session-event');
-    const text = renderSessionEventPrompt({ version: 1, type: 'task.result', eventId: 'attempt', attemptId: 'attempt', deliveryId: 'delivery', taskId: 'task', targetSessionId: sessionId, sourceSessionId: 'execution', createdAt: new Date().toISOString(), title: 'Task result', payload: 'Report facts', conversation: { channelId: 'bot', sessionKey: 'private' }, statusOnly: false, sameSession: false });
-    const admission = await harness.engine.enqueueInboxMessage({ text, sessionId, workspacePath, queueId: 'attempt', analyticsOrigin: { kind: 'automation', surface: 'task_notification' }, beforeDispatch: async () => ({ accepted: true }) });
+    const { taskInboxRequest } = await import('../inbox/drain-handler');
+    const event: import('../inbox/session-event').TaskResultEvent = { version: 1, type: 'task.result', eventId: 'attempt', attemptId: 'attempt', deliveryId: 'delivery', taskId: 'task', targetSessionId: sessionId, sourceSessionId: 'execution', createdAt: new Date().toISOString(), title: 'Task result', payload: 'Report facts', conversation: { channelId: 'bot', sessionKey: 'private' }, statusOnly: false, sameSession: false };
+    const text = renderSessionEventPrompt(event);
+    const admission = await harness.engine.enqueueInboxMessage(taskInboxRequest({ text, sessionId, workspacePath, queueId: 'attempt', analyticsOrigin: { kind: 'automation', surface: 'task_notification' }, beforeDispatch: async () => ({ accepted: true }) }, event));
     await expect(admission.dispatchAcceptance).resolves.toMatchObject({ accepted: true });
     await harness.engine.waitIdle(2000, 10);
     const input = harness.runtime.sentMessages.find(value => value.includes('task.result'))!;
@@ -9258,9 +9251,14 @@ describe('external SessionEngine with fake runtime', () => {
     await runInjectedTurn(harness, { prompt: 'warm', sessionId, workspacePath, scenario: { type: 'desktop' }, timeoutMs: 2000, pollMs: 10 });
     await harness.engine.waitIdle(2000, 10);
     const { renderSessionEventPrompt } = await import('../inbox/session-event');
-    const text = renderSessionEventPrompt({ version: 1, type: 'send.request', eventId: 'event', sourceSessionId: 'group-session', sourceKind: 'internal-session', sourceLabel: '工作群', targetSessionId: sessionId, sourceNotification: 'none', createdAt: new Date().toISOString(), payload: '通知正文', channelHandoff: { context: '通知背景', target: { connection: { channelId: 'bot', platform: 'wecom' }, conversation: { id: 'user', idType: 'userid', kind: 'direct' } } } });
+    const { channelHandoffGuard } = await import('../inbox/channel-handoff');
+    const { authorizeInboxMirror } = await import('../session-core/channel-delivery');
+    const event: import('../inbox/session-event').SendRequestEvent = { version: 1, type: 'send.request', eventId: 'event', sourceSessionId: 'group-session', sourceKind: 'internal-session', sourceLabel: '工作群', targetSessionId: sessionId, sourceNotification: 'none', createdAt: new Date().toISOString(), payload: '通知正文', channelHandoff: { context: '通知背景', target: { connection: { channelId: 'bot', platform: 'wecom' }, conversation: { id: 'user', idType: 'userid', kind: 'direct' } } } };
+    const text = renderSessionEventPrompt(event);
+    const guard = channelHandoffGuard(event.channelHandoff!, sessionId, () => sessionId);
+    await expect(guard()).resolves.toMatchObject({ accepted: true });
     const images = [{ kind: 'inline_base64' as const, name: 'photo.png', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP9sAAAAASUVORK5CYII=' }];
-    const request = await harness.engine.enqueueInboxMessage({ text, images, sessionId, workspacePath, analyticsOrigin: { kind: 'session-inbox', surface: 'session_send' }, beforeDispatch: async () => ({ accepted: true }) });
+    const request = await harness.engine.enqueueInboxMessage({ text, images, sessionId, workspacePath, analyticsOrigin: { kind: 'session-inbox', surface: 'session_send' }, beforeDispatch: authorizeInboxMirror(guard) });
     await expect(request.dispatchAcceptance).resolves.toMatchObject({ accepted: true });
     await harness.engine.waitIdle(2000, 10);
     const sent = harness.runtime.sentMessages.find(text => text.includes('<channel-handoff>'))!;
