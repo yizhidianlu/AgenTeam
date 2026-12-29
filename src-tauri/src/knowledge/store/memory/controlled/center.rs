@@ -960,6 +960,8 @@ mod tests {
         use crate::knowledge::store::io_metrics;
         use std::time::Instant;
 
+        let _vault_guard = crate::privacy::TestVaultGuard::new();
+
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path();
         fs::create_dir_all(app.join("profile")).unwrap();
@@ -1182,11 +1184,16 @@ mod tests {
                 "days": 30
             }))
             .unwrap();
+        store
+            .set_placeholder_fields("record".into(), vec!["phone".into(), "email".into()])
+            .unwrap();
+        let _ = crate::privacy::hard("api_key=sk-bootstrap-status-probe-123456");
 
         // Warm up profile state so both legacy and bootstrap measure steady-state first paint
         store.review_profiles(Default::default()).unwrap();
 
         // --- Measure LEGACY 7-way + paginated views path ---
+        let (pre_protected, pre_locked, hits_before_legacy) = crate::privacy::vault_status();
         let legacy_start = Instant::now();
         let (legacy_bundle, legacy_metrics) = io_metrics::measure(|| {
             let mut rows = Vec::new();
@@ -1237,10 +1244,12 @@ mod tests {
         );
 
         // --- Measure NEW single-lock bootstrap path ---
+        let (_, _, hits_before_boot) = crate::privacy::vault_status();
         let boot_start = Instant::now();
         let (boot_res, boot_metrics) =
             io_metrics::measure(|| store.center(json!({"action": "bootstrap"})));
         let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
+        let (post_protected, post_locked, hits_after_boot) = crate::privacy::vault_status();
         let boot_bundle = boot_res.unwrap();
 
         eprintln!(
@@ -1268,13 +1277,12 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        // Deep equivalence across all 8 fields
+        // Deep equivalence across all 7 deterministic top-level fields
         for field in [
             "rows",
             "profiles",
             "proposals",
             "candidates",
-            "privacy",
             "feeds",
             "access",
             "catalog",
@@ -1284,6 +1292,68 @@ mod tests {
                 "bootstrap field `{field}` must match legacy 7-way output"
             );
         }
+
+        // Privacy field: strict equality on schema & non-counter fields, sandwich monotonicity on
+        // process-global atomic `privacy.hits` (which concurrent tests may increment).
+        let legacy_privacy = legacy_bundle["privacy"]
+            .as_object()
+            .expect("legacy privacy must be a JSON object");
+        let boot_privacy = boot_bundle["privacy"]
+            .as_object()
+            .expect("bootstrap privacy must be a JSON object");
+        let expected_privacy_keys: BTreeSet<&str> =
+            BTreeSet::from(["protected", "locked", "hits", "fields", "retention"]);
+        let legacy_privacy_keys: BTreeSet<&str> =
+            legacy_privacy.keys().map(String::as_str).collect();
+        let boot_privacy_keys: BTreeSet<&str> =
+            boot_privacy.keys().map(String::as_str).collect();
+        assert_eq!(
+            legacy_privacy_keys, expected_privacy_keys,
+            "legacy privacy object keys must match expected schema"
+        );
+        assert_eq!(
+            boot_privacy_keys, legacy_privacy_keys,
+            "bootstrap privacy object keys must match legacy output"
+        );
+        for privacy_field in ["protected", "locked", "fields", "retention"] {
+            assert_eq!(
+                boot_privacy[privacy_field], legacy_privacy[privacy_field],
+                "bootstrap privacy field `{privacy_field}` must match legacy 7-way output"
+            );
+        }
+        assert_eq!(boot_privacy["protected"], json!(pre_protected));
+        assert_eq!(boot_privacy["protected"], json!(post_protected));
+        assert_eq!(boot_privacy["locked"], json!(pre_locked));
+        assert_eq!(boot_privacy["locked"], json!(post_locked));
+        assert_eq!(
+            boot_privacy["fields"]["record"],
+            json!(["phone", "email"])
+        );
+        assert_eq!(boot_privacy["retention"]["record"], json!(30));
+
+        let legacy_hits = legacy_privacy["hits"]
+            .as_u64()
+            .expect("legacy privacy.hits must be u64");
+        let boot_hits = boot_privacy["hits"]
+            .as_u64()
+            .expect("bootstrap privacy.hits must be u64");
+        assert!(
+            legacy_hits >= 1 && boot_hits >= 1,
+            "expected non-zero privacy.hits after probe, got legacy={legacy_hits} boot={boot_hits}"
+        );
+        assert!(
+            hits_before_legacy <= legacy_hits && legacy_hits <= hits_before_boot,
+            "legacy privacy.hits ({legacy_hits}) outside sandwich window [{hits_before_legacy}, {hits_before_boot}]"
+        );
+        assert!(
+            hits_before_boot <= boot_hits && boot_hits <= hits_after_boot,
+            "bootstrap privacy.hits ({boot_hits}) outside sandwich window [{hits_before_boot}, {hits_after_boot}]"
+        );
+        assert!(
+            boot_hits >= legacy_hits,
+            "bootstrap privacy.hits ({boot_hits}) must be monotonic relative to legacy ({legacy_hits})"
+        );
+
         assert!(boot_ms < 2000.0, "bootstrap took too long: {boot_ms:.2}ms");
     }
 }
