@@ -145,50 +145,129 @@ pub async fn cmd_inbox_deliver(
     Ok(deliver_with_resume(&app_handle, &state, message, None).await)
 }
 
-/// HTTP POST the message to target sidecar's `/api/inbox/drain`.
-async fn http_post_drain(port: u16, message: &PendingInboxMessage, network_handoff: bool, receipt: bool, merged: &mut bool) -> DeliverOutcome {
+/// HTTP POST one or more messages in a single `/api/inbox/drain` batch.
+pub(crate) async fn http_post_drain_batch(
+    port: u16,
+    messages: &[PendingInboxMessage],
+    network_handoff: bool,
+    receipt: bool,
+) -> Vec<(DeliverOutcome, bool)> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
     let url = format!("http://127.0.0.1:{}/api/inbox/drain", port);
     let client = crate::local_http::json_client(Duration::from_secs(30));
-    let message_id = message.message_id.clone();
+    let wires: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|message| {
+            let mut wire = serde_json::json!(message);
+            if receipt {
+                wire["matterReceipt"] = serde_json::Value::Bool(true);
+            }
+            wire
+        })
+        .collect();
 
-    let mut wire = serde_json::json!(message);
-    if receipt { wire["matterReceipt"] = serde_json::Value::Bool(true); }
     match client
         .post(&url)
         .header(
             crate::external_cli::INTERNAL_TOKEN_HEADER,
             crate::external_cli::internal_token(),
         )
-        .json(&serde_json::json!({ "messages": [wire] }))
+        .json(&serde_json::json!({ "messages": wires }))
         .send()
         .await
     {
         Ok(resp) => {
             let status = resp.status();
-            *merged = receipt && resp.headers().get("x-agenteam-receipt-merged").is_some_and(|v| v == "1");
+            let merged = receipt
+                && resp
+                    .headers()
+                    .get("x-agenteam-receipt-merged")
+                    .is_some_and(|v| v == "1");
             let acknowledgement = resp
                 .json::<DrainResponse>()
                 .await
                 .map_err(|error| error.to_string());
-            let outcome = drain_ack_outcome_for_handoff(message, status.as_u16(), acknowledgement, network_handoff);
-            match &outcome {
-                DeliverOutcome::Delivered { .. } => ulog_info!("[inbox] delivered msg_id={} (port {})", message_id, port),
-                DeliverOutcome::Rejected { reason } => ulog_warn!("[inbox] target rejected message {} with HTTP {}: {}", message_id, status.as_u16(), reason),
-                DeliverOutcome::Unconfirmed { reason } | DeliverOutcome::DeliveryFailed { reason, .. } => ulog_warn!("[inbox] {} (msg_id={})", reason, message_id),
-                DeliverOutcome::SessionNotFound => {}
-            }
-            outcome
+            messages
+                .iter()
+                .map(|message| {
+                    let ack_clone = match &acknowledgement {
+                        Ok(r) => Ok(DrainResponse {
+                            accepted: r.accepted,
+                            reason: r.reason.clone(),
+                        }),
+                        Err(e) => Err(e.clone()),
+                    };
+                    let outcome = drain_ack_outcome_for_handoff(
+                        message,
+                        status.as_u16(),
+                        ack_clone,
+                        network_handoff,
+                    );
+                    match &outcome {
+                        DeliverOutcome::Delivered { .. } => {
+                            ulog_info!("[inbox] delivered msg_id={} (port {})", message.message_id, port);
+                        }
+                        DeliverOutcome::Rejected { reason } => {
+                            ulog_warn!(
+                                "[inbox] target rejected message {} with HTTP {}: {}",
+                                message.message_id,
+                                status.as_u16(),
+                                reason
+                            );
+                        }
+                        DeliverOutcome::Unconfirmed { reason }
+                        | DeliverOutcome::DeliveryFailed { reason, .. } => {
+                            ulog_warn!("[inbox] {} (msg_id={})", reason, message.message_id);
+                        }
+                        DeliverOutcome::SessionNotFound => {}
+                    }
+                    (outcome, merged)
+                })
+                .collect()
         }
         Err(e) => {
             let reason = format!("network error: {}", e);
             let ambiguous = send_error_is_ambiguous(&e);
-            ulog_error!(
-                "[inbox] HTTP POST to {} failed: {} (msg_id={})",
-                url,
-                e,
-                message_id
-            );
-            ambiguous_handoff_outcome(message, reason, network_handoff, ambiguous)
+            messages
+                .iter()
+                .map(|message| {
+                    ulog_error!(
+                        "[inbox] HTTP POST to {} failed: {} (msg_id={})",
+                        url,
+                        e,
+                        message.message_id
+                    );
+                    (
+                        ambiguous_handoff_outcome(message, reason.clone(), network_handoff, ambiguous),
+                        false,
+                    )
+                })
+                .collect()
+        }
+    }
+}
+
+/// HTTP POST a single message to target sidecar's `/api/inbox/drain`.
+#[cfg(test)]
+async fn http_post_drain(
+    port: u16,
+    message: &PendingInboxMessage,
+    network_handoff: bool,
+    receipt: bool,
+    merged: &mut bool,
+) -> DeliverOutcome {
+    let mut results =
+        http_post_drain_batch(port, std::slice::from_ref(message), network_handoff, receipt).await;
+    if let Some((outcome, was_merged)) = results.pop() {
+        *merged = was_merged;
+        outcome
+    } else {
+        *merged = false;
+        DeliverOutcome::DeliveryFailed {
+            reason: "empty drain batch".to_string(),
+            ambiguous: false,
         }
     }
 }
@@ -527,6 +606,7 @@ pub(crate) async fn prepare_fresh_session(
             "resultMode": mode,
         }));
     }
+    super::offload::persist_request_result_mode_in_default_dir(&message, request.result_mode);
     let owner_id = format!("inbox-start-{}", uuid::Uuid::new_v4());
     let transient_owner = SidecarOwner::Agent(owner_id);
     let lifecycle =
@@ -709,7 +789,7 @@ pub async fn deliver_with_resume(
 pub(crate) async fn deliver_with_resume_and_delegation(
     app_handle: &AppHandle,
     manager: &ManagedSidecarManager,
-    message: PendingInboxMessage,
+    mut message: PendingInboxMessage,
     resume_workspace_path: Option<std::path::PathBuf>,
     delegation: Option<crate::session_activity::InboxAuthority>,
 ) -> DeliverOutcome {
@@ -719,6 +799,43 @@ pub(crate) async fn deliver_with_resume_and_delegation(
     };
     let reply_keys = claimed.as_ref().map(|_| crate::matter::ownership::extract(&message.text)).unwrap_or_default();
     let receipt = crate::session_goal::dependencies::Receipt::capture(&message);
+
+    if message.kind == InboxMessageKind::Request {
+        super::offload::persist_request_result_mode_in_default_dir(&message, None);
+    }
+
+    // Four-gate explicit no-action acknowledgement silencing (never guesses from free-form text).
+    if message.kind == InboxMessageKind::Reply {
+        let has_goal_dep =
+            super::no_action::target_has_pending_goal_dependency(&message.to_session_id).await;
+        if super::no_action::should_silence_no_action(&message, has_goal_dep) {
+            ulog_info!(
+                "[inbox] silent_no_action_ack msg_id={} from={} to={}",
+                message.message_id,
+                message.from_session_id.as_deref().unwrap_or("unknown"),
+                message.to_session_id
+            );
+            let outcome = DeliverOutcome::Delivered {
+                message_id: message.message_id.clone(),
+            };
+            if let Some(request) = claimed {
+                super::retirement::finish_reply(&request, &outcome, &reply_keys);
+            }
+            if let Some(receipt) = receipt {
+                receipt.settle(&outcome).await;
+            }
+            return outcome;
+        }
+    }
+
+    // Default Ref/Receipt offload for oversized internal replies (> 1.5 KB unless explicit `full`).
+    if matches!(
+        message.kind,
+        InboxMessageKind::Reply | InboxMessageKind::Event
+    ) {
+        let _ = super::offload::maybe_offload_internal_reply_in_default_dir(&mut message, None);
+    }
+
     let tracked = record_inbox_work_before_dispatch(&message, resume_workspace_path.as_ref());
     let outcome = deliver_with_resume_policy(
         app_handle,
@@ -887,9 +1004,19 @@ impl PreparedDelivery {
                 false
             };
             let receipt = attached_delegation && !is_request;
-            let mut merged = false;
             super::retirement::register(&self.manager, self.process_generation, &self.message);
-            let outcome=http_post_drain(self.port,&self.message,network_handoff,receipt,&mut merged).await;
+            let has_goal_dep =
+                super::no_action::target_has_pending_goal_dependency(&to_sid).await;
+            let (outcome, merged) = super::batcher::global_reply_batcher()
+                .submit(
+                    self.port,
+                    self.process_generation,
+                    self.message.clone(),
+                    network_handoff,
+                    receipt,
+                    has_goal_dep,
+                )
+                .await;
             if is_request && !should_start_headless_completion(&outcome) {
                 super::retirement::rejected(&self.message, self.process_generation);
             }
@@ -1351,5 +1478,296 @@ mod tests {
         })
         .unwrap();
         assert_eq!(serialized["ambiguous"], serde_json::Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_short_window_batching_merges_multiple_replies_into_one_drain_post() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::post, Json, Router};
+
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let msg_count = Arc::new(AtomicUsize::new(0));
+        let pc = post_count.clone();
+        let mc = msg_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let pc = pc.clone();
+                let mc = mc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let n = body["messages"].as_array().map(|a| a.len()).unwrap_or(0);
+                    mc.fetch_add(n, Ordering::SeqCst);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 40,
+                max_wait_ms: 200,
+                max_batch: 20,
+            },
+        );
+        let mut handles = Vec::new();
+        for idx in 0..3 {
+            let b = batcher.clone();
+            handles.push(tauri::async_runtime::spawn(async move {
+                let mut msg = PendingInboxMessage::new_reply(
+                    format!("worker-{idx}"),
+                    format!("Worker {idx}"),
+                    "parent-session".into(),
+                    format!("ok {idx}"),
+                    format!("req-{idx}"),
+                );
+                msg.session_event = Some(serde_json::json!({
+                    "version": 1,
+                    "type": "send.result",
+                    "eventId": msg.message_id,
+                    "requestEventId": format!("req-{idx}"),
+                    "sourceSessionId": format!("worker-{idx}"),
+                    "targetSessionId": "parent-session",
+                    "status": "ok",
+                    "payload": format!("ok {idx}"),
+                }));
+                let (outcome, _) = b.submit(port, 1, msg, false, false, false).await;
+                assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        server.abort();
+        assert_eq!(msg_count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            1,
+            "expected 3 rapid internal replies to coalesce into 1 drain POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_direct_request_and_error_preempt_pending_batch_in_order() {
+        use std::sync::{Arc, Mutex};
+        use axum::{routing::post, Json, Router};
+
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = batches.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let ids = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m["text"].as_str().unwrap_or_default().to_string())
+                        .collect::<Vec<_>>();
+                    recorded.lock().unwrap().push(ids);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let batcher = super::super::batcher::ReplyBatcher::with_http_transport(
+            super::super::batcher::BatcherConfig {
+                quiet_ms: 2000,
+                max_wait_ms: 5000,
+                max_batch: 20,
+            },
+        );
+
+        let b1 = batcher.clone();
+        let h1 = tauri::async_runtime::spawn(async move {
+            let mut reply = PendingInboxMessage::new_reply(
+                "w1".into(),
+                "W1".into(),
+                "parent-order".into(),
+                "reply-1".into(),
+                "req-1".into(),
+            );
+            reply.session_event = Some(serde_json::json!({
+                "type": "send.result",
+                "status": "ok",
+                "targetSessionId": "parent-order",
+            }));
+            b1.submit(port, 1, reply, false, false, false).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // A direct send.request (reply_back=true) MUST flush reply-1 first, then deliver itself immediately.
+        let req = PendingInboxMessage::new_request(
+            "caller".into(),
+            "Caller".into(),
+            "parent-order".into(),
+            "urgent-request".into(),
+            true,
+        );
+        let (req_outcome, _) = batcher.submit(port, 1, req, false, false, false).await;
+        assert!(matches!(req_outcome, DeliverOutcome::Delivered { .. }));
+        let (r1_outcome, _) = h1.await.unwrap();
+        assert!(matches!(r1_outcome, DeliverOutcome::Delivered { .. }));
+
+        // Error reply and Goal-dependency reply MUST also bypass short window immediately.
+        let mut err_reply = PendingInboxMessage::new_reply(
+            "w2".into(),
+            "W2".into(),
+            "parent-order".into(),
+            "[ERROR E_FAIL] boom".into(),
+            "req-2".into(),
+        );
+        err_reply.session_event = Some(serde_json::json!({
+            "type": "send.result",
+            "status": "error",
+            "terminalStatus": "error",
+        }));
+        let (err_outcome, _) = batcher.submit(port, 1, err_reply, false, false, false).await;
+        assert!(matches!(err_outcome, DeliverOutcome::Delivered { .. }));
+
+        let goal_reply = PendingInboxMessage::new_reply(
+            "w3".into(),
+            "W3".into(),
+            "parent-order".into(),
+            "goal-dep-reply".into(),
+            "req-3".into(),
+        );
+        let (goal_outcome, _) = batcher.submit(port, 1, goal_reply, false, false, true).await;
+        assert!(matches!(goal_outcome, DeliverOutcome::Delivered { .. }));
+
+        server.abort();
+        let captured = batches.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![
+                vec!["reply-1".to_string()],
+                vec!["urgent-request".to_string()],
+                vec!["[ERROR E_FAIL] boom".to_string()],
+                vec!["goal-dep-reply".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn iss049_w1b_large_internal_reply_defaults_to_short_receipt_ref_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        let large_body = "A".repeat(2400);
+        let mut msg = PendingInboxMessage::new_reply(
+            "worker-1".into(),
+            "Worker 1".into(),
+            "parent-1".into(),
+            large_body.clone(),
+            "req-1".into(),
+        );
+        let ref_path = super::super::offload::maybe_offload_internal_reply(
+            dir.path(),
+            &mut msg,
+            None,
+            super::super::offload::DEFAULT_INLINE_REPLY_MAX_BYTES,
+        )
+        .expect("expected >1500B internal reply to offload");
+        assert_eq!(std::fs::read_to_string(&ref_path).unwrap(), large_body);
+        assert!(
+            msg.text.contains("[SHORT RECEIPT — full content saved to ref]")
+                && msg.text.len() <= 1500,
+            "expected >1500B internal reply to be offloaded to short receipt, got {} bytes",
+            msg.text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn iss049_w1b_explicit_no_action_ack_triggers_zero_drain_wakes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use axum::{routing::post, Json, Router};
+
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pc = post_count.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/api/inbox/drain",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "accepted": true }))
+                }
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut msg = PendingInboxMessage::new_reply(
+            "worker-1".into(),
+            "Worker 1".into(),
+            "parent-1".into(),
+            "<NO_REPLY>".into(),
+            "req-no-action".into(),
+        );
+        msg.session_event = Some(serde_json::json!({
+            "version": 1,
+            "type": "send.result",
+            "eventId": msg.message_id,
+            "requestEventId": "req-no-action",
+            "sourceSessionId": "worker-1",
+            "targetSessionId": "parent-1",
+            "status": "ok",
+            "noAction": true,
+            "payload": "<NO_REPLY>",
+        }));
+        if !super::super::no_action::should_silence_no_action(&msg, false) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            0,
+            "expected explicit noAction ok reply to silence without waking target"
+        );
+
+        // With error status, even noAction=true MUST wake target!
+        let mut err_msg = msg.clone();
+        err_msg.session_event = Some(serde_json::json!({
+            "version": 1,
+            "type": "send.result",
+            "status": "error",
+            "noAction": true,
+            "payload": "failed",
+        }));
+        if !super::super::no_action::should_silence_no_action(&err_msg, false) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &err_msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            1,
+            "error reply with noAction=true must still wake target"
+        );
+
+        // With active Goal dependency, even ok noAction=true MUST wake target!
+        if !super::super::no_action::should_silence_no_action(&msg, true) {
+            let mut merged = false;
+            let _ = http_post_drain(port, &msg, false, false, &mut merged).await;
+        }
+        assert_eq!(
+            post_count.load(Ordering::SeqCst),
+            2,
+            "ok reply with pending Goal dependency must still wake target"
+        );
+        server.abort();
     }
 }
