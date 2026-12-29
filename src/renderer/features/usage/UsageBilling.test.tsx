@@ -1,0 +1,38 @@
+import { render, screen } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
+import UsageStatsPanel from '@/components/UsageStatsPanel';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@/config/services/providerService', () => ({ getAllProviders: async () => [] }));
+vi.mock('@/api/sessionClient', () => ({ getGlobalStats: async () => ({ summary: {
+  totalInputTokens: 10, totalOutputTokens: 10, totalCacheCreationTokens: 0, totalCacheReadTokens: 0,
+  turnCount: 1, humanQueryCount: 1,
+}, daily: [], byModel: {} }) }));
+vi.mock('@/config/services/modelDiscoveryService', () => ({
+  attachCatalogInfo: async () => [{ id: 'm', catalog: { match: 'exact', pricing: { input: 2 } } }],
+}));
+
+it('renders only metered estimates alongside quota and runtime cards', async () => {
+  const row = { runtime: 'builtin', providerId: 'deepseek', inputTokens: 1000000, model: 'm' };
+  invoke.mockResolvedValue([row, { ...row, providerId: 'org:a', costUsd: 99 }]);
+  render(<UsageStatsPanel />);
+  expect(await screen.findByText('按量估算（API）')).toBeVisible();
+  expect(await screen.findByText('$2.00')).toBeVisible();
+  expect(screen.getByText('订阅与官方额度')).toBeVisible();
+  expect(screen.getByText('缓存与明细')).toBeVisible();
+  expect(invoke).toHaveBeenCalledWith('cmd_usage_ledger_rows', {
+    fromMs: expect.any(Number), toMs: expect.any(Number),
+  });
+  const { fromMs, toMs } = invoke.mock.calls[0][1];
+  expect(toMs - fromMs).toBe(30 * 86400000);
+  expect(screen.queryByText(/\$99|\$101|实付|总花费/)).toBeNull();
+});
+
+it('shows missing prices without inventing a zero bill', async () => {
+  invoke.mockResolvedValue([{ runtime: 'builtin', providerId: 'deepseek', inputTokens: 4, model: 'missing' }]);
+  render(<UsageStatsPanel />);
+  expect(await screen.findByText('未定价')).toBeVisible();
+  expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+  expect(screen.queryByText('$0.00')).toBeNull();
+});

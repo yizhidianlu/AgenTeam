@@ -1,3 +1,4 @@
+import { UsageBilling } from '@/features/usage/UsageBilling';
 import { PointsSummary } from './OrgPoints';
 import type { Provider } from '@/config/types';
 /**
@@ -21,6 +22,7 @@ import { formatTokens } from '@/utils/formatTokens';
 
 type TimeRange = '7d' | '30d' | '60d';
 
+const EMPTY_PROVIDERS: Provider[] = [];
 const TIME_RANGES: TimeRange[] = ['7d', '30d', '60d'];
 
 type ProviderDisplayInfo = {
@@ -35,7 +37,7 @@ type LoadedStats = {
 
 type LoadError = 'no-data' | 'request';
 
-export default function UsageStatsPanel({ providers = [] }: { providers?: Provider[] }) {
+export default function UsageStatsPanel({ providers = EMPTY_PROVIDERS }: { providers?: Provider[] }) {
     const { t } = useTranslation('app');
     const [loadedStats, setLoadedStats] = useState<LoadedStats | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -106,7 +108,7 @@ export default function UsageStatsPanel({ providers = [] }: { providers?: Provid
             : null;
 
     return (
-        <div className="space-y-6">
+        <div className="@container space-y-6">
             {/* Header */}
             <div className="flex items-center justify-between">
                 <h2 className="text-lg font-semibold text-[var(--ink)]">{t('usageStats.title')}</h2>
@@ -124,7 +126,7 @@ export default function UsageStatsPanel({ providers = [] }: { providers?: Provid
                                 onClick={() => setRange(r)}
                                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                                     range === r
-                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
+                                        ? 'bg-[var(--ink)] text-[var(--paper)]'
                                         : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                                 }`}
                             >
@@ -148,6 +150,7 @@ export default function UsageStatsPanel({ providers = [] }: { providers?: Provid
             ) : stats ? (
                 <>
                     {/* Summary Cards */}
+                    <UsageBilling key={`ledger-${loadedStats?.range}`} range={loadedStats?.range ?? range} providers={providers} />
                     <SummaryCards stats={stats} totalTokens={totalTokens} />
 
                     {/* Daily Trend Chart */}
@@ -172,7 +175,7 @@ function SummaryCards({ stats, totalTokens }: { stats: GlobalStats; totalTokens:
     const { t } = useTranslation('app');
     const cards = [
         {
-            label: t('usageStats.summary.totalTokens'),
+            label: t('settings:usageBilling.io'),
             value: formatTokens(totalTokens),
             icon: ChartIcon,
         },
@@ -204,17 +207,17 @@ function SummaryCards({ stats, totalTokens }: { stats: GlobalStats; totalTokens:
     ];
 
     return (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-2 @min-[460px]:grid-cols-3 @min-[900px]:grid-cols-6">
             {cards.map((card) => (
                 <div
                     key={card.label}
-                    className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4"
+                    className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-3"
                 >
                     <div className="flex items-center gap-2 text-[var(--ink-muted)]">
                         <card.icon className="h-4 w-4" />
                         <span className="text-xs">{card.label}</span>
                     </div>
-                    <div className="mt-2 text-2xl font-semibold text-[var(--ink)]">
+                    <div className="mt-1 text-lg font-semibold text-[var(--ink)]">
                         {card.value}
                     </div>
                 </div>
@@ -304,7 +307,7 @@ function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; 
             <div className="mb-3 flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-[var(--ink)]">{t('usageStats.dailyTrend')}</h3>
                 <span className="text-xs text-[var(--ink-muted)]">
-                    {t('usageStats.totalConsumption', { tokens: formatTokens(totalTokens) })}
+                    {t('settings:usageBilling.ioTotal', { tokens: formatTokens(totalTokens) })}
                 </span>
             </div>
             <div
@@ -486,7 +489,7 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
                                 onClick={() => setSelectedVendor(v)}
                                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                                     selectedVendor === v
-                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
+                                        ? 'bg-[var(--ink)] text-[var(--paper)]'
                                         : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                                 }`}
                             >
@@ -496,7 +499,7 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
                     </div>
                 )}
                 <span className="ml-auto text-xs text-[var(--ink-muted)]">
-                    {t('usageStats.totalConsumption', { tokens: formatTokens(selectedVendor === ALL_VENDOR ? totalTokens : filteredTotal) })}
+                    {t('settings:usageBilling.ioTotal', { tokens: formatTokens(selectedVendor === ALL_VENDOR ? totalTokens : filteredTotal) })}
                 </span>
             </div>
             <div className="overflow-x-auto rounded-lg border border-[var(--line)]">
@@ -507,7 +510,7 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
                                 {t('usageStats.table.model')}
                             </th>
                             <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.totalTokens')}
+                                {t('settings:usageBilling.io')}
                             </th>
                             <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
                                 {t('usageStats.table.input')}
