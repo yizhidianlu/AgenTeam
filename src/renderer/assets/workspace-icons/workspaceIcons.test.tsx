@@ -168,6 +168,38 @@ describe('workspace avatars', () => {
     }
   });
 
+  it('follows --agent-avatar-lead via CSS variables across all lead styles without affecting other characters', () => {
+    const { container: pixelLead } = render(<WorkspaceIcon icon="pixel-lead" size={16} />);
+    const pixelFills = [...pixelLead.querySelectorAll('path')].map((p) => p.getAttribute('fill') ?? '');
+    expect(pixelFills).toContain('var(--agent-avatar-lead, #E3876A)');
+    expect(pixelFills).toContain('color-mix(in srgb, var(--agent-avatar-lead, #E3876A) 50%, #000000 50%)');
+    expect(pixelFills).toContain('color-mix(in srgb, var(--agent-avatar-lead, #E3876A) 84%, #000000 16%)');
+    expect(pixelFills).toContain('color-mix(in srgb, var(--agent-avatar-lead, #E3876A) 62%, #ffffff 38%)');
+
+    for (const style of ['clay', 'oil'] as const) {
+      const { container } = render(<WorkspaceIcon icon={`${style}-lead`} size={16} />);
+      const stopColors = [...container.querySelectorAll('stop')].map((s) => s.getAttribute('stop-color') ?? '');
+      expect(stopColors, style).toContain('var(--agent-avatar-lead, #E3876A)');
+      expect(stopColors.some((color) => color.startsWith('color-mix(in srgb, var(--agent-avatar-lead, #E3876A)')), style).toBe(true);
+    }
+
+    const { container: wcLead } = render(<WorkspaceIcon icon="watercolor-lead" size={16} />);
+    const wcFills = [...wcLead.querySelectorAll('path')].map((p) => p.getAttribute('fill') ?? '');
+    expect(wcFills.some((fill) => fill.startsWith('color-mix(in srgb, var(--agent-avatar-lead, #E3876A)'))).toBe(true);
+
+    const { container: cyberLead } = render(<WorkspaceIcon icon="cyber-lead" size={16} />);
+    const cyberStrokes = [...cyberLead.querySelectorAll('path')].map((p) => p.getAttribute('stroke') ?? '');
+    const cyberFills = [...cyberLead.querySelectorAll('path')].map((p) => p.getAttribute('fill') ?? '');
+    expect(cyberStrokes).toContain('var(--agent-avatar-lead, #FF7A59)');
+    expect(cyberFills.some((fill) => fill.includes('var(--agent-avatar-lead, #FF7A59)'))).toBe(true);
+
+    // Non-lead characters retain their static hex palette untouched.
+    for (const icon of ['pixel-sky', 'clay-rose', 'cyber-sprout'] as const) {
+      const { container } = render(<WorkspaceIcon icon={icon} size={16} />);
+      expect(container.innerHTML, icon).not.toContain('--agent-avatar-lead');
+    }
+  });
+
   it('defines every line colour token for both color schemes', () => {
     const css = readFileSync(resolve(import.meta.dirname, '../../index.css'), 'utf8').replace(/\r\n/g, '\n');
     for (const scheme of [':root', "html[data-color-scheme='dark']"]) {

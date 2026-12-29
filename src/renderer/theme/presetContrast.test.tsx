@@ -895,7 +895,7 @@ describe('production Theme contrast', () => {
         expect(resolvedColorToken(cascaded, '--workspace-panel-bg'), `${id}.${scheme} resolved workspace-panel-bg`).toBe(expectedPaper);
       }
       expect(themeDecls[id].get('--brand-mark-lead')).toBe('#4a7ae0');
-      expect(themeDecls[id].get('--agent-avatar-lead')).toBe('var(--accent)');
+      expect(themeDecls[id].get('--agent-avatar-lead')).toBe('#4a7ae0');
       expect(composerBorder[id]).toBe('var(--line)');
       expect(lightDecls[id].get('--file-icon-git')).toBe('#122b68');
       expect(lightDecls[id].get('--file-icon-folder')).toBe('#355084');

@@ -4589,7 +4589,7 @@ html[data-color-scheme='dark'] {
 html[data-theme-id='court'],
 html[data-theme-id='river'] {
   --brand-mark-lead: #4a7ae0;
-  --agent-avatar-lead: var(--accent);
+  --agent-avatar-lead: #4a7ae0;
 }
 
 html[data-theme-id='court'] .agenteam-wordmark-accent,

@@ -22,12 +22,21 @@ export interface AvatarArt {
 const channels = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const toHex = (values: number[]) =>
   `#${values.map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+const isCssColorExpr = (color: string) => color.startsWith('var(') || color.startsWith('color-mix(');
+const pct = (t: number) => `${Math.round(t * 10000) / 100}%`;
 const mix = (a: string, b: string, t: number) => {
+  if (isCssColorExpr(a) || isCssColorExpr(b)) {
+    return `color-mix(in srgb, ${a} ${pct(1 - t)}, ${b} ${pct(t)})`;
+  }
   const to = channels(b);
   return toHex(channels(a).map((v, i) => v + (to[i] - v) * t));
 };
 const lighten = (c: string, t: number) => mix(c, '#ffffff', t);
 const darken = (c: string, t: number) => mix(c, '#000000', t);
+const baseColor = (c: WorkspaceAvatarCharacter) =>
+  c.id === 'lead' ? `var(--agent-avatar-lead, ${c.base})` : c.base;
+const neonColor = (c: WorkspaceAvatarCharacter) =>
+  c.id === 'lead' ? `var(--agent-avatar-lead, ${c.neon})` : c.neon;
 
 const roundedRect = (x: number, y: number, w: number, h: number, r: number) =>
   `M${x + r} ${y}H${x + w - r}A${r} ${r} 0 0 1 ${x + w} ${y + r}V${y + h - r}A${r} ${r} 0 0 1 ${x + w - r} ${y + h}H${x + r}A${r} ${r} 0 0 1 ${x} ${y + h - r}V${y + r}A${r} ${r} 0 0 1 ${x + r} ${y}Z`;
@@ -98,16 +107,17 @@ function pixelCells(c: WorkspaceAvatarCharacter): Map<string, string> {
   const set = (x: number, y: number, col: string) => {
     if (x >= 0 && x < 16 && y >= 0 && y < 16) grid[y][x] = col;
   };
-  const outline = darken(c.base, 0.5);
+  const b = baseColor(c);
+  const outline = darken(b, 0.5);
   const ink = '#1b1715';
   for (let y = 0; y < 16; y++) {
     for (let x = 0; x < 16; x++) {
       if (!inPixelHead(x, y)) continue;
       const edge = !inPixelHead(x - 1, y) || !inPixelHead(x + 1, y) || !inPixelHead(x, y - 1) || !inPixelHead(x, y + 1);
-      set(x, y, edge ? outline : !inPixelHead(x, y + 2) ? darken(c.base, 0.16) : c.base);
+      set(x, y, edge ? outline : !inPixelHead(x, y + 2) ? darken(b, 0.16) : b);
     }
   }
-  for (const [x, y] of [[4, 3], [5, 3], [3, 4], [3, 5]]) set(x, y, lighten(c.base, 0.38));
+  for (const [x, y] of [[4, 3], [5, 3], [3, 4], [3, 5]]) set(x, y, lighten(b, 0.38));
   const tallEye = (xs: number[], top: number, h: number) => {
     for (let y = top; y < top + h; y++) for (const x of xs) set(x, y, ink);
     set(xs[0], top, '#ffffff');
@@ -123,8 +133,8 @@ function pixelCells(c: WorkspaceAvatarCharacter): Map<string, string> {
   if (c.mouth === 'smile') cells([[6, 10], [7, 11], [8, 11], [9, 10]]);
   if (c.mouth === 'o') cells([[7, 10], [8, 10], [7, 11], [8, 11]]);
   if (c.eyes === 'happy' || c.mouth === 'smile') {
-    set(3, 9, lighten(c.base, 0.55));
-    set(12, 9, lighten(c.base, 0.55));
+    set(3, 9, lighten(b, 0.55));
+    set(12, 9, lighten(b, 0.55));
   }
   // One path per colour keeps the DOM small in long project lists.
   const byColour = new Map<string, string>();
@@ -165,7 +175,7 @@ function line(c: WorkspaceAvatarCharacter): AvatarArt {
 
 // ── clay ──────────────────────────────────────────────────────────────────
 function clay(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
-  const b = c.base;
+  const b = baseColor(c);
   return {
     viewBox: '0 0 64 64',
     content: (
@@ -198,7 +208,7 @@ function clay(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
 const CYBER_GRID = Array.from({ length: 7 }, (_, i) => `M${i * 10 + 2} 0V64M0 ${i * 10 + 2}H64`).join('');
 
 function cyber(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
-  const n = c.neon;
+  const n = neonColor(c);
   const bg = '#0a0e1a';
   return {
     viewBox: '0 0 64 64',
@@ -243,7 +253,7 @@ const strokes = (list: Stroke[]) =>
   list.map(([d, col, w, o]) => <path key={d} d={d} stroke={col} strokeWidth={w} strokeOpacity={o} fill="none" strokeLinecap="round" />);
 
 function oil(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
-  const b = c.base;
+  const b = baseColor(c);
   const bg = mix(darken(b, 0.55), '#1d2a44', 0.55);
   return {
     viewBox: '0 0 64 64',
@@ -292,7 +302,7 @@ function oil(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
 
 // ── watercolor sketch ─────────────────────────────────────────────────────
 function watercolor(c: WorkspaceAvatarCharacter, uid: string): AvatarArt {
-  const b = c.base;
+  const b = baseColor(c);
   const pencil = '#3b3530';
   return {
     viewBox: '0 0 64 64',
