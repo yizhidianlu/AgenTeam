@@ -1263,7 +1263,8 @@ describe('PluginsHubPage (Scheme B)', () => {
     }
   });
 
-  it.each([true, false])('opens the managed browser drawer and starts the kernel install when the switch is used before the resource is ready (enabled=%s)', async (enabled) => {
+  it.each(['card', 'drawer', 'enable'])('handles browser intent before kernel installation from %s', async (entry) => {
+    const enabled = entry !== 'enable';
     const user = userEvent.setup();
     const onInstallBrowserResource = vi.fn();
     const notReady: BrowserResourceStatus = {
@@ -1298,7 +1299,34 @@ describe('PluginsHubPage (Scheme B)', () => {
       expect(document.querySelector('[data-plugin-card="browser"]')).toBeInTheDocument();
     });
     const browserCard = document.querySelector('[data-plugin-card="browser"]') as HTMLElement;
-    await user.click(within(browserCard).getByRole('switch', { name: /浏览器自动化/ }));
+    const cardSwitch = within(browserCard).getByRole('switch');
+    if (enabled) {
+      expect(within(browserCard).getByText('需配置')).toBeVisible();
+      let toggle = cardSwitch;
+      if (entry === 'drawer') {
+        await user.click(browserCard);
+        const drawer = within(screen.getByRole('dialog'));
+        expect(drawer.getByRole('button', { name: /一键安装/ })).toBeEnabled();
+        toggle = drawer.getByRole('switch', { name: /浏览器自动化/ });
+      }
+      expect.soft(toggle).toBeEnabled();
+      expect.soft(toggle).toHaveAttribute('aria-checked', 'true');
+      mocks.fetchUnifiedPlugins.mockResolvedValue({
+        success: true,
+        plugins: buildSamplePlugins().map((plugin) => plugin.id === 'browser'
+          ? { ...plugin, enabled: false, effectiveEnabled: false, status: 'disabled' }
+          : plugin),
+      });
+      await user.click(toggle);
+      expect(mocks.toggleUnifiedPlugin).toHaveBeenCalledWith({
+        pluginId: 'browser', enabled: false, scope: 'global',
+      });
+      expect(onInstallBrowserResource).not.toHaveBeenCalled();
+      await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'false'));
+      expect(browserCard.querySelector('[data-plugin-status-dot="disabled"]')).toBeInTheDocument();
+      return;
+    }
+    await user.click(cardSwitch);
 
     expect(onInstallBrowserResource).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('dialog')).toHaveAttribute('data-plugin-detail-drawer', 'browser');
@@ -1407,7 +1435,14 @@ describe('PluginsHubPage (Scheme B)', () => {
       expect(document.querySelector('[data-plugin-card="browser"]')).toBeInTheDocument();
     });
     const browserCard = document.querySelector('[data-plugin-card="browser"]') as HTMLElement;
-    await user.click(within(browserCard).getByRole('switch', { name: /浏览器自动化/ }));
+    expect(within(browserCard).getByText('已启用')).toBeVisible();
+    expect(within(browserCard).getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    await user.click(browserCard);
+    const drawer = within(screen.getByRole('dialog'));
+    expect(drawer.getByText('已就绪')).toBeVisible();
+    const toggle = drawer.getByRole('switch', { name: /浏览器自动化/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await user.click(toggle);
 
     expect(onInstallBrowserResource).not.toHaveBeenCalled();
     expect(mocks.toggleUnifiedPlugin).toHaveBeenCalledWith({

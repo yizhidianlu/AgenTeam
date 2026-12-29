@@ -800,7 +800,7 @@ export function PluginsHubPage({
       }
       // A needs_config plugin must be configured before it can be enabled;
       // route the switch click to the drawer that owns configuration.
-      if (plugin.status === 'needs_config') {
+      if (enabled && plugin.status === 'needs_config') {
         setSelectedPluginId(plugin.id);
         return;
       }
@@ -1124,7 +1124,7 @@ export function PluginsHubPage({
             </span>
           ) : (
             <PluginSwitch
-              checked={plugin.enabled && plugin.status !== 'needs_config'}
+              checked={plugin.enabled && (plugin.id === OFFICIAL_BROWSER_PLUGIN_ID || plugin.status !== 'needs_config')}
               disabled={busyIds.has(plugin.id)}
               ariaLabel={t('plugins.hub.togglePluginAria', { name: displayName })}
               onChange={(next) => void handleToggleGlobal(plugin, next)}

@@ -280,8 +280,8 @@ export function PluginDetailDrawer({
               </span>
               {!isSystemCore && (
                 <PluginSwitch
-                  checked={plugin.enabled && plugin.status !== 'needs_config'}
-                  disabled={busy || plugin.status === 'needs_config'}
+                  checked={plugin.enabled}
+                  disabled={busy || (!isBrowser && !plugin.enabled && plugin.status === 'needs_config')}
                   ariaLabel={t('plugins.hub.togglePluginAria', { name: plugin.name })}
                   onChange={(next) => void onToggleGlobal(plugin, next)}
                 />
