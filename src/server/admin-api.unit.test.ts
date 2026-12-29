@@ -5460,3 +5460,80 @@ describe('QA CLI P1/P2 server contracts', () => {
     }
   });
 });
+
+describe('handleAgentChannelReconnect (#163)', () => {
+  beforeEach(() => {
+    managementApiMocks.managementApi.mockReset();
+  });
+
+  it('forwards agentId and channelId to /api/agent/reconnect-channel without modifying config', async () => {
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok: true,
+      agentId: 'agent-1',
+      channelId: 'ch-1',
+      platform: 'openclaw:wecom',
+      status: 'online',
+      reconnected: true,
+    });
+    const adminApi = await import('./admin-api');
+    const handler = (adminApi as Record<string, unknown>).handleAgentChannelReconnect as (
+      payload: { agentId: string; channelId: string },
+    ) => Promise<Record<string, unknown>>;
+    expect(typeof handler).toBe('function');
+
+    const res = await handler({ agentId: 'agent-1', channelId: 'ch-1' });
+    expect(res).toEqual({
+      success: true,
+      data: {
+        agentId: 'agent-1',
+        channelId: 'ch-1',
+        platform: 'openclaw:wecom',
+        status: 'online',
+        reconnected: true,
+      },
+    });
+    expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+      '/api/agent/reconnect-channel',
+      'POST',
+      { agentId: 'agent-1', channelId: 'ch-1' },
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+  });
+
+  it('propagates structured mgmtError metadata when reconnect is rejected', async () => {
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok: false,
+      error: 'Channel is disabled',
+      reason: 'channel_disabled',
+      retryable: false,
+      action: 'Enable the channel before reconnecting.',
+    });
+    const adminApi = await import('./admin-api');
+    const handler = (adminApi as Record<string, unknown>).handleAgentChannelReconnect as (
+      payload: { agentId: string; channelId: string },
+    ) => Promise<Record<string, unknown>>;
+    expect(typeof handler).toBe('function');
+
+    const res = await handler({ agentId: 'agent-1', channelId: 'ch-disabled' });
+    expect(res).toMatchObject({
+      success: false,
+      error: 'Channel is disabled',
+      reason: 'channel_disabled',
+      retryable: false,
+      action: 'Enable the channel before reconnecting.',
+    });
+  });
+
+  it('documents channel reconnect in agent and agent/channel help output', async () => {
+    const { handleHelp } = await import('./admin-api');
+    const agentHelp = handleHelp({ path: ['agent'] });
+    expect(agentHelp.success).toBe(true);
+    expect(String((agentHelp.data as { text?: string })?.text)).toContain('channel reconnect');
+
+    const channelHelp = handleHelp({ path: ['agent', 'channel'] });
+    expect(channelHelp.success).toBe(true);
+    const channelText = String((channelHelp.data as { text?: string })?.text);
+    expect(channelText).toContain('reconnect <agent-id> <channel-id>');
+    expect(channelText).toContain('alias: restart');
+  });
+});

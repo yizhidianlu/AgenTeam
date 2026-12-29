@@ -885,6 +885,10 @@ fn build_management_router() -> Router {
         )
         .route("/api/agent/stop-channel", post(agent_stop_channel_handler))
         .route(
+            "/api/agent/reconnect-channel",
+            post(agent_reconnect_channel_handler),
+        )
+        .route(
             "/api/agent/stop-channels",
             post(agent_stop_channels_handler),
         )
@@ -4729,6 +4733,88 @@ struct AgentStopChannelsRequest {
 struct AgentStopChannelRequest {
     agent_id: String,
     channel_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentReconnectChannelRequest {
+    agent_id: String,
+    channel_id: String,
+}
+
+async fn agent_reconnect_channel_handler(
+    Json(req): Json<AgentReconnectChannelRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(agents) = get_agents() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "reason": "agent_state_unavailable",
+                "retryable": true,
+                "error": "Agent state unavailable"
+            })),
+        );
+    };
+    let Some(sidecar_manager) = get_sidecar_state() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "reason": "sidecar_unavailable",
+                "retryable": true,
+                "error": "Sidecar manager unavailable"
+            })),
+        );
+    };
+    let Some(app_handle) = crate::logger::get_app_handle() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "reason": "app_unavailable",
+                "retryable": true,
+                "error": "App not initialized"
+            })),
+        );
+    };
+
+    match im::reconnect_agent_channel_runtime(
+        app_handle,
+        agents,
+        sidecar_manager,
+        &req.agent_id,
+        &req.channel_id,
+    )
+    .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "agentId": result.agent_id,
+                "channelId": result.channel_id,
+                "platform": result.platform,
+                "status": result.status,
+                "reconnected": result.reconnected,
+                "wasRunning": result.was_running,
+            })),
+        ),
+        Err(err) => {
+            let (status, reason, retryable, message) = err.status_and_reason();
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "agentId": req.agent_id,
+                    "channelId": req.channel_id,
+                    "reason": reason,
+                    "retryable": retryable,
+                    "error": message,
+                })),
+            )
+        }
+    }
 }
 
 async fn agent_stop_channel_handler(

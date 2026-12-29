@@ -3304,3 +3304,57 @@ describe('QA CLI regression contracts', () => {
     }
   });
 });
+
+describe('agent channel reconnect CLI contracts (#163)', () => {
+  it('routes reconnect and restart alias to agent/channel/reconnect with lifecycle timeout', () => {
+    expect(buildRoute('agent', 'channel', ['reconnect', 'agent-1', 'ch-1'])).toBe('agent/channel/reconnect');
+    expect(buildRoute('agent', 'channel', ['restart', 'agent-1', 'ch-1'])).toBe('agent/channel/reconnect');
+    expect(validateCliCommand(['agent', 'channel', 'reconnect', 'agent-1', 'ch-1'])).toBeUndefined();
+    expect(validateCliCommand(['agent', 'channel', 'restart', 'agent-1', 'ch-1'])).toBeUndefined();
+    expect(cliRequestTimeoutMs('agent/channel/reconnect')).toBe(315_000);
+  });
+
+  it('builds reconnect request body from positional or named flags', () => {
+    expect(buildRequestBody('agent', 'channel', ['reconnect', 'agent-1', 'ch-1'], {})).toEqual({
+      agentId: 'agent-1',
+      channelId: 'ch-1',
+    });
+    expect(buildRequestBody('agent', 'channel', ['restart', 'agent-2', 'ch-2'], {})).toEqual({
+      agentId: 'agent-2',
+      channelId: 'ch-2',
+    });
+    const parsed = parseArgs(['agent', 'channel', 'reconnect', '--agent', 'agent-3', '--channel', 'ch-3']);
+    expect(buildRequestBody('agent', 'channel', parsed.positional.slice(2), parsed.flags)).toEqual({
+      agentId: 'agent-3',
+      channelId: 'ch-3',
+    });
+  });
+
+  it('formats channel reconnect output for human and --json modes', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const response = {
+      success: true,
+      data: {
+        agentId: 'agent-1',
+        channelId: 'ch-wecom-1',
+        platform: 'openclaw:wecom',
+        status: 'online',
+        reconnected: true,
+      },
+    };
+    try {
+      printResult('agent', 'channel', response, false);
+      const humanText = log.mock.calls.flat().join('\n');
+      expect(humanText).toContain('Reconnected');
+      expect(humanText).toContain('ch-wecom-1');
+      expect(humanText).toContain('agent-1');
+      expect(humanText).toContain('online');
+
+      log.mockClear();
+      printResult('agent', 'channel', response, true);
+      expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual(response);
+    } finally {
+      log.mockRestore();
+    }
+  });
+});

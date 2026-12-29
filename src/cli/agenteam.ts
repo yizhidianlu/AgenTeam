@@ -831,7 +831,8 @@ export function cliRequestTimeoutMs(route: string, body: Record<string, unknown>
   if (route === 'cc-plugin/uninstall' || route === 'plugin/remove' || route === 'im-driver/remove') return 345_000;
   if (route === 'agent/archive') return 615_000;
   if (route === 'agent/unarchive' || route === 'agent/resolve-conflict'
-    || route === 'agent/channel/remove') return 315_000;
+    || route === 'agent/channel/remove'
+    || route === 'agent/channel/reconnect') return 315_000;
   if (route === 'task/trigger/test') return 315_000;
   return 10_000;
 }
@@ -1477,12 +1478,22 @@ export function printResult(
     return;
   }
   if (group === 'agent' && action === 'channel') {
-    // `agent channel list/add/remove` — list returns an array of channel
-    // descriptors; add/remove return small ack objects. Issue #149.
+    // `agent channel list/add/remove/reconnect` — list returns an array of
+    // channel descriptors; reconnect prints concise status; add/remove fall
+    // through to the generic ✓ formatter below. Issue #149 / #163.
     const subAction = (typeof flags.action === 'string' ? flags.action : undefined)
       ?? (Array.isArray(result.data) ? 'list' : undefined);
     if (Array.isArray(result.data) || subAction === 'list') {
       printChannelList(result.data as Array<Record<string, unknown>>);
+      return;
+    }
+    const data = result.data as Record<string, unknown> | undefined;
+    if (data && data.reconnected === true) {
+      const chId = String(data.channelId ?? '?');
+      const aId = String(data.agentId ?? '?');
+      const platform = data.platform ? ` (${String(data.platform)})` : '';
+      const status = data.status ? ` [status: ${String(data.status)}]` : '';
+      console.log(`✓ Reconnected channel ${chId}${platform} on agent ${aId}${status}`);
       return;
     }
     // add/remove fallthrough to generic ✓ formatter below
@@ -3954,9 +3965,10 @@ export function buildRoute(group: string, action: string, rest: string[]): strin
   if (group === 'diagnose' && action === 'runtime') {
     return 'diagnose/runtime';
   }
-  // Handle nested commands like "agent channel list/add/remove"
+  // Handle nested commands like "agent channel list/add/remove/reconnect"
   if (group === 'agent' && action === 'channel') {
-    const channelAction = rest[0] || 'list';
+    const rawAction = rest[0] || 'list';
+    const channelAction = rawAction === 'restart' ? 'reconnect' : rawAction;
     return `agent/channel/${channelAction}`;
   }
   // Agent runtime status
@@ -4017,7 +4029,7 @@ export const PUBLISHED_ADMIN_ROUTES = new Set([
   'team/list', 'team/show', 'team/create',
   'hub/team-bundle',
   'employee/list', 'employee/show', 'employee/hire', 'employee/guardrails', 'employee/send', 'employee/reset', 'employee/update', 'employee/rename', 'employee/remove',
-  'agent/set', 'agent/channel/list', 'agent/channel/add', 'agent/channel/remove', 'agent/runtime-status',
+  'agent/set', 'agent/channel/list', 'agent/channel/add', 'agent/channel/remove', 'agent/channel/reconnect', 'agent/runtime-status',
   'runtime/list', 'runtime/describe', 'runtime/diagnose', 'diagnose/runtime',
   'cron/list', 'cron/add', 'cron/start', 'cron/run-now', 'cron/stop', 'cron/remove', 'cron/update', 'cron/runs',
   'cron/status', 'cron/exit',
@@ -6003,10 +6015,26 @@ export function buildRequestBody(
     if (action === 'current') return {};
     if (action === 'set') return { id: rest[0], key: rest[1], value: tryParseJson(rest[2]) };
     if (action === 'channel') {
-      const channelAction = rest[0] || 'list'; // list | add | remove
+      const rawChannelAction = rest[0] || 'list'; // list | add | remove | reconnect (alias: restart)
+      const channelAction = rawChannelAction === 'restart' ? 'reconnect' : rawChannelAction;
       if (channelAction === 'list') return { agentId: requirePositional(rest[1] ?? flags.agentId as string | undefined, 'agent-id', 'agent channel list', 'agent') };
       if (channelAction === 'add') return { agentId: rest[1] || flags.agentId, channel: stripGlobalFlags(flags) };
       if (channelAction === 'remove') return { agentId: requirePositional(rest[1], 'agent-id', 'agent channel remove', 'agent'), channelId: requirePositional(rest[2], 'channel-id', 'agent channel remove', 'channel') };
+      if (channelAction === 'reconnect') {
+        const agentId = requirePositional(
+          rest[1] ?? (flags.agent as string | undefined) ?? (flags.agentId as string | undefined),
+          'agent-id',
+          'agent channel reconnect',
+          'agent',
+        );
+        const channelId = requirePositional(
+          rest[2] ?? (flags.channel as string | undefined) ?? (flags.channelId as string | undefined),
+          'channel-id',
+          'agent channel reconnect',
+          'channel',
+        );
+        return { agentId, channelId };
+      }
       return { agentId: rest[1] };
     }
     return {};

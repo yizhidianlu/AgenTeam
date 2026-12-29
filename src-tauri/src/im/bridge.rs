@@ -356,14 +356,16 @@ impl BridgeAdapter {
 
     async fn report_functional_degraded(&self, detail: String) {
         // Record functional degradation in memory and notify the UI so a
-        // crashed/stalled gateway never stays green, without persisting it as
-        // a terminal startup error or killing the live bridge process.
+        // crashed/stalled gateway never stays green, then wake the self-heal
+        // monitor so recoverable gateway-exhausted bridges recover via
+        // controlled exponential backoff.
         if let Some(ref health) = self.health {
             health.set_functional_degraded(detail).await;
         }
         if let Some(ref notifier) = self.status_notifier {
             notifier(super::types::ImStatus::Error);
         }
+        super::self_heal::notify_self_heal_monitor();
     }
 
     async fn report_functional_recovered(&self) {
