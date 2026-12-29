@@ -17,7 +17,6 @@ export interface LedgerRow {
 const metered = new Set([
   'anthropic-api', 'deepseek', 'moonshot', 'zhipu-ai', 'minimax', 'xiaomi-mimo',
   'google-gemini', 'volcengine-api', 'siliconflow', 'zenmux', 'openrouter',
-  'openai', 'anthropic', 'google', 'gemini',
 ]);
 const plans = new Set([
   'anthropic-sub', 'codex-sub', 'xai-sub', 'antigravity-sub', 'antigravity-cli',
@@ -86,7 +85,7 @@ export function summarize(rows: LedgerRow[], prices: Prices = new Map()) {
     const target = channel === 'api' ? api : quota;
     target.total += total;
     for (const key of Object.keys(tokens) as (keyof typeof tokens)[]) target[key] += tokens[key] ?? 0;
-    if (channel === 'api') {
+    if (channel === 'api' && total > 0) {
       const cost = estimate(row, prices.get(row.providerId!)?.get(row.model));
       if (cost == null) unpriced++;
       else usd = (usd ?? 0) + cost;

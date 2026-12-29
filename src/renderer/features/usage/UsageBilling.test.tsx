@@ -1,3 +1,4 @@
+import { i18n } from '@/i18n';
 import type { Provider } from '@/config/types';
 import { render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
@@ -44,4 +45,40 @@ it('does not recategorize an unknown historical channel from current API setting
   await screen.findByText('按量估算（API）');
   expect(screen.queryByText('$2.00')).toBeNull();
   expect(screen.getByText('1.0M Tokens')).toBeVisible();
+});
+
+it('marks partial estimates and counts unpriced records', async () => {
+  const row = { runtime: 'builtin', providerId: 'deepseek', inputTokens: 1000000, model: 'm' };
+  invoke.mockResolvedValue([row, { ...row, model: 'missing' }]);
+  render(<UsageStatsPanel />);
+  expect(await screen.findByText('部分估算')).toBeVisible();
+  expect(screen.getByText('$2.00')).toBeVisible();
+  expect(screen.getByText('1 条')).toBeVisible();
+});
+
+it('shows an empty ledger', async () => {
+  invoke.mockResolvedValue([]);
+  render(<UsageStatsPanel />);
+  expect(await screen.findByText('暂无账本明细')).toBeVisible();
+});
+
+it('distinguishes ledger failure from no usage', async () => {
+  invoke.mockRejectedValue(new Error('offline'));
+  render(<UsageStatsPanel />);
+  expect(await screen.findByText('账本明细加载失败')).toBeVisible();
+});
+
+it('uses English row counts for missing prices and unknown channels', async () => {
+  const original = i18n.language;
+  await i18n.changeLanguage('en-US');
+  try {
+    const row = { runtime: 'builtin', providerId: 'deepseek', inputTokens: 100, model: 'missing' };
+    invoke.mockResolvedValue([row, row, { ...row, providerId: 'google' }]);
+    render(<UsageStatsPanel />);
+    expect(await screen.findByText('API estimate')).toBeVisible();
+    expect(screen.getByText('2 rows')).toBeVisible();
+    expect(screen.getByText('1 row')).toBeVisible();
+  } finally {
+    await i18n.changeLanguage(original);
+  }
 });

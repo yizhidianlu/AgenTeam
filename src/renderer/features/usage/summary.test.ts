@@ -42,3 +42,14 @@ it('requires every consumed price and applies input tiers and cache rates', () =
   expect(summarize([row], prices).usd).toBeCloseTo(0.0012, 7);
   expect(summarize([{ ...row, outputTokens: 1 }], prices).usd).toBeUndefined();
 });
+
+it('keeps non-preset aliases out of the API bucket even when cost is supplied', () => {
+  const rows = ['openai', 'anthropic', 'google', 'gemini', 'anthropic-api', 'google-gemini']
+    .map(providerId => ({ ...api, providerId }));
+  expect(summarize(rows)).toMatchObject({ unknown: 4, quota: { input: 400 }, api: { input: 200 }, usd: 4 });
+});
+
+it('does not flag zero usage as missing a price', () => {
+  const empty = { ...api, inputTokens: 0, outputTokens: 0, costUsd: null };
+  expect(summarize([empty])).toMatchObject({ unpriced: 0, usd: undefined });
+});

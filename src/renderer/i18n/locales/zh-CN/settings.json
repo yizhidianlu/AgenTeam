@@ -1,5 +1,7 @@
 {
   "usageBilling": {
+    "rows_one": "{{count}} 条",
+    "rows_other": "{{count}} 条",
     "io": "输入 + 输出",
     "ioTotal": "输入 + 输出 {{tokens}} Tokens",
     "api": "按量估算（API）",

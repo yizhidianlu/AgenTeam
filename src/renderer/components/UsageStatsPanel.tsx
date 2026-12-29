@@ -125,7 +125,7 @@ export default function UsageStatsPanel({ providers = [] }: { providers?: Provid
                                 onClick={() => setRange(r)}
                                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                                     range === r
-                                        ? 'bg-[var(--ink)] text-[var(--paper)]'
+                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
                                         : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                                 }`}
                             >
@@ -488,7 +488,7 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
                                 onClick={() => setSelectedVendor(v)}
                                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                                     selectedVendor === v
-                                        ? 'bg-[var(--ink)] text-[var(--paper)]'
+                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
                                         : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                                 }`}
                             >

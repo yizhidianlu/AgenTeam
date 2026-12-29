@@ -1,5 +1,7 @@
 {
   "usageBilling": {
+    "rows_one": "{{count}} row",
+    "rows_other": "{{count}} rows",
     "io": "Input + output",
     "ioTotal": "Input + output {{tokens}} Tokens",
     "api": "API estimate",

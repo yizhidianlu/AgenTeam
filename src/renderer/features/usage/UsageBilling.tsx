@@ -59,17 +59,17 @@ export function UsageBilling({ range }: { range: string }) {
       {tokens.thinking > 0 && <Line label={t('thinking')} value={formatTokens(tokens.thinking)} />}
     </>
   );
-  const card = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4';
+  const card = 'min-w-0 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-3 @min-[700px]:p-4';
   const value = 'my-2 text-xl font-semibold';
   return (
-    <div data-usage-billing="" className="grid gap-3 text-sm text-[var(--ink)] tabular-nums [grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))]">
+    <div data-usage-billing="" className="grid gap-3 text-sm text-[var(--ink)] tabular-nums grid-cols-1 @min-[560px]:grid-cols-3">
       <section className={card}>
         <h3 className="font-medium">{t('api')}</h3>
         <div className={value}>{money(usd)}</div>
         <Line label="Tokens" value={formatTokens(api.total)} />
         {details(api)}
         {unpriced > 0 && usd != null && <div className="text-xs">{t('partial')}</div>}
-        {unpriced > 0 && <Line label={t('unpriced')} value={String(unpriced)} />}
+        {unpriced > 0 && <Line label={t('unpriced')} value={t('rows', { count: unpriced })} />}
       </section>
       <section className={card}>
         <h3 className="font-medium">{t('quota')}</h3>
@@ -82,7 +82,7 @@ export function UsageBilling({ range }: { range: string }) {
         <div className={value}>{hit == null ? '—' : (hit * 100).toFixed(1) + '%'} <span className="text-xs font-normal">{t('read')}</span></div>
         <div className="py-0.5 text-xs">{t('runtime')}</div>
         {Array.from(runtimes, ([runtime, total]) => <Line key={runtime} label={runtime} value={formatTokens(total)} />)}
-        {unknown > 0 && <Line label={t('unknown')} value={String(unknown)} />}
+        {unknown > 0 && <Line label={t('unknown')} value={t('rows', { count: unknown })} />}
       </section>
     </div>
   );
