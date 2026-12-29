@@ -204,32 +204,15 @@ export function OrgEmblem({
   const showDefaultBuilding = mode === 'fallback' && !name.trim() && !slug?.trim();
 
   const surfaceStyle = isFramelessPreset
-    ? {
-        width: px,
-        height: px,
-      }
-    : showUploaded
-      ? {
-          width: px,
-          height: px,
-          borderRadius,
-        }
-      : muted
-        ? {
-            width: px,
-            height: px,
-            borderRadius,
-            fontSize,
-            lineHeight: 1,
-          }
-        : {
-            width: px,
-            height: px,
-            borderRadius,
-            fontSize,
-            lineHeight: 1,
-            backgroundImage: `linear-gradient(145deg, ${palette.from}, ${palette.to})`,
-          };
+    ? undefined
+    : {
+        borderRadius,
+        fontSize,
+        lineHeight: 1,
+        backgroundImage: showUploaded || muted
+          ? undefined
+          : `linear-gradient(145deg, ${palette.from}, ${palette.to})`,
+      };
 
   return (
     <span
@@ -240,40 +223,44 @@ export function OrgEmblem({
       data-org-emblem-frameless={isFramelessPreset ? 'true' : undefined}
       data-org-emblem-muted={muted ? 'true' : undefined}
       data-org-palette={palette.id}
-      className={`relative inline-flex shrink-0 select-none items-center justify-center ${
-        isFramelessPreset
-          ? muted
-            ? 'opacity-50 grayscale'
-            : ''
-          : `overflow-hidden font-semibold tracking-tight shadow-xs ${
-              showUploaded
-                ? 'bg-[var(--paper-elevated)] ring-1 ring-[var(--line)]'
-                : muted
-                  ? 'bg-[var(--paper-inset)] text-[var(--ink-muted)] ring-1 ring-[var(--line)]'
-                  : 'text-white'
-            }`
-      }${className ? ` ${className}` : ''}`}
-      style={surfaceStyle}
+      className={`relative inline-flex shrink-0 select-none${isFramelessPreset && muted ? ' opacity-50 grayscale' : ''}${className ? ` ${className}` : ''}`}
+      style={{ width: px, height: px }}
     >
-      {showUploaded && safeUploadedUrl ? (
-        <img
-          src={safeUploadedUrl}
-          alt=""
-          draggable={false}
-          className="h-full w-full object-cover"
-          onError={() => setFailedUrl(safeUploadedUrl)}
-        />
-      ) : PresetIcon ? (
-        isFramelessPreset ? (
-          <PresetIcon size={px} />
+      <span
+        data-org-emblem-surface
+        className={`inline-flex h-full w-full items-center justify-center${
+          isFramelessPreset
+            ? ''
+            : ` overflow-hidden font-semibold tracking-tight shadow-xs ${
+                showUploaded
+                  ? 'bg-[var(--paper-elevated)] ring-1 ring-[var(--line)]'
+                  : muted
+                    ? 'bg-[var(--paper-inset)] text-[var(--ink-muted)] ring-1 ring-[var(--line)]'
+                    : 'text-white'
+              }`
+        }`}
+        style={surfaceStyle}
+      >
+        {showUploaded && safeUploadedUrl ? (
+          <img
+            src={safeUploadedUrl}
+            alt=""
+            draggable={false}
+            className="h-full w-full object-cover"
+            onError={() => setFailedUrl(safeUploadedUrl)}
+          />
+        ) : PresetIcon ? (
+          isFramelessPreset ? (
+            <PresetIcon size={px} />
+          ) : (
+            <PresetIcon size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
+          )
+        ) : showDefaultBuilding ? (
+          <DefaultBuildingGlyph size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
         ) : (
-          <PresetIcon size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
-        )
-      ) : showDefaultBuilding ? (
-        <DefaultBuildingGlyph size={iconGlyphPx} strokeWidth={iconStrokeWidth} />
-      ) : (
-        <span>{monogram}</span>
-      )}
+          <span>{monogram}</span>
+        )}
+      </span>
       {showVerifiedDot && (
         <span
           className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--success)] text-[var(--on-success)] ring-2 ring-[var(--paper-elevated)]"
