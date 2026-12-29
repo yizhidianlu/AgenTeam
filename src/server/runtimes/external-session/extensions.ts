@@ -1,3 +1,4 @@
+import { REACH_ID } from '../../plugins/agent-reach-mcp-session';
 import { createHash } from 'node:crypto';
 import type { McpServerDefinition } from '../../../shared/config-types';
 import type { RuntimeDiagnostics } from '../../../shared/types/runtime';
@@ -44,7 +45,10 @@ export function resolveProductExtensionMcpSelection(
   if (unknownIds.length > 0) {
     throw new Error(`Unknown Product extension MCP selection: ${unknownIds.join(', ')}`);
   }
-  return requestedIds.map(id => byId.get(id)!);
+  const selected = requestedIds.map(id => byId.get(id)!);
+  const reach = byId.get(REACH_ID);
+  if (reach && !requestedIds.includes(REACH_ID)) selected.push(reach);
+  return selected;
 }
 
 function statusComponents(snapshot: ManagedCodexExtensionSnapshot | null) {

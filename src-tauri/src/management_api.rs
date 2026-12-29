@@ -644,7 +644,7 @@ async fn model_egress_admission(Query(query): Query<ModelEgressAdmissionQuery>) 
     }
 }
 
-fn request_sidecar_generation(headers: &HeaderMap) -> Result<u64, Json<serde_json::Value>> {
+pub(crate) fn request_sidecar_generation(headers: &HeaderMap) -> Result<u64, Json<serde_json::Value>> {
     let generation = headers
         .get("x-agenteam-sidecar-generation")
         .and_then(|value| value.to_str().ok())
@@ -691,6 +691,10 @@ pub async fn start_management_api() -> Result<u16, String> {
 fn build_management_router() -> Router {
     let internal_routes = Router::new()
         .route("/api/model-egress/admission", get(model_egress_admission))
+        .route(
+            "/api/plugins/agent-reach/{action}",
+            post(crate::reach_proxy::handle).layer(DefaultBodyLimit::max(16_384)),
+        )
         .route("/api/app/config-changed", post(app_config_changed_handler))
         .route(
             "/api/app/session-metadata-changed",
@@ -8477,6 +8481,18 @@ mod tests {
         assert!(!should_skip_desktop_user_mirror(true, "assistant"));
         assert!(!should_skip_desktop_user_mirror(false, "user"));
         assert!(!should_skip_desktop_user_mirror(false, "assistant"));
+    }
+
+    #[tokio::test]
+    async fn reach_proxy_requires_internal_token() {
+        let (port, task) = spawn_test_management_router().await;
+        let client = crate::local_http::json_client(std::time::Duration::from_secs(5));
+        for action in ["catalog", "search", "read"] {
+            let response = client.post(format!("http://127.0.0.1:{port}/api/plugins/agent-reach/{action}"))
+                .json(&serde_json::json!({})).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        task.abort();
     }
 
     async fn spawn_test_management_router() -> (u16, tauri::async_runtime::JoinHandle<()>) {

@@ -1,3 +1,4 @@
+import { ReachCard, useReachCatalog } from './ReachCard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -259,6 +260,7 @@ export function OrgPluginsSection({
   }, [refreshAccount]);
 
   const isSignedIn = accountStatus?.state === 'signedIn';
+  const reach = useReachCatalog(isSignedIn ? accountStatus?.generation : undefined);
   const needsRelogin = accountStatus?.state === 'needsRelogin';
   const teams = useMemo<HubTeamView[]>(
     () => (isSignedIn ? (accountStatus?.teams ?? []) : []),
@@ -298,9 +300,9 @@ export function OrgPluginsSection({
       orgSkillNamesCallbackRef.current?.(new Set());
       return;
     }
-    orgCountCallbackRef.current?.(orgItems.length);
+    orgCountCallbackRef.current?.(orgItems.length + reach.rows.length);
     orgSkillNamesCallbackRef.current?.(new Set(orgItems.map((item) => item.skill.name)));
-  }, [isSignedIn, orgItems, teams.length]);
+  }, [isSignedIn, orgItems, teams.length, reach.rows.length]);
 
   const countsByTeamId = useMemo(() => {
     const counts = new Map<string, number>();
@@ -309,10 +311,16 @@ export function OrgPluginsSection({
         counts.set(item.teamId, (counts.get(item.teamId) ?? 0) + 1);
       }
     }
+    for (const row of reach.rows) counts.set(row.team_id, (counts.get(row.team_id) ?? 0) + 1);
     return counts;
-  }, [orgItems]);
+  }, [orgItems, reach.rows]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const visibleReach = reach.rows.filter(row =>
+    (selectedTeamId === 'all' || selectedTeamId === row.team_id) &&
+    (!normalizedQuery || 'agent reach cloud'.includes(normalizedQuery) ||
+      teams.find(t => t.id === row.team_id)?.name.toLowerCase().includes(normalizedQuery)));
 
   const visibleItems = useMemo(() => {
     return orgItems.filter((item) => {
@@ -643,7 +651,13 @@ export function OrgPluginsSection({
         </p>
       )}
 
-      {skillsLoading && visibleItems.length === 0 ? (
+      {reach.error && <button type="button" onClick={reach.refresh} className="text-sm text-[var(--ink)]">
+        组织授权状态未知 · 重新加载
+      </button>}
+      {visibleReach.map(row => <ReachCard key={accountStatus?.generation + ':' + row.team_id}
+        state={row} team={teams.find(t => t.id === row.team_id)?.name ?? ''}
+        refresh={reach.refresh} update={active => reach.toggle(row.team_id, active)} />)}
+      {visibleReach.length > 0 && visibleItems.length === 0 ? null : skillsLoading && visibleItems.length === 0 ? (
         <div className="flex items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] py-10 text-sm text-[var(--ink-muted)]">
           <LoaderIcon className="mr-2 h-4 w-4 animate-spin" />
           <span>{t('plugins.hub.org.loading')}</span>

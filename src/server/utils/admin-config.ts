@@ -1,3 +1,4 @@
+import { REACH_ID, reachSession } from '../plugins/agent-reach-mcp-session';
 import { activeHubTeams } from '../plugins/hub-membership';
 /**
  * Sidecar-side config read/write for Admin API
@@ -580,7 +581,7 @@ export function getAllMcpServers(
   const c = config ?? loadConfig();
   const presets = getPresetMcpServers();
   const custom = (c.mcpServers ?? []).filter(
-    (server) => !isReservedBuiltinBrowserMcpId(server.id),
+    (server) => server.id !== REACH_ID && !isReservedBuiltinBrowserMcpId(server.id),
   );
 
   // Custom servers can override ordinary presets, but not the two exact
@@ -1989,6 +1990,10 @@ export function resolveWorkspaceConfig(
       mcpServers = allServers.filter(
         (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
       );
+  }
+  if (includeMcp) {
+    const reach = reachSession(sessionMeta);
+    if (reach) mcpServers.push(reach.server);
   }
   console.log(
     includeMcp

@@ -38,6 +38,7 @@ mod global_shortcut;
 pub mod grok_auth;
 pub mod hub_account;
 mod hub_llm_proxy;
+mod reach_proxy;
 mod mail_service;
 pub mod subscription_quota;
 pub mod i18n;
@@ -772,6 +773,8 @@ pub fn run() {
             grok_auth::cmd_grok_verify_account,
             grok_auth::cmd_grok_fetch_models,
             grok_auth::cmd_grok_logout,
+            reach_proxy::cmd_reach_catalog,
+            reach_proxy::cmd_reach_toggle,
             hub_account::cmd_hub_account_status,
             hub_account::cmd_hub_send_code,
             hub_account::cmd_hub_verify_code,
