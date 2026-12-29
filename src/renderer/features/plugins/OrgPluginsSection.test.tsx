@@ -671,3 +671,21 @@ describe('OrgPluginsSection', () => {
     expect(onSelectPlugin).toHaveBeenCalledTimes(2);
   });
 });
+
+let showReach = false;
+vi.mock('@tauri-apps/api/core', async (original) => ({
+  ...await original<typeof import('@tauri-apps/api/core')>(),
+  invoke: async (cmd: string) => cmd === 'cmd_reach_catalog' && showReach ? [{
+    team_id: SIGNED_IN_MULTI_TEAMS.teams![0].id, daily_remaining: 9, monthly_remaining: 99,
+    consent: false, active: false,
+  }] : undefined,
+}));
+
+it('shows an authorized cloud plugin independently of the installed skills', async () => {
+  showReach = true;
+  mocks.listenWithCleanup.mockResolvedValue(() => {});
+  mocks.getHubAccountStatus.mockResolvedValue(SIGNED_IN_MULTI_TEAMS);
+  mocks.getHubSkillsState.mockResolvedValue(buildCatalogWithPublicAndOrgSkills());
+  render(<OrgPluginsSection />);
+  expect(await screen.findByText('Agent Reach Cloud')).toBeInTheDocument();
+});
