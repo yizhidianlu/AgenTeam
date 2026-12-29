@@ -1227,6 +1227,8 @@ export interface AppConfig {
   enablePlaudCnPreview?: boolean;
   /** 被用户全局关闭的官方插件 ID（无独立工具开关的官方插件，如 Plaud）。 */
   disabledOfficialPlugins?: string[];
+  /** Explicit opt-ins for official plugins without tool, MCP or skill switches (Plaud). */
+  enabledOfficialPlugins?: string[];
   /** 开发者：AgentNet 多网络/自部署。默认关闭；关闭保留配置与凭据并暂停自部署连接。 */
   agentNetworkSelfhostDevGate?: boolean;
   /** 启动页「团队」像素办公室的皮肤（设置 → 团队形象）。缺省视同 'office'；
@@ -2946,6 +2948,7 @@ export function getEffectiveModelAliases(
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
+  mcpEnabledServers: [MANAGED_BROWSER_MCP_ID],
   defaultProviderId: undefined, // No default — resolved at runtime from first available provider
   defaultPermissionMode: 'fullAgency',
   backgroundAgentPermissionMode: 'inherit', // background agents inherit granted perms; nothing wider (#264)

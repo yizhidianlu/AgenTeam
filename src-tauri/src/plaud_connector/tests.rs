@@ -800,6 +800,12 @@ async fn wave_status_and_manual_gate() {
         connector.sync_now().await.err().unwrap().code.as_str(),
         "plugin_disabled"
     );
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"enabledOfficialPlugins":["plaud"]}"#,
+    )
+    .unwrap();
+    assert_eq!(connector.status().await.unwrap().effective_state, "active");
     std::fs::write(root.join("config.json"), "{}").unwrap();
     std::fs::create_dir(root.join("knowledge")).unwrap();
     std::fs::write(
@@ -815,4 +821,65 @@ async fn wave_status_and_manual_gate() {
     assert!(!env.state().stopped_by_disabled_plugin);
     assert!(fake.token_requests.lock().unwrap().is_empty());
     assert!(fake.tools_called.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plugin_defaults_and_explicit_choices() {
+    let env = TestEnv::new();
+    let root = env._dir.path();
+    let fake = FakePlaud::new();
+    let connector = super::PlaudConnector::new(
+        fake.clone(),
+        Arc::new(MemoryPlaudVault::default()),
+        StateFile::new(root.join("plaud_connector.json")),
+    );
+    let status = connector.status().await.unwrap();
+    assert!(!status.plugin_enabled);
+    assert_eq!(status.effective_state, "plugin_disabled");
+    assert_eq!(
+        connector.sync_now().await.err().unwrap().code.as_str(),
+        "plugin_disabled"
+    );
+    assert!(fake.token_requests.lock().unwrap().is_empty());
+    assert!(fake.tools_called.lock().unwrap().is_empty());
+    let config = root.join("config.json");
+    std::fs::write(&config, r#"{"enabledOfficialPlugins":["plaud"]}"#).unwrap();
+    assert!(connector.status().await.unwrap().plugin_enabled);
+    env.connect();
+    std::fs::write(&config, "{}").unwrap();
+    assert!(connector.status().await.unwrap().plugin_enabled);
+    std::fs::write(
+        &config,
+        r#"{"enabledOfficialPlugins":["plaud"],"disabledOfficialPlugins":["plaud"]}"#,
+    )
+    .unwrap();
+    assert!(!connector.status().await.unwrap().plugin_enabled);
+    std::fs::write(&config, "{}").unwrap();
+    std::fs::write(root.join("plaud_connector.json"), r#"{"items":{}}"#).unwrap();
+    assert!(!connector.status().await.unwrap().plugin_enabled);
+}
+
+#[test]
+fn invalid_policy_is_rejected_even_after_a_match() {
+    let env = TestEnv::new();
+    let root = env._dir.path();
+    for value in [
+        r#"{"enabledOfficialPlugins":["plaud",1]}"#,
+        r#"{"disabledOfficialPlugins":"plaud"}"#,
+        r#"{"enabledOfficialPlugins":null}"#,
+    ] {
+        std::fs::write(root.join("config.json"), value).unwrap();
+        assert_eq!(
+            super::gate::flags(&env.state).unwrap_err().code,
+            PlaudErrorCode::StateCorrupt
+        );
+    }
+    std::fs::write(root.join("config.json"), "{}").unwrap();
+    for state in ["[]", "{"] {
+        std::fs::write(root.join("plaud_connector.json"), state).unwrap();
+        assert_eq!(
+            super::gate::flags(&env.state).unwrap_err().code,
+            PlaudErrorCode::StateCorrupt
+        );
+    }
 }

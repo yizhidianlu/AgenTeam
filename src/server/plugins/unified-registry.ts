@@ -1,6 +1,7 @@
 import { hubMembership, skillOwner } from './hub-membership';
+import { MANAGED_BROWSER_MCP_ID } from '../../shared/browserTools';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { parseSkillFrontmatter } from '../../shared/slashCommands';
@@ -18,6 +19,8 @@ import {
   AGENTEAM_SYSTEM_PLUGIN_ID,
   OFFICIAL_MAIL_PLUGIN_ID,
   OFFICIAL_PLUGIN_SPECS,
+  officialPluginEnabled,
+  type OfficialPluginChoices,
   isPluginSupportedOnPlatform,
   normalizeAgentPluginOverrides,
   officialToolIdForUnifiedPlugin,
@@ -31,7 +34,7 @@ import {
   type UnifiedPluginFeature,
   type UnifiedPluginView,
 } from '../../shared/unifiedPlugin';
-import { atomicModifyConfig, loadConfig as loadAdminConfig, loadProjects } from '../utils/admin-config';
+import { atomicModifyConfig, getConfigPath, loadConfig as loadAdminConfig, loadProjects } from '../utils/admin-config';
 import {
   deriveWorkspaceProjectionKey,
   getAgenTeamUserDir,
@@ -71,17 +74,13 @@ export interface RegistryCliToolRecord {
   missingEnvKeys?: string[];
 }
 
-export interface UnifiedPluginRegistryInput {
+export interface UnifiedPluginRegistryInput extends OfficialPluginChoices {
   platform?: NodeJS.Platform;
   includeUnsupportedPlatforms?: boolean;
   workspaceId?: string;
   workspacePath?: string;
   agentOverrides?: AgentPluginOverrides | null;
-  disabledGlobalSkills?: readonly string[];
-  enabledMcpServerIds?: readonly string[];
-  enabledOfficialToolIds?: readonly string[];
   configuredOfficialFeatures?: Partial<Record<'vision' | 'speech' | 'knowledge' | 'mail', boolean>>;
-  disabledOfficialPlugins?: readonly string[];
   installedPlugins?: readonly InstalledPluginItem[];
   skills?: readonly RegistrySkillRecord[];
   mcpServers?: readonly McpServerDefinition[];
@@ -237,6 +236,36 @@ function normalizeMcpPlatforms(platforms: readonly NodeJS.Platform[] | undefined
   return filtered.length > 0 ? filtered : undefined;
 }
 
+/** Runtime MCP gates consume the persisted global list, independently of the plugin view. */
+export async function seedBrowserAvailability(): Promise<void> {
+  await atomicModifyConfig(cfg => {
+    if (cfg.mcpEnabledServers != null) return cfg;
+    // loadConfig falls back to an empty object on corruption. Never overwrite that file.
+    const path = getConfigPath();
+    if (existsSync(path)) {
+      const raw = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.mcpEnabledServers != null) return cfg;
+    }
+    return { ...cfg, mcpEnabledServers: [MANAGED_BROWSER_MCP_ID] };
+  });
+}
+
+function pluginIds(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+}
+
+function hasLegacyPlaudConnection(dir: string): boolean {
+  try {
+    const path = join(dir, 'plaud_connector.json');
+    const file = lstatSync(path);
+    if (!file.isFile() || file.size > 8 * 1024 * 1024) return false;
+    const state = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    return typeof state?.region === 'string' && state.region.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Pure registry builder: consolidates system core (`agenteam`), official plugins
  * (including merged `browser`), installed bundles, third-party single skills,
@@ -251,7 +280,6 @@ export class UnifiedPluginRegistry {
     const disabledSkillSet = new Set(input.disabledGlobalSkills ?? []);
     const enabledMcpSet = new Set(input.enabledMcpServerIds ?? []);
     const enabledOfficialToolSet = new Set(input.enabledOfficialToolIds ?? []);
-    const disabledOfficialPluginSet = new Set(input.disabledOfficialPlugins ?? []);
     const configuredFeatures = input.configuredOfficialFeatures ?? {};
 
     const views: UnifiedPluginView[] = [];
@@ -326,6 +354,7 @@ export class UnifiedPluginRegistry {
       },
     });
 
+    const choices = { ...input, disabledGlobalSkills: input.disabledGlobalSkills ?? [] };
     // 2. Official optional plugins (including consolidated browser = agenteam-browser + playwright)
     for (const spec of OFFICIAL_PLUGIN_SPECS) {
       const platforms = spec.platforms ? [...spec.platforms] : undefined;
@@ -333,17 +362,7 @@ export class UnifiedPluginRegistry {
         continue;
       }
 
-      let globalEnabled = spec.defaultEnabled;
-      if (spec.officialToolId) {
-        globalEnabled = enabledOfficialToolSet.has(spec.officialToolId)
-          || (input.enabledOfficialToolIds === undefined && spec.defaultEnabled);
-      } else if (spec.mcpServerIds.length > 0) {
-        globalEnabled = spec.mcpServerIds.some((id) => enabledMcpSet.has(id));
-      } else if (spec.skills.length > 0) {
-        globalEnabled = spec.skills.every((skill) => !disabledSkillSet.has(skill));
-      } else {
-        globalEnabled = spec.defaultEnabled && !disabledOfficialPluginSet.has(spec.id);
-      }
+      const globalEnabled = officialPluginEnabled(spec, choices);
 
       const overrideState = resolvePluginOverrideState(spec.id, overrides);
       const effectiveEnabled = resolveEffectivePluginEnabled({
@@ -689,9 +708,8 @@ export function listLiveUnifiedPlugins(options?: {
   }
 
   const mcpServers = Array.isArray(adminConfig.mcpServers) ? adminConfig.mcpServers : [];
-  const enabledMcpServerIds = Array.isArray(adminConfig.mcpEnabledServers)
-    ? adminConfig.mcpEnabledServers
-    : [];
+  const enabledMcpServerIds = adminConfig.mcpEnabledServers == null
+    ? undefined : pluginIds(adminConfig.mcpEnabledServers);
 
   let installedPlugins: InstalledPluginItem[] = [];
   try {
@@ -713,9 +731,10 @@ export function listLiveUnifiedPlugins(options?: {
     disabledGlobalSkills,
     enabledMcpServerIds,
     enabledOfficialToolIds: adminConfig.enabledOfficialToolIds,
-    disabledOfficialPlugins: Array.isArray(adminConfig.disabledOfficialPlugins)
-      ? adminConfig.disabledOfficialPlugins.filter((id): id is string => typeof id === 'string')
-      : [],
+    disabledOfficialPlugins: pluginIds(adminConfig.disabledOfficialPlugins),
+    enabledOfficialPlugins: adminConfig.enabledOfficialPlugins == null
+      ? undefined : pluginIds(adminConfig.enabledOfficialPlugins),
+    plaudLegacyConnected: hasLegacyPlaudConnection(agenteamDir),
     configuredOfficialFeatures: {
       mail: hasEnabledMailAccount,
     },
@@ -1113,14 +1132,11 @@ export async function mutateLiveUnifiedPlugin(
     // Official plugins without a backing tool / MCP / skill switch (e.g. the
     // Plaud connector) persist their global switch in config.json.
     await atomicModifyConfig((cfg) => {
-      const next = new Set(
-        Array.isArray(cfg.disabledOfficialPlugins)
-          ? cfg.disabledOfficialPlugins.filter((id): id is string => typeof id === 'string')
-          : [],
-      );
-      if (req.enabled) next.delete(pluginId);
-      else next.add(pluginId);
-      return { ...cfg, disabledOfficialPlugins: [...next] };
+      const disabled = new Set(pluginIds(cfg.disabledOfficialPlugins));
+      const enabled = new Set(pluginIds(cfg.enabledOfficialPlugins));
+      (req.enabled ? enabled : disabled).add(pluginId);
+      (req.enabled ? disabled : enabled).delete(pluginId);
+      return { ...cfg, disabledOfficialPlugins: [...disabled], enabledOfficialPlugins: [...enabled] };
     });
     return { success: true, pluginId, scope, enabled: req.enabled };
   }
@@ -1144,7 +1160,7 @@ export async function mutateLiveUnifiedPlugin(
   if (pluginId.startsWith('mcp:')) {
     const mcpId = pluginId.slice('mcp:'.length);
     await atomicModifyConfig((cfg) => {
-      const enabledMcp = new Set(cfg.mcpEnabledServers ?? []);
+      const enabledMcp = new Set(cfg.mcpEnabledServers ?? [MANAGED_BROWSER_MCP_ID]);
       if (req.enabled) enabledMcp.add(mcpId);
       else enabledMcp.delete(mcpId);
       return { ...cfg, mcpEnabledServers: [...enabledMcp] };

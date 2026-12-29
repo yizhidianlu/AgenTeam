@@ -15,11 +15,73 @@ import {
 import {
   UnifiedPluginRegistry,
   listLiveUnifiedPlugins,
+  seedBrowserAvailability,
   mutateLiveUnifiedPlugin,
 } from './unified-registry';
 
 describe('UnifiedPluginRegistry (ISS-003 PR-2)', () => {
   const tempDirs: string[] = [];
+
+  it('preserves browser and desktop choices', () => {
+    const registry = new UnifiedPluginRegistry();
+    for (const platform of ['win32', 'darwin', 'linux'] as const) {
+      expect(registry.build({ platform }).find(v => v.id === 'cuse')?.enabled)
+        .toBe(platform === 'linux' ? undefined : true);
+    }
+    for (const ids of [[], ['other'], ['playwright'], ['agenteam-browser']]) {
+      const plugins = registry.build({
+        platform: 'win32', enabledMcpServerIds: ids, disabledGlobalSkills: ['cuse'],
+        workspaceId: 'alpha', agentOverrides: { disabled: ['browser'] },
+      });
+      expect(plugins.find(v => v.id === 'cuse')?.enabled).toBe(false);
+      expect(plugins.find(v => v.id === 'browser')).toMatchObject({
+        enabled: ids.includes('playwright') || ids.includes('agenteam-browser'), effectiveEnabled: false,
+      });
+    }
+  });
+
+  it('distinguishes fresh defaults, explicit choices and connected Plaud accounts', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'official-defaults-'));
+    tempDirs.push(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    const dir = join(home, '.agenteam');
+    mkdirSync(dir);
+    const config = join(dir, 'config.json');
+    const state = join(dir, 'plaud_connector.json');
+    const live = (id: string) => listLiveUnifiedPlugins({ platform: 'win32' }).find(v => v.id === id);
+    const toggle = async (pluginId: string, enabled: boolean) => {
+      expect((await mutateLiveUnifiedPlugin({ pluginId, enabled, scope: 'global' })).success).toBe(true);
+      return JSON.parse(readFileSync(config, 'utf8'));
+    };
+    expect.soft(live('browser')?.enabled).toBe(true);
+    expect.soft(live('plaud')).toMatchObject({ enabled: false, status: 'disabled' });
+    await seedBrowserAvailability();
+    expect(JSON.parse(readFileSync(config, 'utf8')).mcpEnabledServers).toEqual(['agenteam-browser']);
+    writeFileSync(config, '{}');
+    expect((await toggle('mcp:other', true)).mcpEnabledServers).toEqual(['agenteam-browser', 'other']);
+    writeFileSync(config, '{}');
+    expect((await toggle('browser', false)).mcpEnabledServers).toEqual([]);
+    await seedBrowserAvailability();
+    expect(live('browser')?.enabled).toBe(false);
+    expect((await toggle('browser', true)).mcpEnabledServers).toEqual(['agenteam-browser']);
+    for (const enabled of [true, false, true]) {
+      expect.soft(await toggle('plaud', enabled)).toMatchObject({
+        enabledOfficialPlugins: enabled ? ['plaud'] : [],
+        disabledOfficialPlugins: enabled ? [] : ['plaud'],
+      });
+      expect(live('plaud')).toMatchObject({ enabled, status: enabled ? 'ready' : 'disabled' });
+    }
+    writeFileSync(config, '{}');
+    for (const value of ['{', '{}', '{"region":""}', '{"items":{}}']) {
+      writeFileSync(state, value);
+      expect.soft(live('plaud')?.enabled).toBe(false);
+    }
+    writeFileSync(state, '\uFEFF{"region":"ai","items":{}}');
+    expect(live('plaud')?.enabled).toBe(true);
+    writeFileSync(config, '{"enabledOfficialPlugins":["plaud"],"disabledOfficialPlugins":["plaud"]}');
+    expect(live('plaud')?.enabled).toBe(false);
+  });
 
   afterEach(() => {
     vi.restoreAllMocks();
@@ -183,6 +245,7 @@ describe('UnifiedPluginRegistry (ISS-003 PR-2)', () => {
     const registry = new UnifiedPluginRegistry();
     const views = registry.build({
       platform: 'win32',
+      enabledMcpServerIds: [],
       workspaceId: 'agent-1',
       agentOverrides: {
         disabled: ['skill:custom-lint'],

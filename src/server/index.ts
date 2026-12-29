@@ -178,6 +178,7 @@ import {
 } from './plugins/store';
 import {
   listLiveUnifiedPlugins,
+  seedBrowserAvailability,
   mutateLiveSkillInvocationMode,
   mutateLiveUnifiedPlugin,
 } from './plugins/unified-registry';
@@ -12366,6 +12367,9 @@ description: >
             // Seed bundled skills and plugin dirs once on the singleton Global
             // Sidecar so Session Sidecars skip redundant filesystem walks on
             // every cold boot.
+            void seedBrowserAvailability().catch(err => {
+              console.warn('[seed] Browser availability unchanged:', err);
+            });
             seedBundledSkills();
             console.log('[startup] seedBundledSkills done');
             ensurePluginsDirs();

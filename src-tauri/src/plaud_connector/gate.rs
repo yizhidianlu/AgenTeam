@@ -19,16 +19,26 @@ pub(super) fn flags(file: &Mutex<StateFile>) -> PlaudResult<(bool, bool)> {
             .map_err(|_| bad())
     };
     let config = load("config.json", serde_json::json!({}))?;
-    let mut enabled = true;
-    if let Some(ids) = config
+    let config = config.as_object().ok_or_else(bad)?;
+    let contains_plaud = |key: &str| -> PlaudResult<bool> {
+        let mut found = false;
+        if let Some(ids) = config.get(key) {
+            for id in ids.as_array().ok_or_else(bad)? {
+                found |= id.as_str().ok_or_else(bad)? == "plaud";
+            }
+        }
+        Ok(found)
+    };
+    let disabled = contains_plaud("disabledOfficialPlugins")?;
+    let opted_in = contains_plaud("enabledOfficialPlugins")?;
+    let state = load("plaud_connector.json", serde_json::json!({}))?;
+    let connected = state
         .as_object()
         .ok_or_else(bad)?
-        .get("disabledOfficialPlugins")
-    {
-        for id in ids.as_array().ok_or_else(bad)? {
-            enabled &= id.as_str().ok_or_else(bad)? != "plaud";
-        }
-    }
+        .get("region")
+        .and_then(Value::as_str)
+        .is_some_and(|region| !region.is_empty());
+    let enabled = !disabled && (opted_in || connected);
     let mut paused = false;
     for feed in load("knowledge/feeds.json", serde_json::json!([]))?
         .as_array()

@@ -8,6 +8,9 @@ import type { UnifiedPluginView } from '../../../shared/unifiedPlugin';
 import { normalizePluginHubCategory, PluginsHubPage } from './PluginsHubPage';
 
 const mocks = vi.hoisted(() => ({
+  readSkills: vi.fn(),
+  plaudStatus: vi.fn(),
+  pluginConfig: {} as Record<string, unknown>,
   fetchUnifiedPlugins: vi.fn(),
   toggleUnifiedPlugin: vi.fn(),
   clearProjectPluginOverride: vi.fn(),
@@ -157,11 +160,16 @@ vi.mock('@/components/Toast', () => ({
   }),
 }));
 
+vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: mocks.readSkills }));
+vi.mock('@tauri-apps/api/path', () => ({ join: (...parts: string[]) => parts.join('/') }));
+vi.mock('@/utils/appDataDir', () => ({ getAgenteamDataDir: async () => '/mock' }));
+vi.mock('@/config/services/plaudConnectorService', () => ({ getPlaudStatus: mocks.plaudStatus }));
+
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
     config: {
       agents: mocks.agents,
-      mcpEnabledServers: ['playwright'],
+      ...mocks.pluginConfig,
       mcpServers: [],
     },
     projects: mocks.projects,
@@ -411,6 +419,7 @@ function buildSamplePlugins(): UnifiedPluginView[] {
 describe('PluginsHubPage (Scheme B)', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.pluginConfig = { mcpEnabledServers: ['playwright'] };
     await i18n.changeLanguage('zh-CN');
     mocks.isTauriEnvironment.mockReturnValue(false);
     mocks.listenWithCleanup.mockResolvedValue(undefined);
@@ -1239,7 +1248,22 @@ describe('PluginsHubPage (Scheme B)', () => {
     expect(onNavigateSettingsSection).toHaveBeenCalledWith('knowledge');
   });
 
-  it('opens the managed browser drawer and starts the kernel install when the switch is used before the resource is ready', async () => {
+  it.each([true, false])('respects official choices offline (fresh=%s)', async (fresh) => {
+    mocks.fetchUnifiedPlugins.mockResolvedValue({ success: false });
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    mocks.readSkills.mockResolvedValue(JSON.stringify({ disabled: fresh ? [] : ['cuse'] }));
+    mocks.plaudStatus.mockResolvedValue({ region: fresh ? null : 'ai' });
+    mocks.pluginConfig = fresh ? {} : { mcpEnabledServers: [] };
+    render(<PluginsHubPage mcpServers={[]} officialEnabledIds={[]}
+      onAddCustomMcp={vi.fn()} onEditMcp={vi.fn()} />);
+    for (const id of ['browser', 'cuse', 'plaud']) {
+      const card = document.querySelector('[data-plugin-card="' + id + '"]') as HTMLElement;
+      await waitFor(() => expect(within(card).getByRole('switch'))
+        .toHaveAttribute('aria-checked', String(id === 'plaud' ? !fresh : fresh)));
+    }
+  });
+
+  it.each([true, false])('opens the managed browser drawer and starts the kernel install when the switch is used before the resource is ready (enabled=%s)', async (enabled) => {
     const user = userEvent.setup();
     const onInstallBrowserResource = vi.fn();
     const notReady: BrowserResourceStatus = {
@@ -1255,7 +1279,7 @@ describe('PluginsHubPage (Scheme B)', () => {
       success: true,
       plugins: buildSamplePlugins().map((plugin) =>
         plugin.id === 'browser'
-          ? { ...plugin, enabled: false, effectiveEnabled: false, status: 'disabled' as const }
+          ? { ...plugin, enabled, effectiveEnabled: enabled, status: enabled ? 'ready' as const : 'disabled' as const }
           : plugin,
       ),
     });
