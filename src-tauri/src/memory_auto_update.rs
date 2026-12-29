@@ -791,6 +791,24 @@ pub async fn run_batch<R: Runtime>(
     let candidates = collect_candidates(workspace_path, config, &mut summary, &ledger);
     summary.eligible_sessions = candidates.len() as u32;
 
+    let knowledge_store = app_handle
+        .try_state::<std::sync::Arc<crate::knowledge::store::KnowledgeStore>>()
+        .map(|s| std::sync::Arc::clone(s.inner()));
+    let auto_file_ticket = if !candidates.is_empty() {
+        knowledge_store.as_ref().and_then(|store| {
+            store
+                .begin_team_file_auto_round_for_workspace(
+                    workspace_path,
+                    Some(agent_id),
+                    "memory_auto_update",
+                )
+                .ok()
+                .flatten()
+        })
+    } else {
+        None
+    };
+
     let http_client =
         crate::local_http::json_client(Duration::from_secs(MEMORY_UPDATE_HTTP_TIMEOUT_SECS));
     for candidate in candidates {
@@ -832,6 +850,15 @@ pub async fn run_batch<R: Runtime>(
             update_single_session(&target, sidecar_manager, app_handle, &http_client).await;
         if !record_session_outcome(&outcome, &candidate, &mut summary, &mut ledger, summary_since) {
             break;
+        }
+    }
+    if let (Some(store), Some(ticket)) = (knowledge_store.as_ref(), auto_file_ticket) {
+        if let Err(err) = store.finish_team_file_auto_round(ticket) {
+            ulog_warn!(
+                "[memory-auto-update] failed to finish team file auto round for {}: {:?}",
+                workspace_path,
+                err
+            );
         }
     }
     save_ledger(&ledger);

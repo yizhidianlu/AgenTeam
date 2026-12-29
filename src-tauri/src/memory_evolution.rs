@@ -212,6 +212,35 @@ fn maintenance_prompt(skill_name: &str, workspace_path: &str) -> String {
     )
 }
 
+pub(crate) fn begin_evolution_file_round(
+    store: &crate::knowledge::store::KnowledgeStore,
+    workspace_id: &str,
+    workspace_path: &str,
+    kind: &str,
+) -> Option<crate::knowledge::store::memory::controlled::TeamFileAutoRoundTicket> {
+    store
+        .begin_team_file_auto_round(workspace_id, kind)
+        .ok()
+        .or_else(|| {
+            store
+                .begin_team_file_auto_round_for_workspace(workspace_path, None, kind)
+                .ok()
+                .flatten()
+        })
+}
+
+pub(crate) fn finish_evolution_file_round(
+    store: &crate::knowledge::store::KnowledgeStore,
+    ticket: crate::knowledge::store::memory::controlled::TeamFileAutoRoundTicket,
+) {
+    if let Err(err) = store.finish_team_file_auto_round(ticket) {
+        crate::ulog_warn!(
+            "[memory-evolution] failed to finish team file auto round: {:?}",
+            err
+        );
+    }
+}
+
 /// The managed-task owner refreshes its persisted instructions before a timer
 /// can be armed, including startup recovery before renderer reconciliation.
 /// Use TaskStore under the scheduler's Task control guard:

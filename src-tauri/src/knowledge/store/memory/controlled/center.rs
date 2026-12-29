@@ -11,14 +11,23 @@ pub(crate) async fn memory_center(
     if window.label() != "main" {
         return Err(KbAccessDenied);
     }
+    let emit_agent_cfg = request["action"].as_str() == Some("set_kb_team_bindings");
     let owner = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || owner.center(request))
+    let result = tauri::async_runtime::spawn_blocking(move || owner.center(request))
         .await
-        .map_err(|_| KbStoreUnavailable)?
+        .map_err(|_| KbStoreUnavailable)??;
+    if emit_agent_cfg {
+        let _ = tauri::Emitter::emit(
+            tauri::Manager::app_handle(&window),
+            "agent:config-changed",
+            serde_json::json!({}),
+        );
+    }
+    Ok(result)
 }
 
 impl KnowledgeStore {
-    pub(in crate::knowledge::store::memory) fn center(&self, req: Value) -> StoreResult<Value> {
+    pub(crate) fn center(&self, req: Value) -> StoreResult<Value> {
         let action = req["action"].as_str().ok_or(KbInvalidInput)?;
         let id = req["id"].as_str().unwrap_or_default();
         let mut actor = Principal {
@@ -52,6 +61,9 @@ impl KnowledgeStore {
                         f.read_json("memory/redaction.json")?.unwrap_or_default();
                     let retention: BTreeMap<String, i64> =
                         f.read_json(RETENTION)?.unwrap_or_default();
+                    let archive_summary = external_ai::archive_summary(f)?;
+                    let source_settings =
+                        federation::source_settings_list_with(f, registry, &teams)?;
                     Ok(json!({
                         "rows": rows,
                         "profiles": profile_res["profiles"],
@@ -67,11 +79,74 @@ impl KnowledgeStore {
                         "feeds": feeds,
                         "access": access,
                         "catalog": catalog_items,
+                        "archiveSummary": archive_summary,
+                        "sourceSettings": source_settings,
                     }))
                 })
             }
             "copy_to_team" => self.locked(|f, _| team_files::copy(f, &req)),
             "file_lock_receipts" => self.locked(|f, _| Ok(json!(team_files::receipts(f)?))),
+            "auto_rounds_list" | "recent_changes" => {
+                self.locked(|f, _| Ok(json!({"items": team_files::list_auto_rounds(f)?})))
+            }
+            "undo_auto_round" => {
+                let round_id = req["roundId"]
+                    .as_str()
+                    .or_else(|| req["round"].as_str())
+                    .ok_or(KbInvalidInput)?;
+                self.undo_team_file_auto_round(round_id)
+            }
+            "source_settings_list" => self.locked(|f, registry| {
+                let team_list = team_files::teams(f)?;
+                Ok(json!({
+                    "sources": federation::source_settings_list_with(f, registry, &team_list)?
+                }))
+            }),
+            "source_settings_get" => {
+                let source_id = req["sourceId"].as_str().ok_or(KbInvalidInput)?;
+                self.locked(|f, registry| {
+                    let team_list = team_files::teams(f)?;
+                    let list = federation::source_settings_list_with(f, registry, &team_list)?;
+                    let item = list
+                        .into_iter()
+                        .find(|s| s["id"] == source_id)
+                        .ok_or(KbNotFound)?;
+                    Ok(json!({"source": item}))
+                })
+            }
+            "source_settings_update" => federation::source_settings_update(self, &req),
+            "source_item_set_visibility" => {
+                self.locked(|f, _| federation::source_item_set_visibility(f, &req))
+            }
+            "kb_extract_to_memory" => self.kb_extract_to_memory(&req),
+            "kb_team_bindings" => {
+                let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
+                self.get_kb_team_bindings(kb_id)
+            }
+            "kb_set_scope_rules" => {
+                let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
+                let feeds: Vec<String> =
+                    serde_json::from_value(req["feeds"].clone()).map_err(|_| KbInvalidInput)?;
+                let tags: Vec<String> = match req.get("tags") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|_| KbInvalidInput)?,
+                };
+                let confirm = req["confirmWidenScope"] == true;
+                let kb = self.set_scope_rules_checked(kb_id, feeds, tags, confirm)?;
+                serde_json::to_value(kb).map_err(|_| KbStoreCorrupt)
+            }
+            "set_kb_team_bindings" => {
+                let kb_id = req["kbId"].as_str().ok_or(KbInvalidInput)?;
+                let workspace_ids: Option<Vec<String>> = req
+                    .get("workspaceIds")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()).map_err(|_| KbInvalidInput))
+                    .transpose()?;
+                let single_ws = req["workspaceId"].as_str().map(str::to_owned);
+                let single_bound = req["bound"].as_bool();
+                let confirm = req["confirmWidenScope"] == true;
+                self.set_kb_team_bindings(kb_id, workspace_ids, single_ws, single_bound, confirm)
+            }
             "resolve_conflict" if id.starts_with("tf:") => self.locked(|f, _| {
                 let row = federation::all(f)?
                     .into_iter()
@@ -97,7 +172,16 @@ impl KnowledgeStore {
             | "candidates_list"
             | "candidate_approve"
             | "candidate_batch_approve"
-            | "candidate_dismiss" => external_ai::handle(self, &req, action),
+            | "candidate_dismiss"
+            | "external_archive_import"
+            | "external_archive_list"
+            | "external_archive_get"
+            | "external_archive_search"
+            | "external_archive_delete"
+            | "external_archive_extract"
+            | "memory_export"
+            | "external_export"
+            | "memory_import_export_bundle" => external_ai::handle(self, &req, action),
             "lock" if !req["locked"].is_boolean() => Err(KbInvalidInput),
             "forget" if id.starts_with("tf:")=>self.locked(|f,_|{
                 team_files::change(f,&req)?;
@@ -123,11 +207,18 @@ impl KnowledgeStore {
             "edit" | "lock" | "merge" | "rollback" | "resume" if req.get("identity").is_some() => {
                 self.review_profiles(serde_json::from_value(req).map_err(|_| KbInvalidInput)?)
             }
-            "rollback" => serde_json::to_value(self.undo_curator(
-                req["round"].as_str().ok_or(KbInvalidInput)?,
-                req["id"].as_str(),
-            )?)
-            .map_err(|_| KbStoreCorrupt),
+            "rollback" => {
+                let round_id = req["round"]
+                    .as_str()
+                    .or_else(|| req["roundId"].as_str())
+                    .ok_or(KbInvalidInput)?;
+                if round_id.starts_with("afr_") {
+                    self.undo_team_file_auto_round(round_id)
+                } else {
+                    serde_json::to_value(self.undo_curator(round_id, req["id"].as_str())?)
+                        .map_err(|_| KbStoreCorrupt)
+                }
+            }
             "edit" | "lock" => self.edit_memory(id, &req),
             "access" => {
                 let agent = req["agent"]
@@ -146,9 +237,15 @@ impl KnowledgeStore {
                     Ok(json!({"enabled":!policy.blocked.contains(agent),"shared":shared}))
                 })
             }
-            "approve" | "dismiss" => {
-                self.controlled(&actor, action, json!({"id":id,"owner":req["owner"]}))
-            }
+            "approve" | "dismiss" => self.controlled(
+                &actor,
+                action,
+                json!({
+                    "id": id,
+                    "owner": req["owner"],
+                    "confirmWidenScope": req["confirmWidenScope"],
+                }),
+            ),
             "forget_impact" if id.starts_with("tf:")=>Ok(json!({"invalidatedCount":0,"lockedRetainedCount":0})),
             "forget_impact"=>self.locked(|f,_|{
                 let mut c=f.read_catalog()?;

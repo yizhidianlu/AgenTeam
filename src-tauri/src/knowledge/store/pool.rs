@@ -15,7 +15,7 @@
 
 use super::*;
 mod gateway;
-pub(crate) use gateway::MemoryIngestGateway;
+pub(crate) use gateway::{source_manifests, MemoryIngestGateway};
 use crate::knowledge::chunker::{chunk_markdown, ChunkError};
 use sha2::{Digest, Sha256};
 
@@ -572,6 +572,17 @@ impl KnowledgeStore {
         feeds: Vec<String>,
         tags: Vec<String>,
     ) -> StoreResult<KnowledgeBase> {
+        self.set_scope_rules_checked(kb_id, feeds, tags, false)
+    }
+
+    /// Replace the feed and tag rules of a user knowledge base with scope-widening protection.
+    pub fn set_scope_rules_checked(
+        &self,
+        kb_id: &str,
+        feeds: Vec<String>,
+        tags: Vec<String>,
+        confirm_widen_scope: bool,
+    ) -> StoreResult<KnowledgeBase> {
         if feeds
             .iter()
             .any(|feed| !SCOPE_FEEDS.contains(&feed.as_str()))
@@ -591,6 +602,26 @@ impl KnowledgeStore {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if !feeds.is_empty() {
+            self.locked(|files, _| {
+                let target_teams =
+                    memory::controlled::federation::teams_for_kb(files, kb_id)?;
+                if !target_teams.is_empty() {
+                    for feed in &feeds {
+                        if matches!(feed.as_str(), "record" | "plaud") {
+                            memory::controlled::federation::check_widen_scope(
+                                files,
+                                feed,
+                                false,
+                                &target_teams,
+                                confirm_widen_scope,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         self.write_scope(kb_id, move |scope, _| {
             scope.feeds = feeds;
             scope.tags = tags;
@@ -600,6 +631,15 @@ impl KnowledgeStore {
 
     /// Add one pool item to a user knowledge base.
     pub fn pin_pool_source(&self, kb_id: &str, source_id: &str) -> StoreResult<KnowledgeBase> {
+        self.pin_pool_source_checked(kb_id, source_id, false)
+    }
+
+    pub fn pin_pool_source_checked(
+        &self,
+        kb_id: &str,
+        source_id: &str,
+        confirm_widen_scope: bool,
+    ) -> StoreResult<KnowledgeBase> {
         if !is_knowledge_source_id(source_id) {
             return Err(KbInvalidInput);
         }
@@ -611,6 +651,27 @@ impl KnowledgeStore {
             .is_some_and(|provenance| provenance.admission != Admission::Admitted)
         {
             return Err(KbInvalidInput);
+        }
+        if let Some(feed) = source.provenance.as_ref().map(|p| p.feed.as_str()) {
+            if matches!(feed, "record" | "plaud") {
+                self.locked(|files, _| {
+                    let catalog = files.snapshot()?;
+                    let self_only = catalog
+                        .entries
+                        .get(source_id)
+                        .is_some_and(|e| e.self_only);
+                    let target_teams =
+                        memory::controlled::federation::teams_for_kb(files, kb_id)?;
+                    memory::controlled::federation::check_widen_scope(
+                        files,
+                        feed,
+                        self_only,
+                        &target_teams,
+                        confirm_widen_scope,
+                    )?;
+                    Ok(())
+                })?;
+            }
         }
         self.write_scope(kb_id, |scope, _| {
             if !scope.pinned.iter().any(|id| id == source_id) {

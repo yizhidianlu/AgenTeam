@@ -477,7 +477,595 @@ pub(super) fn receipts(f: &StoreFiles) -> StoreResult<Vec<Value>> {
 
 // The automatic writer must supply the exact bytes it published. A later
 // external edit wins. Never expose writer attribution as a renderer parameter.
+const AUTO_ROUNDS_FILE: &str = "memory/auto-file-rounds.json";
+const MAX_AUTO_ROUNDS: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileSnapshot {
+    pub path: String,
+    pub category: String,
+    pub raw: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TeamFileAutoRoundTicket {
+    pub(crate) round_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) kind: String,
+    pub(crate) started_at: i64,
+    pub(crate) before_files: BTreeMap<String, Option<FileSnapshot>>,
+    pub(crate) pre_existing_conflicts: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoRoundReceipt {
+    round_id: String,
+    undone_blocks: usize,
+    skipped_user_locked: Vec<String>,
+    skipped_external_edits: Vec<String>,
+    conflicts: Vec<String>,
+    at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoFileRound {
+    round_id: String,
+    workspace_id: String,
+    team_name: String,
+    kind: String,
+    started_at: i64,
+    finished_at: i64,
+    added_count: usize,
+    updated_count: usize,
+    restored_locks: usize,
+    before_files: BTreeMap<String, Option<FileSnapshot>>,
+    after_files: BTreeMap<String, Option<FileSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_receipt: Option<UndoRoundReceipt>,
+}
+
+#[derive(Clone)]
+struct SectionBlock {
+    block: Block,
+    section_start: usize,
+    section_end: usize,
+}
+
+fn split_sections(
+    team: &Team,
+    path: &str,
+    raw: &str,
+    category: &str,
+    revision: &str,
+) -> Vec<SectionBlock> {
+    let mut out = Vec::new();
+    let mut title = String::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut at = 0usize;
+    let mut heading_start = 0usize;
+    let mut body_start = 0usize;
+
+    for line in raw.split_inclusive('\n').chain(std::iter::once("")) {
+        let stripped = line.trim_start_matches('#');
+        if line.is_empty() || (stripped.len() != line.len() && stripped.starts_with(' ')) {
+            let chunk = &raw[body_start..at];
+            let text = chunk.trim_matches(['\n', '\r']);
+            if !text.trim().is_empty() {
+                let offset =
+                    body_start + chunk.len() - chunk.trim_start_matches(['\n', '\r']).len();
+                let index = seen.entry(title.clone()).or_insert(0);
+                let id = format!("tf:{}:{}:{}:{}", team.id, path, sha(&title), index);
+                *index += 1;
+                out.push(SectionBlock {
+                    block: Block {
+                        id,
+                        path: path.into(),
+                        title: title.clone(),
+                        category: category.into(),
+                        text: text.into(),
+                        start: offset,
+                        end: offset + text.len(),
+                        revision: revision.to_owned(),
+                    },
+                    section_start: heading_start,
+                    section_end: at,
+                });
+            }
+            title = stripped.trim().into();
+            heading_start = at;
+            body_start = at + line.len();
+        }
+        at += line.len();
+    }
+    out
+}
+
+fn snapshot_team_files(
+    f: &StoreFiles,
+    t: &Team,
+) -> StoreResult<BTreeMap<String, Option<FileSnapshot>>> {
+    let mut map = BTreeMap::new();
+    for (path, category) in collect_team_paths(&f.app, t) {
+        if category == "journal" {
+            continue;
+        }
+        if let Some(raw) = profile::disk(f, &path)? {
+            let hash = sha(&raw);
+            map.insert(
+                path.clone(),
+                Some(FileSnapshot {
+                    path,
+                    category: category.to_owned(),
+                    raw,
+                    sha256: hash,
+                }),
+            );
+        } else {
+            map.insert(path, None);
+        }
+    }
+    Ok(map)
+}
+
+pub(super) fn list_auto_rounds(f: &StoreFiles) -> StoreResult<Vec<Value>> {
+    let rounds: Vec<AutoFileRound> = f.read_json(AUTO_ROUNDS_FILE)?.unwrap_or_default();
+    Ok(rounds
+        .into_iter()
+        .rev()
+        .map(|r| {
+            json!({
+                "roundId": r.round_id,
+                "workspaceId": r.workspace_id,
+                "teamName": r.team_name,
+                "kind": r.kind,
+                "startedAt": r.started_at,
+                "finishedAt": r.finished_at,
+                "addedCount": r.added_count,
+                "updatedCount": r.updated_count,
+                "restoredLocks": r.restored_locks,
+                "undone": r.undo_receipt.is_some(),
+                "undoReceipt": r.undo_receipt,
+            })
+        })
+        .collect())
+}
+
 impl KnowledgeStore {
+    pub(crate) fn begin_team_file_auto_round(
+        &self,
+        workspace_id: &str,
+        kind: &str,
+    ) -> StoreResult<TeamFileAutoRoundTicket> {
+        self.locked(|f, _| {
+            let team = teams(f)?
+                .into_iter()
+                .find(|t| t.id == workspace_id)
+                .ok_or(KbNotFound)?;
+            let before_files = snapshot_team_files(f, &team)?;
+            let locks: Locks = f.read_json(&key(&team))?.unwrap_or_default();
+            let mut pre_existing_conflicts = BTreeSet::new();
+            for (path, snap_opt) in &before_files {
+                let raw = snap_opt.as_ref().map(|s| s.raw.as_str()).unwrap_or("");
+                let rev = snap_opt
+                    .as_ref()
+                    .map(|s| s.sha256.as_str())
+                    .unwrap_or("");
+                let cat = snap_opt
+                    .as_ref()
+                    .map(|s| s.category.as_str())
+                    .unwrap_or("long_term");
+                let cur_map: BTreeMap<String, Block> =
+                    split_with_rev(&team, path, raw, cat, rev)
+                        .into_iter()
+                        .map(|b| (b.id.clone(), b))
+                        .collect();
+                for (lid, lblock) in locks.iter().filter(|(_, b)| &b.path == path) {
+                    let broken = cur_map
+                        .get(lid)
+                        .is_none_or(|cb| cb.text != lblock.text);
+                    if broken {
+                        pre_existing_conflicts.insert(path.clone());
+                        break;
+                    }
+                }
+            }
+            Ok(TeamFileAutoRoundTicket {
+                round_id: format!("afr_{}", Uuid::new_v4().simple()),
+                workspace_id: team.id,
+                kind: kind.to_owned(),
+                started_at: Utc::now().timestamp_millis(),
+                before_files,
+                pre_existing_conflicts,
+            })
+        })
+    }
+
+    pub(crate) fn begin_team_file_auto_round_for_workspace(
+        &self,
+        workspace_path: &str,
+        agent_id: Option<&str>,
+        kind: &str,
+    ) -> StoreResult<Option<TeamFileAutoRoundTicket>> {
+        let norm_target = crate::cron_task::normalize_path(workspace_path);
+        let ws_id = self.locked(|f, _| {
+            let found = teams(f)?.into_iter().find(|t| {
+                let home = f.app.join(&t.root);
+                crate::cron_task::normalize_path(&home.to_string_lossy()) == norm_target
+                    || crate::cron_task::normalize_path(&t.cwd.to_string_lossy()) == norm_target
+                    || agent_id.is_some_and(|aid| t.agent == aid)
+            });
+            Ok(found.map(|t| t.id))
+        })?;
+        match ws_id {
+            Some(id) => self.begin_team_file_auto_round(&id, kind).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn finish_team_file_auto_round(
+        &self,
+        ticket: TeamFileAutoRoundTicket,
+    ) -> StoreResult<Value> {
+        self.locked(|f, _| {
+            let team = teams(f)?
+                .into_iter()
+                .find(|t| t.id == ticket.workspace_id)
+                .ok_or(KbNotFound)?;
+            let mut locks: Locks = f.read_json(&key(&team))?.unwrap_or_default();
+            let mut current_files = snapshot_team_files(f, &team)?;
+
+            // 1. Discover and restore any locked blocks tampered with or deleted by the auto task
+            let mut restored_ids: Vec<String> = Vec::new();
+            let mut restored_paths: BTreeSet<String> = BTreeSet::new();
+
+            // Collect all paths that have locks
+            let lock_paths: BTreeSet<String> = locks.values().map(|b| b.path.clone()).collect();
+            for path in lock_paths {
+                if ticket.pre_existing_conflicts.contains(&path) {
+                    continue;
+                }
+                let before_raw = ticket
+                    .before_files
+                    .get(&path)
+                    .and_then(|o| o.as_ref())
+                    .map(|s| s.raw.as_str())
+                    .unwrap_or("");
+                let cur_raw = current_files
+                    .get(&path)
+                    .and_then(|o| o.as_ref())
+                    .map(|s| s.raw.as_str())
+                    .unwrap_or("");
+                if cur_raw == before_raw {
+                    continue;
+                }
+                let cat = current_files
+                    .get(&path)
+                    .and_then(|o| o.as_ref())
+                    .map(|s| s.category.as_str())
+                    .unwrap_or("long_term");
+                let cur_rev = sha(cur_raw);
+                let cur_blocks: BTreeMap<String, Block> =
+                    split_with_rev(&team, &path, cur_raw, cat, &cur_rev)
+                        .into_iter()
+                        .map(|b| (b.id.clone(), b))
+                        .collect();
+
+                let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+                let mut reinsertions: Vec<Block> = Vec::new();
+                let nl = if cur_raw.contains("\r\n") || before_raw.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+
+                for (lid, lblock) in locks.iter().filter(|(_, b)| b.path == path) {
+                    let norm_locked = lblock.text.replace("\r\n", "\n").replace('\n', nl);
+                    if let Some(cb) = cur_blocks.get(lid) {
+                        if cb.text != norm_locked {
+                            replacements.push((cb.start, cb.end, norm_locked));
+                            restored_ids.push(lid.clone());
+                            restored_paths.insert(path.clone());
+                        }
+                    } else {
+                        reinsertions.push(lblock.clone());
+                        restored_ids.push(lid.clone());
+                        restored_paths.insert(path.clone());
+                    }
+                }
+
+                if !replacements.is_empty() || !reinsertions.is_empty() {
+                    let mut next = cur_raw.to_owned();
+                    // Apply replacements in reverse byte order to prevent offset drift
+                    replacements.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (start, end, text) in replacements {
+                        next.replace_range(start..end, &text);
+                    }
+                    for lb in reinsertions {
+                        let norm_locked = lb.text.replace("\r\n", "\n").replace('\n', nl);
+                        if lb.title.is_empty() {
+                            next.insert_str(0, &format!("{norm_locked}{nl}"));
+                        } else {
+                            if !next.ends_with('\n') && !next.is_empty() {
+                                next.push_str(nl);
+                            }
+                            next.push_str(&format!("{nl}## {}{nl}{norm_locked}{nl}", lb.title));
+                        }
+                    }
+                    if next.len() <= 256 * 1024 {
+                        write_app_data_file_no_follow(&f.app, &path, next.as_bytes())
+                            .map_err(|_| KbStoreUnavailable)?;
+                        let new_rev = sha(&next);
+                        // Update lock revisions for this file
+                        let updated_blocks: BTreeMap<String, Block> =
+                            split_with_rev(&team, &path, &next, cat, &new_rev)
+                                .into_iter()
+                                .map(|b| (b.id.clone(), b))
+                                .collect();
+                        for (lid, lblock) in locks.iter_mut() {
+                            if lblock.path == path {
+                                if let Some(ub) = updated_blocks.get(lid) {
+                                    lblock.start = ub.start;
+                                    lblock.end = ub.end;
+                                }
+                                lblock.revision = new_rev.clone();
+                            }
+                        }
+                        current_files.insert(
+                            path.clone(),
+                            Some(FileSnapshot {
+                                path: path.clone(),
+                                category: cat.to_owned(),
+                                raw: next,
+                                sha256: new_rev,
+                            }),
+                        );
+                    }
+                }
+            }
+
+            if !restored_ids.is_empty() {
+                f.write_json(&key(&team), &locks)?;
+                let receipt = json!({
+                    "roundId": ticket.round_id,
+                    "kind": ticket.kind,
+                    "workspaceId": team.id,
+                    "teamName": team.name,
+                    "restoredBlocks": restored_ids.len(),
+                    "ids": restored_ids,
+                    "paths": restored_paths.into_iter().collect::<Vec<_>>(),
+                    "at": Utc::now().timestamp_millis(),
+                });
+                let mut history = receipts(f)?;
+                history.push(receipt);
+                f.write_json(RECEIPTS, &history)?;
+            }
+
+            // 2. Compute net changes after lock restoration
+            let mut added_count = 0usize;
+            let mut updated_count = 0usize;
+            let all_paths: BTreeSet<String> = ticket
+                .before_files
+                .keys()
+                .chain(current_files.keys())
+                .cloned()
+                .collect();
+            for path in &all_paths {
+                let b_snap = ticket.before_files.get(path).and_then(|o| o.as_ref());
+                let a_snap = current_files.get(path).and_then(|o| o.as_ref());
+                let b_blocks: BTreeMap<String, Block> = b_snap
+                    .map(|s| {
+                        split_with_rev(&team, path, &s.raw, &s.category, &s.sha256)
+                            .into_iter()
+                            .map(|b| (b.id.clone(), b))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let a_blocks: BTreeMap<String, Block> = a_snap
+                    .map(|s| {
+                        split_with_rev(&team, path, &s.raw, &s.category, &s.sha256)
+                            .into_iter()
+                            .map(|b| (b.id.clone(), b))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (id, ab) in &a_blocks {
+                    match b_blocks.get(id) {
+                        None => added_count += 1,
+                        Some(bb) if bb.text != ab.text => updated_count += 1,
+                        _ => {}
+                    }
+                }
+            }
+
+            let finished_at = Utc::now().timestamp_millis();
+            let round = AutoFileRound {
+                round_id: ticket.round_id.clone(),
+                workspace_id: team.id.clone(),
+                team_name: team.name.clone(),
+                kind: ticket.kind.clone(),
+                started_at: ticket.started_at,
+                finished_at,
+                added_count,
+                updated_count,
+                restored_locks: restored_ids.len(),
+                before_files: ticket.before_files,
+                after_files: current_files,
+                undo_receipt: None,
+            };
+
+            if added_count > 0 || updated_count > 0 || !restored_ids.is_empty() {
+                let mut rounds: Vec<AutoFileRound> =
+                    f.read_json(AUTO_ROUNDS_FILE)?.unwrap_or_default();
+                rounds.push(round);
+                if rounds.len() > MAX_AUTO_ROUNDS {
+                    let drop_n = rounds.len() - MAX_AUTO_ROUNDS;
+                    rounds.drain(..drop_n);
+                }
+                f.write_json(AUTO_ROUNDS_FILE, &rounds)?;
+            }
+
+            Ok(json!({
+                "roundId": ticket.round_id,
+                "workspaceId": team.id,
+                "kind": ticket.kind,
+                "addedCount": added_count,
+                "updatedCount": updated_count,
+                "restoredBlocks": restored_ids.len(),
+                "restoredIds": restored_ids,
+                "finishedAt": finished_at,
+            }))
+        })
+    }
+
+    pub(crate) fn undo_team_file_auto_round(&self, round_id: &str) -> StoreResult<Value> {
+        self.locked(|f, _| {
+            let mut rounds: Vec<AutoFileRound> =
+                f.read_json(AUTO_ROUNDS_FILE)?.unwrap_or_default();
+            let round_idx = rounds
+                .iter()
+                .position(|r| r.round_id == round_id)
+                .ok_or(KbNotFound)?;
+            if let Some(existing) = &rounds[round_idx].undo_receipt {
+                return serde_json::to_value(existing).map_err(|_| KbStoreCorrupt);
+            }
+
+            let round = rounds[round_idx].clone();
+            let team = teams(f)?
+                .into_iter()
+                .find(|t| t.id == round.workspace_id)
+                .ok_or(KbNotFound)?;
+            let locks: Locks = f.read_json(&key(&team))?.unwrap_or_default();
+
+            let mut undone_blocks = 0usize;
+            let mut skipped_user_locked: Vec<String> = Vec::new();
+            let mut skipped_external_edits: Vec<String> = Vec::new();
+            let mut conflicts: Vec<String> = Vec::new();
+
+            let all_paths: BTreeSet<String> = round
+                .before_files
+                .keys()
+                .chain(round.after_files.keys())
+                .cloned()
+                .collect();
+
+            for path in all_paths {
+                let b_snap = round.before_files.get(&path).and_then(|o| o.as_ref());
+                let a_snap = round.after_files.get(&path).and_then(|o| o.as_ref());
+                let Some(a_snap) = a_snap else {
+                    continue;
+                };
+                let Some(c_raw) = profile::disk(f, &path)? else {
+                    continue;
+                };
+                let c_rev = sha(&c_raw);
+                let cat = a_snap.category.as_str();
+
+                // Case 1: file was newly created by this auto round (B == None)
+                if b_snap.is_none() {
+                    let a_sections = split_sections(&team, &path, &a_snap.raw, cat, &a_snap.sha256);
+                    let has_locked = a_sections.iter().any(|s| locks.contains_key(&s.block.id));
+                    if c_rev == a_snap.sha256 && !has_locked {
+                        // Backup to 7-day recoverable trash then remove
+                        let trash_key = format!(
+                            "memory/file-trash/{}_{}.json",
+                            round.round_id,
+                            &sha(&path)[..12]
+                        );
+                        f.write_json(
+                            &trash_key,
+                            &json!({
+                                "path": path,
+                                "raw": c_raw,
+                                "at": Utc::now().timestamp_millis(),
+                            }),
+                        )?;
+                        let full = f.app.join(&path);
+                        let _ = fs::remove_file(full);
+                        undone_blocks += a_sections.len().max(1);
+                        continue;
+                    }
+                    // Otherwise selectively remove only unlocked, externally-untouched auto blocks
+                }
+
+                let b_map: BTreeMap<String, SectionBlock> = b_snap
+                    .map(|s| {
+                        split_sections(&team, &path, &s.raw, cat, &s.sha256)
+                            .into_iter()
+                            .map(|sb| (sb.block.id.clone(), sb))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let a_sections = split_sections(&team, &path, &a_snap.raw, cat, &a_snap.sha256);
+                let c_map: BTreeMap<String, SectionBlock> =
+                    split_sections(&team, &path, &c_raw, cat, &c_rev)
+                        .into_iter()
+                        .map(|sb| (sb.block.id.clone(), sb))
+                        .collect();
+
+                let mut edits: Vec<(usize, usize, String)> = Vec::new();
+                for a_sec in &a_sections {
+                    let id = &a_sec.block.id;
+                    let b_sec = b_map.get(id);
+                    let changed_in_round = match b_sec {
+                        None => true,
+                        Some(bs) => bs.block.text != a_sec.block.text,
+                    };
+                    if !changed_in_round {
+                        continue;
+                    }
+                    if locks.contains_key(id) {
+                        skipped_user_locked.push(id.clone());
+                        continue;
+                    }
+                    match c_map.get(id) {
+                        Some(c_sec) if c_sec.block.text == a_sec.block.text => {
+                            if let Some(bs) = b_sec {
+                                edits.push((
+                                    c_sec.block.start,
+                                    c_sec.block.end,
+                                    bs.block.text.clone(),
+                                ));
+                            } else {
+                                edits.push((c_sec.section_start, c_sec.section_end, String::new()));
+                            }
+                            undone_blocks += 1;
+                        }
+                        _ => {
+                            skipped_external_edits.push(id.clone());
+                            conflicts.push(format!("{path}:{id}"));
+                        }
+                    }
+                }
+
+                if !edits.is_empty() {
+                    let mut next = c_raw.clone();
+                    edits.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (start, end, replacement) in edits {
+                        next.replace_range(start..end, &replacement);
+                    }
+                    write_app_data_file_no_follow(&f.app, &path, next.as_bytes())
+                        .map_err(|_| KbStoreUnavailable)?;
+                }
+            }
+
+            let receipt = UndoRoundReceipt {
+                round_id: round.round_id,
+                undone_blocks,
+                skipped_user_locked,
+                skipped_external_edits,
+                conflicts,
+                at: Utc::now().timestamp_millis(),
+            };
+            rounds[round_idx].undo_receipt = Some(receipt.clone());
+            f.write_json(AUTO_ROUNDS_FILE, &rounds)?;
+            serde_json::to_value(receipt).map_err(|_| KbStoreCorrupt)
+        })
+    }
+
     pub fn reconcile_team_file_locks(
         &self,
         workspace: &str,
