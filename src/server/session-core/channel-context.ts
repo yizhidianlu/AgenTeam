@@ -183,10 +183,10 @@ export function channelInputSource(
   inbox = false,
 ): ChannelFacts["execution"]["source"] {
   if (requestId) return "im";
-  if (inbox || origin?.kind === "session-inbox") return "session_event";
   if (owner?.kind === "goal") return "goal";
   if (origin?.surface === "channel_heartbeat") return "heartbeat";
-  if (origin?.kind === "automation") return "task";
+  if (origin?.kind === "automation" || (origin?.surface === "task_notification" && origin.kind !== "session-inbox")) return "task";
+  if (inbox || origin?.kind === "session-inbox") return "session_event";
   if (origin?.kind === "desktop" || source === "floating_ball")
     return "desktop";
   if (source === "cron" || source === "task" || source === "cron-task")
@@ -303,6 +303,7 @@ export function channelContextForInput(
       mode: channel?.mode ?? null,
       ordinaryOutput:
         !channel ? "not_forwarded"
+          : delivery.assistant === "none" && source === "session_event" && channel.mode === "auto" ? "not_forwarded"
           : delivery.assistant === "none" ? "suppressed"
           : delivery.mode === "tool_only" ? "not_forwarded"
           : delivery.assistant === "caller-owned" ? "caller_managed"

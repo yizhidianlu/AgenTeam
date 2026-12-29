@@ -599,10 +599,12 @@ export function createBuiltinSessionEngine(): SessionEngine {
           allowLazySessionMaterialization: request.allowLazySessionMaterialization === true,
           sessionBirthOrigin: request.birthOrigin,
           queueId: request.queueId,
-          queueResponseModeOverride: request.independentTurn || request.inboxMeta ? 'turn' : 'realtime',
+          queueResponseModeOverride: 'turn',
           inputSource: 'inbox',
           beforeDispatch: request.beforeDispatch,
-          channelDelivery: SESSION_BOUND_CHANNEL_DELIVERY,
+          channelDelivery: request.beforeDispatch && 'mirrorToBoundChannel' in request.beforeDispatch
+            && request.beforeDispatch.mirrorToBoundChannel === true
+            ? SESSION_BOUND_CHANNEL_DELIVERY : injectedTurnChannelDelivery('none'),
         },
       );
       if (request.queuedMessageRecoveryQueueId && !result.error) {

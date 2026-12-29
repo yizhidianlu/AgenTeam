@@ -30,14 +30,30 @@ const COALESCABLE_EVENT_TYPES = new Set([
   'send.result',
   'watch.already_idle',
   'watch.completed',
-  'watch.error',
-  'network.return_unavailable',
 ]);
+
+// Mirror inbox/no_action.rs, including legacy wire spellings. A protected
+// result still owns an independent turn even when it cannot join a batch.
+function protection(message: PendingInboxMessage) {
+  const event: Record<string, unknown> = { ...message.sessionEvent };
+  const unsafeState = ['terminalStatus', 'terminal_status', 'terminalReason', 'finalState', 'state']
+    .some(key => /^(?:(?:turn[-_])?(?:error|failed|failure|stopped|aborted|blocked|cancelled|canceled)|waiting[-_]user[-_]action|(?:pending|waiting|awaiting)[-_]approval)$/i.test(String(event[key]).trim()));
+  return {
+    urgentOrError: message.urgentOrError || event.urgentOrError === true || unsafeState
+      || message.text.trimStart().startsWith('[ERROR ')
+      || event.type === 'watch.error' || event.type === 'network.return_unavailable'
+      || (event.status != null && String(event.status).trim().toLowerCase() !== 'ok')
+      || (event.error != null && (typeof event.error !== 'string' || !!event.error.trim()))
+      || !!String(event.errorCode ?? '').trim(),
+    hasGoalDependency: message.hasGoalDependency || event.hasGoalDependency === true || !!event.goalId,
+  };
+}
 
 /// Passive notifications only. Anything that owns per-event delivery
 /// bookkeeping or must surface as its own user-visible turn stays direct.
 export function isCoalescableInboxMessage(message: PendingInboxMessage): boolean {
-  return !message.replyBack && !message.networkReturn && !message.attachments?.length
+  const flags = protection(message);
+  return !flags.urgentOrError && !flags.hasGoalDependency && !message.replyBack && !message.networkReturn && !message.attachments?.length
     && isPassiveInboxResult(message);
 }
 
@@ -108,6 +124,9 @@ type AdmissionOptions = {
   hasInboxMeta?: boolean;
   hasDispatchGuard?: boolean;
   hasDedicatedDisplay?: boolean;
+  urgentOrError?: boolean;
+  hasGoalDependency?: boolean;
+  probeGoal?: (sessionId: string) => Promise<boolean>;
   hasChannelHandoff?: boolean;
   /** Monotonic deadline for the drain HTTP response. */
   deadline?: number;
@@ -135,6 +154,7 @@ export function resolveInboxCoalesceOptions(
 export class InboxEventCoalescer {
   private readonly config: Required<InboxCoalesceOptions>;
   private readonly batches = new Map<string, PendingBatch>();
+  private readonly probes = new Map<string, (dependent: boolean) => void>();
   private readonly tails = new Map<string, Promise<void>>();
 
   constructor(options: InboxCoalesceOptions = {}) {
@@ -154,6 +174,23 @@ export class InboxEventCoalescer {
   admit(admission: CoalescedInboxAdmission, options: AdmissionOptions = {}): Promise<DrainResponse> {
     const { message } = admission;
     const key = message.toSessionId;
+    // Never let a later urgent admission overtake a pending legacy Goal
+    // lookup. Settle the earlier item directly before admitting the new one.
+    this.probes.get(key)?.(true);
+    if (options.probeGoal && this.enabled && options.hasGoalDependency === undefined
+        && !options.urgentOrError && !options.hasInboxMeta && !options.hasDispatchGuard
+        && !options.hasChannelHandoff && !options.hasDedicatedDisplay && isCoalescableInboxMessage(message)) {
+      const probe = options.probeGoal;
+      return new Promise(resolve => {
+        const finish = (dependent: boolean) => {
+          if (this.probes.get(key) !== finish) return;
+          this.probes.delete(key);
+          resolve(this.admit(admission, { ...options, hasGoalDependency: dependent }));
+        };
+        this.probes.set(key, finish);
+        void probe(key).then(finish, () => finish(true));
+      });
+    }
     let batch = this.batches.get(key);
     // Only the first queue ID runs. Never lend its receipt authority across domains.
     if (batch && Boolean(batch.items[0].message.matterReceipt) !== Boolean(message.matterReceipt)) {
@@ -166,7 +203,10 @@ export class InboxEventCoalescer {
     const busy = batch?.busy ?? options.busy ?? false;
     const passive = isCoalescableInboxMessage(message) && !options.hasDispatchGuard
       && !options.hasDedicatedDisplay && !options.hasChannelHandoff;
+    const flags = protection(message);
     const decision = evaluate({
+      urgentOrError: options.urgentOrError || flags.urgentOrError,
+      hasGoalDependency: options.hasGoalDependency || flags.hasGoalDependency,
       kind: 'reply',
       nowMs: Date.now(),
       replyType: passive ? 'passive' : 'protected',
@@ -254,6 +294,7 @@ export class InboxEventCoalescer {
 
   /// Flush every open batch. Used on shutdown and by tests.
   async flushAll(): Promise<void> {
+    for (const finish of this.probes.values()) finish(true);
     await Promise.all(Array.from(new Set([...this.batches.keys(), ...this.tails.keys()])).map((key) => this.flush(key)));
   }
 

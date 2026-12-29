@@ -10,18 +10,46 @@ function nextFence(fence: string, trimmed: string): string {
   return marker?.startsWith(fence) && marker === trimmed ? '' : fence;
 }
 
+const edgeSpace = /[\s\u0085\u200b-\u200d\u2060]/u;
+function replyEnd(text: string, end = text.length): number {
+  while (end && edgeSpace.test(text[end - 1])) end--;
+  return end;
+}
+
+export function trimReply(text: string): string {
+  const end = replyEnd(text);
+  let start = 0;
+  while (start < end && edgeSpace.test(text[start])) start++;
+  return text.slice(start, end);
+}
+
+// Only a leading control word can own a short tail. Inline mentions and
+// fenced documents never start with that word.
+export function leadingReplyBody(text: string): string {
+  const input = trimReply(text);
+  const token = SILENT_REPLY_TOKENS.find(t => input.startsWith(t));
+  if (!token) return text;
+  const rest = input.slice(token.length);
+  if (token === 'NO_REPLY' && /^[a-zA-Z0-9_]/.test(rest)) return text;
+  const tail = trimReply(rest);
+  if (!tail) return '';
+  if (tail.length <= 6 && !/[\r\n\u0085\u2028\u2029]/.test(input) && !/[0-9/:?#@&=%]/.test(tail)
+      && (Array.from(tail).length <= 2 || /^[.,!;~…。！？，、；：～]{1,6}$/u.test(tail))) return '';
+  return tail;
+}
+
 /** Only the last unfinished line may be a prefix. Preserve all other whitespace. */
 export function stripTrailingSilentReply(text: string, streaming = false): string {
-  let end = text.trimEnd().length;
+  let end = replyEnd(text);
   let partial = streaming;
   let changed = false;
   while (end) {
     const start = text.lastIndexOf('\n', end - 1) + 1;
-    const line = text.slice(start, end).trimStart();
+    const line = trimReply(text.slice(start, end));
     if (!SILENT_REPLY_TOKENS.some(token => partial ? token.startsWith(line) : token === line)) break;
     changed = true;
     partial = false;
-    end = text.slice(0, start).trimEnd().length;
+    end = replyEnd(text, start);
   }
   if (!changed) return text;
   const body = text.slice(0, end);
@@ -31,7 +59,7 @@ export function stripTrailingSilentReply(text: string, streaming = false): strin
 }
 
 export function sanitizeAssistantChannelText(text: string): string {
-  return stripTrailingSilentReply(stripAssistantProtocolEnvelopes(text));
+  return leadingReplyBody(stripTrailingSilentReply(stripAssistantProtocolEnvelopes(text)));
 }
 
 const STREAMING_ENVELOPE_PREFIXES = [

@@ -23,8 +23,19 @@ describe('Channel handoff attachment intake', () => {
       expect(await channelHandoffImages(input, workspace, event)).toEqual([{ kind: 'inline_base64', name: 'image.png', mimeType: 'image/png', data: Buffer.from('owned image').toString('base64') }]);
       const outside = join(workspace, 'outside.png');
       await writeFile(outside, 'outside');
-      const link = join(directory, 'link.png');
-      await symlink(outside, link);
+      let link = join(directory, 'link.png');
+      try {
+        await symlink(outside, link);
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        // Windows without Developer Mode still supports directory junctions.
+        const foreign = join(workspace, 'foreign');
+        await mkdir(foreign);
+        await writeFile(join(foreign, 'outside.png'), 'outside');
+        const junction = join(directory, 'foreign');
+        await symlink(foreign, junction, 'junction');
+        link = join(junction, 'outside.png');
+      }
       input.attachments![0].path = link;
       await expect(channelHandoffImages(input, workspace, event)).rejects.toThrow('outside its event directory');
     } finally { await rm(workspace, { recursive: true, force: true }); }

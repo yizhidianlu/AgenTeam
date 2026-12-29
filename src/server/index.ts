@@ -12095,7 +12095,8 @@ description: >
             );
             return jsonResponse(meetingResult, meetingResult.accepted ? 200 : 409);
           }
-          const { handleInboxDrain, queuedWorkAttachmentsToImages } = await import('./inbox/drain-handler');
+          const { authorizeInboxMirror } = await import('./session-core/channel-delivery');
+          const { handleInboxDrain, queuedWorkAttachmentsToImages, taskInboxRequest } = await import('./inbox/drain-handler');
           // PRD 0.2.18 cross-review fix (CC): workspacePath comes from THIS
           // sidecar's session metadata. process.cwd() is app bundle / `/`, and
           // AGENTEAM_AGENT_DIR env is not reliable for sidecar-to-sidecar inbox.
@@ -12107,7 +12108,11 @@ description: >
               const inboxOrigin: SessionOrigin = { kind: 'session-inbox', surface: 'session_send' };
               if (options?.taskNotification) {
                 const { admitTaskNotification } = await import('./session-engine/task-notification');
-                return admitTaskNotification(engine, options.taskNotification, text, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd());
+                const event = options.taskNotification;
+                return admitTaskNotification({
+                  ...engine,
+                  enqueueInboxMessage: request => engine.enqueueInboxMessage(taskInboxRequest(request, event)),
+                }, event, text, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd());
               }
               let images: import('./runtimes/types').ImagePayload[] | undefined =
                 queuedWorkAttachmentsToImages(options?.attachments);
@@ -12118,6 +12123,7 @@ description: >
                 beforeDispatch = channelHandoffGuard(handoff, targetSessionId, getRuntimeSessionIdForRequest);
                 const validation = await beforeDispatch();
                 if (!validation.accepted) return { queued: false, error: validation.error };
+                authorizeInboxMirror(beforeDispatch);
                 const handoffImages = await channelHandoffImages(handoff, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(), eventId);
                 if (handoffImages.length > 0) images = [...(images ?? []), ...handoffImages];
               }
@@ -12143,7 +12149,20 @@ description: >
             injector,
             // Rotation advisory only fires at a real idle boundary; a busy
             // runtime keeps accumulating work and never interrupts it.
-            { isSessionBusy: () => engine.isBusy() },
+            {
+              isSessionBusy: () => engine.isBusy(),
+              // Older Rust transports omit the dependency bit. Goal views hide
+              // pendingWork, so conservatively bypass batching for any Goal.
+              hasGoalDependency: async sessionId => {
+                try {
+                  const query = new URLSearchParams({ sessionId });
+                  const result = await managementApi(`/api/goal/get?${query}`, 'GET', undefined, { timeoutMs: 500 });
+                  return result.ok !== true || result.goal !== null;
+                } catch {
+                  return true;
+                }
+              },
+            },
           );
           const response = jsonResponse(result, result.accepted ? 200 : 409);
           if (result.mergedReceipt) response.headers.set('X-AgenTeam-Receipt-Merged', '1');

@@ -29,6 +29,67 @@ fn plain(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+fn space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}')
+}
+
+pub(super) fn leading_body(text: &str) -> &str {
+    let input = text.trim_matches(space);
+    let rest = if let Some(rest) = input.strip_prefix("<NO_REPLY>") {
+        rest
+    } else if let Some(rest) = input.strip_prefix("NO_REPLY") {
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return text;
+        }
+        rest
+    } else {
+        return text;
+    };
+    let tail = rest.trim_matches(space);
+    if !input.contains(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        && !tail.contains(|c: char| c.is_ascii_digit() || "/:?#@&=%".contains(c))
+        && (tail.chars().take(3).count() <= 2
+            || (tail.chars().take(7).count() <= 6
+                && tail.chars().all(|c| ".,!;~…。！？，、；：～".contains(c))))
+    {
+        return "";
+    }
+    tail
+}
+
+pub(super) fn pending_prefix(text: &str) -> bool {
+    let input = text.trim_start_matches(space);
+    ["NO_REPLY", "<NO_REPLY>"].iter().any(|token| {
+        token.starts_with(input)
+            || input
+                .strip_prefix(token)
+                .is_some_and(|tail| tail.len() <= 16 && leading_body(input).is_empty())
+    })
+}
+
+pub(super) fn needs_more_blocks(text: &str) -> bool {
+    if pending_prefix(text) {
+        return true;
+    }
+    if !text.contains("```") && !text.contains("~~~") {
+        return false;
+    }
+    let mut fence = "";
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let width = match trimmed.as_bytes().first() {
+            Some(c @ (b'`' | b'~')) => trimmed.bytes().take_while(|b| b == c).count(),
+            _ => 0,
+        };
+        if fence.is_empty() && width >= 3 {
+            fence = &trimmed[..width];
+        } else if trimmed.starts_with(fence) && width == trimmed.len() {
+            fence = "";
+        }
+    }
+    !fence.is_empty()
+}
+
 pub(crate) fn sanitize_assistant_channel_text(text: &str) -> String {
     if !text.contains('<') && !text.contains("&lt;") && !text.contains("NO_REPLY") {
         return text.to_owned();
@@ -121,7 +182,7 @@ pub(crate) fn sanitize_assistant_channel_text(text: &str) -> String {
     // protects the entire suffix, including shorter nested marker runs.
     if fence.is_empty() {
         while let Some(line) = kept.last() {
-            match line.trim() {
+            match line.trim_matches(space) {
                 "" => {}
                 "<NO_REPLY>" | "NO_REPLY" => changed = true,
                 _ => break,
@@ -129,11 +190,12 @@ pub(crate) fn sanitize_assistant_channel_text(text: &str) -> String {
             kept.pop();
         }
     }
-    if changed {
+    let visible = if changed {
         kept.join("\n").trim_end().to_owned()
     } else {
         text.to_owned()
-    }
+    };
+    leading_body(&visible).to_owned()
 }
 
 pub(crate) fn channel_body(text: &str) -> String {
@@ -144,7 +206,12 @@ pub(crate) fn channel_body(text: &str) -> String {
     if body != text {
         crate::ulog_warn!(
             "[im-outbound] reason={} before={} after={}",
-            if body.is_empty() {
+            if body.is_empty()
+                && leading_body(text).is_empty()
+                && !matches!(text.trim_matches(space), "NO_REPLY" | "<NO_REPLY>")
+            {
+                "no_reply_tail_glitch"
+            } else if body.is_empty() {
                 "suppressed"
             } else {
                 "protocol_removed"
@@ -158,6 +225,19 @@ pub(crate) fn channel_body(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn silent_golden() {
+        let cases: Vec<(Vec<String>, String)> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/silent-reply-golden.json"
+        ))
+        .unwrap();
+        let mismatches: Vec<_> = cases
+            .into_iter()
+            .filter(|(blocks, want)| super::channel_body(&blocks.concat()) != *want)
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
     #[test]
     fn protocol_leak_parity() {
         let cases: Vec<(String, String)> = serde_json::from_str(include_str!(

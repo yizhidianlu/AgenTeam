@@ -323,3 +323,37 @@ describe('mergeCoalescedPrompts', () => {
     );
   });
 });
+
+it.each([
+  { type: 'watch.error' }, { type: 'network.return_unavailable' },
+  { status: 'error' }, { terminalStatus: 'failed' }, { terminalReason: 'turn_failed' },
+  { state: 'waiting_user_action' }, { errorCode: 'denied' }, { hasGoalDependency: true },
+])('never batches protected events %j', flags => {
+  const sessionEvent = { type: 'send.result', targetSessionId: 'parent-1', ...flags } as PendingInboxMessage['sessionEvent'];
+  expect(isCoalescableInboxMessage(makeMessage({ sessionEvent }))).toBe(false);
+});
+
+it('flushes the pending batch before a Goal dependency without advancing timers', async () => {
+  vi.useFakeTimers();
+  try {
+    const coalescer = new InboxEventCoalescer({ quietMs: 500 });
+    const inject = vi.fn(async () => ({ queued: false }));
+    const first = coalescer.admit(makeAdmission(makeMessage(), 'first', inject));
+    const next = coalescer.admit(makeAdmission(makeMessage({ messageId: 'goal' }), 'goal', inject),
+      { hasGoalDependency: true });
+    await Promise.all([first, next]);
+    expect(inject.mock.calls).toEqual([['first'], ['goal']]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('never lets a stalled Goal lookup delay or reorder an error', async () => {
+  const coalescer = new InboxEventCoalescer({ quietMs: 500 });
+  const inject = vi.fn(async () => ({ queued: false }));
+  const first = coalescer.admit(makeAdmission(makeMessage(), 'first', inject),
+    { probeGoal: () => new Promise<boolean>(() => {}) });
+  const next = coalescer.admit(makeAdmission(makeMessage({ text: '[ERROR x]' }), 'error', inject));
+  await Promise.all([first, next]);
+  expect(inject.mock.calls).toEqual([['first'], ['error']]);
+});

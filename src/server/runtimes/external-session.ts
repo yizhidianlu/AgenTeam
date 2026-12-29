@@ -2332,7 +2332,7 @@ async function prepareExternalChannelInput(text: string, context: ExternalSendCo
 
 function decoratePreparedExternalChannelInput(text: string, context: ExternalSendContext): string {
   if (!context.channelSnapshot) return text;
-  const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner);
+  const source = channelInputSource(context.analyticsSource ?? context.scenario.type, context.requestId, context.analyticsOrigin, context.turnOwner, !!(context.inboxInput || context.inboxMeta));
   const inbound = getExternalChannelInbound(context.requestId);
   return decorateChannelQuery(text, channelContextForInput(context.channelSnapshot, context.channelDelivery, source, inbound),
     desktopQueryOwnsEnvelope(context.desktopQuery) || !!context.channelPrimaryReminder || context.analyticsOrigin?.kind === 'session-inbox' || context.analyticsOrigin?.surface === 'task_notification');

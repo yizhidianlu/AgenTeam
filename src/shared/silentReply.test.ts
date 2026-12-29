@@ -1,3 +1,6 @@
+import golden from '../../tests/fixtures/silent-reply-golden.json';
+import { joinAssistantTextBlocks, sanitizeAssistantChannelText } from './silentReply';
+
 import { describe, expect, it } from 'vitest';
 import {
   isSilentAssistantReplyPrefix,
@@ -38,3 +41,12 @@ describe('shared silentReply sentinel predicates', () => {
     expect(isSilentAssistantReplyPrefix('你好')).toBe(false);
   });
 });
+
+for (const [blocks, expected] of golden as [string[], string][]) {
+  it(`sanitizes ${JSON.stringify(blocks)}`, () => {
+    expect(sanitizeAssistantChannelText(blocks.join(''))).toBe(expected);
+    expect(sanitizeAssistantChannelText(joinAssistantTextBlocks(blocks))).toBe(expected);
+    expect(sanitizeAssistantChannelText(joinAssistantTextBlocks(blocks, '\n\n'))).toBe(expected);
+    expect(isSilentAssistantReplyText(blocks.join(''))).toBe(!expected);
+  });
+}

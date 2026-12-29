@@ -183,6 +183,15 @@ describe('silent <NO_REPLY> sentinel hiding (timeline & streaming)', () => {
     expect(document.querySelector('[data-message-id="stream-1"]')).toHaveTextContent('<NO_REPLY> 是静默协议标签');
   });
 
+  it.each(['金', '。', 'ok'])('suppresses split sentinel tail %s and retains tool history', tail => {
+    const blocks = ['<NO_', 'REPLY>', tail].map(text => ({ type: 'text' as const, text }));
+    const { container, rerender } = render(<Message message={makeAssistantMessage('split', blocks)} />);
+    expect(container).toBeEmptyDOMElement();
+    rerender(<Message message={makeAssistantMessage('split', [tool('x'), ...blocks])} />);
+    expect(container).not.toHaveTextContent('NO_REPLY');
+    expect(screen.getByRole('button', { expanded: false })).toBeInTheDocument();
+  });
+
   const marker = { type: 'text' as const, text: '<NO_REPLY>' };
   const tool = (id: string) => ({ type: 'tool_use' as const, tool: { id, name: 'Read', input: {}, streamIndex: 0 } });
 

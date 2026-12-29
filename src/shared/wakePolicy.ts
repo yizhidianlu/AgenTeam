@@ -29,6 +29,8 @@ export interface WakeInput {
   blocked?: boolean;
   replyType?: string;
   hasInboxMeta?: boolean;
+  urgentOrError?: boolean;
+  hasGoalDependency?: boolean;
   pendingCount?: number;
   windowAgeMs?: number;
   maxWaitMs?: number;
@@ -53,7 +55,7 @@ function reply(i: WakeInput) {
   const max = Math.min(i.maxWaitMs ?? defaults.maxWaitMs, inbox.hardLimitMs, 15000);
   const left = Math.max(0, max - (i.windowAgeMs ?? 0));
   const pending = i.pendingCount ?? 0;
-  if (i.hasInboxMeta || i.replyType !== 'passive' || max === 0 ||
+  if (i.urgentOrError || i.hasGoalDependency || i.hasInboxMeta || i.replyType !== 'passive' || max === 0 ||
       (i.remainingMs !== undefined && i.remainingMs - (i.reserveMs ?? 0) < left)) {
     return { action: 'direct', flushPendingBefore: pending > 0 } as const;
   }

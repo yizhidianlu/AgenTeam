@@ -349,7 +349,7 @@ impl ChannelOwner {
             "version":1,"type":"task.result","eventId":attempt,"createdAt":chrono::Utc::now().to_rfc3339(),
             "sourceSessionId":delivery.execution_session_id,"targetSessionId":peer.session_id,
             "taskId":task_id,"deliveryId":delivery.id,"attemptId":attempt,
-            "conversation":address,"title":delivery.title,"payload":delivery.result,
+            "conversation":address,"independentTurn":true,"title":delivery.title,"payload":delivery.result,
             "statusOnly":status_only,"sameSession":false
         }));
         Ok(NotificationDeliveryOutcome::Inbox(
