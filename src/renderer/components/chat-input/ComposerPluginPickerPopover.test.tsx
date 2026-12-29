@@ -13,7 +13,10 @@ import {
 
 const mocks = vi.hoisted(() => ({
   fetchUnifiedPlugins: vi.fn(),
+  resource: vi.fn(),
 }));
+
+vi.mock('@/hooks/useBrowserResourceStatus', () => ({ useBrowserResourceStatus: mocks.resource }));
 
 vi.mock('@/features/account/useAccount', () => ({
   useAccount: () => ({ status: { state: 'signedIn', teams: [{ slug: 'eent' }] } }),
@@ -128,6 +131,7 @@ function renderPicker(props: Omit<ComposerPluginPickerPopoverProps, 'open' | 'on
 
 describe('ComposerPluginPickerPopover', () => {
   beforeEach(async () => {
+    mocks.resource.mockReset();
     vi.clearAllMocks();
     await i18n.changeLanguage('zh-CN');
     mocks.fetchUnifiedPlugins.mockResolvedValue({ success: true, plugins: PLUGINS });
@@ -255,6 +259,26 @@ describe('ComposerPluginPickerPopover', () => {
 
     await user.click(within(panel).getByRole('button', { name: '恢复团队配置' }));
     await waitFor(() => expect(onReset).toHaveBeenCalledOnce());
+  });
+
+  it('shows browser intent while the kernel is missing and allows disabling it', async () => {
+    mocks.resource.mockReturnValue({ state: 'never_installed' });
+    mocks.fetchUnifiedPlugins.mockResolvedValue({ success: true, plugins: [
+      plugin({ id: 'browser', name: '浏览器自动化', origin: 'official', category: 'official',
+        setup: { authKind: 'binary_download' } }),
+    ] });
+    const onToggle = vi.fn(async () => ({ ok: true }));
+    renderPicker({ config: { mode: 'session', agentId: 'agent-1', onToggle } });
+    const row = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>('[data-plugin-row="browser"]');
+      expect(element).toBeTruthy();
+      return element!;
+    });
+    const toggle = within(row).getByRole('switch');
+    expect(within(row).getByText('需配置')).toBeVisible();
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await userEvent.click(toggle);
+    expect(onToggle).toHaveBeenCalledWith('browser', false);
   });
 
   it('shares readiness status across entries, excludes needs_config from the enabled count, and keeps its switch off', async () => {

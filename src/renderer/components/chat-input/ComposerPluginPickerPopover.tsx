@@ -28,6 +28,7 @@ import { isBrowserResourceReady } from '../../../shared/browserTools';
 import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { isLiteraturePluginId } from '../../../shared/literatureConfig';
 import {
+  OFFICIAL_BROWSER_PLUGIN_ID,
   OFFICIAL_PLUGIN_SPECS,
   resolvePluginOverrideState,
   resolveUnifiedPluginDisplayStatus,
@@ -536,7 +537,7 @@ export function ComposerPluginPickerPopover({
                 {activePlugins.map((plugin) => {
                   const enabled = isEnabled(plugin);
                   const displayStatus = displayStatusFor(plugin);
-                  const needsConfig = displayStatus === 'needs_config';
+                  const needsConfig = displayStatus === 'needs_config' && plugin.id !== OFFICIAL_BROWSER_PLUGIN_ID;
                   const status = statusFor(plugin, enabled, displayStatus);
                   const readOnly = isReadOnlyForRuntime(plugin, canManageExtensions);
                   const pending = pendingId === plugin.id;
