@@ -618,6 +618,7 @@ class AntigravitySession implements RuntimeProcess {
 
   private retireChild() {
     if (this.retirement) return this.retirement;
+    this.earlyCommands = undefined;
     const child = this.child;
     const connection = this.connection;
     this.retired = true;
@@ -674,17 +675,31 @@ class AntigravitySession implements RuntimeProcess {
     this.recycle = (async () => {
       await this.retireChild();
       if (this.closing || this.exited) throw new Error("Antigravity CLI 正在停止");
+      this.earlyCommands = undefined;
       this.restoring = true;
+      let restored = false;
       try {
         await this.resumeChild(target);
         if (this.connection.signal.aborted || this.closing) throw new Error("Antigravity CLI 已退出");
         this.needsQuotaRecycle = false;
         this.restoreTarget = undefined;
+        restored = true;
       } catch (error) {
+        this.earlyCommands = undefined;
         await this.retireChild();
         throw error;
       } finally {
         this.restoring = false;
+        const pending = this.takeEarlyCommands();
+        if (
+          restored
+          && !this.closing
+          && !this.exited
+          && !this.retired
+          && pending?.sessionId === this.sessionId
+        ) {
+          this.publishCommands(pending.update);
+        }
       }
     })().finally(() => { this.recycle = undefined; });
     return this.recycle;
@@ -718,6 +733,11 @@ class AntigravitySession implements RuntimeProcess {
       { sessionUpdate: "available_commands_update" }
     >;
   };
+  private takeEarlyCommands() {
+    const pending = this.earlyCommands;
+    this.earlyCommands = undefined;
+    return pending;
+  }
   private turnKind: 'prompt' | 'continuation' | null = null;
   private canContinue = false;
   private readonly childLaunches = new Set<string>();
@@ -786,10 +806,9 @@ class AntigravitySession implements RuntimeProcess {
     const app = new ClientApp();
     app.onNotification("session/update", ({ params }) => {
       if (stale()) return;
-      if (this.restoring && params.update.sessionUpdate !== "config_option_update") return;
       if (
         params.update.sessionUpdate === "available_commands_update" &&
-        !this.initialized
+        (!this.initialized || this.restoring)
       ) {
         this.earlyCommands = {
           sessionId: params.sessionId,
@@ -797,6 +816,7 @@ class AntigravitySession implements RuntimeProcess {
         };
         return;
       }
+      if (this.restoring && params.update.sessionUpdate !== "config_option_update") return;
       if (!this.initialized && params.update.sessionUpdate === "config_option_update"
         && params.sessionId !== this.sessionId) {
         this.openingConfig.set(params.sessionId, params.update.configOptions);
@@ -2994,6 +3014,7 @@ export class AntigravityRuntime implements AgentRuntime {
   async stopSession(process: RuntimeProcess, reason: "stop" | "failure" = "stop") {
     const s = session(process);
     s.closing = true;
+    s.earlyCommands = undefined;
     s.catalogEvents.dispatchEvent(new Event("ready"));
     try {
       if (await s.stopRecycling()) {

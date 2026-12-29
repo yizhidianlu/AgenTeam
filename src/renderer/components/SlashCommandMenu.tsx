@@ -201,3 +201,19 @@ export function mergeSdkSlashCommands(
 ): SlashCommand[] {
     return appendUniqueSlashCommands(localCommands, sdkCommands, 'sdk');
 }
+
+/**
+ * Merge runtime-native slash commands (e.g. Antigravity ACP) ahead of local
+ * workspace/global custom commands and skills.
+ *
+ * Native commands win on name collisions and keep `source: 'sdk'` so the menu
+ * displays the runtime badge, while non-colliding local commands and skills
+ * retain their original `custom` / `skill` provenance.
+ */
+export function mergeNativePrioritySlashCommands(
+    nativeCommands: SlashCommand[],
+    localCommands: SlashCommand[],
+): SlashCommand[] {
+    const normalizedNative = appendUniqueSlashCommands([], nativeCommands, 'sdk');
+    return appendUniqueSlashCommands(normalizedNative, localCommands);
+}

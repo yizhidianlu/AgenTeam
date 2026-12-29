@@ -10853,3 +10853,229 @@ describe('Antigravity #135 message-snapshot recoverable process lifecycle retry'
     harness.runtime.allowStop();
   });
 });
+
+describe('Antigravity slash command & skill execution (#140)', () => {
+  function writeProjectCommand(workspacePath: string, name: string, content: string) {
+    const dir = join(workspacePath, '.claude', 'commands');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.md`), content, 'utf8');
+  }
+
+  function writeGlobalCommand(home: string, name: string, content: string) {
+    const dir = join(home, '.agenteam', 'commands');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.md`), content, 'utf8');
+  }
+
+  function writeProjectSkill(workspacePath: string, folder: string, content: string) {
+    const dir = join(workspacePath, '.claude', 'skills', folder);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), content, 'utf8');
+  }
+
+  function writeGlobalSkill(home: string, folder: string, content: string) {
+    const dir = join(home, '.agenteam', 'skills', folder);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), content, 'utf8');
+  }
+
+  it('expands project/global custom commands with $ARGUMENTS and trailing Arguments fallback', async () => {
+    const harness = await createHarness(
+      [
+        { kind: 'success', text: 'ok1' },
+        { kind: 'success', text: 'ok2' },
+      ],
+      { runtimeType: 'antigravity' },
+    );
+    const workspacePath = join(harness.home, 'workspace');
+    writeProjectCommand(
+      workspacePath,
+      'BOOTSTRAP',
+      '---\ndescription: Init project\n---\nBootstrap workspace for $ARGUMENTS now.',
+    );
+    writeGlobalCommand(
+      harness.home,
+      'GLOBAL_CMD',
+      '---\ndescription: Global command\n---\nRun global checklist.',
+    );
+
+    const first = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-cmd', workspacePath, '/BOOTSTRAP alpha-team'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const second = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-cmd', workspacePath, '/GLOBAL_CMD extra info'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(second.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    expect(harness.runtime.sentMessages[0]).toBe(
+      'Bootstrap workspace for alpha-team now.',
+    );
+    expect(harness.runtime.sentMessages[1]).toBe(
+      'Run global checklist.\n\nArguments:\nextra info',
+    );
+  });
+
+  it('expands enabled project/global skills and manual skills while ignoring disabled skills, and prefers command over same-named skill', async () => {
+    const harness = await createHarness(
+      [
+        { kind: 'success', text: 'ok1' },
+        { kind: 'success', text: 'ok2' },
+        { kind: 'success', text: 'ok3' },
+        { kind: 'success', text: 'ok4' },
+      ],
+      { runtimeType: 'antigravity' },
+    );
+    const workspacePath = join(harness.home, 'workspace');
+    writeProjectSkill(
+      workspacePath,
+      'proj-skill',
+      '---\nname: proj-skill\ndescription: Project skill\n---\nExecute project skill on $ARGUMENTS.',
+    );
+    writeGlobalSkill(
+      harness.home,
+      'manual-skill',
+      '---\nname: manual-skill\ndescription: Manual skill\ndisable-model-invocation: true\n---\nManual skill body.',
+    );
+    writeGlobalSkill(
+      harness.home,
+      'disabled-skill',
+      '---\nname: disabled-skill\ndescription: Disabled skill\n---\nShould never expand.',
+    );
+    // Disable disabled-skill globally via skills-config.json.
+    writeFileSync(
+      join(harness.home, '.agenteam', 'skills-config.json'),
+      JSON.stringify({ disabled: ['disabled-skill'] }),
+      'utf8',
+    );
+
+    // Same-named command and skill: command must win (Codex semantics).
+    writeProjectCommand(workspacePath, 'same-name', 'Command body wins.');
+    writeProjectSkill(
+      workspacePath,
+      'same-name',
+      '---\nname: same-name\ndescription: Shadowed skill\n---\nSkill body loses.',
+    );
+
+    const r1 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-skill', workspacePath, '/proj-skill target-x'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r1.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const r2 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-skill', workspacePath, '/manual-skill'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r2.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const r3 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-skill', workspacePath, '/disabled-skill'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r3.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const r4 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-skill', workspacePath, '/same-name'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r4.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    expect(harness.runtime.sentMessages[0]).toBe(
+      'Execute project skill on target-x.',
+    );
+    expect(harness.runtime.sentMessages[1]).toBe('Manual skill body.');
+    expect(harness.runtime.sentMessages[2]).toBe('/disabled-skill');
+    expect(harness.runtime.sentMessages[3]).toBe('Command body wins.');
+  });
+
+  it('never intercepts Antigravity native commands (static fallback or live runtime_commands) or ordinary text', async () => {
+    const harness = await createHarness(
+      [
+        { kind: 'success', text: 'ok1' },
+        { kind: 'success', text: 'ok2' },
+        { kind: 'success', text: 'ok3' },
+        { kind: 'success', text: 'ok4' },
+        { kind: 'success', text: 'ok5' },
+      ],
+      { runtimeType: 'antigravity' },
+    );
+    const workspacePath = join(harness.home, 'workspace');
+    // Conflicting custom commands named like native commands must NOT hijack native commands.
+    writeProjectCommand(workspacePath, 'plan', 'Shadowed custom plan');
+    writeProjectCommand(workspacePath, 'grill-me', 'Shadowed custom grill-me');
+    writeProjectCommand(workspacePath, 'live-native', 'Shadowed live native');
+
+    const r1 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-guard', workspacePath, '/plan design auth'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r1.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    // Emit live native command `live-native` from Antigravity runtime.
+    (
+      harness.runtime as unknown as {
+        emit(event: UnifiedEvent): void;
+      }
+    ).emit({
+      kind: 'runtime_commands',
+      commands: [{ name: 'live-native', description: 'Live native command', source: 'sdk' }],
+    });
+
+    const r2 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-guard', workspacePath, '/compact'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r2.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const r3 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-guard', workspacePath, '/grill-me now'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r3.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const r4 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-guard', workspacePath, '/live-native foo'),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r4.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    const multiline = 'Please inspect /BOOTSTRAP and /usr/local/bin\nSecond line';
+    const r5 = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('agy-140-guard', workspacePath, multiline),
+      model: 'gemini-4-neon',
+      permissionMode: 'auto',
+    });
+    await expect(r5.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+
+    expect(harness.runtime.sentMessages[0]).toBe('/plan design auth');
+    expect(harness.runtime.sentMessages[1]).toBe('/compact');
+    expect(harness.runtime.sentMessages[2]).toBe('/grill-me now');
+    expect(harness.runtime.sentMessages[3]).toBe('/live-native foo');
+    expect(harness.runtime.sentMessages[4]).toBe(multiline);
+  });
+});

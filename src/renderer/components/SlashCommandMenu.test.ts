@@ -3,6 +3,7 @@ import type { SlashCommand } from '../../shared/slashCommands';
 import {
   filterAndSortCommands,
   mergeLocalSlashCommands,
+  mergeNativePrioritySlashCommands,
   mergeSdkSlashCommands,
 } from './SlashCommandMenu';
 
@@ -114,5 +115,25 @@ describe('slash command source merging', () => {
       name: '中文 总结',
       invocationName: '中文-总结',
     })]);
+  });
+
+  it('prefers native commands on collision while preserving custom/skill provenance for non-colliding local entries', () => {
+    const native = [
+      { ...cmd('/plan', 'sdk'), description: 'Native plan' },
+      { ...cmd('compact', 'sdk'), description: 'Native compact' },
+    ];
+    const local = [
+      { ...cmd('plan', 'skill'), description: 'Local plan skill' },
+      { ...cmd('BOOTSTRAP', 'custom'), description: 'Project command' },
+      { ...cmd('literature', 'skill'), description: 'Global skill' },
+    ];
+    const out = mergeNativePrioritySlashCommands(native, local);
+
+    expect(out.map(({ name, source, description }) => ({ name, source, description }))).toEqual([
+      { name: 'plan', source: 'sdk', description: 'Native plan' },
+      { name: 'compact', source: 'sdk', description: 'Native compact' },
+      { name: 'BOOTSTRAP', source: 'custom', description: 'Project command' },
+      { name: 'literature', source: 'skill', description: 'Global skill' },
+    ]);
   });
 });

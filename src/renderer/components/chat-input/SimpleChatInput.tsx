@@ -43,6 +43,7 @@ import SlashCommandMenu, {
   type SlashCommand,
   filterAndSortCommands,
   mergeLocalSlashCommands,
+  mergeNativePrioritySlashCommands,
   mergeSdkSlashCommands,
 } from '../SlashCommandMenu';
 import {
@@ -902,7 +903,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   );
   const mergedSlashCommands = useMemo(
     () => withClientActionCommands(
-      mergeSdkSlashCommands(runtime === 'antigravity' ? [] : runtimeVisibleSlashCommands, runtimeVisibleSdkSlashCommands),
+      runtime === 'antigravity'
+        ? mergeNativePrioritySlashCommands(runtimeVisibleSdkSlashCommands, runtimeVisibleSlashCommands)
+        : mergeSdkSlashCommands(runtimeVisibleSlashCommands, runtimeVisibleSdkSlashCommands),
       clientActionsEnabled,
       clientActionSlashCommands ?? [],
     ),
