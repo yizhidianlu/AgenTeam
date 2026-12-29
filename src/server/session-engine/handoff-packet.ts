@@ -1,5 +1,6 @@
 import type { SessionMessage, SessionMetadata } from '../types/session';
 import { projectSessionTextMessage, type SessionTextMessage } from '../session-text-message';
+import { isAutomationHistoryOrigin, isLegacyImChannelSource } from '../../shared/session-origin';
 
 export const MAX_HANDOFF_PACKET_BYTES = 4096;
 
@@ -85,27 +86,53 @@ export function validateCustomHandoffPacket(
  */
 export function validateHandoffEligibility(
   meta: SessionMetadata,
-  options?: { boundEmployeeId?: string | null },
+  options?: { boundEmployeeId?: string | null; employeeIdVerified?: boolean },
 ): HandoffEligibilityResult {
-  const isImChannel =
-    meta.origin?.kind === 'agent-channel'
+  const originKind = meta.origin?.kind;
+  const isNonDesktopOrigin = Boolean(
+    originKind && originKind !== 'desktop' && originKind !== 'unknown',
+  );
+  const isImOrNonDesktop =
+    isNonDesktopOrigin
+    || isAutomationHistoryOrigin(meta.origin, meta)
     || meta.sessionKind === 'meeting'
-    || (typeof meta.source === 'string' && meta.source !== 'desktop');
-  if (isImChannel) {
+    || isLegacyImChannelSource(meta.source)
+    || (typeof meta.source === 'string' && meta.source.trim().length > 0 && meta.source !== 'desktop');
+  if (isImOrNonDesktop) {
     return {
       allowed: false,
       code: 'HANDOFF_UNSUPPORTED',
-      error: 'IM channel or group sessions do not support manual offline handoff.',
+      error: 'IM channel, automation, or group sessions do not support manual offline handoff.',
     };
   }
 
-  const employeeId = meta.employeeId?.trim() || options?.boundEmployeeId?.trim();
-  if (employeeId) {
+  const boundEmployeeId = options?.boundEmployeeId?.trim();
+  if (boundEmployeeId) {
     return {
       allowed: false,
       code: 'HANDOFF_UNSUPPORTED',
       error: 'Fixed employee sessions do not support manual offline handoff.',
     };
+  }
+
+  if (!options?.employeeIdVerified) {
+    const rawMetaEmployeeId = meta.employeeId?.trim();
+    if (
+      rawMetaEmployeeId
+      && (
+        rawMetaEmployeeId.startsWith('emp-')
+        || (
+          rawMetaEmployeeId !== meta.id.trim()
+          && rawMetaEmployeeId !== meta.continuationOf?.sessionId?.trim()
+        )
+      )
+    ) {
+      return {
+        allowed: false,
+        code: 'HANDOFF_UNSUPPORTED',
+        error: 'Fixed employee sessions do not support manual offline handoff.',
+      };
+    }
   }
 
   return { allowed: true };

@@ -4481,13 +4481,19 @@ async function main() {
         if (!match) {
           return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
         }
-        const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
-        const { handleHandoffPreviewRequest } = await import('./session-engine/handoff-routes');
+        const { findEmployeeByActiveSessionId, getEmployeeById } = await import('./employees/employee-store');
+        const { handleHandoffPreviewRequest, resolveBoundFixedEmployeeId } = await import('./session-engine/handoff-routes');
         const result = await handleHandoffPreviewRequest(match[1], {
           getSessionData,
           isHistoryVisibleSession,
-          findBoundEmployeeId: async (id) =>
-            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
+          employeeIdVerified: true,
+          findBoundEmployeeId: async (_id, meta) =>
+            meta
+              ? resolveBoundFixedEmployeeId(meta, {
+                  findByActiveSessionId: (sid) => findEmployeeByActiveSessionId(sid, { readOnly: true }),
+                  getById: (eid) => getEmployeeById(eid, { readOnly: true }),
+                })
+              : undefined,
         });
         return jsonResponse(result.body, result.status);
       }
@@ -4502,13 +4508,19 @@ async function main() {
           return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
         }
         const rawBodyText = await request.text();
-        const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
-        const { handleHandoffCreateRequest } = await import('./session-engine/handoff-routes');
+        const { findEmployeeByActiveSessionId, getEmployeeById } = await import('./employees/employee-store');
+        const { handleHandoffCreateRequest, resolveBoundFixedEmployeeId } = await import('./session-engine/handoff-routes');
         const result = await handleHandoffCreateRequest(match[1], rawBodyText, {
           getSessionData,
           isHistoryVisibleSession,
-          findBoundEmployeeId: async (id) =>
-            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
+          employeeIdVerified: true,
+          findBoundEmployeeId: async (_id, meta) =>
+            meta
+              ? resolveBoundFixedEmployeeId(meta, {
+                  findByActiveSessionId: (sid) => findEmployeeByActiveSessionId(sid, { readOnly: true }),
+                  getById: (eid) => getEmployeeById(eid, { readOnly: true }),
+                })
+              : undefined,
           continuationBirthFields,
           createSession,
           publishSessionForHandoff,
