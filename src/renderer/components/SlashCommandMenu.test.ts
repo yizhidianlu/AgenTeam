@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import type { SlashCommand } from '../../shared/slashCommands';
 import {
+  ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS,
   filterAndSortCommands,
+  filterAntigravityLocalSlashCommands,
   mergeLocalSlashCommands,
   mergeNativePrioritySlashCommands,
   mergeSdkSlashCommands,
@@ -134,6 +136,34 @@ describe('slash command source merging', () => {
       { name: 'compact', source: 'sdk', description: 'Native compact' },
       { name: 'BOOTSTRAP', source: 'custom', description: 'Project command' },
       { name: 'literature', source: 'skill', description: 'Global skill' },
+    ]);
+  });
+
+  it('locks Antigravity fallback native slash command list and filters exact reserved / case-insensitive native collisions', () => {
+    expect([...ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS].sort()).toEqual([
+      'boost',
+      'browser',
+      'compact',
+      'goal',
+      'grill-me',
+      'learn',
+      'loop',
+      'plan',
+      'schedule',
+      'teamwork',
+    ]);
+
+    const filtered = filterAntigravityLocalSlashCommands([
+      cmd('Review', 'custom'),
+      cmd('review', 'skill'),
+      cmd('init', 'skill'),
+      cmd('Plan', 'custom'),
+      cmd('COMPACT', 'skill'),
+      cmd('BOOTSTRAP', 'custom'),
+    ]);
+    expect(filtered.map(({ name, source }) => ({ name, source }))).toEqual([
+      { name: 'Review', source: 'custom' },
+      { name: 'BOOTSTRAP', source: 'custom' },
     ]);
   });
 });

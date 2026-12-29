@@ -810,6 +810,9 @@ class AntigravitySession implements RuntimeProcess {
         params.update.sessionUpdate === "available_commands_update" &&
         (!this.initialized || this.restoring)
       ) {
+        if (this.restoring && params.sessionId !== this.sessionId) {
+          return;
+        }
         this.earlyCommands = {
           sessionId: params.sessionId,
           update: params.update,

@@ -823,10 +823,12 @@ async function currentClaudeLaunchKey(
 // Store only selection intent. Resolve definitions and credentials from the
 // current Product catalog when creating or replacing the native session.
 let antigravityMcpIds: string[] | null = null;
-// Static fallback of known Antigravity native slash commands so user-defined
-// commands/skills never hijack native slash commands even before the live
-// `runtime_commands` snapshot arrives.
-const ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS = new Set<string>([
+// Authoritative backend static fallback of known Antigravity ACP native slash
+// commands (from upstream `available_commands_update`). Prevents user-defined
+// commands/skills from hijacking native slash commands before the live
+// `runtime_commands` snapshot arrives. Mirrored in
+// `src/renderer/components/SlashCommandMenu.tsx` (kept in sync by tests).
+export const ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS: ReadonlySet<string> = new Set<string>([
   'compact',
   'plan',
   'grill-me',
@@ -855,7 +857,6 @@ function expandAntigravitySlashInvocation(
   const normalizedRequested = requested.toLowerCase();
   if (
     isReservedSlashCommandName(requested)
-    || isReservedSlashCommandName(normalizedRequested)
     || ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS.has(normalizedRequested)
     || liveNativeCommands.has(normalizedRequested)
   ) {

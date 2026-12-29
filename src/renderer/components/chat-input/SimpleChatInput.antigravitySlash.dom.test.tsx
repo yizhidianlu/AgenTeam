@@ -217,4 +217,34 @@ describe('SimpleChatInput Antigravity slash command menu (#140)', () => {
     expect(screen.getByText('Local deploy command')).toBeInTheDocument();
     expect(screen.queryByText('SDK deploy command')).toBeNull();
   });
+
+  it('Antigravity menu-execution parity (#140 r1 P1-1): keeps Review visible, hides exact reserved review/init and fallback-native Plan before live native arrives', async () => {
+    render(
+      <SimpleChatInput
+        onSend={vi.fn(() => true)}
+        isLoading={false}
+        providerAvailable={true}
+        workspacePath="/workspace"
+        runtime="antigravity"
+        showBuiltinSdkSlashCommands={false}
+        workspaceSlashCommands={[
+          { name: 'review', description: 'Exact reserved review skill', source: 'skill', scope: 'project' },
+          { name: 'Review', description: 'Custom capitalized Review command', source: 'custom', scope: 'project' },
+          { name: 'init', description: 'Exact reserved init skill', source: 'skill', scope: 'user' },
+          { name: 'Plan', description: 'Custom Plan conflicting with fallback native', source: 'custom', scope: 'project' },
+        ]}
+        sdkSlashCommands={[]}
+        onSlashAction={vi.fn()}
+      />,
+    );
+
+    typeSlash();
+
+    await waitFor(() => {
+      expect(screen.getByText('/Review')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('/review')).toBeNull();
+    expect(screen.queryByText('/init')).toBeNull();
+    expect(screen.queryByText('/Plan')).toBeNull();
+  });
 });

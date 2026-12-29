@@ -11078,4 +11078,135 @@ describe('Antigravity slash command & skill execution (#140)', () => {
     expect(harness.runtime.sentMessages[3]).toBe('/live-native foo');
     expect(harness.runtime.sentMessages[4]).toBe(multiline);
   });
+
+  it('aligns reserved-name case sensitivity with Codex (expands Review, blocks exact review & fallback-native Plan), supports path args, empty/unreadable commands, sourceLocalId skill match, and clears live native commands across sessions (#140 r1)', async () => {
+    const harness = await createHarness(
+      [
+        { kind: 'success', text: 'ok1' },
+        { kind: 'success', text: 'ok2' },
+        { kind: 'success', text: 'ok3' },
+        { kind: 'success', text: 'ok4' },
+        { kind: 'success', text: 'ok5' },
+        { kind: 'success', text: 'ok6' },
+        { kind: 'success', text: 'ok7' },
+        { kind: 'success', text: 'ok8' },
+        { kind: 'success', text: 'ok9' },
+      ],
+      { runtimeType: 'antigravity' },
+    );
+    const workspacePath = join(harness.home, 'workspace');
+    writeProjectCommand(workspacePath, 'Review', 'Review diff for $ARGUMENTS.');
+    writeProjectCommand(workspacePath, 'Plan', 'Shadowed Plan command');
+    writeProjectCommand(workspacePath, 'EMPTY_CMD', '---\ndescription: Empty body\n---\n   \n');
+    writeProjectCommand(workspacePath, 'live-only', 'Expanded live-only command');
+    writeProjectSkill(
+      workspacePath,
+      'review',
+      '---\nname: review\ndescription: Exact reserved review skill\n---\nReserved review skill body.',
+    );
+    writeProjectSkill(
+      workspacePath,
+      'alias-folder',
+      '---\nname: display-skill\ndescription: Skill matched by folder sourceLocalId\n---\nMatched by sourceLocalId on $ARGUMENTS.',
+    );
+
+    const send = async (sessionId: string, text: string) => {
+      const res = await harness.engine.sendDesktopMessage({
+        ...desktopRequest(sessionId, workspacePath, text),
+        model: 'gemini-4-neon',
+        permissionMode: 'auto',
+      });
+      await expect(res.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    };
+
+    // 1. Capitalized Review expands (matching Codex exact-case reserved check) with Windows path arg.
+    await send('agy-140-r1-a', '/Review C:\\dir\\a.txt');
+    // 2. Exact lowercase reserved skill `review` does NOT expand.
+    await send('agy-140-r1-a', '/review');
+    // 3. Capitalized fallback-native `Plan` passes through (case-insensitive native guard).
+    await send('agy-140-r1-a', '/Plan step 1');
+    // 4. Empty-body command does NOT expand.
+    await send('agy-140-r1-a', '/EMPTY_CMD');
+    // 5. Skill matched by `sourceLocalId` (`alias-folder`) with relative path arg.
+    await send('agy-140-r1-a', '/alias-folder ./src/app.ts');
+    // 6. Live native command blocks `live-only` in session A.
+    (
+      harness.runtime as unknown as {
+        emit(event: UnifiedEvent): void;
+      }
+    ).emit({
+      kind: 'runtime_commands',
+      commands: [{ name: 'live-only', description: 'Live native in session A', source: 'sdk' }],
+    });
+    await send('agy-140-r1-a', '/live-only arg');
+
+    // 7. Switching to session B must clear session A's live native commands so `/live-only` expands again.
+    await harness.externalSession.restoreExternalSessionState('agy-140-r1-b', workspacePath, { type: 'desktop' });
+    await send('agy-140-r1-b', '/live-only');
+
+    expect(harness.runtime.sentMessages[0]).toBe('Review diff for C:\\dir\\a.txt.');
+    expect(harness.runtime.sentMessages[1]).toBe('/review');
+    expect(harness.runtime.sentMessages[2]).toBe('/Plan step 1');
+    expect(harness.runtime.sentMessages[3]).toBe('/EMPTY_CMD');
+    expect(harness.runtime.sentMessages[4]).toBe('Matched by sourceLocalId on ./src/app.ts.');
+    expect(harness.runtime.sentMessages[5]).toBe('/live-only arg');
+    expect(harness.runtime.sentMessages[6]).toBe('Expanded live-only command');
+  });
+
+  it('locks backend/renderer Antigravity fallback native command parity and preserves Codex /Review parity (#140 r1 P2-3/P2-4)', async () => {
+    const expectedNative = [
+      'boost',
+      'browser',
+      'compact',
+      'goal',
+      'grill-me',
+      'learn',
+      'loop',
+      'plan',
+      'schedule',
+      'teamwork',
+    ];
+    const harness = await createHarness(
+      [{ kind: 'success', text: 'codex-ok' }],
+      { runtimeType: 'codex', runtimeSource: 'managed-provider', withManagedHostDispatcher: true },
+    );
+    expect([...harness.externalSession.ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS].sort()).toEqual(
+      expectedNative,
+    );
+
+    // Cross-check renderer mirror constant in SlashCommandMenu.tsx stays in sync without cross-layer import.
+    const rendererMenuPath = fileURLToPath(
+      new URL('../../renderer/components/SlashCommandMenu.tsx', import.meta.url),
+    );
+    const rendererSource = readFileSync(rendererMenuPath, 'utf8');
+    const match = /export const ANTIGRAVITY_FALLBACK_NATIVE_SLASH_COMMANDS[^=]*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(
+      rendererSource,
+    );
+    expect(match).not.toBeNull();
+    const rendererEntries = [...match![1].matchAll(/'([^']+)'/g)].map((m) => m[1]).sort();
+    expect(rendererEntries).toEqual(expectedNative);
+
+    // Managed Codex expands capitalized /Review identically to Antigravity.
+    const workspacePath = join(harness.home, 'workspace');
+    writeProjectCommand(workspacePath, 'Review', 'Review diff for $ARGUMENTS.');
+    await harness.externalSession.restoreExternalSessionState(
+      'codex-140-r1-parity',
+      workspacePath,
+      { type: 'desktop' },
+    );
+    const res = await harness.engine.sendDesktopMessage({
+      ...desktopRequest('codex-140-r1-parity', workspacePath, '/Review C:\\dir\\a.txt'),
+      model: 'gpt-6.1-sol',
+      permissionMode: getMaxPermissionForRuntime('codex'),
+    });
+    expect(res).toMatchObject({ success: true });
+    if (res.dispatchAcceptance) {
+      await expect(res.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    }
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    expect(
+      harness.runtime.startSessionInitialMessages[0] ?? harness.runtime.sentMessages[0],
+    ).toBe('Review diff for C:\\dir\\a.txt.');
+  });
 });
