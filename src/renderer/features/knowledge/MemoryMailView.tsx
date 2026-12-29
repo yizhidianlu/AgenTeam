@@ -115,6 +115,13 @@ export function MailView({
   const mailSetting = data?.sourceSettings.find((s) => s.id === 'mail');
   const pluginDisabled = mailSetting?.effectiveStatus === 'plugin_disabled';
   const canLiveSearch = !failed && !pluginDisabled && enabledCount > 0;
+  const mailResolved = state !== undefined || failed || pluginDisabled;
+
+  useEffect(() => {
+    if (mailResolved && !canLiveSearch && subView === 'live') {
+      setSubView('collected');
+    }
+  }, [mailResolved, canLiveSearch, subView]);
 
   const loadCollected = useCallback(async () => {
     setCollectedLoading(true);
@@ -129,7 +136,11 @@ export function MailView({
       setCollectedTotal(typeof res?.total === 'number' ? res.total : list.length);
       setCollectedLoaded(true);
     } catch (err) {
-      setCollectedError(memoryWave3ErrorText(err, t));
+      setCollectedError(
+        knowledgeErrorCode(err) === 'KB_ACCESS_DENIED'
+          ? t('memory.ui.mailLockedHint')
+          : memoryWave3ErrorText(err, t),
+      );
     } finally {
       setCollectedLoading(false);
     }
@@ -486,12 +497,13 @@ export function MailView({
               role="tab"
               data-testid="mail-view-tab-live"
               className="pill"
+              disabled={!canLiveSearch}
               aria-selected={subView === 'live'}
               aria-pressed={subView === 'live'}
               onClick={() => setSubView('live')}
             >
               {t('memory.ui.mailLiveTab')}
-              {liveSearched && <span className="cnt num">{liveItems.length}</span>}
+              {liveSearched && <span className="chip-tag ro num">{liveItems.length}</span>}
             </button>
             <button
               type="button"
@@ -508,7 +520,7 @@ export function MailView({
           </div>
         </div>
 
-        {subView === 'live' ? (
+        {subView === 'live' && canLiveSearch ? (
           !liveSearched ? (
             <div className="mcard empty-card compact" data-testid="mail-live-idle">
               <span className="empty-glyph">

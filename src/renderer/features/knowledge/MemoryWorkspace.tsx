@@ -1146,14 +1146,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                     <span className="mem-card-src">{detail.revision}</span>
                                   </li>
                                 )}
-                                {!isFeed(detail) &&
-                            detail.origin !== 'profile' &&
-                            detail.category !== 'journal' &&
-                            detail.state !== 'pending' && (
-                              <EntryReviewScheduleCard entryId={detail.id} onChanged={refresh} />
-                            )}
-
-                          {(detail.category === 'journal' ||
+                                {(detail.category === 'journal' ||
                                   detail.origin === 'profile' ||
                                   detail.state === 'pending') && (
                                   <li>

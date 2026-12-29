@@ -453,7 +453,7 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
         return { ok: true };
       }
       if (cmd === 'memory_center' && args?.request?.action === 'mail_extract_to_memory') {
-        return { candidate: { id: 'cand_1', text: 'Q4 合同节点', flags: ['prompt_injection'] } };
+        return { candidate: { id: 'cand_1', text: 'Q4 合同节点', flags: ['suspicious'] } };
       }
       return {};
     });
@@ -483,6 +483,11 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
     });
 
     await screen.findByText('Q4 Contract');
+    // Live tab badge uses .chip-tag.ro.num (not muted .cnt) for light-theme >=4.5:1 contrast
+    const liveTab = screen.getByTestId('mail-view-tab-live');
+    expect(liveTab.querySelector('.chip-tag.ro.num')?.textContent).toBe('1');
+    expect(liveTab.querySelector('.cnt')).toBeNull();
+
     fireEvent.click(screen.getByTestId('mail-collect-btn-102'));
     await waitFor(() => {
       expect(mocks.invoke).toHaveBeenCalledWith('cmd_memory_mail_collect', {
@@ -577,15 +582,64 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
     });
   });
 
-  it('Module 1b: Vault-locked collected mail shows unlock guidance instead of crash, and disabled mail plugin sends 0 live requests', async () => {
+  it('Module 1b: Vault-locked collected mail shows unlock guidance (list & detail), alreadyCollected keeps count stable, and disabled mail plugin sends 0 live requests without dead CTA', async () => {
     const boot = makeBootstrap({
       privacy: { locked: true, protected: true, hits: 0, fields: {}, retention: {} },
     });
+    let listShouldDeny = true;
     mocks.invoke.mockImplementation(async (cmd, args) => {
       if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') return boot;
       if (cmd === 'cmd_mail_settings') return makeMailSettings();
       if (cmd === 'cmd_memory_watched_folder_list') return { folders: [], total: 0 };
+      if (cmd === 'cmd_memory_mail_live_search') {
+        return {
+          accounts: [],
+          items: [
+            {
+              account: 'work-mail',
+              mailbox: 'INBOX',
+              uid: 201,
+              uidValidity: 777,
+              remoteId: '<msg-dup>',
+              subject: 'Already Saved Mail',
+              from: 'Bob',
+              dateMs: 1798448400000,
+              unread: false,
+              collected: false,
+              collectedId: null,
+              untrusted: true,
+            },
+          ],
+          total: 1,
+          untrusted: true,
+        };
+      }
+      if (cmd === 'cmd_memory_mail_collect') {
+        return {
+          alreadyCollected: true,
+          item: {
+            collectedId: 'mcol_0123456789abcdef',
+            account: 'work-mail',
+            mailbox: 'INBOX',
+            uid: 201,
+            uidValidity: 777,
+            remoteId: '<msg-dup>',
+            subject: 'Already Saved Mail',
+            from: 'Bob',
+            dateMs: 1798448400000,
+            collectedAtMs: 1798450000000,
+            attachmentCount: 0,
+            poolSourceId: 'src_0123456789abcdef',
+            selfOnly: false,
+            untrusted: true,
+          },
+        };
+      }
       if (cmd === 'cmd_memory_mail_list_collected') {
+        if (listShouldDeny) {
+          listShouldDeny = false;
+          throw { code: 'KB_ACCESS_DENIED' };
+        }
         return {
           items: [
             {
@@ -615,13 +669,53 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
       return {};
     });
 
-    renderMemory();
+    const first = renderMemory();
     await clickText('外部插件');
     await clickText('邮箱');
+
+    // Collect alreadyCollected: true must not increment badge count (remains 1)
+    fireEvent.click(screen.getByTestId('mail-live-search-btn'));
+    await screen.findByText('Already Saved Mail');
+    fireEvent.click(screen.getByTestId('mail-collect-btn-201'));
+    await screen.findByText('该邮件已在已收录列表中');
+    expect(within(screen.getByTestId('mail-view-tab-collected')).getByText('1')).toBeTruthy();
+
+    // loadCollected KB_ACCESS_DENIED maps to mailLockedHint + unlock guidance
+    fireEvent.click(screen.getByTestId('mail-view-tab-collected'));
+    await screen.findByText(/保险箱已锁定/);
+
+    // Switch back and forth to load list and verify detail drawer locked guide
+    fireEvent.click(screen.getByTestId('mail-view-tab-live'));
     fireEvent.click(screen.getByTestId('mail-view-tab-collected'));
     await screen.findByText('Locked Subject');
     fireEvent.click(screen.getByText('Locked Subject'));
     await screen.findByTestId('mail-detail-locked-guide');
+    first.unmount();
+
+    // Disabled mail plugin: shows disabled guide, 0 live search requests, no dead live-idle CTA
+    clearMemoryCache();
+    mocks.invoke.mockReset();
+    const disabledBoot = makeBootstrap({
+      sourceSettings: makeBootstrap().sourceSettings.map((s) =>
+        s.id === 'mail' ? { ...s, effectiveStatus: 'plugin_disabled', enabled: false } : s,
+      ),
+    });
+    mocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === 'memory_center' && args?.request?.action === 'bootstrap') return disabledBoot;
+      if (cmd === 'cmd_mail_settings') return makeMailSettings();
+      if (cmd === 'cmd_memory_watched_folder_list') return { folders: [], total: 0 };
+      if (cmd === 'cmd_memory_mail_list_collected') return { items: [], nextCursor: null, total: 0 };
+      return {};
+    });
+
+    renderMemory();
+    await clickText('外部插件');
+    await clickText('邮箱');
+    await screen.findByText('邮箱插件已停用');
+    expect(screen.queryByTestId('mail-live-search-card')).toBeNull();
+    expect(screen.queryByTestId('mail-live-idle')).toBeNull();
+    expect(screen.getByTestId('mail-view-tab-collected').getAttribute('aria-pressed')).toBe('true');
+    expect(mocks.invoke).not.toHaveBeenCalledWith('cmd_memory_mail_live_search', expect.anything());
   });
 
   it('Module 2: External plugins shows 7 official sources, supports file import and watched folders CRUD with exact command wrapping', async () => {
@@ -713,12 +807,18 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
       });
     });
 
-    // Scan -> flat { folderId }
+    // Scan single folder -> flat { folderId }
     fireEvent.click(screen.getByTestId('watched-folder-scan-wdir_0123456789abcdef'));
     await waitFor(() => {
       expect(mocks.invoke).toHaveBeenCalledWith('cmd_memory_watched_folder_scan', {
         folderId: 'wdir_0123456789abcdef',
       });
+    });
+
+    // Scan all folders -> flat {}
+    fireEvent.click(screen.getByText('全部扫描'));
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_memory_watched_folder_scan', {});
     });
 
     // Add watched folder -> { request }
@@ -770,7 +870,9 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
         };
       }
       if (cmd === 'cmd_memory_set_review_schedule') {
-        return { globalReviewIntervalDays: args?.request?.globalReviewIntervalDays ?? null, items: {} };
+        // Real Rust backend omits globalReviewIntervalDays when OFF (skip_serializing_if = "Option::is_none")
+        const days = args?.request?.globalReviewIntervalDays;
+        return days == null ? { items: {} } : { globalReviewIntervalDays: days, items: {} };
       }
       if (cmd === 'cmd_memory_evidence_audit') {
         return {
@@ -785,14 +887,24 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
               lastReviewedAtMs: null,
               nextReviewAtMs: null,
             },
+            {
+              id: 'src_mem_removed',
+              title: '旧版差旅标准。',
+              owner: 'team:team-a',
+              status: 'source_removed',
+              reasons: ['source_removed'],
+              evidenceRefs: [],
+              lastReviewedAtMs: null,
+              nextReviewAtMs: null,
+            },
           ],
           counts: {
             totalScanned: 5,
-            needsAttention: 1,
+            needsAttention: 2,
             originalMissing: 0,
             evidenceChanged: 1,
             reviewDue: 1,
-            sourceRemoved: 0,
+            sourceRemoved: 1,
           },
         };
       }
@@ -834,18 +946,25 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
     });
 
     // Invalid custom days (out of 1..=3650) shows readable error without firing IPC
-    fireEvent.change(screen.getByTestId('review-schedule-custom-input'), {
+    const customInput = screen.getByTestId('review-schedule-custom-input');
+    expect(customInput.className).not.toContain('w-24');
+    fireEvent.change(customInput, {
       target: { value: '5000' },
     });
     fireEvent.click(screen.getByTestId('review-schedule-custom-save'));
     await screen.findByText(/1 到 3650/);
 
-    // Close global schedule -> sends null
+    // Close global schedule -> sends null; backend omits key -> OFF pill stays pressed
     fireEvent.click(screen.getByTestId('review-schedule-preset-off'));
     await waitFor(() => {
       expect(mocks.invoke).toHaveBeenCalledWith('cmd_memory_set_review_schedule', {
         request: { globalReviewIntervalDays: null },
       });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('review-schedule-preset-off').getAttribute('aria-pressed')).toBe(
+        'true',
+      );
     });
 
     // Run evidence audit -> calls cmd_memory_evidence_audit { request }
@@ -872,5 +991,19 @@ describe('#116-W3B Memory Management Wave 3 Frontend', () => {
     });
     expect(within(auditCard).getByTestId('evidence-edit-src_mem_1')).toBeTruthy();
     expect(within(auditCard).getByTestId('evidence-forget-src_mem_1')).toBeTruthy();
+
+    // source_removed card uses err-accent (not warn-accent) so dark-mode contrast stays >=4.5:1
+    const removedCard = screen.getByTestId('evidence-audit-item-src_mem_removed');
+    expect(removedCard.className).toContain('err-accent');
+    expect(removedCard.className).not.toContain('warn-accent');
+
+    // Open active memory detail drawer with revision: exactly 1 EntryReviewScheduleCard and valid <ul><li> DOM
+    await clickText('差旅报销必须在 15 天内提交审批。');
+    await waitFor(() => {
+      expect(screen.getAllByTestId('entry-review-schedule-card')).toHaveLength(1);
+    });
+    const histList = document.querySelector('.d-hist');
+    expect(histList).toBeTruthy();
+    expect(Array.from(histList!.children).every((el) => el.tagName === 'LI')).toBe(true);
   });
 });

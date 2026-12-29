@@ -37,6 +37,13 @@ function ownerDisplay(owner: string, data: Data, t: (k: string) => string): stri
   return t('memory.ui.library');
 }
 
+function normalizeSchedule(res: ReviewSchedule | null | undefined): ReviewSchedule {
+  return {
+    globalReviewIntervalDays: res?.globalReviewIntervalDays ?? null,
+    items: res?.items ?? {},
+  };
+}
+
 export function EvidenceReviewSection({
   data,
   scopeOwner,
@@ -78,7 +85,7 @@ export function EvidenceReviewSection({
     setScheduleBusy(true);
     try {
       const res = await memoryWave3Client.getReviewSchedule();
-      setSchedule(res);
+      setSchedule(normalizeSchedule(res));
     } catch (err) {
       setErrorMsg(memoryWave3ErrorText(err, t));
     } finally {
@@ -98,7 +105,7 @@ export function EvidenceReviewSection({
       const res = await memoryWave3Client.setReviewSchedule({
         globalReviewIntervalDays: days,
       });
-      setSchedule(res);
+      setSchedule(normalizeSchedule(res));
       setCustomDays('');
       setStatusMsg(t('memory.ui.saved'));
       await onChanged();
@@ -266,7 +273,7 @@ export function EvidenceReviewSection({
                 type="number"
                 min={1}
                 max={3650}
-                className="inp w-24"
+                className="inp w-36"
                 aria-label={t('memory.ui.reviewCustomDaysPlaceholder')}
                 placeholder={t('memory.ui.reviewCustomDaysPlaceholder')}
                 value={customDays}
@@ -323,11 +330,13 @@ export function EvidenceReviewSection({
             </div>
           ) : (
             <div className="card-stack">
-              {auditResult.items.map((item) => (
+              {auditResult.items.map((item) => {
+                const isRemoved = item.reasons.includes('source_removed');
+                return (
                 <article
                   key={item.id}
                   data-testid={`evidence-audit-item-${item.id}`}
-                  className="mcard compact warn-accent flex flex-col gap-2"
+                  className={`mcard compact ${isRemoved ? 'err-accent' : 'warn-accent'} flex flex-col gap-2`}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="team-pill">{ownerDisplay(item.owner, data, t)}</span>
@@ -368,7 +377,8 @@ export function EvidenceReviewSection({
                     </button>
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
