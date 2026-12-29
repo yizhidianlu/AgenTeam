@@ -1,5 +1,5 @@
 import { LiteratureHost, LiteraturePill } from '@/features/literature/LiteratureHost';
-import { isLiteraturePluginId } from '../../shared/literatureConfig';
+import { useLiteratureEnabled } from '@/features/literature/literatureEnabled';
 import { useReviewControls, useReviewSend } from '@/features/peer-review/ReviewComposer';
 import { cancelAndRestoreQueuedMessage, shouldRollbackRewind } from '@/utils/composerRecovery';
 import {
@@ -3297,6 +3297,16 @@ export default function Chat({
   const [workspaceEnabledPlugins, setWorkspaceEnabledPlugins] = useState<
     string[]
   >(currentAgent?.enabledPluginIds ?? currentProject?.enabledPluginIds ?? []);
+  const literatureEnabled = useLiteratureEnabled({
+    sessionId,
+    agentId: currentProject?.agentId,
+    workspacePath: agentDir ?? currentProject?.path,
+    sessionOverrides: sessionMeta?.pluginOverrides,
+    teamOverrides: currentAgent?.pluginOverrides,
+    globalPlugins: config.enabledPlugins,
+    refresh: workspaceRefreshTrigger,
+    legacyEnabledPluginIds: workspaceEnabledPlugins,
+  });
   const [workspaceOfficialToolEnabled, setWorkspaceOfficialToolEnabled] =
     useState<OfficialToolId[]>(() =>
       resolveWorkspaceOfficialToolIds({
@@ -7441,7 +7451,7 @@ export default function Chat({
       session={sessionId ?? ''}
       messages={historyMessages}
       refresh={toolCompleteCount + workspaceRefreshTrigger}
-      enabled={workspaceEnabledPlugins.some(isLiteraturePluginId)}
+      enabled={literatureEnabled}
       expand={handleExpandWorkspace}
       jump={id => handleSelectSession(id, '')}
       open={handleInsertReference}
