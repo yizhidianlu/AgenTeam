@@ -626,7 +626,7 @@ export function createExternalSessionEngine(): SessionEngine {
             permissionMode: config.permissionMode,
             reasoningEffort: config.reasoningEffort ?? 'default',
           } : {}),
-          independentTurn: request.independentTurn,
+          independentTurn: true,
           inboxInput: true,
           inboxMeta: request.inboxMeta,
           metadataBirthPending: request.allowLazySessionMaterialization === true,
@@ -634,7 +634,9 @@ export function createExternalSessionEngine(): SessionEngine {
           birthOrigin: request.birthOrigin,
           queueId: request.queueId,
           beforeDispatch: request.beforeDispatch,
-          channelDelivery: SESSION_BOUND_CHANNEL_DELIVERY,
+          channelDelivery: request.beforeDispatch && 'mirrorToBoundChannel' in request.beforeDispatch
+            && request.beforeDispatch.mirrorToBoundChannel === true
+            ? SESSION_BOUND_CHANNEL_DELIVERY : injectedTurnChannelDelivery('none'),
           channelPrimaryReminder: request.channelPrimaryReminder,
         },
         request.images,

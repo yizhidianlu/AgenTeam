@@ -5,6 +5,7 @@ import { i18n } from '@/i18n';
 import ImDeliveryReceiptBadge from './ImDeliveryReceiptBadge';
 import {
   IM_DELIVERY_STALE_SENDING_MS,
+  summarizeImDeliveryReceipts,
   type ImDeliveryReceipt,
 } from '@/hooks/useImDeliveryReceipts';
 
@@ -25,6 +26,25 @@ function makeReceipt(overrides: Partial<ImDeliveryReceipt> = {}): ImDeliveryRece
 describe('ImDeliveryReceiptBadge', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh-CN');
+  });
+
+  it('removes the retry badge on suppression without showing sent', () => {
+    const failed = makeReceipt({ status: 'failed', canRetry: true });
+    const suppressed = makeReceipt({ status: 'suppressed' });
+    const { container, rerender } = render(<ImDeliveryReceiptBadge receipts={[failed]} onRetry={vi.fn()} />);
+    expect(container.querySelector('[data-im-delivery-retry]')).toBeInTheDocument();
+    rerender(<ImDeliveryReceiptBadge receipts={[suppressed]} />);
+    expect(container).toBeEmptyDOMElement();
+    expect(summarizeImDeliveryReceipts([suppressed])).toBeNull();
+  });
+
+  it('excludes suppressed channels from a mixed tooltip and icon list', () => {
+    const { container } = render(<ImDeliveryReceiptBadge receipts={[
+      makeReceipt({ status: 'suppressed', channelName: 'hidden-target' }),
+      makeReceipt({ channelId: 'other' }),
+    ]} />);
+    expect(container.querySelectorAll('[data-im-delivery-platform]')).toHaveLength(1);
+    expect(screen.getByRole('status').getAttribute('aria-label')).not.toContain('hidden-target');
   });
 
   it('renders nothing when there are no IM delivery receipts', () => {

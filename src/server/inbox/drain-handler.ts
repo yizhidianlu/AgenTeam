@@ -21,7 +21,8 @@ import type { PendingInboxMessage, DrainResponse, InboxTurnMeta } from './types'
 import type { SessionEvent } from './session-event';
 import type { DispatchGuard, QueuedWorkAttachment } from '../session-core/turn-queue';
 import { admitRequest } from './request-admission';
-import type { InboxAdmissionResult } from '../session-engine/types';
+import { authorizeInboxMirror } from '../session-core/channel-delivery';
+import type { InboxAdmissionResult, InboxMessageRequest } from '../session-engine/types';
 import type { AttachmentRefImagePayload } from '../runtimes/types';
 import { buildNetworkResumeReminder, buildTaskCommentReminder } from '../../shared/systemReminder';
 import { parseNetworkReturnReference } from '../../shared/agentNetworkReturn';
@@ -197,6 +198,21 @@ export function queuedWorkAttachmentsToImages(
   return images.length > 0 ? images : undefined;
 }
 
+/** Called after Task admission has authorized the attempt. Preserve the
+ * dispatch guard so revocation is checked again when the turn starts. */
+export function taskInboxRequest(request: InboxMessageRequest, event: Extract<SessionEvent, { type: 'task.result' }>): InboxMessageRequest {
+  const target = event.conversation;
+  const mirror = !event.target && request.sessionId === event.targetSessionId && request.queueId === event.attemptId
+    && typeof target?.channelId === 'string' && target.channelId.trim()
+    && typeof target.sessionKey === 'string' && target.sessionKey.trim();
+  return {
+    ...request,
+    independentTurn: true,
+    beforeDispatch: mirror && request.beforeDispatch
+      ? authorizeInboxMirror(request.beforeDispatch) : request.beforeDispatch,
+  };
+}
+
 type InboxInjectorOptions = NonNullable<Parameters<InboxInjector>[2]>;
 
 type PreparedDrainMessage = {
@@ -206,6 +222,7 @@ type PreparedDrainMessage = {
 };
 
 export type InboxDrainOptions = {
+  hasGoalDependency?: (sessionId: string) => Promise<boolean>;
   /// Override the process-wide coalescer (tests); `null` disables coalescing.
   coalescer?: InboxEventCoalescer | null;
   /// Live busy probe for the collection window and rotation advisory.
@@ -261,7 +278,7 @@ function prepareDrainMessage(msg: PendingInboxMessage): PreparedDrainMessage {
       channelHandoff,
       taskNotification,
       // A receipt must not steer an already authorized turn or inherit it.
-      ...(msg.kind === 'request' || msg.kind === 'reply' || isPassiveInboxResult(msg)
+      ...(taskNotification || msg.kind === 'request' || msg.kind === 'reply' || isPassiveInboxResult(msg)
         ? { independentTurn: true } : {}),
       queueId: msg.messageId,
       ...(queuedMessageRecoveryQueueId ? { queuedMessageRecoveryQueueId } : {}),
@@ -323,6 +340,9 @@ export async function handleInboxDrain(
             },
             {
               busy: options.isSessionBusy?.() ?? false,
+              urgentOrError: msg.urgentOrError,
+              hasGoalDependency: msg.hasGoalDependency,
+              probeGoal: options.hasGoalDependency,
               hasInboxMeta: prepared.meta !== undefined,
               hasDispatchGuard: !!prepared.injectOptions.beforeDispatch,
               hasDedicatedDisplay: !!prepared.injectOptions.taskNotification || !!prepared.injectOptions.allowLazySessionMaterialization,

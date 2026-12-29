@@ -386,6 +386,7 @@ impl WeixinQuotaTracker {
 
     /// Record successful WeChat outbound message(s). Returns `true` when the
     /// peer transitions from non-exhausted to exhausted (`outbound_count >= 10`).
+    #[cfg(test)]
     pub(crate) fn record_outbound_success(
         &mut self,
         channel_id: &str,
@@ -429,7 +430,8 @@ impl WeixinQuotaTracker {
         state.updated_at = now;
 
         if let Some(raw_text) = failed_ai_text {
-            let cleaned = strip_warning_suffix(raw_text).trim();
+            let body = super::outbound_sanitize::channel_body(strip_warning_suffix(raw_text));
+            let cleaned = body.trim();
             if !cleaned.is_empty() {
                 let duplicate_tail = state
                     .pending_replies
@@ -891,6 +893,16 @@ mod tests {
             tracker.prepare_outbound_text("ch1", "peer1", "fresh", 4000);
         assert!(!warned_next);
         assert_eq!(prepared_next, "fresh");
+    }
+
+    #[test]
+    fn silent_tail_never_enters_replay() {
+        let mut tracker = WeixinQuotaTracker::default();
+        let now = Instant::now();
+        tracker.record_context_token_exhausted("ch", "peer", Some("<NO_REPLY>金"), now);
+        let renewal = tracker.record_inbound("ch", "peer", now);
+        assert_eq!(renewal.replayed_count, 0);
+        assert!(renewal.replay_text.is_none());
     }
 
     #[test]

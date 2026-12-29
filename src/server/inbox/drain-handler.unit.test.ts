@@ -361,7 +361,20 @@ describe('handleInboxDrain passive event coalescing', () => {
     await expect(handleInboxDrain([taskResult], injector, { coalescer }))
       .resolves.toEqual({ accepted: true });
     expect(injector).toHaveBeenCalledTimes(1);
-    expect(injector.mock.calls[0][2]?.taskNotification?.taskId).toBe('task-1');
+    expect(injector.mock.calls[0][2]?.independentTurn).toBe(true);
+    const event = injector.mock.calls[0][2]!.taskNotification!;
+    expect(event.taskId).toBe('task-1');
+    const { taskInboxRequest } = await import('./drain-handler');
+    const request = () => ({
+      text: 'task', workspacePath: '/workspace', sessionId: event.targetSessionId,
+      queueId: event.attemptId, beforeDispatch: async () => ({ accepted: true }),
+    });
+    const conversation = { channelId: 'wx', sessionKey: 'peer' };
+    for (const target of [undefined, { ...conversation, sessionKey: ' ' }, conversation]) {
+      const admitted = taskInboxRequest(request(), { ...event, conversation: target });
+      expect(admitted.independentTurn).toBe(true);
+      expect('mirrorToBoundChannel' in admitted.beforeDispatch!).toBe(target === conversation);
+    }
   });
 });
 

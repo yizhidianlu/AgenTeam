@@ -28,6 +28,7 @@ pub enum ImDeliveryStatus {
     Sending,
     Sent,
     Failed,
+    Suppressed,
 }
 
 /// Public receipt payload emitted via Tauri event and returned to the frontend.
@@ -162,8 +163,7 @@ pub(crate) fn sanitize_delivery_error(raw: &str) -> String {
 
     // Strip noisy URLs / bearer credentials / raw JSON envelopes before truncating.
     let mut cleaned = trimmed
-        .replace('\r', " ")
-        .replace('\n', " ");
+        .replace(['\r', '\n'], " ");
     if let Some(idx) = cleaned.find(": {\"ok\":false") {
         cleaned.truncate(idx);
     }
@@ -445,6 +445,7 @@ impl DeliveryReceiptStore {
             .ok_or_else(|| "未找到该消息的投递记录".to_string())?;
 
         match entry.status {
+            ImDeliveryStatus::Suppressed => return Err("静默消息无需重试".into()),
             ImDeliveryStatus::Sent => {
                 return Err("该消息已发送成功，无需重复发送".to_string());
             }
@@ -464,6 +465,23 @@ impl DeliveryReceiptStore {
             .clone()
             .unwrap_or_else(|| "assistant".to_string());
 
+        // Validate historical payloads under the retry lock, before publishing
+        // Sending or resolving a live connection. User text is never a control.
+        let text = if role == "user" {
+            text
+        } else {
+            super::outbound_sanitize::channel_body(&text)
+        };
+        if text.trim().is_empty() {
+            entry.status = ImDeliveryStatus::Suppressed;
+            entry.retry_text = None;
+            entry.error = None;
+            entry.updated_at = Utc::now().to_rfc3339();
+            let receipt = entry.to_public();
+            self.persist_session(session_id);
+            emit_receipt(&receipt);
+            return Err("静默消息无需重试".into());
+        }
         entry.status = ImDeliveryStatus::Sending;
         entry.error = None;
         entry.updated_at = Utc::now().to_rfc3339();
@@ -548,6 +566,13 @@ fn emit_receipt(receipt: &ImDeliveryReceipt) {
 
 /// Record a delivery state transition, persist it, and emit a live frontend event.
 pub(crate) fn record_and_emit(input: DeliveryRecordInput) -> Option<ImDeliveryReceipt> {
+    if input.retry_role.as_deref() == Some("assistant")
+        && input.retry_text.as_deref().is_some_and(|text| {
+            !text.is_empty() && super::outbound_sanitize::channel_body(text).trim().is_empty()
+        })
+    {
+        return None;
+    }
     if input.session_id.trim().is_empty()
         || input.message_id.trim().is_empty()
         || input.channel_id.trim().is_empty()
@@ -738,6 +763,29 @@ mod tests {
         assert_eq!(list[0].message_id, "msg-1");
         assert_eq!(list[0].status, ImDeliveryStatus::Sent);
         assert_eq!(list[0].channel_name.as_deref(), Some("微信工作号"));
+    }
+
+    #[test]
+    fn silent_retry_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DeliveryReceiptStore::new(Some(dir.path().to_path_buf()));
+        let mut input = make_input("s", "m", "c", ImDeliveryStatus::Failed, None);
+        input.retry_text = Some("<NO_REPLY>金".into());
+        store.upsert(input);
+        assert!(store.begin_retry("s", "m", "c").is_err());
+        let receipt = store.list("s").pop().unwrap();
+        assert_eq!(receipt.status, ImDeliveryStatus::Suppressed);
+        assert!(!receipt.can_retry);
+        for (id, role, expected) in [
+            ("a", "assistant", "正文"),
+            ("u", "user", "<NO_REPLY>\n正文"),
+        ] {
+            let mut input = make_input("s", id, "c", ImDeliveryStatus::Failed, None);
+            input.retry_text = Some("<NO_REPLY>\n正文".into());
+            input.retry_role = Some(role.into());
+            store.upsert(input);
+            assert_eq!(store.begin_retry("s", id, "c").unwrap().0.text, expected);
+        }
     }
 
     #[test]

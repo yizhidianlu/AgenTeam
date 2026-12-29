@@ -87,6 +87,7 @@ function formatReceiptTooltip(
   t: (key: string, options?: Record<string, unknown>) => string,
   wasCoercedStale: boolean,
 ): string {
+  if (receipt.status === 'suppressed') return '';
   const channel = resolveChannelLabel(receipt, t);
   if (receipt.status === 'sending') {
     return t('message.imDelivery.sending', { channel });
@@ -146,7 +147,7 @@ const ImDeliveryReceiptBadge = memo(function ImDeliveryReceiptBadge({
 
   const effectiveEntries = useMemo(() => {
     if (!receipts || receipts.length === 0) return [];
-    return receipts.map((receipt) => {
+    return receipts.filter(receipt => receipt.status !== 'suppressed').map((receipt) => {
       const coercedStale = isStaleSendingReceipt(receipt, nowMs);
       const effective = coercedStale ? resolveEffectiveImDeliveryReceipt(receipt, nowMs) : receipt;
       return {
@@ -163,9 +164,11 @@ const ImDeliveryReceiptBadge = memo(function ImDeliveryReceiptBadge({
     [effectiveEntries],
   );
 
+  const summary = useMemo(() => summarizeImDeliveryReceipts(effectiveReceipts), [effectiveReceipts]);
+
   const handleRetry = useCallback(async () => {
-    if (effectiveReceipts.length === 0 || !onRetry || retrying) return;
-    const { failedRetryable } = summarizeImDeliveryReceipts(effectiveReceipts);
+    if (!summary || !onRetry || retrying) return;
+    const { failedRetryable } = summary;
     if (failedRetryable.length === 0) return;
 
     setRetrying(true);
@@ -176,13 +179,13 @@ const ImDeliveryReceiptBadge = memo(function ImDeliveryReceiptBadge({
     } finally {
       setRetrying(false);
     }
-  }, [effectiveReceipts, onRetry, retrying]);
+  }, [summary, onRetry, retrying]);
 
-  if (effectiveEntries.length === 0) {
+  if (!summary) {
     return null;
   }
 
-  const { overallStatus, failedRetryable } = summarizeImDeliveryReceipts(effectiveReceipts);
+  const { overallStatus, failedRetryable } = summary;
   const tooltip = effectiveEntries
     .map((entry) => formatReceiptTooltip(entry.receipt, t, entry.coercedStale))
     .join(' · ');

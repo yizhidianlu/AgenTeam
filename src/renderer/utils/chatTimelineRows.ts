@@ -44,7 +44,25 @@ export function projectOptimisticUserMessages(
   return [...rows, ...pending.filter(message => !adopted.has(message.metadata?.clientRequestId ?? ''))];
 }
 
+type AssistantBlocks = Exclude<Message['content'], string>;
+
+function adjacentText(blocks: AssistantBlocks): AssistantBlocks {
+  if (blocks.length < 2 || !blocks.some(block =>
+    block.type === 'text' && /[<N&`~]/.test(block.text ?? ''))) return blocks;
+  const result: AssistantBlocks = [];
+  for (const block of blocks) {
+    const previous = result.at(-1);
+    if (block.type === 'text' && previous?.type === 'text' && !block.asyncQuestions && !previous.asyncQuestions) {
+      result[result.length - 1] = { ...previous, text: (previous.text ?? '') + (block.text ?? '') };
+    } else {
+      result.push(block);
+    }
+  }
+  return result;
+}
+
 export function visibleAssistantBlocks(blocks: Exclude<Message['content'], string>, streaming = false) {
+  blocks = adjacentText(blocks);
   return blocks.flatMap((block, index) => {
     if (block.type !== 'text' || !block.text) return [block];
     const isTail = streaming && index === blocks.length - 1;
@@ -72,21 +90,15 @@ export function silentReplyDisplay(message: Message, streaming = false): 'hidden
       ? stripAssistantStreamingProtocolEnvelopes(message.content)
       : stripAssistantProtocolEnvelopes(message.content);
   } else {
-    for (let index = 0; index < message.content.length; index += 1) {
-      const block = message.content[index];
+    const blocks = adjacentText(message.content);
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index];
       if (block.type === 'text' && block.text) {
-        const cleaned = streaming && index === message.content.length - 1
+        const cleaned = streaming && index === blocks.length - 1
           ? stripAssistantStreamingProtocolEnvelopes(block.text)
           : stripAssistantProtocolEnvelopes(block.text);
-        if (isSilentAssistantReplyText(cleaned)) {
-          if (block.asyncQuestions) retain = true;
-          hasSilentBlock = true;
-          continue;
-        }
-        // Preserve recognition of a single sentinel split across SDK blocks.
-        text += cleaned;
-        // Later blocks cannot turn ordinary prose back into a sentinel.
-        if (text.trim() && !isSilentAssistantReplyPrefix(text)) return null;
+        if (match(cleaned)) hasSilentBlock = true;
+        else text += cleaned;
       }
       if (block.type === 'tool_use' || block.type === 'server_tool_use' || block.asyncQuestions) retain = true;
     }

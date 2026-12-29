@@ -22,6 +22,12 @@ export type TurnChannelDelivery = Readonly<{
   mode?: import('../../shared/channelContext').ChannelDeliveryMode;
 }>;
 
+/** Only the host admission paths can attach this marker to a live guard.
+ * A generic dispatch guard, origin, prompt or independentTurn is insufficient. */
+export function authorizeInboxMirror<T extends import('./turn-queue').DispatchGuard>(guard: T) {
+  return Object.assign(guard, { mirrorToBoundChannel: true as const });
+}
+
 export const DESKTOP_CHANNEL_DELIVERY: TurnChannelDelivery = {
   user: 'session-binding',
   assistant: 'session-binding',

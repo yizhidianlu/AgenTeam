@@ -79,6 +79,9 @@ fn is_silent_or_empty_reply_text(text: &str) -> bool {
 // wait for block-end or complete, where the original block can be parsed
 // with its Markdown context. Ordinary deltas still stream immediately.
 fn could_be_no_reply_prefix(text: &str) -> bool {
+    if super::outbound_sanitize::pending_prefix(text) {
+        return true;
+    }
     const TAGS: [&str; 5] = [
         "USER_REQUEST",
         "system-reminder",
@@ -179,6 +182,7 @@ pub struct ReplySlot {
     pub group_activation_always: bool,
 
     // ── Edit-based protocol state (Telegram, Feishu, Dingtalk basic, Bridge) ──
+    pending_document: String,
     pub block_text: String,
     pub draft_id: Option<String>,
     pub last_edit: Instant,
@@ -216,6 +220,28 @@ pub struct ReplySlot {
 }
 
 impl ReplySlot {
+    // Keep raw deltas intact for the final document scan. Only the stream
+    // projection loses the control prefix once a real answer is unambiguous.
+    fn append_visible_delta(&mut self, chunk: &str) -> Option<String> {
+        self.block_text.push_str(chunk);
+        let joined;
+        let raw = if self.pending_document.is_empty() {
+            self.block_text.as_str()
+        } else {
+            // Keep incomplete Markdown together until the closing block.
+            if !super::outbound_sanitize::pending_prefix(&self.pending_document) {
+                return None;
+            }
+            joined = format!("{}{}", self.pending_document, self.block_text);
+            &joined
+        };
+        if could_be_no_reply_prefix(raw) {
+            return None;
+        }
+        let body = super::outbound_sanitize::leading_body(raw);
+        (!body.is_empty()).then(|| body.to_owned())
+    }
+
     pub fn new(
         request_id: String,
         chat_id: String,
@@ -235,6 +261,7 @@ impl ReplySlot {
             requester_user_id,
             delivery_protocol,
             group_activation_always,
+            pending_document: String::new(),
             block_text: String::new(),
             draft_id: None,
             last_edit: Instant::now(),
@@ -369,6 +396,7 @@ impl ReplyRouter {
 
     /// Pre-register a slot when /api/im/enqueue accepts the request.
     /// If a slot already exists (rare race — re-enqueue), it's preserved.
+    #[expect(clippy::too_many_arguments, reason = "preserve the existing IM admission API across adapters")]
     pub(crate) fn register(
         &mut self,
         request_id: String,
@@ -636,6 +664,16 @@ impl ReplyRouter {
                     filtered["data"] = json!("");
                 }
             }
+            if !slot.pending_document.is_empty() {
+                slot.pending_document.push_str(&slot.block_text);
+                slot.block_text = std::mem::take(&mut slot.pending_document);
+            }
+            if event_type == "block-end" && !slot.block_text.is_empty()
+                && super::outbound_sanitize::needs_more_blocks(&slot.block_text)
+            {
+                slot.pending_document = std::mem::take(&mut slot.block_text);
+                return None;
+            }
             if !slot.block_text.is_empty() {
                 let clean = super::outbound_sanitize::channel_body(&slot.block_text);
                 slot.block_text = if clean.is_empty() {
@@ -648,6 +686,24 @@ impl ReplyRouter {
                 .pointer_mut("/data/finalPayloads")
                 .and_then(Value::as_array_mut)
             {
+                // Keep distinct payloads and media independent. Reassemble
+                // adjacent text only across an unfinished protocol boundary.
+                let mut index = 1;
+                while index < items.len() {
+                    let previous = &items[index - 1];
+                    let next = &items[index];
+                    if let (Some(left), Some(right)) = (previous["text"].as_str(), next["text"].as_str()) {
+                        if [previous, next].iter().all(|p| p.get("mediaUrl").is_none() && p.get("mediaUrls").is_none())
+                            && super::outbound_sanitize::needs_more_blocks(left)
+                        {
+                            let combined = format!("{left}{right}");
+                            items[index - 1]["text"] = json!(combined);
+                            items.remove(index);
+                            continue;
+                        }
+                    }
+                    index += 1;
+                }
                 items.retain_mut(|item| {
                     let Some(text) = item["text"].as_str() else {
                         return true;
@@ -870,29 +926,26 @@ impl ReplyRouter {
                 if chunk.is_empty() {
                     return None;
                 }
-                slot.block_text.push_str(chunk);
-                if could_be_no_reply_prefix(&slot.block_text) {
-                    return None;
-                }
+                let visible = slot.append_visible_delta(chunk)?;
 
                 let draft_source = if !slot.any_text_sent
                     && !slot.banner_prepended
-                    && !is_silent_or_empty_reply_text(&slot.block_text)
+                    && !is_silent_or_empty_reply_text(&visible)
                 {
                     if let Some(ref banner) = banner_text {
-                        prepend_context_banner(banner, &slot.block_text)
+                        prepend_context_banner(banner, &visible)
                     } else {
-                        slot.block_text.clone()
+                        visible.clone()
                     }
                 } else {
-                    slot.block_text.clone()
+                    visible.clone()
                 };
 
                 // First meaningful text → create draft message (if adapter supports edit)
                 if adapter.supports_edit()
                     && slot.draft_id.is_none()
-                    && !slot.block_text.trim().is_empty()
-                    && has_sentence_boundary(&slot.block_text)
+                    && !visible.trim().is_empty()
+                    && has_sentence_boundary(&visible)
                 {
                     let display = format_draft_text(&draft_source, adapter.max_message_length());
                     if let Ok(Some(id)) =
@@ -1303,19 +1356,16 @@ impl ReplyRouter {
                 if chunk.is_empty() {
                     return None;
                 }
-                slot.block_text.push_str(chunk);
-                if could_be_no_reply_prefix(&slot.block_text) {
-                    return None;
-                }
+                let visible = slot.append_visible_delta(chunk)?;
 
-                let partial_text = if !slot.any_text_sent && !slot.block_text.trim().is_empty() {
+                let partial_text = if !slot.any_text_sent && !visible.trim().is_empty() {
                     if let Some(ref banner) = banner_text {
-                        prepend_context_banner(banner, &slot.block_text)
+                        prepend_context_banner(banner, &visible)
                     } else {
-                        slot.block_text.clone()
+                        visible.clone()
                     }
                 } else {
-                    slot.block_text.clone()
+                    visible.clone()
                 };
                 if let Some(stream_id) = slot.stream_id.as_deref() {
                     slot.sequence += 1;
@@ -1611,27 +1661,24 @@ impl ReplyRouter {
                 if chunk.is_empty() {
                     return None;
                 }
-                slot.block_text.push_str(chunk);
-                if could_be_no_reply_prefix(&slot.block_text) {
-                    return None;
-                }
+                let visible = slot.append_visible_delta(chunk)?;
 
                 let should_prepend_first = !slot.any_text_sent
                     && !slot.banner_prepended
-                    && !is_silent_or_empty_reply_text(&slot.block_text);
+                    && !is_silent_or_empty_reply_text(&visible);
                 let stream_text = if should_prepend_first {
                     if let Some(ref banner) = banner_text {
-                        prepend_context_banner(banner, &slot.block_text)
+                        prepend_context_banner(banner, &visible)
                     } else {
-                        slot.block_text.clone()
+                        visible.clone()
                     }
                 } else {
-                    slot.block_text.clone()
+                    visible.clone()
                 };
 
                 if slot.stream_id.is_none()
-                    && !slot.block_text.trim().is_empty()
-                    && has_sentence_boundary(&slot.block_text)
+                    && !visible.trim().is_empty()
+                    && has_sentence_boundary(&visible)
                 {
                     if let Ok(sid) = adapter.start_stream(&chat_id, &stream_text).await {
                         if !sid.is_empty() {
@@ -1649,12 +1696,12 @@ impl ReplyRouter {
                     slot.sequence += 1;
                     let text_for_chunk = if slot.active_stream_has_banner {
                         if let Some(ref banner) = banner_text {
-                            prepend_context_banner(banner, &slot.block_text)
+                            prepend_context_banner(banner, &visible)
                         } else {
-                            slot.block_text.clone()
+                            visible.clone()
                         }
                     } else {
-                        slot.block_text.clone()
+                        visible.clone()
                     };
                     let _ = adapter
                         .stream_chunk(&chat_id, sid, &text_for_chunk, slot.sequence, false)
@@ -1975,7 +2022,7 @@ impl ReplyRouter {
                     && slot.delivery_mode.allows_automatic()
                     && affected_request_ids
                         .as_ref()
-                        .map_or(true, |ids| ids.contains(request_id.as_str()))
+                        .is_none_or(|ids| ids.contains(request_id.as_str()))
             })
             .map(|(_, slot)| slot.chat_id.clone())
             .collect();
@@ -2223,6 +2270,40 @@ mod tests {
                 op["kind"] == "start"
                     || (op["kind"] == "complete" && op["finalPayloads"] == json!([]))
             }));
+        }
+    }
+
+    #[test]
+    fn silent_candidate_window() {
+        let mut slot = super::ReplySlot::new(
+            "r".into(), "chat".into(), "m".into(), ImSourceType::Private, None, false, None,
+        );
+        slot.pending_document = "<NO_".into();
+        assert_eq!(slot.append_visible_delta("REPLY>金"), None);
+        assert_eq!(slot.append_visible_delta("额确认。").as_deref(), Some("金额确认。"));
+        assert_eq!(slot.append_visible_delta("继续").as_deref(), Some("金额确认。继续"));
+        for text in ["<", "N", "<NO_", "NO_REPLY", "<NO_REPLY>金", "<NO_REPLY>。", "NO_REPLY ok"] {
+            assert!(super::could_be_no_reply_prefix(text), "{text}");
+        }
+        for text in ["你好", "已收到", "# 汇报", "NO_REPLY_MODE", "<NO_REPLY>好的明白"] {
+            assert!(!super::could_be_no_reply_prefix(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_tail_across_blocks() {
+        for protocol in [None, Some(ImDeliveryProtocol::OpenClawReply)] {
+            let mut router = ReplyRouter::new(Default::default(), Default::default());
+            let adapter = RecordingAdapter::default();
+            router.register("r".into(), "chat".into(), "m".into(), ImSourceType::Private, None, None, protocol);
+            for chunk in ["<NO_", "REPLY>", "金"] {
+                for (kind, data) in [("delta", chunk), ("block-end", "")] {
+                    router.dispatch(&json!({"requestId":"r","type":kind,"data":data}), &adapter, 0).await;
+                }
+            }
+            let out = router.dispatch(&json!({"requestId":"r","type":"complete","data":{"finalPayloads":[{"text":"<NO_REPLY>"},{"text":"金"}]}}), &adapter, 0).await.unwrap();
+            assert!(out.silent);
+            assert!(adapter.sent_messages().is_empty());
         }
     }
 

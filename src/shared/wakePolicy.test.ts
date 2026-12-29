@@ -9,3 +9,8 @@ it('orders humans before replies, continuations and triggers', () => {
 it.each(cases)('wake policy %# $input', ({ input, expected }) => {
   expect(evaluate(input as WakeInput)).toStrictEqual(expected);
 });
+
+it.each([{ urgentOrError: true }, { hasGoalDependency: true }])('flushes protected replies %j', flags => {
+  expect(evaluate({ kind: 'reply', nowMs: 0, replyType: 'passive', pendingCount: 1, ...flags }))
+    .toEqual({ action: 'direct', flushPendingBefore: true });
+});

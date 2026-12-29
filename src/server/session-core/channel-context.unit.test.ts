@@ -209,3 +209,24 @@ describe("channel execution snapshot", () => {
     expect(channelInputSource("desktop", "event")).toBe("im");
   });
 });
+
+it('preserves trusted owners through inbox admission', () => {
+  expect(channelInputSource('desktop', undefined, { kind: 'automation', surface: 'task_notification' }, undefined, true)).toBe('task');
+  expect(channelInputSource('desktop', undefined, { kind: 'automation', surface: 'channel_heartbeat' }, undefined, true)).toBe('heartbeat');
+  expect(channelInputSource('desktop', undefined, undefined, { kind: 'goal' }, true)).toBe('goal');
+  expect(channelInputSource('desktop', undefined, undefined, undefined, true)).toBe('session_event');
+});
+
+it('keeps the bound CLI target on an internal turn without automatic delivery', async () => {
+  readScope.mockResolvedValue(scope('auto'));
+  const snapshot = (await captureChannelTurn('none'))!;
+  const context = channelContextForInput(snapshot, { user: 'none', assistant: 'none' }, 'session_event');
+  expect(context.facts.delivery.ordinaryOutput).toBe('not_forwarded');
+  expect(context.facts.delivery.defaultTarget).toEqual(scope('auto').defaultTarget);
+  readScope.mockResolvedValue(scope('tool_only'));
+  const tools = (await captureChannelTurn('none'))!;
+  const internal = channelContextForInput(tools, { user: 'none', assistant: 'none' }, 'session_event');
+  expect(internal.facts.delivery.ordinaryOutput).toBe('suppressed');
+  expect(internal.facts.delivery.defaultTarget).toEqual(scope('tool_only').defaultTarget);
+  expect(decorateChannelQuery('internal', internal, false)).not.toContain('需要主动使用 CLI');
+});

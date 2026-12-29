@@ -36,6 +36,7 @@ import {
   IM_DELIVERY_STALE_SENDING_MS,
   __resetImDeliveryReceiptsStoreForTest,
   normalizeImPlatformKey,
+  summarizeImDeliveryReceipts,
   useImDeliveryReceipts,
   type ImDeliveryReceipt,
 } from './useImDeliveryReceipts';
@@ -64,6 +65,15 @@ describe('useImDeliveryReceipts', () => {
 
   afterEach(() => {
     __resetImDeliveryReceiptsStoreForTest();
+  });
+
+  it('clears a hydrated failure when the live retry is suppressed', async () => {
+    invokeMock.mockResolvedValueOnce([makeReceipt({ status: 'failed', canRetry: true })]);
+    const { result } = renderHook(() => useImDeliveryReceipts('sess-1'));
+    const summary = () => summarizeImDeliveryReceipts(result.current.receiptsByMessageId.get('msg-1') ?? []);
+    await waitFor(() => expect(summary()?.overallStatus).toBe('failed'));
+    act(() => liveHandler?.({ payload: makeReceipt({ status: 'suppressed' }) }));
+    expect(summary()).toBeNull();
   });
 
   it('hydrates persisted receipts and updates incrementally on live Tauri events', async () => {

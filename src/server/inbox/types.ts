@@ -16,6 +16,8 @@ export type InboxSourceKind = 'internal-session' | 'external-cli';
 /// Pending inbox message — body shape for POST /api/inbox/deliver +
 /// POST /api/inbox/drain. Stays in sync with Rust `PendingInboxMessage`.
 export interface PendingInboxMessage {
+  urgentOrError?: boolean;
+  hasGoalDependency?: boolean;
   /** Host-only drain batching boundary. Never an authorization credential. */
   matterReceipt?: boolean;
   messageId: string;
