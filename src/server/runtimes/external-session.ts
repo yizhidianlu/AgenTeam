@@ -9153,19 +9153,51 @@ export async function readExternalSubscriptionQuota(): Promise<import('../../sha
   return active.runtime.readSubscriptionQuota(active.process);
 }
 
+function hasPositiveCompactionTokenUsage(usage: MessageUsage | undefined): boolean {
+  if (!usage) return false;
+  if (
+    (typeof usage.inputTokens === 'number' && usage.inputTokens > 0)
+    || (typeof usage.outputTokens === 'number' && usage.outputTokens > 0)
+    || (typeof usage.cacheReadTokens === 'number' && usage.cacheReadTokens > 0)
+    || (typeof usage.cacheCreationTokens === 'number' && usage.cacheCreationTokens > 0)
+    || (typeof usage.thinkingTokens === 'number' && usage.thinkingTokens > 0)
+  ) {
+    return true;
+  }
+  return Boolean(usage.modelUsage && Object.keys(usage.modelUsage).length > 0);
+}
+
 /**
  * Settle token usage accumulated during a Managed Codex native compaction
  * control turn as an isolated `status: 'compaction'` ledger row and advance
  * `lastPersistedRuntimeUsageTotals` so the subsequent conversational turn only
  * bills its own delta (zero double-counting, zero residual leakage).
+ *
+ * When no token usage was observed for the compaction turn (or all token
+ * counts are zero), skips writing a phantom 0-token ledger row.
  */
 function settleExternalCompactionUsage(): {
   usage?: MessageUsage;
   report: ReturnType<typeof terminalTurnUsageReport>;
   updatedTotals: MessageUsage | null;
 } {
+  const observedUsage = getExternalCurrentTurnUsage();
+  if (!observedUsage) {
+    return {
+      usage: undefined,
+      report: null,
+      updatedTotals: getLastPersistedRuntimeUsageTotals(),
+    };
+  }
   const compactUsage = consumeExternalTurnUsage();
   setExternalCurrentTurnUsage(null);
+  if (!hasPositiveCompactionTokenUsage(compactUsage)) {
+    return {
+      usage: undefined,
+      report: null,
+      updatedTotals: getLastPersistedRuntimeUsageTotals(),
+    };
+  }
   const runtimeType = getExternalActiveRuntime()?.type ?? getCurrentRuntimeType();
   const report = terminalTurnUsageReport({
     status: 'compaction',
@@ -9294,6 +9326,18 @@ export async function compactExternalContext(): Promise<{
     }
     return { success: false, status: 500, error: message };
   } finally {
+    // Capture any late compaction usage notification that arrived during the
+    // metadata persistence await window so it advances the baseline instead of
+    // being wiped or double-counted into the next conversational turn.
+    if (started && getExternalCurrentTurnUsage()) {
+      const { updatedTotals } = settleExternalCompactionUsage();
+      const sessionId = getExternalLifecycleSessionId();
+      if (updatedTotals && sessionId) {
+        void updateSessionMetadata(sessionId, {
+          runtimeUsageTotals: updatedTotals,
+        }).catch(() => undefined);
+      }
+    }
     setExternalCurrentTurnUsage(null);
     setExternalCurrentTurnContextUsage(null);
     if (started) setExternalSessionState('idle');

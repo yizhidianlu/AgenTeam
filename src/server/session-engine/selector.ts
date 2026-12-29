@@ -71,7 +71,7 @@ async function withMemoryRefresh<T>(
   return result;
 }
 
-function queryFacade(engine:SessionEngine):SessionEngine {
+export function queryFacade(engine:SessionEngine):SessionEngine {
   return {...engine,
     async sendDesktopMessage(request) {
       // A retry replays the notice stored with the original query.

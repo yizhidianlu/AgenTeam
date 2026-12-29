@@ -1,4 +1,4 @@
-import { getSessionData, getSessionMetadata } from '../SessionStore';
+import { getSessionData, getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { projectSessionTextMessage, type SessionTextMessage } from '../session-text-message';
 import { buildContinuationExcerpt } from '../../shared/sessionContinuation';
 import {
@@ -38,6 +38,10 @@ export async function resolveContinuationHandoffContext(
   const meta = deps.getMetadata(sessionId);
   const predecessorId = meta?.continuationOf?.sessionId;
   if (!meta || !predecessorId) return null;
+  if (meta.continuationHandoffInjectedAt) {
+    settled.add(sessionId);
+    return null;
+  }
 
   const own = await deps.getData(sessionId);
   if (own?.messages.some((message) => message.role === 'assistant')) {
@@ -122,9 +126,19 @@ export async function attachContinuationHandoffToMessage(
   };
 }
 
-/** Mark a continuation session's one-shot handoff as admitted so back-to-back turns never double-inject. */
-export function markContinuationHandoffInjected(sessionId: string): void {
-  if (sessionId) settled.add(sessionId);
+/**
+ * Mark a continuation session's one-shot handoff as admitted so back-to-back
+ * turns (and restarts before the first assistant reply lands) never double-inject.
+ */
+export function markContinuationHandoffInjected(
+  sessionId: string,
+  persist: (id: string, patch: { continuationHandoffInjectedAt: string }) => Promise<unknown> = updateSessionMetadata,
+): void {
+  if (!sessionId) return;
+  settled.add(sessionId);
+  void Promise.resolve()
+    .then(() => persist(sessionId, { continuationHandoffInjectedAt: new Date().toISOString() }))
+    .catch(() => undefined);
 }
 
 /** Test-only reset of the process-local memo. */

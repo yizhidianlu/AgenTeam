@@ -18,9 +18,17 @@ import {
   validateHandoffEligibility,
 } from '../session-engine/handoff-packet';
 import {
+  handleHandoffCreateRequest,
+  handleHandoffPreviewRequest,
+} from '../session-engine/handoff-routes';
+import { queryFacade } from '../session-engine/selector';
+import type { SessionEngine } from '../session-engine/types';
+import {
   applyAntigravityAutoCompactOverrideEnv,
   normalizeAntigravityAutoCompactOverride,
 } from '../runtimes/antigravity';
+import { CodexRuntime } from '../runtimes/codex';
+import type { UnifiedEvent } from '../runtimes/types';
 import {
   __computeAgyWarmKeyForTests,
   __settleExternalCompactionUsageForTests,
@@ -175,10 +183,74 @@ describe('#154-P0 ISS-050 Phase 0 context engine', () => {
       expect(alreadyTagged.text).toBe(first.text);
 
       // After marking admitted, next message in same session skips injection
-      markContinuationHandoffInjected('next-1');
+      const persisted: Array<{ id: string; at: string }> = [];
+      markContinuationHandoffInjected('next-1', async (id, patch) => {
+        persisted.push({ id, at: patch.continuationHandoffInjectedAt });
+      });
+      await Promise.resolve();
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0]?.id).toBe('next-1');
+
       const second = await attachContinuationHandoffToMessage('next-1', '第二条消息', deps);
       expect(second.injected).toBe(false);
       expect(second.text).toBe('第二条消息');
+
+      // Simulated process restart: even after clearing in-memory memo, persisted continuationHandoffInjectedAt blocks re-injection
+      resetContinuationHandoffMemo();
+      const persistedMeta: SessionMetadata = {
+        id: 'next-restarted',
+        agentDir: '/tmp/ws',
+        title: '重启后接力会话',
+        createdAt: '2026-12-29T00:06:00.000Z',
+        lastActiveAt: '2026-12-29T00:06:00.000Z',
+        continuationOf: { sessionId: 'orig-1', at: '2026-12-29T00:06:00.000Z' },
+        handoffPacketMarkdown: packet,
+        continuationHandoffInjectedAt: '2026-12-29T00:07:00.000Z',
+      };
+      const afterRestart = await attachContinuationHandoffToMessage('next-restarted', '重启后的消息', {
+        getMetadata: (id) => (id === 'next-restarted' ? persistedMeta : null),
+        getData: async (id) => (id === 'next-restarted' ? { ...persistedMeta, messages: [] } : null),
+      });
+      expect(afterRestart.injected).toBe(false);
+      expect(afterRestart.text).toBe('重启后的消息');
+    });
+
+    it('queryFacade marks handoff only after successful admission across desktop, IM, and inbox entrypoints', async () => {
+      const desktopMock = vi.fn()
+        .mockResolvedValueOnce({ success: false, error: 'busy' })
+        .mockResolvedValueOnce({ success: true });
+      const imMock = vi.fn()
+        .mockResolvedValueOnce({ success: false, error: 'busy' })
+        .mockResolvedValueOnce({ success: true });
+      const inboxMock = vi.fn()
+        .mockResolvedValueOnce({ queued: false, error: 'queue full' })
+        .mockResolvedValueOnce({ queued: true });
+
+      const stubEngine = {
+        sendDesktopMessage: desktopMock,
+        enqueueImMessage: imMock,
+        enqueueInboxMessage: inboxMock,
+      } as unknown as SessionEngine;
+
+      const wrapped = queryFacade(stubEngine);
+
+      const d1 = await wrapped.sendDesktopMessage({ sessionId: 'non-cont-d', workspacePath: '/tmp/ws', text: 'hi' } as Parameters<SessionEngine['sendDesktopMessage']>[0]);
+      const d2 = await wrapped.sendDesktopMessage({ sessionId: 'non-cont-d', workspacePath: '/tmp/ws', text: 'hi2' } as Parameters<SessionEngine['sendDesktopMessage']>[0]);
+      expect(d1.success).toBe(false);
+      expect(d2.success).toBe(true);
+      expect(desktopMock).toHaveBeenCalledTimes(2);
+
+      const i1 = await wrapped.enqueueImMessage({ sessionId: 'non-cont-i', workspacePath: '/tmp/ws', message: 'im1' } as Parameters<SessionEngine['enqueueImMessage']>[0]);
+      const i2 = await wrapped.enqueueImMessage({ sessionId: 'non-cont-i', workspacePath: '/tmp/ws', message: 'im2' } as Parameters<SessionEngine['enqueueImMessage']>[0]);
+      expect(i1.success).toBe(false);
+      expect(i2.success).toBe(true);
+      expect(imMock).toHaveBeenCalledTimes(2);
+
+      const b1 = await wrapped.enqueueInboxMessage({ sessionId: 'non-cont-b', workspacePath: '/tmp/ws', text: 'inbox1' } as Parameters<SessionEngine['enqueueInboxMessage']>[0]);
+      const b2 = await wrapped.enqueueInboxMessage({ sessionId: 'non-cont-b', workspacePath: '/tmp/ws', text: 'inbox2' } as Parameters<SessionEngine['enqueueInboxMessage']>[0]);
+      expect(b1.queued).toBe(false);
+      expect(b2.queued).toBe(true);
+      expect(inboxMock).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -215,6 +287,132 @@ describe('#154-P0 ISS-050 Phase 0 context engine', () => {
         inputTokens: 120_000,
         outputTokens: 7_000,
         cacheReadTokens: 90_000,
+      });
+    });
+
+    it('captures rawResponse/completed exact usage during Codex native compact turn and advances baseline without double counting', async () => {
+      const runtime = new CodexRuntime();
+      const rpc = { call: vi.fn(async () => ({})) };
+      const codexProc = {
+        exited: false,
+        runtimeSource: 'managed-provider',
+        threadId: 'thread-compact-p1',
+        currentTurnId: '',
+        compactControl: null,
+        activeRootTurnAdmission: null,
+        exactUsageByTurn: new Map(),
+        rpc,
+      };
+      const emitted: UnifiedEvent[] = [];
+      const parseNotification = (method: string, params: unknown) =>
+        (
+          runtime as unknown as {
+            parseNotification(
+              proc: typeof codexProc,
+              notificationMethod: string,
+              notificationParams: unknown,
+              asyncEmit: (ev: UnifiedEvent) => void,
+            ): UnifiedEvent | UnifiedEvent[] | null;
+          }
+        ).parseNotification(codexProc, method, params, (ev) => {
+          emitted.push(ev);
+        });
+
+      // Pre-compaction baseline from earlier normal turns
+      setLastPersistedRuntimeUsageTotals({
+        inputTokens: 100_000,
+        outputTokens: 5_000,
+        cacheReadTokens: 80_000,
+        cacheCreationTokens: 0,
+        model: 'gpt-5.4',
+      });
+
+      const compactPromise = runtime.compactContext(
+        codexProc as unknown as import('../runtimes/types').RuntimeProcess,
+      );
+      await vi.waitFor(() =>
+        expect(rpc.call).toHaveBeenCalledWith('thread/compact/start', { threadId: 'thread-compact-p1' }, 15_000),
+      );
+
+      expect(parseNotification('turn/started', {
+        threadId: 'thread-compact-p1',
+        turn: { id: 'compact-turn-p1', status: 'inProgress' },
+      })).toBeNull();
+
+      // Only rawResponse/completed arrives (no thread/tokenUsage/updated)
+      expect(parseNotification('rawResponse/completed', {
+        threadId: 'thread-compact-p1',
+        turnId: 'compact-turn-p1',
+        responseId: 'resp-compact-1',
+        usage: {
+          inputTokens: 15_000,
+          outputTokens: 1_200,
+          cachedInputTokens: 10_000,
+          cacheWriteInputTokens: 0,
+          reasoningOutputTokens: 300,
+        },
+      })).toBeNull();
+
+      expect(parseNotification('turn/completed', {
+        threadId: 'thread-compact-p1',
+        turn: { id: 'compact-turn-p1', status: 'completed', error: null },
+      })).toBeNull();
+
+      await expect(compactPromise).resolves.toBeUndefined();
+
+      // CodexRuntime must emit delta usage for the compaction control turn
+      const usageEvent = emitted.find((e): e is Extract<UnifiedEvent, { kind: 'usage' }> => e.kind === 'usage');
+      expect(usageEvent).toBeDefined();
+      expect(usageEvent?.semantics).toBe('delta');
+      expect(usageEvent?.inputTokens).toBe(15_000);
+      expect(usageEvent?.outputTokens).toBe(1_200);
+      expect(usageEvent?.cacheReadTokens).toBe(10_000);
+
+      // Feed emitted usage into external-session compaction settlement
+      setExternalCurrentTurnUsage({
+        inputTokens: usageEvent!.inputTokens,
+        outputTokens: usageEvent!.outputTokens,
+        cacheReadTokens: usageEvent!.cacheReadTokens,
+        cacheCreationTokens: usageEvent!.cacheCreationTokens,
+        thinkingTokens: usageEvent!.thinkingTokens,
+        model: 'gpt-5.4',
+        semantics: usageEvent!.semantics,
+      });
+
+      const settled = __settleExternalCompactionUsageForTests();
+      expect(settled.report?.status).toBe('compaction');
+      expect(settled.usage?.inputTokens).toBe(15_000);
+      expect(settled.usage?.outputTokens).toBe(1_200);
+      // Cumulative baseline advanced from 100k/5k/80k → 115k/6.2k/90k
+      expect(getLastPersistedRuntimeUsageTotals()).toMatchObject({
+        inputTokens: 115_000,
+        outputTokens: 6_200,
+        cacheReadTokens: 90_000,
+      });
+    });
+
+    it('does not emit a 0-token phantom compaction ledger row when no usage notification or zero tokens arrived', () => {
+      setLastPersistedRuntimeUsageTotals({
+        inputTokens: 50_000,
+        outputTokens: 2_000,
+        model: 'gpt-5.4',
+      });
+      setExternalCurrentTurnUsage(null);
+
+      const settledNull = __settleExternalCompactionUsageForTests();
+      expect(settledNull.report).toBeNull();
+      expect(settledNull.usage).toBeUndefined();
+
+      // Even if a usage object carries only a model name (0 tokens), never emit a phantom compaction row
+      setExternalCurrentTurnUsage({ model: 'gpt-5.4', semantics: 'delta' });
+      const settledZero = __settleExternalCompactionUsageForTests();
+      expect(settledZero.report).toBeNull();
+      expect(settledZero.usage).toBeUndefined();
+
+      // Baseline remains untouched
+      expect(getLastPersistedRuntimeUsageTotals()).toMatchObject({
+        inputTokens: 50_000,
+        outputTokens: 2_000,
       });
     });
   });
@@ -347,6 +545,115 @@ describe('#154-P0 ISS-050 Phase 0 context engine', () => {
       expect(truncated.bytes).toBeLessThanOrEqual(MAX_HANDOFF_PACKET_BYTES);
       expect(truncated.bytes).toBe(Buffer.byteLength(truncated.text, 'utf8'));
       expect(truncated.text).not.toContain('\uFFFD');
+    });
+
+    it('handles HTTP status codes & payloads for handoff-preview and handoff routes (200/404/400/503)', async () => {
+      const desktopSession: SessionData = {
+        id: 'sess-ok',
+        agentDir: '/tmp/ws',
+        title: '桌面任务',
+        createdAt: '2026-12-29T00:00:00.000Z',
+        lastActiveAt: '2026-12-29T00:05:00.000Z',
+        origin: { kind: 'desktop', surface: 'new_chat_button' },
+        runtime: 'builtin',
+        model: 'claude-opus-4-6[1m]',
+        messages: [
+          { id: 'm1', role: 'user', content: '修改 src/server/index.ts', timestamp: '2026-12-29T00:01:00.000Z' },
+        ],
+      };
+      const imSession: SessionData = {
+        ...desktopSession,
+        id: 'sess-im',
+        origin: { kind: 'agent-channel', surface: 'unknown' },
+      };
+      const store = new Map<string, SessionData>([
+        ['sess-ok', desktopSession],
+        ['sess-im', imSession],
+      ]);
+
+      const previewDeps = {
+        getSessionData: async (id: string) => store.get(id) ?? null,
+        isHistoryVisibleSession: () => true,
+        findBoundEmployeeId: async () => undefined,
+      };
+
+      // Malformed URI -> 400 Invalid session ID (never 500)
+      expect(await handleHandoffPreviewRequest('%E0%A4%A', previewDeps)).toEqual({
+        status: 400,
+        body: { success: false, error: 'Invalid session ID.' },
+      });
+      // Missing session -> 404
+      expect(await handleHandoffPreviewRequest('missing', previewDeps)).toEqual({
+        status: 404,
+        body: { success: false, error: 'Session not found.' },
+      });
+      // IM session -> 400 HANDOFF_UNSUPPORTED
+      expect(await handleHandoffPreviewRequest('sess-im', previewDeps)).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+      });
+      // Desktop session -> 200
+      const okPreview = await handleHandoffPreviewRequest('sess-ok', previewDeps);
+      expect(okPreview.status).toBe(200);
+      expect(okPreview.body).toMatchObject({
+        success: true,
+        sessionId: 'sess-ok',
+        title: '桌面任务',
+        messageCount: 1,
+      });
+
+      const createdSnapshots: Array<Partial<SessionMetadata>> = [];
+      const rolledBack: string[] = [];
+      const createDeps = {
+        ...previewDeps,
+        continuationBirthFields: (pred: SessionMetadata, at: string) => ({
+          continuationOf: { sessionId: pred.id, at },
+          title: pred.title,
+        }),
+        createSession: async (_dir: string, snapshot: Partial<SessionMetadata>) => {
+          createdSnapshots.push(snapshot);
+          return {
+            ...desktopSession,
+            id: 'sess-new-1',
+            ...snapshot,
+          };
+        },
+        publishSessionForHandoff: async () => true,
+        deleteSessionOnRollback: (id: string) => rolledBack.push(id),
+        nowIso: () => '2026-12-29T08:00:00.000Z',
+      };
+
+      // Malformed URI / invalid JSON / PACKET_TOO_LARGE
+      expect((await handleHandoffCreateRequest('%E0%A4%A', '{}', createDeps)).status).toBe(400);
+      expect(await handleHandoffCreateRequest('sess-ok', '{bad-json', createDeps)).toEqual({
+        status: 400,
+        body: { success: false, error: 'Invalid JSON payload.' },
+      });
+      expect(await handleHandoffCreateRequest('sess-ok', JSON.stringify({ packetMarkdown: 'x'.repeat(4097) }), createDeps)).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'PACKET_TOO_LARGE' },
+      });
+
+      // Success 200
+      const okCreate = await handleHandoffCreateRequest('sess-ok', JSON.stringify({ packetMarkdown: '# 自定义包' }), createDeps);
+      expect(okCreate).toEqual({
+        status: 200,
+        body: {
+          success: true,
+          sourceSessionId: 'sess-ok',
+          newSessionId: 'sess-new-1',
+          continuationOf: { sessionId: 'sess-ok', at: '2026-12-29T08:00:00.000Z' },
+        },
+      });
+      expect(createdSnapshots[0]?.handoffPacketMarkdown).toBe('# 自定义包');
+
+      // Publish failure -> 503 + rollback
+      const failCreate = await handleHandoffCreateRequest('sess-ok', '{}', {
+        ...createDeps,
+        publishSessionForHandoff: async () => false,
+      });
+      expect(failCreate.status).toBe(503);
+      expect(rolledBack).toEqual(['sess-new-1']);
     });
   });
 });

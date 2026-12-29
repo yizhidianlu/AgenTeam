@@ -4474,32 +4474,15 @@ async function main() {
         if (!match) {
           return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
         }
-        const sourceSessionId = decodeURIComponent(match[1]);
-        const sourceData = await getSessionData(sourceSessionId);
-        if (!sourceData || !isHistoryVisibleSession(sourceData)) {
-          return jsonResponse({ success: false, error: 'Session not found.' }, 404);
-        }
         const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
-        const boundEmployee = findEmployeeByActiveSessionId(sourceData.id, { readOnly: true });
-        const { buildOfflineHandoffPacket, validateHandoffEligibility } = await import('./session-engine/handoff-packet');
-        const eligibility = validateHandoffEligibility(sourceData, {
-          boundEmployeeId: boundEmployee?.id,
+        const { handleHandoffPreviewRequest } = await import('./session-engine/handoff-routes');
+        const result = await handleHandoffPreviewRequest(match[1], {
+          getSessionData,
+          isHistoryVisibleSession,
+          findBoundEmployeeId: async (id) =>
+            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
         });
-        if (!eligibility.allowed) {
-          return jsonResponse(
-            {
-              success: false,
-              code: eligibility.code ?? 'HANDOFF_UNSUPPORTED',
-              error: eligibility.error ?? 'Session does not support offline handoff.',
-            },
-            400,
-          );
-        }
-        const packet = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []);
-        return jsonResponse({
-          success: true,
-          ...packet,
-        });
+        return jsonResponse(result.body, result.status);
       }
 
       // POST /api/sessions/:id/handoff — Create continuation session with offline 0-LLM handoff packet
@@ -4511,105 +4494,22 @@ async function main() {
         if (!match) {
           return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
         }
-        const sourceSessionId = decodeURIComponent(match[1]);
-        let body: { packetMarkdown?: unknown } = {};
-        try {
-          const rawBody = await request.text();
-          if (rawBody.trim().length > 0) {
-            body = JSON.parse(rawBody) as { packetMarkdown?: unknown };
-          }
-        } catch {
-          return jsonResponse({ success: false, error: 'Invalid JSON payload.' }, 400);
-        }
-
-        const sourceData = await getSessionData(sourceSessionId);
-        if (!sourceData || !isHistoryVisibleSession(sourceData)) {
-          return jsonResponse({ success: false, error: 'Session not found.' }, 404);
-        }
+        const rawBodyText = await request.text();
         const { findEmployeeByActiveSessionId } = await import('./employees/employee-store');
-        const boundEmployee = findEmployeeByActiveSessionId(sourceData.id, { readOnly: true });
-        const {
-          buildOfflineHandoffPacket,
-          validateCustomHandoffPacket,
-          validateHandoffEligibility,
-        } = await import('./session-engine/handoff-packet');
-        const eligibility = validateHandoffEligibility(sourceData, {
-          boundEmployeeId: boundEmployee?.id,
+        const { handleHandoffCreateRequest } = await import('./session-engine/handoff-routes');
+        const result = await handleHandoffCreateRequest(match[1], rawBodyText, {
+          getSessionData,
+          isHistoryVisibleSession,
+          findBoundEmployeeId: async (id) =>
+            findEmployeeByActiveSessionId(id, { readOnly: true })?.id,
+          continuationBirthFields,
+          createSession,
+          publishSessionForHandoff,
+          deleteSessionOnRollback: (id) => {
+            void deleteSession(id, { kind: 'user-delete' });
+          },
         });
-        if (!eligibility.allowed) {
-          return jsonResponse(
-            {
-              success: false,
-              code: eligibility.code ?? 'HANDOFF_UNSUPPORTED',
-              error: eligibility.error ?? 'Session does not support offline handoff.',
-            },
-            400,
-          );
-        }
-
-        let resolvedPacketMarkdown: string;
-        if (body.packetMarkdown !== undefined && body.packetMarkdown !== null) {
-          if (typeof body.packetMarkdown !== 'string') {
-            return jsonResponse({ success: false, error: 'packetMarkdown must be a string.' }, 400);
-          }
-          const customPacket = body.packetMarkdown.trim();
-          if (customPacket.length > 0) {
-            const check = validateCustomHandoffPacket(customPacket);
-            if (!check.ok) {
-              return jsonResponse(
-                {
-                  success: false,
-                  code: check.code ?? 'PACKET_TOO_LARGE',
-                  error: check.error ?? 'Handoff packet exceeds maximum size.',
-                },
-                400,
-              );
-            }
-            resolvedPacketMarkdown = customPacket;
-          } else {
-            resolvedPacketMarkdown = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []).packetMarkdown;
-          }
-        } else {
-          resolvedPacketMarkdown = buildOfflineHandoffPacket(sourceData, sourceData.messages ?? []).packetMarkdown;
-        }
-
-        const nowIso = new Date().toISOString();
-        const continuationOf = { sessionId: sourceData.id, at: nowIso };
-        const handoffSnapshot: Partial<SessionMetadata> = {
-          ...continuationBirthFields(sourceData, nowIso),
-          continuationOf,
-          handoffPacketMarkdown: resolvedPacketMarkdown,
-          origin: sourceData.origin ?? { kind: 'desktop', surface: 'unknown' },
-          configSnapshotAt: nowIso,
-          ...(sourceData.runtime ? { runtime: sourceData.runtime } : {}),
-          ...(sourceData.runtimeSource ? { runtimeSource: sourceData.runtimeSource } : {}),
-          ...(sourceData.runtimeBinding ? { runtimeBinding: sourceData.runtimeBinding } : {}),
-          ...(sourceData.providerId ? { providerId: sourceData.providerId } : {}),
-          ...(sourceData.providerRoute ? { providerRoute: sourceData.providerRoute } : {}),
-          ...(sourceData.providerExecutionIdentity ? { providerExecutionIdentity: sourceData.providerExecutionIdentity } : {}),
-          ...(sourceData.providerEnvJson ? { providerEnvJson: sourceData.providerEnvJson } : {}),
-          ...(sourceData.model ? { model: sourceData.model } : {}),
-          ...(sourceData.permissionMode ? { permissionMode: sourceData.permissionMode } : {}),
-          ...(sourceData.reasoningEffort !== undefined ? { reasoningEffort: sourceData.reasoningEffort } : {}),
-          ...(sourceData.codexFastMode !== undefined ? { codexFastMode: sourceData.codexFastMode } : {}),
-          ...(sourceData.mcpEnabledServers ? { mcpEnabledServers: [...sourceData.mcpEnabledServers] } : {}),
-          ...(sourceData.enabledPluginIds ? { enabledPluginIds: [...sourceData.enabledPluginIds] } : {}),
-          ...(sourceData.enabledOfficialToolIds ? { enabledOfficialToolIds: [...sourceData.enabledOfficialToolIds] } : {}),
-          ...(sourceData.pluginOverrides ? { pluginOverrides: sourceData.pluginOverrides } : {}),
-          ...(sourceData.knowledgeBaseIds ? { knowledgeBaseIds: [...sourceData.knowledgeBaseIds] } : {}),
-        };
-
-        const newSession = await createSession(sourceData.agentDir, handoffSnapshot);
-        if (!(await publishSessionForHandoff(newSession.id))) {
-          void deleteSession(newSession.id, { kind: 'user-delete' });
-          return jsonResponse({ success: false, error: 'Unable to publish the new Session target.' }, 503);
-        }
-        return jsonResponse({
-          success: true,
-          sourceSessionId: sourceData.id,
-          newSessionId: newSession.id,
-          continuationOf,
-        });
+        return jsonResponse(result.body, result.status);
       }
 
       // GET /sessions/:id/since/:lastMessageId - Incremental tail fetch

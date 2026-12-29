@@ -5275,6 +5275,10 @@ export class CodexRuntime implements AgentRuntime {
 
     if (method === 'thread/compacted') return true;
     if (method === 'thread/tokenUsage/updated') return false;
+    if (method === 'rawResponse/completed') {
+      recordCodexExactResponseUsage(codexProc.exactUsageByTurn, p);
+      return true;
+    }
 
     // Compaction is not a conversational turn. Fail closed for any root-turn
     // content emitted by a future app-server schema while keeping unrelated
