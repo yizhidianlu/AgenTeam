@@ -1283,10 +1283,6 @@ fn has_non_empty(value: Option<&String>) -> bool {
     value.map(|s| !s.is_empty()).unwrap_or(false)
 }
 
-pub(super) fn im_config_has_start_credentials_pub(config: &ImConfig) -> bool {
-    im_config_has_start_credentials(config)
-}
-
 fn im_config_has_start_credentials(config: &ImConfig) -> bool {
     match &config.platform {
         ImPlatform::Telegram => !config.bot_token.is_empty(),
@@ -1466,43 +1462,85 @@ pub(crate) async fn schedule_general_proxy_channel_reconnects<R: Runtime>(
     scheduled
 }
 
+pub(super) fn resolve_agent_channel_start_config_from_inputs(
+    projects: &[PartialProjectEntry],
+    archived_workspaces: &ArchivedAgentWorkspaces,
+    agent_configs: Vec<AgentConfigRust>,
+    agent_id: &str,
+    channel_id: &str,
+) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), super::agent_channel::ChannelReconnectError>
+{
+    use super::agent_channel::ChannelReconnectError;
+    if let Some(error) = agent_claim_conflict(projects, agent_id) {
+        return Err(ChannelReconnectError::AgentClaimConflict(error));
+    }
+    let agent_cfg = agent_configs
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| {
+            ChannelReconnectError::AgentNotFound(format!("Agent '{}' not found", agent_id))
+        })?;
+    if is_agent_workspace_archived_with(&agent_cfg, archived_workspaces) {
+        return Err(ChannelReconnectError::AgentArchived(format!(
+            "Agent '{}' workspace is archived; unarchive it before reconnecting channels",
+            agent_id
+        )));
+    }
+    let channel_cfg = agent_cfg
+        .channels
+        .iter()
+        .find(|c| c.id == channel_id)
+        .cloned()
+        .ok_or_else(|| {
+            ChannelReconnectError::ChannelNotFound(format!(
+                "Channel '{}' not found on Agent '{}'",
+                channel_id, agent_id
+            ))
+        })?;
+    if !channel_cfg.enabled {
+        return Err(ChannelReconnectError::ChannelDisabled(format!(
+            "Channel '{}' on Agent '{}' is disabled; enable it before reconnecting",
+            channel_id, agent_id
+        )));
+    }
+    let mut im_config = channel_cfg.to_im_config(&agent_cfg);
+    // Suppress per-channel heartbeat interval — agent-level heartbeat controls timing.
+    im_config.heartbeat_config = Some(types::HeartbeatConfig {
+        enabled: false,
+        ..types::HeartbeatConfig::default()
+    });
+    if !im_config_has_start_credentials(&im_config) {
+        return Err(ChannelReconnectError::MissingCredentials(format!(
+            "Channel '{}' on Agent '{}' is missing required platform credentials",
+            channel_id, agent_id
+        )));
+    }
+    Ok((agent_cfg, channel_cfg, im_config))
+}
+
+pub(crate) fn resolve_agent_channel_start_config_for_reconnect(
+    agent_id: &str,
+    channel_id: &str,
+) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), super::agent_channel::ChannelReconnectError>
+{
+    let projects = read_projects_for_agent_projection();
+    let archived_workspaces = read_archived_agent_workspaces_from_disk();
+    let agent_configs = read_agent_configs_from_disk();
+    resolve_agent_channel_start_config_from_inputs(
+        &projects,
+        &archived_workspaces,
+        agent_configs,
+        agent_id,
+        channel_id,
+    )
+}
+
 pub(super) fn current_agent_channel_start_config(
     agent_id: &str,
     channel_id: &str,
 ) -> Result<(AgentConfigRust, ChannelConfigRust, ImConfig), String> {
-    if let Some(error) = agent_claim_conflict(&read_projects_for_agent_projection(), agent_id) {
-        return Err(error);
-    }
-    let agent = read_agent_configs_from_disk()
-        .into_iter()
-        .find(|agent| agent.id == agent_id)
-        .ok_or_else(|| {
-            format!(
-                "Agent '{}' has no resolvable workspace configuration",
-                agent_id
-            )
-        })?;
-    if is_agent_workspace_archived(&agent) {
-        return Err(format!("Agent '{}' workspace is archived", agent_id));
-    }
-    let channel = agent
-        .channels
-        .iter()
-        .find(|channel| channel.id == channel_id && channel.enabled)
-        .ok_or_else(|| format!("Agent channel '{}' is missing or disabled", channel_id))?
-        .clone();
-    let mut config = channel.to_im_config(&agent);
-    config.heartbeat_config = Some(types::HeartbeatConfig {
-        enabled: false,
-        ..types::HeartbeatConfig::default()
-    });
-    if !im_config_has_start_credentials(&config) {
-        return Err(format!(
-            "Agent channel '{}' has incomplete credentials",
-            channel_id
-        ));
-    }
-    Ok((agent, channel, config))
+    resolve_agent_channel_start_config_for_reconnect(agent_id, channel_id)
+        .map_err(|err| err.message().to_string())
 }
 
 fn current_agent_channel_config(agent_id: &str, channel_id: &str) -> Option<ImConfig> {
@@ -5411,15 +5449,16 @@ pub async fn monitor_agent_channels(
                     continue;
                 }
                 super::self_heal::SelfHealDecision::Recoverable { reason } => {
+                    let candidate_now = std::time::Instant::now();
                     let scheduled = self_heal_tracker.observe_recoverable_failure(
                         &key,
-                        now,
+                        candidate_now,
                         observed_gen,
                     );
-                    if !self_heal_tracker.is_due(&key, now) {
+                    if !self_heal_tracker.is_due(&key, candidate_now) {
                         let remaining = scheduled
                             .next_attempt_at
-                            .saturating_duration_since(now)
+                            .saturating_duration_since(candidate_now)
                             .as_secs();
                         ulog_debug!(
                             "[im:self-heal] Channel {} (agent={}) backoff pending: attempt={} remaining={}s reason={}",
@@ -5939,5 +5978,161 @@ mod channel_discovery_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original backup");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_start_config_tests {
+    use super::*;
+    use crate::im::agent_channel::ChannelReconnectError;
+
+    fn sample_agent(heartbeat: Option<types::HeartbeatConfig>, enabled: bool, with_creds: bool) -> AgentConfigRust {
+        let mut agent: AgentConfigRust = serde_json::from_value(serde_json::json!({
+            "id": "agent-1",
+            "name": "Test Agent",
+            "workspacePath": "/tmp/ws-1",
+            "enabled": true,
+            "channels": [{
+                "id": "ch-1",
+                "type": "telegram",
+                "name": "TG",
+                "botToken": if with_creds { "12345:valid-token" } else { "" },
+                "enabled": enabled
+            }]
+        }))
+        .unwrap();
+        agent.heartbeat = heartbeat;
+        agent
+    }
+
+    #[test]
+    fn reconnect_start_config_suppresses_per_channel_heartbeat_for_default_and_enabled_agent() {
+        let archived = ArchivedAgentWorkspaces::default();
+
+        // Case 1: agent.heartbeat is None (would otherwise default to enabled=true!)
+        let (_, _, cfg_none) = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect("enabled channel with credentials should resolve");
+        assert_eq!(
+            cfg_none.heartbeat_config.as_ref().map(|h| h.enabled),
+            Some(false),
+            "reconnect must force per-channel heartbeat disabled when agent.heartbeat is None"
+        );
+
+        // Case 2: agent.heartbeat is Some(enabled: true)
+        let enabled_hb = Some(types::HeartbeatConfig {
+            enabled: true,
+            ..types::HeartbeatConfig::default()
+        });
+        let (_, _, cfg_enabled) = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(enabled_hb, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect("enabled channel with agent heartbeat should resolve");
+        assert_eq!(
+            cfg_enabled.heartbeat_config.as_ref().map(|h| h.enabled),
+            Some(false),
+            "reconnect must force per-channel heartbeat disabled so agent-level heartbeat stays sole timer"
+        );
+    }
+
+    #[test]
+    fn reconnect_start_config_rejects_agent_claim_conflict_with_http_409() {
+        let archived = ArchivedAgentWorkspaces::default();
+        let projects: Vec<PartialProjectEntry> = serde_json::from_value(serde_json::json!([
+            { "id": "proj-a", "path": "/tmp/ws-a", "agentId": "agent-1" },
+            { "id": "proj-b", "path": "/tmp/ws-b", "agentId": "agent-1" }
+        ]))
+        .unwrap();
+
+        let err = resolve_agent_channel_start_config_from_inputs(
+            &projects,
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .expect_err("multi-workspace claim conflict must reject reconnect");
+
+        let (status, reason, retryable, _) = err.status_and_reason();
+        assert!(matches!(err, ChannelReconnectError::AgentClaimConflict(_)));
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(reason, "agent_claim_conflict");
+        assert!(!retryable);
+    }
+
+    #[test]
+    fn reconnect_start_config_maps_disabled_archived_missing_channel_and_credentials() {
+        let archived_empty = ArchivedAgentWorkspaces::default();
+
+        // Disabled channel -> 409 channel_disabled
+        let err_disabled = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, false, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_disabled.status_and_reason().0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(err_disabled.status_and_reason().1, "channel_disabled");
+
+        // Archived agent -> 409 agent_archived
+        let mut archived = ArchivedAgentWorkspaces::default();
+        archived.agent_ids.insert("agent-1".to_string());
+        let err_archived = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_archived.status_and_reason().0,
+            axum::http::StatusCode::CONFLICT
+        );
+        assert_eq!(err_archived.status_and_reason().1, "agent_archived");
+
+        // Missing channel -> 404 channel_not_found
+        let err_missing_ch = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, true, true)],
+            "agent-1",
+            "ch-does-not-exist",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing_ch.status_and_reason().0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(err_missing_ch.status_and_reason().1, "channel_not_found");
+
+        // Missing credentials -> 400 missing_credentials
+        let err_creds = resolve_agent_channel_start_config_from_inputs(
+            &[],
+            &archived_empty,
+            vec![sample_agent(None, true, false)],
+            "agent-1",
+            "ch-1",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_creds.status_and_reason().0,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(err_creds.status_and_reason().1, "missing_credentials");
     }
 }

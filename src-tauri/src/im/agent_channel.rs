@@ -1192,6 +1192,7 @@ pub(super) async fn restart_agent_channel_instance<R: Runtime>(
 #[derive(Debug, Clone)]
 pub(crate) enum ChannelReconnectError {
     InvalidInput(String),
+    AgentClaimConflict(String),
     AgentNotFound(String),
     ChannelNotFound(String),
     AgentArchived(String),
@@ -1205,6 +1206,9 @@ impl ChannelReconnectError {
         use axum::http::StatusCode;
         match self {
             Self::InvalidInput(msg) => (StatusCode::BAD_REQUEST, "invalid_input", false, msg),
+            Self::AgentClaimConflict(msg) => {
+                (StatusCode::CONFLICT, "agent_claim_conflict", false, msg)
+            }
             Self::AgentNotFound(msg) => (StatusCode::NOT_FOUND, "agent_not_found", false, msg),
             Self::ChannelNotFound(msg) => (StatusCode::NOT_FOUND, "channel_not_found", false, msg),
             Self::AgentArchived(msg) => (StatusCode::CONFLICT, "agent_archived", false, msg),
@@ -1214,6 +1218,10 @@ impl ChannelReconnectError {
             }
             Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "reconnect_failed", true, msg),
         }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        self.status_and_reason().3
     }
 }
 
@@ -1260,47 +1268,13 @@ pub(crate) async fn reconnect_agent_channel_runtime(
     // with or override this explicit reconnect.
     super::self_heal::cancel_channel_self_heal(agent_id, channel_id);
 
-    let agent_configs = super::config_store::read_agent_configs_from_disk();
-    let agent_cfg = agent_configs
-        .into_iter()
-        .find(|a| a.id == agent_id)
-        .ok_or_else(|| {
-            ChannelReconnectError::AgentNotFound(format!("Agent '{}' not found", agent_id))
-        })?;
-
-    if super::config_store::is_agent_workspace_archived(&agent_cfg) {
-        return Err(ChannelReconnectError::AgentArchived(format!(
-            "Agent '{}' workspace is archived; unarchive it before reconnecting channels",
-            agent_id
-        )));
-    }
-
-    let channel_cfg = agent_cfg
-        .channels
-        .iter()
-        .find(|c| c.id == channel_id)
-        .cloned()
-        .ok_or_else(|| {
-            ChannelReconnectError::ChannelNotFound(format!(
-                "Channel '{}' not found on Agent '{}'",
-                channel_id, agent_id
-            ))
-        })?;
-
-    if !channel_cfg.enabled {
-        return Err(ChannelReconnectError::ChannelDisabled(format!(
-            "Channel '{}' on Agent '{}' is disabled; enable it before reconnecting",
-            channel_id, agent_id
-        )));
-    }
-
-    let im_config = channel_cfg.to_im_config(&agent_cfg);
-    if !super::config_store::im_config_has_start_credentials_pub(&im_config) {
-        return Err(ChannelReconnectError::MissingCredentials(format!(
-            "Channel '{}' on Agent '{}' is missing required platform credentials",
-            channel_id, agent_id
-        )));
-    }
+    // Resolve authoritative start config through the shared constructor so
+    // agent_claim_conflict, archive, enabled, credentials, and per-channel
+    // heartbeat suppression stay strictly aligned with monitor/restart paths.
+    let (agent_cfg, _channel_cfg, im_config) =
+        super::config_store::resolve_agent_channel_start_config_for_reconnect(
+            agent_id, channel_id,
+        )?;
 
     let platform_label = match &im_config.platform {
         ImPlatform::Telegram => "telegram".to_string(),

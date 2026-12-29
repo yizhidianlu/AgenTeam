@@ -140,11 +140,13 @@ pub(crate) fn classify_channel_failure(
         };
     }
 
-    // 2. Missing or invalid local channel configuration
+    // 2. Missing or invalid local channel configuration / broken installation
     if lower.contains("not configured")
         || lower.contains("missing required")
         || lower.contains("invalid config")
         || lower.contains("invalid_config")
+        || lower.contains("bundled node.js/npm is missing")
+        || lower.contains("plugin bridge script not found")
     {
         return SelfHealDecision::NonRecoverable {
             category: NonRecoverableCategory::ConfigMissing,
@@ -555,6 +557,16 @@ mod tests {
             ),
             (
                 Some("Plugin reports account is not configured (missing required credentials)"),
+                false,
+                NonRecoverableCategory::ConfigMissing,
+            ),
+            (
+                Some("Bundled Node.js/npm is missing from application resources"),
+                false,
+                NonRecoverableCategory::ConfigMissing,
+            ),
+            (
+                Some("Plugin bridge script not found at /app/resources/plugin-bridge-dist.mjs"),
                 false,
                 NonRecoverableCategory::ConfigMissing,
             ),
