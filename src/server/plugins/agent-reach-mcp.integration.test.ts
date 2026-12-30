@@ -501,14 +501,15 @@ it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately p
   const events: string[] = [];
   let ack!: () => void;
   const gate = new Promise<void>(resolve => { ack = resolve; });
-  let mcp!: (request: Request) => Promise<Response>;
+  const materializePath = '/api/session/materialize';
+  let route!: (request: Request) => Promise<Response>;
   const http = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks).toString();
     const action = req.url!.split('/').at(-1)!;
-    if (action === 'mcp') {
-      const response = await mcp(new Request('http://' + req.headers.host + req.url, {
+    if (action === 'mcp' || req.url === materializePath) {
+      const response = await route(new Request('http://' + req.headers.host + req.url, {
         method: 'POST', headers: req.headers as Record<string, string>, body,
       }));
       res.writeHead(response.status, { 'content-type': 'application/json' });
@@ -539,40 +540,45 @@ it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately p
     const { handleReachMcp: handle } = await import('./agent-reach-mcp');
     const { getSessionEngine } = await import('../session-engine');
     const reporter = await import('../session-engine/activity-reporter');
-    const { materializePendingSessionConfig } = await import('../../renderer/api/sessionMaterialize');
     await agent.initializeAgent(dir, null, undefined, { preWarmDisabled: true });
     const engine = getSessionEngine();
-    mcp = request => handle(request, () => engine.getCurrentSessionContext());
+    route = async request => new URL(request.url).pathname === materializePath
+      ? (await handleSessionConfigRoute(materializePath, request))!
+      : handle(request, () => engine.getCurrentSessionContext());
     const post = async (body: object) => {
-      const path = '/api/session/materialize';
-      const response = await handleSessionConfigRoute(path, new Request('http://localhost' + path, {
-        method: 'POST', body: JSON.stringify(body),
-      }));
-      return response!.json();
+      const response = await fetch(`http://127.0.0.1:${port}${materializePath}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspacePath: dir, ...body }),
+      });
+      expect(response.status).toBe(200);
+      return response.json();
     };
     const { reachSession } = await import('./agent-reach-mcp-session');
     const { getSessionMetadata, releaseSessionTranscriptForBinding } = await import('../SessionStore');
-    const result = await materializePendingSessionConfig({
-      pendingSessionId: pending, tabId: 'cold', workspacePath: dir, snapshotPatch: {},
-      transport: {
-        postCurrent: body => post({ ...body, firstSend: { sessionId: pending, origin: meta.origin } }),
-        upgradeSessionId: async (_, id) => {
-          // Negative control: the SDK can already see authorized metadata but
-          // Rust has no matching product binding. No system_init can rescue it.
-          const row = getSessionMetadata(id)!;
-          const { server: early } = reachSession(row)!;
-          const list = await handle(new Request(early.url!, {
-            method: 'POST',
-            headers: { ...early.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-          }), () => ({ ...engine.getCurrentSessionContext(), sessionId: id, sessionMeta: row }));
-          expect((await list.json()).result.tools).toEqual([]);
-          expect(events.splice(0)).toEqual(['catalog']);
-          return native('upgrade', { id });
-        },
-        postForSession: (_, body) => post(body),
-      },
+    const prepared = await post({
+      phase: 'prepare', snapshotPatch: {}, firstSend: { sessionId: pending, origin: meta.origin },
     });
+    expect(prepared.success).toBe(true);
+    const id: string = prepared.sessionId;
+    expect(id).toBeTruthy();
+    expect(prepared.metadata.id).toBe(id);
+
+    // Negative control: the SDK can already see authorized metadata but
+    // Rust has no matching product binding. No system_init can rescue it.
+    const row = getSessionMetadata(id)!;
+    const { server: early } = reachSession(row)!;
+    const list = await handle(new Request(early.url!, {
+      method: 'POST',
+      headers: { ...early.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    }), () => ({ ...engine.getCurrentSessionContext(), sessionId: id, sessionMeta: row }));
+    expect((await list.json()).result.tools).toEqual([]);
+    expect(events.splice(0)).toEqual(['catalog']);
+
+    expect(await native('upgrade', { id })).toBe(true);
+    const result = await post({ phase: 'commit', preparedSessionId: id });
+    expect(result).toMatchObject({ success: true, sessionId: id, metadata: { id } });
+    expect(agent.getSessionId()).toBe(id);
     const server = (await agent._buildSdkMcpServersForTest(result.sessionId)).servers[REACH_ID] as {
       url: string; headers: Record<string, string>;
     };
