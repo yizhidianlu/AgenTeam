@@ -249,7 +249,7 @@ const INBOUND_MEDIA_PENDING_PATCHES = {
     before: `const mediaList = await (0, media_resolver_1.downloadResources)({`,
     after: `const download = (options) => (0, media_resolver_1.downloadResources)(options);
     const resolveWithLease = (options) => ctx.resources?.length
-      ? globalThis.__agenteamWithInboundMediaLease({
+      ? (globalThis.__agenteamWithInboundMediaLease ?? ((_scope, fn) => fn()))({
           chatId: ctx.chatId, senderId: ctx.senderId,
           chatType: ctx.chatType === 'group' ? 'group' : 'direct',
         }, () => download(options))
@@ -267,7 +267,7 @@ export function patchInboundMediaPendingSource(
       const urls = kind === 'Images' ? 'imageUrls' : 'fileUrls';
       const download = 'downloadAndSave' + kind;
       return [download + '({', `((options) => ${urls}.length
-        ? globalThis.__agenteamWithInboundMediaLease({
+        ? (globalThis.__agenteamWithInboundMediaLease ?? ((_scope, fn) => fn()))({
             chatId, chatType, senderId: body.from.userid,
             mediaType: "${kind === 'Images' ? 'image' : 'file'}",
           }, () => ${download}(options))
@@ -278,7 +278,7 @@ export function patchInboundMediaPendingSource(
     const calls = ['downloadFile(wavUrl, downloadDir)', 'downloadFile(attUrl, downloadDir, att.filename)'];
     return replaceSourceBlocks(source, calls.map(call => [
       'await ' + call,
-      `await globalThis.__agenteamWithInboundMediaLease({
+      `await (globalThis.__agenteamWithInboundMediaLease ?? ((_scope, fn) => fn()))({
         chatId: event.type === "group" ? (event.groupOpenid ?? "") : event.type === "c2c" ? event.senderId : (event.channelId ?? ""),
         senderId: event.senderId,
         chatType: event.type === "c2c" ? "direct" : "group",
@@ -617,7 +617,7 @@ const WEIXIN_PROCESS_MESSAGE_MEDIA_LOOP_PATCH = `  const mediaDownloadStart = Da
       if (refMediaItem) mediaOpts.referencedMedia = true;
     }
   }
-  if (orderedMediaList.length > 0) mediaOpts.mediaList = orderedMediaList;
+  if (orderedMediaList.length > 1) mediaOpts.mediaList = orderedMediaList;
   const mediaDownloadMs = Date.now() - mediaDownloadStart;`;
 
 const WEIXIN_BODY_FROM_ITEM_LIST = `function bodyFromItemList(itemList?: MessageItem[]): string {

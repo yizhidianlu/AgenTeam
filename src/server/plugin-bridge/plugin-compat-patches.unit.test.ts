@@ -135,6 +135,10 @@ const errorResult = (message, extra) => textResult({ error: message, ...extra })
         { chatId: 'wc', senderId: 'wc', chatType: 'direct', mediaType: 'image' },
         { chatId: 'qq-g1', senderId: 'qq-u3', chatType: 'group' },
       ]);
+      vi.stubGlobal('__agenteamWithInboundMediaLease', undefined);
+      expect(await larkRun({ resources: ['file'] }, { downloadResources: async () => ['ok'] })).toEqual(['ok']);
+      expect(await runWecom(['image'], ['file'])).toEqual([[], []]);
+      expect(await qqRun({ type: 'c2c', senderId: 'qq' })).toBe('ok');
       expect(patchInboundMediaPendingSource('function unrelated() {}', 'qq')).toBeNull();
     } finally {
       vi.unstubAllGlobals();

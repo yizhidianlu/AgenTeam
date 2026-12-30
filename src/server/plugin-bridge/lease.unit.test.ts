@@ -72,6 +72,24 @@ it('keeps one id through heartbeats and logs only anonymous timings', async () =
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('waits for begin before posting complete and for complete before returning', async () => {
+  vi.useFakeTimers();
+  const order: string[] = [];
+  const result = withInboundMediaLease({}, async () => 42, async signal => {
+    order.push(signal.event + ' sent');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    order.push(signal.event + ' acknowledged');
+  }).then(value => {
+    order.push('returned');
+    return value;
+  });
+  await vi.advanceTimersByTimeAsync(20);
+  expect(order).toEqual([
+    'begin sent', 'begin acknowledged', 'complete sent', 'complete acknowledged', 'returned',
+  ]);
+  expect(await result).toBe(42);
+});
+
 it('stops on failure and preserves the original error even when notifications fail', async () => {
   vi.useFakeTimers();
   const notify = vi.fn(() => {

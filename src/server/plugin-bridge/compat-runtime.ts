@@ -50,16 +50,17 @@ type MediaSignal = MediaScope & {
 
 export async function withInboundMediaLease<T>(
   scope: MediaScope, fn: () => Promise<T>,
-  notify = (globalThis as { __agenteamNotifyInboundMediaPending?: (signal: MediaSignal) => void })
+  notify = (globalThis as { __agenteamNotifyInboundMediaPending?: (signal: MediaSignal) => Promise<void> | void })
     .__agenteamNotifyInboundMediaPending,
 ): Promise<T> {
   const leaseId = randomUUID();
   const mediaType = ['image', 'file', 'audio', 'video'].includes(scope.mediaType ?? '')
     ? scope.mediaType : 'media';
+  // Order notifications per download without blocking unrelated leases.
+  let chain = Promise.resolve();
   const send = (event: MediaSignal['event'], downloadMs?: number) => {
-    try {
-      void Promise.resolve(notify?.({ ...scope, leaseId, mediaType, event, downloadMs })).catch(() => {});
-    } catch { /* best effort even when the bridge is shutting down */ }
+    chain = chain.then(() => notify?.({ ...scope, leaseId, mediaType, event, downloadMs }))
+      .catch(() => { /* Notification failure must not interrupt delivery. */ });
   };
   send('begin');
   const started = performance.now();
@@ -74,6 +75,7 @@ export async function withInboundMediaLease<T>(
     clearInterval(timer);
     const downloadMs = Math.round(performance.now() - started);
     send(completed ? 'complete' : 'failed', downloadMs);
+    await chain;
     console.debug('[plugin-bridge] inbound media', { leaseId, mediaType, downloadMs });
   }
 }
@@ -401,7 +403,7 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
     const normalizedType = chatType === 'group' ? 'group' : chatType ? 'direct' : '';
     recentMediaPending.delete(`${normalizedType}|${chatId}|${senderId}`);
   };
-  const notifyInboundMediaPending = (opts?: MediaSignal): void => {
+  const notifyInboundMediaPending = (opts?: MediaSignal): Promise<void> | void => {
     const rawChat = typeof opts?.chatId === 'string' ? opts.chatId.trim() : '';
     const chatId = rawChat.includes(':') ? rawChat.split(':').slice(1).join(':') : rawChat;
     const rawSender = typeof opts?.senderId === 'string' ? opts.senderId.trim() : '';
@@ -420,7 +422,7 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
         if (now - ts > 10_000) recentMediaPending.delete(key);
       }
     }
-    void cancellableFetch(
+    return cancellableFetch(
       `${rustBaseUrl}/api/im-bridge/inbound-media-pending`,
       {
         method: 'POST',
@@ -447,9 +449,7 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
         }),
       },
       { timeoutMs: 1_500 },
-    ).catch(() => {
-      // Best-effort hint only; inbound delivery must never fail if this drops.
-    });
+    ).then(() => {}, () => {});
   };
   (globalThis as {
     __agenteamNotifyInboundMediaPending?: typeof notifyInboundMediaPending;

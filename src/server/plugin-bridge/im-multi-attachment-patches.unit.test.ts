@@ -674,7 +674,7 @@ describe('IM multi-attachment compatibility patches', () => {
       expect(mediaOpts.decryptedPicPath).toBe('/tmp/pic.png');
     });
 
-    it('assembles ordered MediaPaths/MediaTypes and keeps all media labels in Body', () => {
+    function loadInbound() {
       const patched = patchWeixinMultiMediaSource(WEIXIN_INBOUND_FIXTURE, 'inbound');
       expect(patched).not.toBeNull();
       // The upstream file is TypeScript; production strips types in the load hook.
@@ -684,7 +684,7 @@ describe('IM multi-attachment compatibility patches', () => {
           'function bodyFromItemList(itemList)',
         )
         .replace('const bodyParts: string[] = [];', 'const bodyParts = [];');
-      const { bodyFromItemList, weixinMessageToMsgContext } = new Function(
+      return new Function(
         `${executable}; return { bodyFromItemList, weixinMessageToMsgContext };`,
       )() as {
         bodyFromItemList: (items: unknown[]) => string;
@@ -694,6 +694,33 @@ describe('IM multi-attachment compatibility patches', () => {
           opts: Record<string, unknown>,
         ) => Record<string, unknown>;
       };
+    }
+
+    it.each([1, 2])('preserves quote fields or ordered paths for %i Weixin images', async count => {
+      const msg = {
+        from_user_id: 'wx-user',
+        item_list: Array.from({ length: count }, (_, i) => ({
+          type: 2, image_item: { media: { encrypt_query_param: String(i) } },
+        })),
+      };
+      let index = 0;
+      const { mediaOpts } = await loadRunProcess()({
+        download: async () => ({ decryptedPicPath: '/tmp/' + index++ + '.png' }),
+      }, msg, { channelRuntime: { media: {} } });
+      const ctx = loadInbound().weixinMessageToMsgContext(msg, 'acc', mediaOpts);
+      if (count === 1) {
+        expect(mediaOpts.mediaList).toBeUndefined();
+        expect(ctx.MediaPath).toBe('/tmp/0.png');
+        expect(ctx.MediaType).toBe('image/*');
+      } else {
+        expect(mediaOpts.mediaList).toHaveLength(2);
+        expect(ctx.MediaPaths).toEqual(['/tmp/0.png', '/tmp/1.png']);
+        expect(ctx.MediaTypes).toEqual(['image/*', 'image/*']);
+      }
+    });
+
+    it('assembles ordered MediaPaths/MediaTypes and keeps all media labels in Body', () => {
+      const { bodyFromItemList, weixinMessageToMsgContext } = loadInbound();
       const msg = {
         from_user_id: 'wx-user',
         item_list: [
