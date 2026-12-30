@@ -84,6 +84,8 @@
     "referencesListAria": "Referenced agents and files",
     "agentReferenceLabel": "Agent",
     "fileReferenceLabel": "File reference",
+    "folderTypeLabel": "Folder",
+    "fileTypeLabel": "File",
     "folderReferenceLabel": "Folder reference",
     "removeReference": "Remove reference {{name}}",
     "addContext": "Add context",

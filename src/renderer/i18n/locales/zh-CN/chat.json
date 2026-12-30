@@ -84,6 +84,8 @@
     "referencesListAria": "已引用的智能体与文件",
     "agentReferenceLabel": "智能体",
     "fileReferenceLabel": "文件引用",
+    "folderTypeLabel": "文件夹",
+    "fileTypeLabel": "文件",
     "folderReferenceLabel": "文件夹引用",
     "removeReference": "移除引用 {{name}}",
     "addContext": "添加上下文",
