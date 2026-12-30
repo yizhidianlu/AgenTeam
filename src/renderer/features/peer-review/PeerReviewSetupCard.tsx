@@ -4,6 +4,7 @@ import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { isProjectActiveForUser } from '../../../shared/config-types';
 import { ADVISORY_TEAM_TEMPLATE_ID } from '../../../shared/advisoryTeamPolicy';
 import {
   SYSTEM_CODEX_PROVIDER_ID,
@@ -63,6 +64,7 @@ export function PeerReviewSetupCard({
   const { t, i18n } = useTranslation('chat');
   const {
     projects,
+    patchProject,
     apiKeys = {},
     providerVerifyStatus = {},
     addProject,
@@ -78,6 +80,25 @@ export function PeerReviewSetupCard({
   }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const legacyTeams = (Array.isArray(projects) ? projects : []).filter(
+    p => isProjectActiveForUser(p) && p.templateId === 'atmer',
+  );
+  const [legacyId, setLegacyId] = useState('');
+  const legacy = legacyTeams.find(p => p.id === legacyId);
+  const markLegacy = async () => {
+    if (busy || !legacy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await patchProject(legacy.id, { templateId: ADVISORY_TEAM_TEMPLATE_ID });
+      setLegacyId('');
+    } catch {
+      setError(t('peerReview.failed'));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const catalogs = useTemplateModelCatalogs(configure || mode === 'create');
   const availableProviders = useMemo(
@@ -633,6 +654,21 @@ export function PeerReviewSetupCard({
           )}
         </button>
       </footer>
+      {!configure && (!creating || !candidates.length) && legacyTeams.length > 0 && (
+        <details className="max-h-32 overflow-y-auto px-3 py-1 text-xs">
+          <summary className="cursor-pointer">{t('peerReview.setup.markLegacy')}</summary>
+          {legacyTeams.map(p => (
+            <label key={p.id} className="flex items-center gap-2 py-1">
+              <input type="radio" checked={legacyId === p.id} disabled={busy}
+                onChange={e => setLegacyId(e.target.checked ? p.id : '')} />
+              {p.displayName || p.name}
+            </label>
+          ))}
+          <button type="button" disabled={busy || !legacy} onClick={markLegacy}>
+            {t('peerReview.setup.confirmMark')}
+          </button>
+        </details>
+      )}
       {error && <p role="alert">{error}</p>}
     </section>
   );

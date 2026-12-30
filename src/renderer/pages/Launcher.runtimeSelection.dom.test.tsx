@@ -129,6 +129,7 @@ function renderLauncher() {
 describe('Launcher runtime display', () => {
   it('keeps the launcher review draft after rejection and retries with the same team and rounds', async () => {
     await i18n.changeLanguage('zh-CN');
+    mocks.projects[0].templateId = 'advisory-team';
     const launch = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
     render(<ThemeRuntimeProvider selection={{ themeId: 'agenteam-warm', appearanceMode: 'light' }}>
       <ToastProvider><ImagePreviewProvider>

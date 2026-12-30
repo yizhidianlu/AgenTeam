@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import {
-  ADVISORY_TEAM_TEMPLATE_ID,
+  isEligibleAdvisoryProject,
   isModeratorSeat,
 } from '../../../shared/advisoryTeamPolicy';
 import {
@@ -171,6 +171,7 @@ export function resolveAdvisoryTeamCandidates(params: {
   const candidates: AdvisoryTeamCandidate[] = [];
 
   for (const project of projects) {
+    if (!isEligibleAdvisoryProject(project)) continue;
     const agent =
       (project.agentId ? agentsById.get(project.agentId) : undefined) ??
       agentsById.get(project.id);
@@ -191,29 +192,19 @@ export function resolveAdvisoryTeamCandidates(params: {
     if (snapshot.seats.length === 0) continue;
 
     const moderatorEmployee = teamEmployees.find(isLeaderEmployee) ?? teamEmployees.find(isModeratorSeat) ?? null;
-    const templateId = (agent as { templateId?: string } | undefined)?.templateId;
-    const isAdvisoryTemplate =
-      templateId === ADVISORY_TEAM_TEMPLATE_ID ||
-      /顾问|智囊|advisory/i.test(project.displayName || project.name || '');
-
     candidates.push({
       teamId,
       projectId: project.id,
       name: project.displayName || project.name,
       workspacePath: project.path,
-      isAdvisoryTemplate,
+      isAdvisoryTemplate: true,
       employees: teamEmployees,
       moderatorEmployee,
       snapshot,
     });
   }
 
-  return candidates.sort((a, b) => {
-    if (a.isAdvisoryTemplate !== b.isAdvisoryTemplate) {
-      return a.isAdvisoryTemplate ? -1 : 1;
-    }
-    return a.name.localeCompare(b.name);
-  });
+  return candidates.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function buildSynthesizerSeat(params: {

@@ -52,7 +52,7 @@ const mockProviders = [
 
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
-    projects: [{ id: 'team-1', path: '/team', name: 'Advisory', displayName: '顾问团队' }],
+    projects: [{ templateId:'advisory-team', id: 'team-1', path: '/team', name: 'Advisory', displayName: '顾问团队' }],
     config: { agents: [] },
     apiKeys: { 'openai-api': 'sk-test', 'anthropic-api': 'sk-ant' },
     providerVerifyStatus: {},
@@ -191,7 +191,7 @@ function makeTeamEmployees(modTarget?: EmployeeRecord['defaultTarget']): Employe
 function makeCandidate(modTarget?: EmployeeRecord['defaultTarget']) {
   const employees = makeTeamEmployees(modTarget);
   const [candidate] = resolveAdvisoryTeamCandidates({
-    projects: [{ id: 'team-1', path: '/team', name: 'Advisory', displayName: '顾问团队' } as never],
+    projects: [{ templateId:'advisory-team', id: 'team-1', path: '/team', name: 'Advisory', displayName: '顾问团队' } as never],
     agents: [],
     employees,
   });

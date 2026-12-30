@@ -689,6 +689,7 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
       orchestrator: {} as PeerReviewOrchestrator,
       decisionDispatcher: { dispatchDecisionToMainSession: vi.fn() },
       homeDir: scratchHome,
+      loadProjectsImpl: () => [{id:'team-advisory', path:teamWs, name:'A', templateId:'advisory-team'}],
       loadConfigImpl: () => ({ projects: [], agents: [] }) as never,
     });
 
@@ -731,6 +732,7 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
         orchestrator: {} as PeerReviewOrchestrator,
         decisionDispatcher: { dispatchDecisionToMainSession: vi.fn() },
         homeDir: scratchHome,
+        loadProjectsImpl: () => [{id:'team-advisory', path:teamWs, name:'A', templateId:'advisory-team'}],
         loadConfigImpl: () => ({ projects: [], agents: [] }) as never,
       });
 
@@ -780,6 +782,7 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
         orchestrator: {} as PeerReviewOrchestrator,
         decisionDispatcher: { dispatchDecisionToMainSession: vi.fn() },
         homeDir: scratchHome,
+        loadProjectsImpl: () => [{id:'team-advisory', path:teamWs, name:'A', templateId:'advisory-team'}],
         loadConfigImpl: () => ({ projects: [], agents: [] }) as never,
       });
 
@@ -790,4 +793,28 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
       expect(createOrGetRun).toHaveBeenCalledTimes(0);
     }
   });
+});
+
+it.each(['ordinary','mixed','ambiguous','unavailable','resume'])('rejects %s before starting or resuming', async scenario => {
+  const endpoint = '/api/peer-review/' + (scenario === 'resume' ? 'runs/id/resume' : 'start');
+  const req = new Request('http://localhost' + endpoint, {method:'POST', body:JSON.stringify({
+    request:{callerSessionId:'s', idempotencyKey:'k', teamId:'a', seats:[{employeeId:'e'}]},
+    advisoryTeamWorkspacePath:scenario==='mixed'?'/b':'/a',
+  })});
+  const createOrGetRun = vi.fn().mockResolvedValue({created:false,run:{}});
+  const resumeRun = vi.fn();
+  const resp = await handlePeerReviewRoute(endpoint, req, {
+    rustClient:{createOrGetRun, getRun:async()=>({teamId:'a'})} as unknown as PeerReviewRustClient,
+    orchestrator:{resumeRun} as unknown as PeerReviewOrchestrator,
+    decisionDispatcher:{dispatchDecisionToMainSession:vi.fn()},
+    loadProjectsImpl:()=>{
+      if(scenario==='unavailable') throw new Error('offline');
+      return [{id:'a',path:'/a',name:'A',templateId:['ordinary','resume'].includes(scenario)?'atmer':'advisory-team'},
+        {id:'b',path:scenario==='ambiguous'?'/a':'/b',name:'B',templateId:'advisory-team'}];
+    },
+  });
+  expect(resp?.status).toBe(400);
+  expect(await resp?.json()).toMatchObject({code:'PEER_REVIEW_NON_ADVISORY_TEAM'});
+  expect(createOrGetRun).not.toHaveBeenCalled();
+  expect(resumeRun).not.toHaveBeenCalled();
 });

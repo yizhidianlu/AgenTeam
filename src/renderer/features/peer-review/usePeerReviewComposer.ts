@@ -1,6 +1,6 @@
 import type { InitialMessage } from '../chat/tabContract';
 import { snapshotReviewTeam } from './reviewTeam';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type {
@@ -116,14 +116,17 @@ export function usePeerReviewComposer(
     onError, materializeOwner,
   } = options;
   const { t } = useTranslation('chat');
-  const { projects, config } = useConfig();
+  const sessionIdRef = useRef(sessionId);
+  useLayoutEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
+  const { projects, config, isLoading, error: configError } = useConfig();
   const agents = config?.agents;
   const prefs = usePeerReviewPreferences();
 
+  const [employeesLoaded, setEmployeesLoaded] = useState(false);
   const [ready, setReady] = useState(false);
   const [pinAfterSetup, setPinAfterSetup] = useState(false);
   const [employees, setEmployees] = useState<readonly EmployeeRecord[]>([]);
-  const [armed, setArmedState] = useState<boolean>(prefs.pinned);
+  const [armedState, setArmedState] = useState<boolean>(prefs.pinned);
   const [setupOpen, setSetupOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
@@ -134,7 +137,10 @@ export function usePeerReviewComposer(
     let active = true;
     void listEmployees()
       .then((list) => {
-        if (active) setEmployees(list);
+        if (active && Array.isArray(list)) {
+          setEmployees(list);
+          setEmployeesLoaded(true);
+        }
       })
       .catch(() => undefined)
       .finally(() => { if (active) setReady(true); });
@@ -172,6 +178,11 @@ export function usePeerReviewComposer(
     );
   }, [candidates, prefs.linkedTeamId]);
 
+  // Keep the persisted link for transient failures and newly provisioned teams
+  // until both stores have caught up. An invalid binding cannot arm the UI.
+  const invalidLink = employeesLoaded && isLoading === false && !configError &&
+    Array.isArray(projects) && !!prefs.linkedTeamId && !linkedCandidate;
+  const armed = armedState && !invalidLink;
   const sessionRuns = useSessionPeerReviews(sessionId);
 
   const activeExecutingRun = useMemo(() => {
@@ -274,6 +285,7 @@ export function usePeerReviewComposer(
       text: string,
       opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; isDecisionTurn?: boolean },
     ): Promise<'passthrough' | 'started' | 'rejected'> => {
+      onError?.('');
       const check = evaluatePeerReviewSend({
         armed: armed || !!opts?.launch || !!activeExecutingRun,
         isDecisionTurn: opts?.isDecisionTurn,
@@ -331,7 +343,9 @@ export function usePeerReviewComposer(
         setDrawerOpen(false);
         return 'started';
       } catch (error) {
-        onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        if (sessionIdRef.current === sessionId) {
+          onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        }
         return 'rejected';
       }
     },
@@ -364,12 +378,14 @@ export function usePeerReviewComposer(
         );
         peerReviewRunStore.publish(res.run);
       } catch (error) {
-        onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        if (sessionIdRef.current === sessionId) {
+          onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        }
       } finally {
         setCancellingRunId((cur) => (cur === runId ? null : cur));
       }
     },
-    [cancellingRunId, onError, t, withTransport],
+    [cancellingRunId, onError, sessionId, t, withTransport],
   );
 
   const resumeRun = useCallback(
@@ -403,7 +419,9 @@ export function usePeerReviewComposer(
         );
         peerReviewRunStore.follow(next, workspacePath);
       } catch (error) {
-        onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        if (sessionIdRef.current === sessionId) {
+          onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        }
       } finally {
         setResumingRunId((cur) => (cur === runId ? null : cur));
       }
@@ -416,6 +434,7 @@ export function usePeerReviewComposer(
       messages,
       onError,
       resumingRunId,
+      sessionId,
       t,
       withTransport,
       workspacePath,
@@ -433,7 +452,7 @@ export function usePeerReviewComposer(
   return {
     ready,
     armed,
-    pinned: prefs.pinned,
+    pinned: prefs.pinned && !invalidLink,
     roundMode: prefs.roundMode,
     setupOpen,
     drawerOpen,

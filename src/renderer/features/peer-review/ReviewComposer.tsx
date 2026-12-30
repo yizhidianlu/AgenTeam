@@ -1,14 +1,19 @@
 import { PeerReviewToggle } from './PeerReviewToggle';
-import { useCallback, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { useCallback, useLayoutEffect, useState } from 'react';
 import type { SimpleChatInputProps } from '@/components/chat-input/types';
 import { usePeerReviewComposer, type UsePeerReviewComposerOptions } from './usePeerReviewComposer';
 import { PeerReviewProgressBar } from './PeerReviewProgressBar';
 
 export function useReviewControls(options: UsePeerReviewComposerOptions, validate?: () => boolean) {
+  const { t } = useTranslation('chat');
   const [error, setError] = useState('');
   const review = usePeerReviewComposer({ ...options, onError: setError });
   const { linkedCandidate, visibleProgressRun: run, activeExecutingRun: active,
     startReviewForPrompt, cancelRun } = review;
+  useLayoutEffect(() => {
+    setError('');
+  }, [options.sessionId, options.messages.length, review.armed, review.drawerOpen, review.setupOpen, linkedCandidate?.teamId]);
   const cancel = useCallback(() => {
     if (active) void cancelRun(active.runId);
   }, [active, cancelRun]);
@@ -17,7 +22,11 @@ export function useReviewControls(options: UsePeerReviewComposerOptions, validat
       cancelling={review.cancellingRunId === run.runId} resuming={review.resumingRunId === run.runId}
       onCancel={cancelRun} onDismiss={review.dismissProgressRun}
       onResume={run.teamId === linkedCandidate?.teamId ? review.resumeRun : undefined} />}
-    {error && <p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
+    {review.armed && error && <p role="alert" className="text-xs text-[var(--error)]">
+      {error}
+      <button type="button" className="ml-2" aria-label={t('peerReview.progress.dismiss')}
+        onClick={() => setError('')}>×</button>
+    </p>}
   </div>;
   const entry = (disabled = options.disabled) => <PeerReviewToggle review={review} validate={validate} disabled={disabled} />;
   return { review, entry, panel, setError, startReviewForPrompt, cancel: active ? cancel : undefined };

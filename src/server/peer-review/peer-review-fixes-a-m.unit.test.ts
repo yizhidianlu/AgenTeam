@@ -490,7 +490,7 @@ describe('PR #602 review fixes A-M regression suite', () => {
       body: JSON.stringify({
         request: {
           callerSessionId: 'main-1',
-          idempotencyKey: 'idem-c',
+          idempotencyKey: 'idem-c', teamId: 'adv',
           roundMode: 'one_round',
           seats: [makeSeat('seat-a', 'emp-a', '顾问 A')],
         },
@@ -501,6 +501,7 @@ describe('PR #602 review fixes A-M regression suite', () => {
     });
 
     const resp = await handlePeerReviewRoute('/api/peer-review/start', req, {
+      loadProjectsImpl: () => [{id:'project', agentId:'adv', path:'C:/teams/adv/', name:'A', templateId:'advisory-team'}],
       rustClient: { createOrGetRun } as unknown as PeerReviewRustClient,
       orchestrator: {} as PeerReviewOrchestrator,
       decisionDispatcher: { dispatchDecisionToMainSession: vi.fn() },

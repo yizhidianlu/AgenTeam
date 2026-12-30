@@ -7,18 +7,21 @@ import { reviewRun, seat } from './peerReviewTestData';
 import { PeerReviewToggle } from './PeerReviewToggle';
 import { useReviewComposer } from './ReviewComposer';
 import { PeerReviewProgressBar } from './PeerReviewProgressBar';
-import { updatePeerReviewPreferences, resolveAdvisoryTeamCandidates, resetPeerReviewPreferencesForTest, evaluatePeerReviewSend, resolvePeerReviewStopAction } from './peerReviewConfig';
+import { getPeerReviewPreferences, updatePeerReviewPreferences, resolveAdvisoryTeamCandidates, resetPeerReviewPreferencesForTest, evaluatePeerReviewSend, resolvePeerReviewStopAction } from './peerReviewConfig';
 import { peerReviewRunStore } from './peerReviewRunStore';
 
+let loadFailure = '';
+const patchProject = vi.fn();
 const send = vi.fn();
 const start = vi.fn();
 const stop = vi.fn();
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
-  projects: [{ id: 'team', path: '/team', name: 'Advisory', displayName: '顾问团队' }], config: { agents: [] },
+  isLoading:false, error:loadFailure==='projects'?'offline':null,
+  patchProject, projects: loadFailure==='projects'?[]: [{id:'old', name:'Legacy', path:'/old', templateId:'atmer'}, { templateId:'advisory-team', id: 'team', path: '/team', name: 'Advisory', displayName: '顾问团队' }], config: { agents: [] },
 }) }));
 vi.mock('@/config/services/employeeService', () => ({
   subscribeEmployees: () => () => undefined,
-  listEmployees: async () => ['主持人','Advisor','Gemini','圆桌主持专员'].map((name,i) => ({
+  listEmployees: async () => loadFailure==='employees'?Promise.reject(new Error('offline')):['主持人','Advisor','Gemini','圆桌主持专员'].map((name,i) => ({
     name, roleTitle: i === 3 ? '主持' : '', id: String(i), teamAgentId: 'team', activeSessionId: String(i),
     coordinatorGuardrails: { forbidDirectCodeWrites: false },
     defaultTarget: { runtime: 'builtin', providerId: 'p', model: 'm' },
@@ -43,7 +46,7 @@ beforeEach(async () => {
   vi.spyOn(peerReviewRunStore, 'follow').mockImplementation(() => undefined);
   vi.spyOn(peerReviewRunStore, 'loadSession').mockResolvedValue();
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.clearAllMocks(); localStorage.clear(); });
+afterEach(() => { loadFailure = ''; cleanup(); vi.restoreAllMocks(); vi.clearAllMocks(); localStorage.clear(); });
 it('arms only after linking and resets on successful submit', async () => {
   render(<Harness />);
   fireEvent.click(screen.getByRole('button', { name: '多模型评审', pressed: false }));
@@ -301,4 +304,72 @@ it('rejects a stale two-seat snapshot that resolves to just one reviewer', async
   await expect(snapshotReviewTeam({
     ...team, employees: team.employees.filter(e => e.id !== '2'),
   })).rejects.toThrow();
+});
+
+it('filters by active project template even with misleading team names', () => {
+  const projects = [{}, {templateId:'atmer'}, {templateId:'project-execution'}, {hidden:true},
+    {internal:true}, {automationTaskAgent:true}, {archivedAt:'then'}].map((fields,i) =>
+    ({templateId:'advisory-team', name:'顾问团队', id:String(i), path:'/'+i, ...fields}));
+  const employees = projects.map(p => ({teamAgentId:p.id, id:p.id, name:'Reviewer',
+    defaultTarget:{runtime:'builtin', providerId:'p', model:'m'}}));
+  expect(resolveAdvisoryTeamCandidates({projects, employees, agents:[]} as never).map(c=>c.projectId)).toEqual(['0']);
+});
+
+it('requires confirmation and patches only legacy template metadata', async () => {
+  render(<Harness />);
+  fireEvent.click(screen.getByRole('button', {name:'多模型评审'}));
+  await screen.findByTestId('peer-review-setup-card');
+  fireEvent.click(screen.getByText('标记已有旧顾问团队'));
+  fireEvent.click(screen.getByLabelText('Legacy'));
+  expect(patchProject).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('确认标记'));
+  expect(patchProject.mock.calls).toEqual([['old', {templateId:'advisory-team'}]]);
+  expect(provisionTeamFromTemplate).not.toHaveBeenCalled();
+});
+
+async function armedHook() {
+  updatePeerReviewPreferences({linkedTeamId:'team', pinned:true});
+  const hook = renderHook(({sessionId,count}) => useReviewComposer({sessionId, workspacePath:'/work',
+    messages:Array.from({length:count}, () => ({role:'user' as const, content:'message'})),
+    tabApi:{apiGet:vi.fn(), apiPost:start}},send), {initialProps:{sessionId:'a',count:0}});
+  await waitFor(()=>expect(hook.result.current.review.linkedCandidate).toBeTruthy());
+  return hook;
+}
+it.each(['off','session','message','drawer'])('clears attachment alert on %s', async action => {
+  const {result,rerender} = await armedHook();
+  await act(async()=>{await result.current.startReviewForPrompt('q',{hasAttachments:true});});
+  const view = render(result.current.panel);
+  expect(screen.getByRole('alert')).toHaveTextContent('评审暂不支持附件');
+  if(action==='off') act(()=>result.current.review.setArmed(false));
+  else if(action==='drawer') act(()=>result.current.review.openDrawer());
+  else rerender({sessionId:action==='session'?'b':'a',count:action==='message'?1:0});
+  view.rerender(result.current.panel);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+it.each(['start','cancel','resume'])('ignores a late %s failure from another session', async action => {
+  const {result,rerender} = await armedHook();
+  const pending = Promise.withResolvers<never>();
+  start.mockReturnValueOnce(pending.promise);
+  const review = result.current.review;
+  let request!: Promise<unknown>;
+  act(() => {
+    request = action === 'start' ? review.startReviewForPrompt('q')
+      : action === 'cancel' ? review.cancelRun('run') : review.resumeRun('run', 'continue_synthesis');
+  });
+  await waitFor(()=>expect(start).toHaveBeenCalled());
+  rerender({sessionId:'b',count:0});
+  await act(async()=>{pending.reject(new Error('late')); await request;});
+  render(result.current.panel);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it.each(['projects', 'employees', ''])('preserves stored links and disarms confirmed invalid teams (failure: %s)', async failure => {
+  loadFailure = failure;
+  updatePeerReviewPreferences({linkedTeamId:'old', pinned:true});
+  const {result} = renderHook(() => useReviewComposer({
+    sessionId:'s', workspacePath:'/work', messages:[], tabApi:{apiGet:vi.fn(), apiPost:start},
+  },send));
+  await waitFor(()=>expect(result.current.review.ready).toBe(true));
+  expect(getPeerReviewPreferences().linkedTeamId).toBe('old');
+  expect(result.current.review.armed).toBe(Boolean(failure));
 });
