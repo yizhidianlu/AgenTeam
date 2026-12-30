@@ -38,6 +38,7 @@ import {
 } from '../../shared/integrated-runtimes/identity';
 
 export interface PeerReviewRunContext {
+  inputDelivery?: { messageId: string; promptHash: string; modelId?: string | null; providerId?: string | null };
   runId: string;
   target: 'r1' | 'r2' | 'synthesis';
   seatId?: string;

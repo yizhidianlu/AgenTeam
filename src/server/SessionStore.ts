@@ -1668,7 +1668,12 @@ export async function deleteSession(
     sessionId: string,
     intent: SessionDeleteIntent,
 ): Promise<SessionDeleteResult> {
-    return deleteSessionOwned(sessionId, intent);
+    const result = await deleteSessionOwned(sessionId, intent);
+    if (result.deleted && existsSync(join(getAgenteamDir(), 'peer-reviews', 'inputs'))) {
+        try { (await import('./peer-review/input-storage')).sweepReviewInputs(sessionId); }
+        catch { console.warn('[peer-review] input cleanup deferred'); }
+    }
+    return result;
 }
 
 async function deleteSessionOwned(

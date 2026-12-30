@@ -374,6 +374,12 @@ pub struct PeerReviewRun {
     pub caller_session_id: String,
     pub idempotency_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_summary: Option<PeerReviewInputSnapshotSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
     pub round_mode: PeerReviewRoundMode,
     pub phase: PeerReviewPhase,
@@ -404,15 +410,29 @@ pub struct PeerReviewRun {
     pub updated_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PeerReviewInputSnapshotSummary {
+    pub image_count: u32,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
 // --- Request / Response DTOs ---
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePeerReviewRunRequest {
     #[serde(default)]
     pub run_id: Option<String>,
     pub caller_session_id: String,
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_snapshot_summary: Option<PeerReviewInputSnapshotSummary>,
     #[serde(default)]
     pub team_id: Option<String>,
     pub round_mode: PeerReviewRoundMode,

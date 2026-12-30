@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { prepareInput, releaseInput } from './attachments';
+import * as sessionStore from '../SessionStore';
+import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -68,6 +70,8 @@ function createInMemoryRustClient() {
       const now = Date.now();
       const run: PeerReviewRun = {
         schemaVersion: 1,
+        inputSnapshotId: req.inputSnapshotId,
+        inputSnapshotDigest: req.inputSnapshotDigest,
         runId,
         callerSessionId: req.callerSessionId,
         idempotencyKey: req.idempotencyKey,
@@ -287,9 +291,17 @@ describe('PeerReviewOrchestrator full pipeline, anti-injection, timeouts & fence
   it('runs R1 -> R2 anonymous -> Synthesis with 1 repair fallback -> WaitForUser, and stays idempotent on duplicate start', async () => {
     const { client, sinkCalls } = createInMemoryRustClient();
     let synthCalls = 0;
+    const prompts: string[] = [];
+    const metadata = vi.spyOn(sessionStore, 'getPersistedSessionMetadata').mockReturnValue({
+      agentDir: callerWs,
+    } as NonNullable<ReturnType<typeof sessionStore.getPersistedSessionMetadata>>);
+    writeFileSync(join(callerWs, 'test.ts'), 'review-only-data');
+    const ref = await prepareInput({ callerSessionId: 'caller-1', idempotencyKey: 'idem-1',
+      text: 'original @test.ts', contextPacket: 'original question' }, 'caller-1');
 
     const runner: SeatTurnRunner = async (input) => {
       await input.callbacks.onDispatched(`run-sess-${input.target}-${input.seat.seatId}`);
+      prompts.push(input.prompt);
       // Exercise D1-A auto_deny_continue: waiting_user_action denies in 0ms and continues
       const deny = input.callbacks.onWaitingUserAction();
       expect(deny.behavior).toBe('deny');
@@ -317,6 +329,7 @@ describe('PeerReviewOrchestrator full pipeline, anti-injection, timeouts & fence
     const req: CreatePeerReviewRunRequest = {
       callerSessionId: 'caller-1',
       idempotencyKey: 'idem-1',
+      ...ref,
       roundMode: 'two_round',
       seats: [SEAT_A, SEAT_B],
     };
@@ -349,6 +362,14 @@ describe('PeerReviewOrchestrator full pipeline, anti-injection, timeouts & fence
     });
     expect(dup.runId).toBe(run.runId);
     expect(sinkCalls.length).toBe(beforeSinks);
+    expect(prompts.filter(p => p.includes('original question') && p.includes('review-only-data'))).toHaveLength(5);
+    const resume = () => orch.resumeRun({ runId: run.runId, mode: 'continue_synthesis', contextPacket: 'lost',
+      advisoryTeamWorkspacePath: teamWs, synthesizerSeat: SYNTH_SEAT, homeDir: scratchHome });
+    await resume();
+    expect(prompts[6]).toContain('review-only-data');
+    releaseInput(ref.inputSnapshotId);
+    await expect(resume()).rejects.toThrow();
+    metadata.mockRestore();
   });
 
   it('skips pseudo-R2 when < 2 seats succeed in R1 and never auto-retries dispatched/safety_filter/quota_exhausted (D3-A)', async () => {

@@ -10322,6 +10322,8 @@ export async function enqueueUserMessage(
   const imagesAllowed = !hasImages || modelSupportsModality(
     modelForFilter, 'image', attachmentProvider ? attachmentProvider.providerId : SUBSCRIPTION_PROVIDER_ID,
   );
+  const reviewImages = hasImages && !!getSessionMetadata(sessionId)?.peerReviewRunContext?.inputDelivery;
+  if (reviewImages && !imagesAllowed) return { queued: false, error: 'Review model cannot receive images' };
   const filteredImageCount = hasImages && !imagesAllowed ? resolvedImages!.length : 0;
 
   // Mutable text payload — modality fallback (below) appends `@<path>`
@@ -10338,6 +10340,7 @@ export async function enqueueUserMessage(
         tiles = await processImage(img);
       } catch (err) {
         // Image too large or processing failed — notify user and inform Claude
+        if (reviewImages) return { queued: false, error: 'Review image unavailable' };
         const friendly = classifyImageError(err);
         const raw = err instanceof Error ? err.message : String(err);
         console.warn(`[agent] processImage error for ${img.name}: ${raw}`);

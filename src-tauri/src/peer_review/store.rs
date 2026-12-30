@@ -211,6 +211,12 @@ impl PeerReviewStore {
                 "callerSessionId must be non-empty",
             ));
         }
+        let valid_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        match (&req.input_snapshot_id, &req.input_snapshot_digest) {
+            (None, None) if req.input_snapshot_summary.is_none() => {}
+            (Some(id), Some(digest)) if valid_hash(id) && valid_hash(digest) => {}
+            _ => return Err(PeerReviewError::bad_request("invalid_snapshot", "Invalid input snapshot")),
+        }
         if idempotency_key.is_empty() {
             return Err(PeerReviewError::bad_request(
                 "invalid_idempotency_key",
@@ -245,6 +251,14 @@ impl PeerReviewStore {
         let idem_key = (caller_session_id.to_owned(), idempotency_key.to_owned());
         if let Some(existing_id) = guard.idempotency_index.get(&idem_key).cloned() {
             if let Some(existing) = guard.runs.get(&existing_id) {
+                if existing.input_snapshot_digest != req.input_snapshot_digest
+                    || existing.input_snapshot_id != req.input_snapshot_id
+                {
+                    return Err(PeerReviewError::bad_request(
+                        "input_snapshot_conflict",
+                        "Idempotency key belongs to a different review input",
+                    ));
+                }
                 return Ok(CreatePeerReviewRunResult {
                     created: false,
                     run: existing.clone(),
@@ -284,6 +298,9 @@ impl PeerReviewStore {
             run_id: run_id.clone(),
             caller_session_id: caller_session_id.to_owned(),
             idempotency_key: idempotency_key.to_owned(),
+            input_snapshot_id: req.input_snapshot_id,
+            input_snapshot_digest: req.input_snapshot_digest,
+            input_snapshot_summary: req.input_snapshot_summary,
             team_id: req.team_id,
             round_mode: req.round_mode,
             phase: PeerReviewPhase::Pending,

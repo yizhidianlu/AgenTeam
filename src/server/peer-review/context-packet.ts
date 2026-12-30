@@ -6,6 +6,14 @@ import {
 } from '../../shared/systemReminder';
 import { toPosixReviewPath } from './guardrails';
 
+/** Keep file text separate from instructions, and retain converter page boundaries. */
+export function withFrozenReviewFiles(packet: string, items: { name: string; text?: string }[]) {
+  return [packet, ...items.filter(i => i.text).map(i => JSON.stringify({
+    file: i.name,
+    pages: redactSecretsInContext(i.text!).split('\f').map((text, n) => ({ page: n + 1, text })),
+  }))].join('\n');
+}
+
 export const PEER_REVIEW_CONTEXT_PACKET_MAX_BYTES = 24 * 1024;
 
 export interface ContextPacketMessage {

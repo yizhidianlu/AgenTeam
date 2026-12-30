@@ -47,6 +47,9 @@ fn create_request(
         run_id: None,
         caller_session_id: caller.to_owned(),
         idempotency_key: idem.to_owned(),
+        input_snapshot_id: None,
+        input_snapshot_digest: None,
+        input_snapshot_summary: None,
         team_id: Some("advisory-team".to_owned()),
         round_mode: mode,
         policy: None,
@@ -86,6 +89,15 @@ fn entry_idempotency_returns_existing_run_with_unique_nonces() {
         .collect();
     assert_eq!(nonces.len(), 3, "each seat must receive a distinct ballot_nonce");
 
+    let request = create_request("sess-main-1", "req-001", PeerReviewRoundMode::TwoRound, &["claude", "gpt", "gemini"]);
+    let mut changed = serde_json::to_value(&request).unwrap();
+    changed["inputSnapshotDigest"] = serde_json::json!("a".repeat(64));
+    changed["inputSnapshotId"] = serde_json::json!("b".repeat(64));
+    let conflict = store.create_or_get_run(serde_json::from_value(changed).unwrap()).unwrap_err();
+    assert_eq!(conflict.code, "input_snapshot_conflict");
+    let legacy = serde_json::to_value(&first.run).unwrap();
+    assert!(legacy.get("inputSnapshotId").is_none());
+    assert_eq!(serde_json::from_value::<PeerReviewRun>(legacy).unwrap(), first.run);
     // Same (caller_session_id, idempotency_key) must be idempotent and return created=false.
     let replay = store
         .create_or_get_run(create_request(

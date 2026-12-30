@@ -222,6 +222,7 @@ type PreparedDrainMessage = {
 };
 
 export type InboxDrainOptions = {
+  boundSession?: () => string;
   hasGoalDependency?: (sessionId: string) => Promise<boolean>;
   /// Override the process-wide coalescer (tests); `null` disables coalescing.
   coalescer?: InboxEventCoalescer | null;
@@ -314,6 +315,17 @@ export async function handleInboxDrain(
   for (const msg of messages) {
     try {
       const prepared = prepareDrainMessage(msg);
+      if (msg.messageId.startsWith('review-')) {
+        const { authorizeReviewDelivery } = await import('../peer-review/attachments');
+        const { createManagementPeerReviewClient } = await import('../peer-review/rust-client');
+        const client = createManagementPeerReviewClient();
+        const authorize = () => authorizeReviewDelivery(msg, options.boundSession, client);
+        prepared.injectOptions.attachments = await authorize();
+        prepared.injectOptions.beforeDispatch = async () => {
+          try { await authorize(); return { accepted: true }; }
+          catch { return { accepted: false, error: 'Review input expired' }; }
+        };
+      }
       const inject = (text: string) => {
         const run = () => injector(text, prepared.meta, prepared.injectOptions);
         return (msg.kind ?? 'request') === 'request' || msg.sessionEvent?.type === 'send.request'

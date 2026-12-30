@@ -1593,7 +1593,9 @@
       "off": "Close",
       "oneshot": "This turn", "locked": "Pinned", "running": "Reviewing",
       "advisor": "{{vendor}} advisor",
-      "attachments": "Reviews don't support attachments yet. Remove them to send",
+      "attachments": "Check attachment type, count and size",
+      "vision": "Image input unavailable for",
+      "invalidInput": "Attachment unavailable. Add it again.",
       "busy": "A review is already running"
     },
     "setup": {
