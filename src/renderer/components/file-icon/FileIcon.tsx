@@ -16,6 +16,7 @@ export const FILE_ICON_SIZES = {
 export type FileIconSize = keyof typeof FILE_ICON_SIZES;
 
 export interface FileIconProps extends FileIconResolveInput {
+  colorMode?: "token" | "inherit";
   size?: FileIconSize;
   className?: string;
   /** Leave unset when a visible filename already labels the icon. */
@@ -63,6 +64,7 @@ export const FileIcon = memo(function FileIcon({
   name,
   nodeKind = "file",
   expanded = false,
+  colorMode = "token",
   size = "dense",
   className,
   label,
@@ -92,7 +94,7 @@ export const FileIcon = memo(function FileIcon({
       style={{
         width: dimension,
         height: dimension,
-        color: `var(--file-icon-${icon.tone})`,
+        color: colorMode === "inherit" ? "inherit" : `var(--file-icon-${icon.tone})`,
         // Keep the visual center at 0.375em above the text baseline.
         ...(inline ? { verticalAlign: "-0.225em" } : {}),
       }}

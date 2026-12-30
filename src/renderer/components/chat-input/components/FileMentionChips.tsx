@@ -1,9 +1,10 @@
-import { lazy, Suspense, useRef, useState } from 'react';
+import { type CSSProperties, lazy, Suspense, useRef, useState } from 'react';
 import type { WorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { imageAttachmentName } from '../attachmentNames';
 import type { ImageAttachment } from '../types';
 import { useTranslation } from 'react-i18next';
-import { CloseIcon, DocumentIcon, FolderIcon, HelperIcon } from '@/components/icons';
+import { CloseIcon, HelperIcon } from '@/components/icons';
+import { FileIcon, resolveFileTypeLabel } from '@/components/file-icon';
 import type { ParsedFileMention } from '../fileMentions';
 import type { ParsedInputSessionMention } from '../sessionMentionsInput';
 
@@ -94,6 +95,7 @@ export function FileMentionChips({
           <AttachmentChip
             key={`${mention.start}:${mention.end}:${mention.raw}`}
             name={mention.label}
+            lineRange={mention.lineRange}
             title={fullTitle}
             path={mention.path}
             folder={isFolder}
@@ -106,8 +108,9 @@ export function FileMentionChips({
   );
 }
 
-function AttachmentChip({ name, title, path, folder, src, fileService, onRemove }: {
+function AttachmentChip({ name, lineRange, title, path, folder, src, fileService, onRemove }: {
   name: string;
+  lineRange?: string;
   title?: string;
   path?: string;
   folder?: boolean;
@@ -119,7 +122,7 @@ function AttachmentChip({ name, title, path, folder, src, fileService, onRemove 
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const removeLabel = src ? t('input.deleteImage') : t('input.removeReference', { name });
-  const Icon = folder ? FolderIcon : DocumentIcon;
+  const filename = lineRange && !folder ? name.slice(0, -lineRange.length) : name;
   return (
     <span
       className="group relative max-w-full"
@@ -132,13 +135,10 @@ function AttachmentChip({ name, title, path, folder, src, fileService, onRemove 
         disabled={folder}
         aria-label={name}
         onClick={() => setOpen(true)}
-        className={`flex h-16 max-w-full items-center gap-2 overflow-hidden rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--paper-inset)] text-xs text-[var(--ink)] enabled:hover:bg-[var(--hover-bg)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${src ? 'w-16' : 'w-36 px-3'}`}
+        className={`flex h-16 max-w-full items-center overflow-hidden rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--paper-inset)] text-xs text-[var(--ink)] enabled:hover:border-[var(--line-strong)] enabled:hover:bg-[color-mix(in_srgb,var(--ink-muted)_10%,var(--paper-inset))] focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${src ? 'w-16 gap-2' : 'w-48 gap-2.5 px-2.5 text-left'}`}
       >
         {src ? <img src={src} alt="attachment" className="size-full object-cover" /> : (
-          <>
-            <Icon className={`size-4 shrink-0 ${folder ? 'text-amber-600' : 'text-[var(--ink-muted)]'}`} />
-            <span className="truncate">{name}</span>
-          </>
+          <FileChipContent filename={filename} name={name} folder={folder} />
         )}
       </button>
       <button
@@ -168,5 +168,30 @@ function AttachmentChip({ name, title, path, folder, src, fileService, onRemove 
         </Suspense>
       )}
     </span>
+  );
+}
+
+function FileChipContent({ filename, name, folder }: { filename: string; name: string; folder?: boolean }) {
+  const { t } = useTranslation('chat');
+  const { tone, label } = resolveFileTypeLabel(filename, { folder, t });
+  return (
+    <>
+      <span
+        style={{ '--chip-tone': 'var(--file-icon-' + tone + ')' } as CSSProperties}
+        className="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border
+          bg-[color-mix(in_srgb,var(--chip-tone)_11%,var(--paper-elevated))]
+          border-[color:color-mix(in_srgb,var(--chip-tone)_24%,transparent)]
+          text-[color:color-mix(in_srgb,var(--chip-tone)_68%,var(--ink))]
+          dark:bg-[color-mix(in_srgb,var(--chip-tone)_16%,var(--paper-elevated))]
+          dark:border-[color:color-mix(in_srgb,var(--chip-tone)_30%,transparent)]
+          dark:text-[color:color-mix(in_srgb,var(--chip-tone)_78%,var(--ink))]"
+      >
+        <FileIcon name={filename} nodeKind={folder ? 'directory' : 'file'} size="regular" colorMode="inherit" />
+      </span>
+      <span className="grid min-w-0 flex-1 gap-0.5">
+        <span className="truncate text-xs font-semibold leading-[1.38] text-[var(--ink)]">{name}</span>
+        <span aria-hidden="true" className="truncate text-xs font-medium leading-[1.35] text-[var(--ink-muted)]">{label}</span>
+      </span>
+    </>
   );
 }

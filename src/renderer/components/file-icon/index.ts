@@ -13,3 +13,4 @@ export type {
   FileIconMatchedBy,
   FileIconResolveInput,
 } from "./fileIconRegistry";
+export { resolveFileTypeLabel } from "./fileTypeLabel";
