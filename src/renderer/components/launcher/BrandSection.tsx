@@ -546,7 +546,7 @@ export default memo(function BrandSection({
       {/* Row 1 — brand group, bottom-aligned on the anchor line; `pb-8`
           separates "who we are" from the input below. */}
       <div
-        className="flex min-h-0 flex-col items-center justify-end pb-8 max-[440px]:[&>h1]:text-[9vw]!"
+        className="flex min-h-0 flex-col items-center justify-end pb-8"
       >
         <h1 className="theme-product-wordmark theme-launcher-hero-title">
           <ProductWordmark name={resolvedTheme.hero.productName} showMark={false} />

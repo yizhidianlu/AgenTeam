@@ -1932,6 +1932,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           : 'pointer-events-auto relative w-full max-w-3xl'
         }
       >
+        {!isLauncherMode && orgModelNotice}
         {/* Cron task status bar — shown when cron mode is enabled but the task
          *  hasn't started yet. PRD 0.2.7 D1: launcher SHOULD show this so the
          *  user sees their staged cron config; the actual cron creation happens
@@ -1988,7 +1989,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         )}
 
         {reviewPanel}
-        {!isLauncherMode && orgModelNotice}
         <ComposerFrame header={contextHeader} hasStatusBar={hasStatusBar}>
           {/* Clickable area for focus - covers input area but not toolbar */}
           <div

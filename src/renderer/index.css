@@ -934,6 +934,17 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
   font-size: 1.75em;
 }
 
+.theme-launcher-hero[data-theme-hero] .theme-launcher-hero-title .agenteam-wordmark {
+  font-size: min(1.75em, 15.75vw);
+}
+
+/* Only stacked status bars share a top edge. The notice is a separate sibling. */
+[data-composer-container] > .org-model-notice + .composer-status-bar {
+  border-top-width: 1px;
+  border-top-left-radius: var(--theme-radius-lg);
+  border-top-right-radius: var(--theme-radius-lg);
+}
+
 .launcher-slogan-mark {
   padding: 0 0.12em;
   font-style: normal;

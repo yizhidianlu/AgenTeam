@@ -86,10 +86,28 @@ describe('composer recovery', () => {
     const dock = container.querySelector('[data-composer-container]');
     expect(dock?.querySelector('[role="status"] button')).toBeTruthy();
     expect(screen.getByTestId('review').parentElement).toBe(dock);
+    const notice = dock?.querySelector('[role="status"]');
+    expect(notice?.nextElementSibling).toBe(screen.getByTestId('review'));
+    expect(notice).toHaveClass('bg-[var(--paper)]');
+    expect(notice?.querySelector('button')).toHaveClass('text-[var(--accent-text)]');
     const renders = fileServiceMocks.render.mock.calls.length;
     expect(renders).toBeGreaterThan(0);
     rerenderParent();
     expect(fileServiceMocks.render).toHaveBeenCalledTimes(renders);
+  });
+
+  it('keeps the notice above the joined task bar and composer', () => {
+    const { container } = renderComposer({
+      orgModelNotice: <OrgModelNotice />,
+      cronTask: { status: 'running', intervalMinutes: 5, executionCount: 2, nextExecutionAt: '2026-12-25T14:30:00.000Z' },
+    });
+    const notice = container.querySelector('[data-composer-container] [role="status"]');
+    const bar = container.querySelector('.composer-status-bar');
+    const surface = container.querySelector('.composer-surface');
+    expect(notice?.nextElementSibling).toBe(bar);
+    expect(bar).toHaveClass('rounded-t-lg', 'border-b-0');
+    expect(bar?.nextElementSibling).toBe(surface);
+    expect(surface).toHaveClass('rounded-t-none', 'border-t-0');
   });
 
   const path = 'agenteam_files/report 1.pdf';
