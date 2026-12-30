@@ -5,8 +5,10 @@ import {
 } from '../../shared/activeEmployee';
 import {
   buildOfflineHandoffPacket,
+  isHandoffRuntimeStateActive,
   validateCustomHandoffPacket,
   validateHandoffEligibility,
+  type HandoffRuntimeState,
 } from './handoff-packet';
 
 export interface HandoffRouteResult {
@@ -14,11 +16,131 @@ export interface HandoffRouteResult {
   body: Record<string, unknown>;
 }
 
+export interface HandoffRuntimeEngineLike {
+  getRuntimeIdentity: () => { sessionId: string; boundSessionId?: string };
+  getLiveSessionState: () => {
+    sessionState?: string | null;
+    isBusy?: boolean;
+    waitingForUser?: boolean;
+    hasBackgroundWork?: boolean;
+  };
+  getQueuedWorkSnapshot?: () => readonly unknown[];
+}
+
+export type HandoffRemoteActivityQuery = (
+  sessionId: string,
+) => Promise<HandoffRuntimeState | undefined>;
+
+/**
+ * Resolves the live runtime state of `targetSessionId` for offline handoff
+ * eligibility checks.
+ * - Same-tab Sidecar: reads directly from the local SessionEngine when
+ *   `identity.sessionId` or `identity.boundSessionId` matches.
+ * - Cross-tab Sidecar: falls back to an optional lightweight read-only
+ *   management query when the target session is hosted elsewhere.
+ */
+export async function resolveHandoffRuntimeState(
+  targetSessionId: string,
+  engine: HandoffRuntimeEngineLike,
+  queryRemoteActivity?: HandoffRemoteActivityQuery,
+): Promise<HandoffRuntimeState | undefined> {
+  const normalizedTarget = targetSessionId.trim();
+  if (!normalizedTarget) return undefined;
+
+  const identity = engine.getRuntimeIdentity();
+  if (
+    identity.sessionId === normalizedTarget
+    || identity.boundSessionId === normalizedTarget
+  ) {
+    const live = engine.getLiveSessionState();
+    const queued = engine.getQueuedWorkSnapshot?.();
+    return {
+      sessionState: live.sessionState,
+      isBusy: live.isBusy === true,
+      waitingForUser: live.waitingForUser === true,
+      hasBackgroundWork: live.hasBackgroundWork === true,
+      hasQueuedWork: Array.isArray(queued) && queued.length > 0,
+    };
+  }
+
+  if (queryRemoteActivity) {
+    try {
+      return await queryRemoteActivity(normalizedTarget);
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Creates a lightweight read-only remote activity query backed by the Rust
+ * management API (`/api/session/text-page` with `projection: 'activity'`).
+ * Safely degrades to `undefined` when no management host is active.
+ */
+export function createManagementSessionActivityQuery(
+  callManagementApi: (
+    path: string,
+    method: 'GET' | 'POST',
+    body?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ) => Promise<Record<string, unknown>>,
+  isAvailable: () => boolean,
+): HandoffRemoteActivityQuery {
+  return async (sessionId: string) => {
+    if (!isAvailable()) return undefined;
+    try {
+      const result = await callManagementApi(
+        '/api/session/text-page',
+        'POST',
+        { sessionId, projection: 'activity' },
+        { timeoutMs: 5_000 },
+      );
+      if (result.ok === false) {
+        if (result.code === 'session_owner_starting') {
+          return { sessionState: 'starting', isBusy: true };
+        }
+        if (
+          result.code === 'session_owner_unavailable'
+          || result.code === 'session_not_found'
+        ) {
+          return { sessionState: 'idle', isBusy: false };
+        }
+        return undefined;
+      }
+      if (result.ok === true && result.active === false) {
+        return { sessionState: 'idle', isBusy: false };
+      }
+      if (result.ok === true && result.active === true) {
+        const response = result.result as
+          | { success?: boolean; session?: { state?: unknown } }
+          | undefined;
+        const st = response?.session?.state;
+        if (response?.success === true && typeof st === 'string' && st.trim().length > 0) {
+          return {
+            sessionState: st,
+            isBusy: isHandoffRuntimeStateActive({ sessionState: st }),
+          };
+        }
+        // Active sidecar returned an invalid/failed inner response: fail closed.
+        return { sessionState: 'running', isBusy: true };
+      }
+    } catch {
+      // Safe degrade when management host is unavailable or times out.
+    }
+    return undefined;
+  };
+}
+
 export interface HandoffPreviewRouteDeps {
   getSessionData: (sessionId: string) => Promise<SessionData | null>;
   isHistoryVisibleSession: (session: SessionMetadata) => boolean;
   findBoundEmployeeId: (sessionId: string, meta?: SessionMetadata) => Promise<string | undefined>;
   employeeIdVerified?: boolean;
+  getSessionRuntimeState?: (
+    sessionId: string,
+  ) => Promise<HandoffRuntimeState | undefined> | HandoffRuntimeState | undefined;
 }
 
 /**
@@ -100,9 +222,15 @@ export async function handleHandoffPreviewRequest(
   }
 
   const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id, sourceData);
+  const runtimeState = await deps.getSessionRuntimeState?.(sourceData.id);
   const eligibility = validateHandoffEligibility(sourceData, {
     boundEmployeeId,
     employeeIdVerified: deps.employeeIdVerified,
+    sessionState: runtimeState?.sessionState,
+    isBusy: runtimeState?.isBusy,
+    waitingForUser: runtimeState?.waitingForUser,
+    hasBackgroundWork: runtimeState?.hasBackgroundWork,
+    hasQueuedWork: runtimeState?.hasQueuedWork,
   });
   if (!eligibility.allowed) {
     return {
@@ -157,9 +285,15 @@ export async function handleHandoffCreateRequest(
   }
 
   const boundEmployeeId = await deps.findBoundEmployeeId(sourceData.id, sourceData);
+  const runtimeState = await deps.getSessionRuntimeState?.(sourceData.id);
   const eligibility = validateHandoffEligibility(sourceData, {
     boundEmployeeId,
     employeeIdVerified: deps.employeeIdVerified,
+    sessionState: runtimeState?.sessionState,
+    isBusy: runtimeState?.isBusy,
+    waitingForUser: runtimeState?.waitingForUser,
+    hasBackgroundWork: runtimeState?.hasBackgroundWork,
+    hasQueuedWork: runtimeState?.hasQueuedWork,
   });
   if (!eligibility.allowed) {
     return {

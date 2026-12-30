@@ -4482,7 +4482,13 @@ async function main() {
           return jsonResponse({ success: false, error: 'Invalid path.' }, 400);
         }
         const { findEmployeeByActiveSessionId, getEmployeeById } = await import('./employees/employee-store');
-        const { handleHandoffPreviewRequest, resolveBoundFixedEmployeeId } = await import('./session-engine/handoff-routes');
+        const { isManagementHostAvailable } = await import('./utils/management-api-client');
+        const {
+          createManagementSessionActivityQuery,
+          handleHandoffPreviewRequest,
+          resolveBoundFixedEmployeeId,
+          resolveHandoffRuntimeState,
+        } = await import('./session-engine/handoff-routes');
         const result = await handleHandoffPreviewRequest(match[1], {
           getSessionData,
           isHistoryVisibleSession,
@@ -4494,6 +4500,12 @@ async function main() {
                   getById: (eid) => getEmployeeById(eid, { readOnly: true }),
                 })
               : undefined,
+          getSessionRuntimeState: (sid) =>
+            resolveHandoffRuntimeState(
+              sid,
+              getSessionEngine(),
+              createManagementSessionActivityQuery(managementApi, isManagementHostAvailable),
+            ),
         });
         return jsonResponse(result.body, result.status);
       }
@@ -4509,7 +4521,13 @@ async function main() {
         }
         const rawBodyText = await request.text();
         const { findEmployeeByActiveSessionId, getEmployeeById } = await import('./employees/employee-store');
-        const { handleHandoffCreateRequest, resolveBoundFixedEmployeeId } = await import('./session-engine/handoff-routes');
+        const { isManagementHostAvailable } = await import('./utils/management-api-client');
+        const {
+          createManagementSessionActivityQuery,
+          handleHandoffCreateRequest,
+          resolveBoundFixedEmployeeId,
+          resolveHandoffRuntimeState,
+        } = await import('./session-engine/handoff-routes');
         const result = await handleHandoffCreateRequest(match[1], rawBodyText, {
           getSessionData,
           isHistoryVisibleSession,
@@ -4521,6 +4539,12 @@ async function main() {
                   getById: (eid) => getEmployeeById(eid, { readOnly: true }),
                 })
               : undefined,
+          getSessionRuntimeState: (sid) =>
+            resolveHandoffRuntimeState(
+              sid,
+              getSessionEngine(),
+              createManagementSessionActivityQuery(managementApi, isManagementHostAvailable),
+            ),
           continuationBirthFields,
           createSession,
           publishSessionForHandoff,
