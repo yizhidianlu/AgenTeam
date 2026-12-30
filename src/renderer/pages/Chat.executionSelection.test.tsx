@@ -142,6 +142,7 @@ vi.mock("@/components/SimpleChatInput", async (importOriginal) => {
         <output data-testid="model">{props.selectedModel}</output>
         <output data-testid="provider">{props.provider?.id}</output>
         <output data-testid="permission">{props.permissionMode}</output>
+        {props.orgModelNotice}
         <button onClick={() => void props.onSend("follow-up")}>Send</button>
       </div>
     );
