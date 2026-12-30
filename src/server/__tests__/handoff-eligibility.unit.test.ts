@@ -294,12 +294,24 @@ describe('#179 DEF-044 running session offline handoff guard', () => {
 
     expect(
       await resolveHandoffRuntimeState('sess-local', matchingEngine, remoteQuery),
-    ).toEqual({ sessionState: 'starting', isBusy: true });
+    ).toEqual({
+      sessionState: 'starting',
+      isBusy: true,
+      waitingForUser: false,
+      hasBackgroundWork: false,
+      hasQueuedWork: false,
+    });
     expect(remoteQuery).not.toHaveBeenCalled();
 
     expect(
       await resolveHandoffRuntimeState('sess-bound', matchingEngine, remoteQuery),
-    ).toEqual({ sessionState: 'starting', isBusy: true });
+    ).toEqual({
+      sessionState: 'starting',
+      isBusy: true,
+      waitingForUser: false,
+      hasBackgroundWork: false,
+      hasQueuedWork: false,
+    });
     expect(remoteQuery).not.toHaveBeenCalled();
 
     const idleEngine = {
@@ -308,7 +320,13 @@ describe('#179 DEF-044 running session offline handoff guard', () => {
     };
     expect(
       await resolveHandoffRuntimeState('sess-local', idleEngine, remoteQuery),
-    ).toEqual({ sessionState: 'idle', isBusy: false });
+    ).toEqual({
+      sessionState: 'idle',
+      isBusy: false,
+      waitingForUser: false,
+      hasBackgroundWork: false,
+      hasQueuedWork: false,
+    });
     expect(remoteQuery).not.toHaveBeenCalled();
 
     // Cross-tab Sidecar fallback: engine hosts a different sessionId
@@ -343,7 +361,7 @@ describe('#179 DEF-044 running session offline handoff guard', () => {
       '/api/session/text-page',
       'POST',
       { sessionId: 'sess-remote', projection: 'activity' },
-      { timeoutMs: 1_500 },
+      { timeoutMs: 5_000 },
     );
 
     const idleMgmt = vi.fn(async () => ({
@@ -357,6 +375,170 @@ describe('#179 DEF-044 running session offline handoff guard', () => {
     });
 
     const inactiveMgmt = vi.fn(async () => ({ ok: true, active: false }));
-    expect(await createManagementSessionActivityQuery(inactiveMgmt, () => true)('sess-remote')).toBeUndefined();
+    expect(await createManagementSessionActivityQuery(inactiveMgmt, () => true)('sess-remote')).toEqual({
+      sessionState: 'idle',
+      isBusy: false,
+    });
+  });
+
+  it('allows real builtin error terminal shape { sessionState: "error", isBusy: true } with no background/queued work (P1-1)', async () => {
+    const s1 = makeSession({ id: 'sess-builtin-error' });
+    const baseDeps = makeRouteDeps(new Map([['sess-builtin-error', s1]]), []);
+    const builtinErrorEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-builtin-error' }),
+      getLiveSessionState: () => ({
+        sessionState: 'error',
+        isBusy: true,
+        waitingForUser: false,
+        hasBackgroundWork: false,
+      }),
+      getQueuedWorkSnapshot: () => [],
+    };
+    const deps = {
+      ...baseDeps,
+      getSessionRuntimeState: (sid: string) => resolveHandoffRuntimeState(sid, builtinErrorEngine),
+    };
+
+    const preview = await handleHandoffPreviewRequest('sess-builtin-error', deps);
+    expect(preview.status).toBe(200);
+    expect(preview.body).toMatchObject({ success: true, sessionId: 'sess-builtin-error' });
+
+    const created = await handleHandoffCreateRequest('sess-builtin-error', '{}', deps);
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({
+      success: true,
+      sourceSessionId: 'sess-builtin-error',
+      newSessionId: 'sess-handoff-1',
+    });
+  });
+
+  it('blocks error state when background work or queued work is still active (P1-1 + P2-3)', async () => {
+    const s1 = makeSession({ id: 'sess-error-bg' });
+    const baseDeps = makeRouteDeps(new Map([['sess-error-bg', s1]]), []);
+
+    const bgEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-error-bg' }),
+      getLiveSessionState: () => ({
+        sessionState: 'error',
+        isBusy: true,
+        waitingForUser: false,
+        hasBackgroundWork: true,
+      }),
+      getQueuedWorkSnapshot: () => [],
+    };
+    const bgDeps = {
+      ...baseDeps,
+      getSessionRuntimeState: (sid: string) => resolveHandoffRuntimeState(sid, bgEngine),
+    };
+    expect(await handleHandoffPreviewRequest('sess-error-bg', bgDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+    expect(await handleHandoffCreateRequest('sess-error-bg', '{}', bgDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+
+    const queuedEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-error-bg' }),
+      getLiveSessionState: () => ({
+        sessionState: 'error',
+        isBusy: true,
+        waitingForUser: false,
+        hasBackgroundWork: false,
+      }),
+      getQueuedWorkSnapshot: () => [{ queueId: 'q1' }],
+    };
+    const queuedDeps = {
+      ...baseDeps,
+      getSessionRuntimeState: (sid: string) => resolveHandoffRuntimeState(sid, queuedEngine),
+    };
+    expect(await handleHandoffPreviewRequest('sess-error-bg', queuedDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+    expect(await handleHandoffCreateRequest('sess-error-bg', '{}', queuedDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+  });
+
+  it('blocks idle state when hasBackgroundWork, waitingForUser, or isBusy is true (P2-3)', async () => {
+    const cases = [
+      { label: 'hasBackgroundWork', live: { sessionState: 'idle', isBusy: false, hasBackgroundWork: true } },
+      { label: 'waitingForUser', live: { sessionState: 'idle', isBusy: false, waitingForUser: true } },
+      { label: 'isBusy (external mutation/drain)', live: { sessionState: 'idle', isBusy: true } },
+    ];
+    for (const { live } of cases) {
+      const s1 = makeSession({ id: 'sess-idle-active' });
+      const baseDeps = makeRouteDeps(new Map([['sess-idle-active', s1]]), []);
+      const engine = {
+        getRuntimeIdentity: () => ({ sessionId: 'sess-idle-active' }),
+        getLiveSessionState: () => live,
+        getQueuedWorkSnapshot: () => [],
+      };
+      const deps = {
+        ...baseDeps,
+        getSessionRuntimeState: (sid: string) => resolveHandoffRuntimeState(sid, engine),
+      };
+      expect(await handleHandoffPreviewRequest('sess-idle-active', deps)).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+      });
+      expect(await handleHandoffCreateRequest('sess-idle-active', '{}', deps)).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+      });
+    }
+  });
+
+  it('handles cross-tab management activity branches: starting, active-invalid, inactive, and unavailable (P2-1 + P2-2)', async () => {
+    const s1 = makeSession({ id: 'sess-cross-tab' });
+    const otherTabEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-different-tab' }),
+      getLiveSessionState: () => ({ sessionState: 'idle', isBusy: false }),
+    };
+
+    const makeCrossTabDeps = (mgmtResp: Record<string, unknown>) => {
+      const baseDeps = makeRouteDeps(new Map([['sess-cross-tab', s1]]), []);
+      const remoteQuery = createManagementSessionActivityQuery(async () => mgmtResp, () => true);
+      return {
+        ...baseDeps,
+        getSessionRuntimeState: (sid: string) =>
+          resolveHandoffRuntimeState(sid, otherTabEngine, remoteQuery),
+      };
+    };
+
+    // P2-1: session_owner_starting -> 400 HANDOFF_UNSUPPORTED
+    const startingDeps = makeCrossTabDeps({ ok: false, code: 'session_owner_starting' });
+    expect(await handleHandoffPreviewRequest('sess-cross-tab', startingDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+    expect(await handleHandoffCreateRequest('sess-cross-tab', '{}', startingDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+
+    // P2-2: active: true but inner success: false -> conservative 400 HANDOFF_UNSUPPORTED
+    const activeInvalidDeps = makeCrossTabDeps({ ok: true, active: true, result: { success: false } });
+    expect(await handleHandoffPreviewRequest('sess-cross-tab', activeInvalidDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+    expect(await handleHandoffCreateRequest('sess-cross-tab', '{}', activeInvalidDeps)).toMatchObject({
+      status: 400,
+      body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+    });
+
+    // P2-2: active: false -> 200
+    const inactiveDeps = makeCrossTabDeps({ ok: true, active: false });
+    expect((await handleHandoffPreviewRequest('sess-cross-tab', inactiveDeps)).status).toBe(200);
+    expect((await handleHandoffCreateRequest('sess-cross-tab', '{}', inactiveDeps)).status).toBe(200);
+
+    // P2-2: session_owner_unavailable -> 200
+    const unavailableDeps = makeCrossTabDeps({ ok: false, code: 'session_owner_unavailable' });
+    expect((await handleHandoffPreviewRequest('sess-cross-tab', unavailableDeps)).status).toBe(200);
+    expect((await handleHandoffCreateRequest('sess-cross-tab', '{}', unavailableDeps)).status).toBe(200);
   });
 });

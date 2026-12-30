@@ -18,7 +18,13 @@ export interface HandoffRouteResult {
 
 export interface HandoffRuntimeEngineLike {
   getRuntimeIdentity: () => { sessionId: string; boundSessionId?: string };
-  getLiveSessionState: () => { sessionState?: string | null; isBusy?: boolean };
+  getLiveSessionState: () => {
+    sessionState?: string | null;
+    isBusy?: boolean;
+    waitingForUser?: boolean;
+    hasBackgroundWork?: boolean;
+  };
+  getQueuedWorkSnapshot?: () => readonly unknown[];
 }
 
 export type HandoffRemoteActivityQuery = (
@@ -47,9 +53,13 @@ export async function resolveHandoffRuntimeState(
     || identity.boundSessionId === normalizedTarget
   ) {
     const live = engine.getLiveSessionState();
+    const queued = engine.getQueuedWorkSnapshot?.();
     return {
       sessionState: live.sessionState,
       isBusy: live.isBusy === true,
+      waitingForUser: live.waitingForUser === true,
+      hasBackgroundWork: live.hasBackgroundWork === true,
+      hasQueuedWork: Array.isArray(queued) && queued.length > 0,
     };
   }
 
@@ -85,19 +95,36 @@ export function createManagementSessionActivityQuery(
         '/api/session/text-page',
         'POST',
         { sessionId, projection: 'activity' },
-        { timeoutMs: 1_500 },
+        { timeoutMs: 5_000 },
       );
+      if (result.ok === false) {
+        if (result.code === 'session_owner_starting') {
+          return { sessionState: 'starting', isBusy: true };
+        }
+        if (
+          result.code === 'session_owner_unavailable'
+          || result.code === 'session_not_found'
+        ) {
+          return { sessionState: 'idle', isBusy: false };
+        }
+        return undefined;
+      }
+      if (result.ok === true && result.active === false) {
+        return { sessionState: 'idle', isBusy: false };
+      }
       if (result.ok === true && result.active === true) {
         const response = result.result as
           | { success?: boolean; session?: { state?: unknown } }
           | undefined;
         const st = response?.session?.state;
-        if (typeof st === 'string' && st.trim().length > 0) {
+        if (response?.success === true && typeof st === 'string' && st.trim().length > 0) {
           return {
             sessionState: st,
             isBusy: isHandoffRuntimeStateActive({ sessionState: st }),
           };
         }
+        // Active sidecar returned an invalid/failed inner response: fail closed.
+        return { sessionState: 'running', isBusy: true };
       }
     } catch {
       // Safe degrade when management host is unavailable or times out.
@@ -201,6 +228,9 @@ export async function handleHandoffPreviewRequest(
     employeeIdVerified: deps.employeeIdVerified,
     sessionState: runtimeState?.sessionState,
     isBusy: runtimeState?.isBusy,
+    waitingForUser: runtimeState?.waitingForUser,
+    hasBackgroundWork: runtimeState?.hasBackgroundWork,
+    hasQueuedWork: runtimeState?.hasQueuedWork,
   });
   if (!eligibility.allowed) {
     return {
@@ -261,6 +291,9 @@ export async function handleHandoffCreateRequest(
     employeeIdVerified: deps.employeeIdVerified,
     sessionState: runtimeState?.sessionState,
     isBusy: runtimeState?.isBusy,
+    waitingForUser: runtimeState?.waitingForUser,
+    hasBackgroundWork: runtimeState?.hasBackgroundWork,
+    hasQueuedWork: runtimeState?.hasQueuedWork,
   });
   if (!eligibility.allowed) {
     return {

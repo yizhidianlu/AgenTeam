@@ -13,6 +13,9 @@ export interface HandoffEligibilityResult {
 export interface HandoffRuntimeState {
   sessionState?: string | null;
   isBusy?: boolean;
+  waitingForUser?: boolean;
+  hasBackgroundWork?: boolean;
+  hasQueuedWork?: boolean;
 }
 
 const ACTIVE_HANDOFF_BLOCKING_STATES = new Set([
@@ -22,13 +25,37 @@ const ACTIVE_HANDOFF_BLOCKING_STATES = new Set([
   'waiting_user_action',
 ]);
 
+const TERMINAL_NON_ACTIVE_STATES = new Set([
+  'error',
+  'stopped',
+]);
+
 export function isHandoffRuntimeStateActive(
   state?: HandoffRuntimeState | null,
 ): boolean {
   if (!state) return false;
-  if (state.isBusy === true) return true;
-  const normalized = state.sessionState?.trim().toLowerCase();
-  return Boolean(normalized && ACTIVE_HANDOFF_BLOCKING_STATES.has(normalized));
+  const normalized = typeof state.sessionState === 'string'
+    ? state.sessionState.trim().toLowerCase()
+    : '';
+  if (normalized && ACTIVE_HANDOFF_BLOCKING_STATES.has(normalized)) {
+    return true;
+  }
+  if (
+    state.waitingForUser === true
+    || state.hasBackgroundWork === true
+    || state.hasQueuedWork === true
+  ) {
+    return true;
+  }
+  // Builtin `isSessionBusy()` returns `true` whenever `sessionState !== 'idle'`
+  // (including terminal `'error'`). Exempt explicit terminal states once active
+  // user-wait/background/queued signals above are clear, while keeping
+  // `isBusy === true` protection for `'idle'` (e.g. streaming, external
+  // mutation/drain) and unspecified states.
+  if (TERMINAL_NON_ACTIVE_STATES.has(normalized)) {
+    return false;
+  }
+  return state.isBusy === true;
 }
 
 export interface OfflineHandoffPacketResult {
@@ -112,6 +139,9 @@ export function validateHandoffEligibility(
     employeeIdVerified?: boolean;
     sessionState?: string | null;
     isBusy?: boolean;
+    waitingForUser?: boolean;
+    hasBackgroundWork?: boolean;
+    hasQueuedWork?: boolean;
   },
 ): HandoffEligibilityResult {
   const originKind = meta.origin?.kind;
@@ -165,6 +195,9 @@ export function validateHandoffEligibility(
     isHandoffRuntimeStateActive({
       sessionState: options?.sessionState,
       isBusy: options?.isBusy,
+      waitingForUser: options?.waitingForUser,
+      hasBackgroundWork: options?.hasBackgroundWork,
+      hasQueuedWork: options?.hasQueuedWork,
     })
   ) {
     return {
