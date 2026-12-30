@@ -7379,6 +7379,17 @@ export default function Chat({
     if (!sessionId || isPendingSessionId(sessionId)) return null;
     return uniqueActiveEmployee(employees, sessionId) ?? null;
   }, [employees, sessionId]);
+  const switchProviderId = (!sessionMeta?.source || sessionMeta.source === 'desktop') &&
+    !cronState.task && !cronState.isEnabled && !reviewControls.review.armed && !reviewControls.review.activeExecutingRun &&
+    !(activeEmployee && isFixedEmployeeRecord(activeEmployee)) ? turnProviderId : undefined;
+  const providerChangeRef = useRef(handleProviderChange);
+  useLayoutEffect(() => { providerChangeRef.current = handleProviderChange; }, [handleProviderChange]);
+  const showOrgNotice = orgIdle && orgSendBlocked;
+  const orgModelNotice = useMemo(() => showOrgNotice ? (
+    <OrgModelNotice fallback={org.fallback} onSwitch={switchProviderId
+      ? model => void providerChangeRef.current(switchProviderId, model) : undefined} />
+  ) : undefined, [showOrgNotice, org.fallback, switchProviderId]);
+
   const teamAgentIds = useMemo(() => {
     const ids = currentProject ? projectIdentityIds(currentProject) : [];
     const ownTeamId = activeEmployee?.teamAgentId;
@@ -8152,13 +8163,9 @@ export default function Chat({
                       onCancel={() => setQuestionDraft(null)}
                     />
                   )}
-            {orgIdle && orgSendBlocked && <OrgModelNotice fallback={org.fallback}
-              onSwitch={(!sessionMeta?.source || sessionMeta.source === 'desktop') &&
-                !cronState.task && !cronState.isEnabled && !reviewControls.review.armed && !reviewControls.review.activeExecutingRun &&
-                !(activeEmployee && isFixedEmployeeRecord(activeEmployee)) && turnProviderId
-                ? model => void handleProviderChange(turnProviderId, model) : undefined} />}
             <SimpleChatInput
               ref={chatInputRef}
+              orgModelNotice={orgModelNotice}
               onSend={questionTarget || cronState.config || goalDraftConfig ? handleSendMessage : review.send}
               reviewPanel={questionTarget || cronState.config || goalDraftConfig ? undefined : review.panel}
               toolbarSuffix={questionTarget || cronState.config || goalDraftConfig ? undefined : review.entry(!!composerConfigLockedReason)}

@@ -262,6 +262,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   toolbarPrefix,
   toolbarSuffix,
   reviewPanel,
+  orgModelNotice,
   contextHeader,
   contextIndicator,
   onCompactContext,
@@ -642,8 +643,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     }
   }, []);
   const [knownReferenceKinds, setKnownReferenceKinds] = useState<Record<string, FileMentionKind>>({});
+  const retiredUploads = useRef(new Set<string>());
   const registerReferenceKinds = useCallback((entries: Array<{ path: string; kind: FileMentionKind }>) => {
     if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (entry.kind === 'file') retiredUploads.current.delete(normalizePathLookupKey(entry.path));
+    }
     setKnownReferenceKinds(prev => {
       let changed = false;
       const next = { ...prev };
@@ -668,6 +673,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   const { clear: clearUploads, removeWhere, getAll: getUploads } = undoStack;
   useLayoutEffect(() => {
     clearUploads();
+    retiredUploads.current.clear();
   }, [clearUploads, workspacePath, draftKey, attachmentSessionId]);
 
   // Ref for latest inputValue (for stable insertReferences callback)
@@ -1225,10 +1231,27 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    const newValue = e.target.value;
-    const cursorPos = e.target.selectionStart;
-
+    let newValue = e.target.value;
+    let cursorPos = e.target.selectionStart;
     const inputType = (e.nativeEvent as InputEvent).inputType;
+    // Native history can outlive the upload undo entry and its scratch copy.
+    // Keep the rest of each snapshot, including the selection around removed spans.
+    if ((inputType === 'historyUndo' || inputType === 'historyRedo') && retiredUploads.current.size) {
+      let end = e.target.selectionEnd;
+      for (const mention of parseInputFileMentions(newValue, knownReferenceKinds).reverse()) {
+        if (!retiredUploads.current.has(normalizePathLookupKey(mention.path))) continue;
+        const { nextValue, nextCaret } = removeFileMentionSpan(newValue, mention);
+        const removed = newValue.length - nextValue.length;
+        const adjust = (pos: number) => pos <= nextCaret ? pos : Math.max(nextCaret, pos - removed);
+        cursorPos = adjust(cursorPos);
+        end = adjust(end);
+        newValue = nextValue;
+      }
+      if (newValue !== e.target.value) {
+        e.target.value = newValue;
+        e.target.setSelectionRange(cursorPos, end);
+      }
+    }
     const pasted = pendingPasteRef.current || inputType?.startsWith('insertFromPaste');
     pendingPasteRef.current = false;
     if (pasted || !newValue.trimStart().startsWith('/')) typedCommandRef.current = false;
@@ -1321,7 +1344,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     }
 
     setInputValue(newValue);
-  }, [inputValue, showFileSearch, atPosition, showSlashMenu, slashPosition]);
+  }, [inputValue, knownReferenceKinds, showFileSearch, atPosition, showSlashMenu, slashPosition]);
 
   const selectPermissionMode = useCallback((value: string) => {
     if ((value === permissionMode && (effectivePermissionMode === undefined || value === effectivePermissionMode)) || showConfigLockedReason()) return;
@@ -1528,6 +1551,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // One physical copy can have multiple records. Retire them before starting I/O.
     removeWhere(a => normalizePathLookupKey(a.copiedFilePath) === key);
     if (fileService.isAvailable) {
+      retiredUploads.current.add(key);
       void fileService.deleteFile({ path: upload.copiedFilePath, permanent: true })
         .then(() => onWorkspaceRefresh?.())
         .catch(() => { /* Scratch cleanup must not block editing. */ });
@@ -1590,6 +1614,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           let successCount = 0;
           let failCount = 0;
 
+          for (const key of copies.keys()) retiredUploads.current.add(key);
           for (const path of copies.values()) {
             try {
               // permanent: scratch cleanup of a file WE just copied in — the
@@ -1963,6 +1988,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         )}
 
         {reviewPanel}
+        {!isLauncherMode && orgModelNotice}
         <ComposerFrame header={contextHeader} hasStatusBar={hasStatusBar}>
           {/* Clickable area for focus - covers input area but not toolbar */}
           <div

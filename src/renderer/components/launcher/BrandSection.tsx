@@ -539,14 +539,14 @@ export default memo(function BrandSection({
 
   return (
     <section
-      className="theme-launcher-hero relative grid h-full w-full grid-rows-[minmax(10rem,42%)_auto_minmax(0,1fr)] justify-items-center px-12"
+      className="theme-launcher-hero relative grid h-full w-full grid-cols-1 grid-rows-[minmax(10rem,42%)_auto_minmax(0,1fr)] justify-items-center px-4 min-[488px]:px-12"
       style={heroStyle}
       data-theme-hero={resolvedTheme.themeId}
     >
       {/* Row 1 — brand group, bottom-aligned on the anchor line; `pb-8`
           separates "who we are" from the input below. */}
       <div
-        className="flex min-h-0 flex-col items-center justify-end pb-8"
+        className="flex min-h-0 flex-col items-center justify-end pb-8 max-[440px]:[&>h1]:text-[9vw]!"
       >
         <h1 className="theme-product-wordmark theme-launcher-hero-title">
           <ProductWordmark name={resolvedTheme.hero.productName} showMark={false} />
