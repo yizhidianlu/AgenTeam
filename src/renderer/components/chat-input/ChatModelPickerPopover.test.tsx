@@ -846,6 +846,21 @@ describe('organization catalog', () => {
     expect(screen.getByRole('button', { name: 'Claude Opus 4.6' })).toBeVisible();
   });
 
+  it.each([true, false])('limits unresolved settings fallback to the initial tab (automatic=%s)', automatic => {
+    render(<PickerHarness groups={buildGroups(vi.fn())}
+      selectedGroupId={automatic ? undefined : 'antigravity-cli'}
+      selectedModelId={automatic ? undefined : 'neon-high'}
+      activeEffortChoices={automatic ? null : ['high']}
+      reasoningEffort="default" onReasoningEffortChange={vi.fn()} />);
+    const column = () => document.querySelector('[data-reasoning-column]');
+    expect(column()).toHaveAttribute('data-reasoning-state', automatic ? 'unavailable' : 'available');
+    if (!automatic) expect(column()?.querySelector('[data-effort="high"]')).toBeInTheDocument();
+    click('OpenAI');
+    expect(column()).toBeNull();
+    click('Claude');
+    expect(column()).toBeNull();
+  });
+
   it.each(['matched', 'missing', 'mixed', 'staged', 'duplicate'])('isolates Neon High from Acme (%s)', async scenario => {
     const select = vi.fn();
     const change = vi.fn();

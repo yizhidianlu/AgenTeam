@@ -211,10 +211,9 @@ function ChatModelPickerContent({
     group.id !== ANTIGRAVITY_CLI_PROVIDER_ID || group.runtimeOnly), [candidates]);
 
   const groups: ModelPickerGroup[] = useOrganizationGroups(visibleGroups, selectedGroupId);
-  const [activeTabId, setActiveTabId] = useState<string>(() => {
-    if (selectedGroupId && groups.some(g => g.id === selectedGroupId)) return selectedGroupId;
-    return groups[0]?.id ?? '';
-  });
+  // Empty means the picker is following the selection or its initial fallback.
+  // Only a rail click pins a tab, even if it happens to be the first group.
+  const [activeTabId, setActiveTabId] = useState('');
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     const targetGroup = groups.find(g => g.id === selectedGroupId);
@@ -359,8 +358,10 @@ function ChatModelPickerContent({
   const stagedItem = stagedKey ? itemByKey.get(stagedKey) : undefined;
   const isEffortStaged = stagedItem?.groupId === resolvedTabId
     && itemSupportsReasoningEffort(stagedItem, Boolean(onReasoningEffortChange));
-  // With no visible groups, managed sessions still expose their own effort controls.
-  const isSelectedTab = groups.length === 0 || resolvedTabId === (selectedGroupId ?? selectedItem?.groupId);
+  // Settings can open on Auto or an unavailable CLI. Keep its placeholder or
+  // session tiers until explicit navigation, never over an unrelated org catalog.
+  const initialFallback = !activeTabId && !selectedItem && !resolvedTabId.startsWith('org:');
+  const isSelectedTab = initialFallback || resolvedTabId === (selectedGroupId ?? selectedItem?.groupId);
   const inspectedItem = isEffortStaged ? stagedItem : isSelectedTab ? selectedItem : undefined;
   const canInspectEffort = Boolean(onReasoningEffortChange && (isEffortStaged || isSelectedTab)
     && !inspectedItem?.hideReasoningEffort);
