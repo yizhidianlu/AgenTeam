@@ -67,6 +67,8 @@ export interface SeatTurnExecutionResult {
   runSessionId?: string;
 }
 
+import { loadInput, releaseInput } from './attachments';
+
 export interface SeatTurnRunnerInput {
   runId: string;
   fence: number;
@@ -242,6 +244,10 @@ export class PeerReviewOrchestrator {
     initialRun: PeerReviewRun,
     input: StartPeerReviewRunInput,
   ): Promise<PeerReviewRun> {
+    if (initialRun.inputSnapshotId) {
+      const frozen = loadInput(initialRun, [...initialRun.seats.map(s => s.spec), input.synthesizerSeat]);
+      input = { ...input, contextPacket: frozen.contextPacket, callerWorkspacePath: frozen.workspace };
+    }
     let run = await this.rustClient.advanceRun(initialRun.runId, {
       fence: initialRun.fence,
       targetPhase: 'round1_running',
@@ -848,6 +854,7 @@ export class PeerReviewOrchestrator {
       }
     }
     const res = await this.rustClient.cancelRun(runId, reason);
+    if (res.run?.phase === 'cancelled') releaseInput(res.run.inputSnapshotId);
     if (this.abortSession) {
       await Promise.all(
         res.inFlightRunSessionIds.map(async (sid) => {
@@ -878,6 +885,10 @@ export class PeerReviewOrchestrator {
     homeDir?: string;
   }): Promise<PeerReviewRun> {
     let run = await this.rustClient.getRun(params.runId);
+    if (run.inputSnapshotId) {
+      const frozen = loadInput(run, [...run.seats.map(s => s.spec), params.synthesizerSeat]);
+      params = { ...params, contextPacket: frozen.contextPacket, callerWorkspacePath: frozen.workspace };
+    }
     if (params.mode === 'continue_synthesis') {
       run = await this.rustClient.advanceRun(run.runId, {
         fence: run.fence,

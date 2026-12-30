@@ -27,7 +27,7 @@ use crate::peer_review::{
 fn error_response(err: PeerReviewError) -> (StatusCode, Json<Value>) {
     let status = match err.code {
         "run_not_found" => StatusCode::NOT_FOUND,
-        "revision_conflict"
+        "input_snapshot_conflict" | "revision_conflict"
         | "stale_fence"
         | "decision_already_consumed"
         | "decision_not_consumed"

@@ -161,7 +161,13 @@ export interface PeerReviewDecisionOutboxEntry {
   updatedAtMs: number;
 }
 
-export interface PeerReviewRun {
+export interface ReviewInputRef {
+  inputSnapshotId?: string;
+  inputSnapshotDigest?: string;
+  inputSnapshotSummary?: { imageCount: number; fileCount: number; totalBytes: number };
+}
+
+export interface PeerReviewRun extends ReviewInputRef {
   schemaVersion: number;
   runId: string;
   callerSessionId: string;
@@ -190,7 +196,7 @@ export interface PeerReviewRun {
 export const PEER_REVIEW_MIN_SEATS_REQUIRED = 'PEER_REVIEW_MIN_SEATS_REQUIRED';
 export const PEER_REVIEW_INVALID_SEAT_SELECTION = 'PEER_REVIEW_INVALID_SEAT_SELECTION';
 
-export interface CreatePeerReviewRunRequest {
+export interface CreatePeerReviewRunRequest extends ReviewInputRef {
   runId?: string;
   callerSessionId: string;
   idempotencyKey: string;

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { executionTargetFromLegacyMetadata } from '../../shared/executionTarget';
@@ -39,6 +39,7 @@ import {
   registerPeerReviewImDecisionHandler,
 } from './decision-bridge';
 export { extractPeerReviewOutboxHeader, formatPeerReviewOutboxHeader };
+import { releaseInput, sweepReviewInputs } from './attachments';
 import { appendPeerReviewCardMessage } from './session-sync';
 import {
   resolvePeerReviewStagingPath,
@@ -87,6 +88,7 @@ export interface InboxDeliverDeps {
 export async function deliverPeerReviewInboxPrompt(
   params: {
     toSessionId: string;
+    deliveryId?: string;
     prompt: string;
     resumeWorkspacePath?: string;
     fromLabel?: string;
@@ -101,7 +103,7 @@ export async function deliverPeerReviewInboxPrompt(
   errorMessage?: string;
 }> {
   const port = deps.managementPort ?? process.env.AGENTEAM_MANAGEMENT_PORT;
-  const messageId = randomUUID();
+  const messageId = params.deliveryId ?? randomUUID();
   if (!port) {
     return {
       ok: false,
@@ -248,7 +250,11 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
     const captureOnly = input.captureOnly === true || input.target === 'synthesis';
     const runSessionId = input.reuseRunSessionId || input.preallocatedRunSessionId || randomUUID();
 
+    const run = await deps.rustClient.getRun(input.runId);
+    const deliveryId = run.inputSnapshotId ? 'review-' + randomUUID() : undefined;
     const runContext = {
+      inputDelivery: deliveryId ? { messageId: deliveryId, promptHash: createHash('sha256').update(input.prompt).digest('hex'),
+        modelId: input.seat.modelId, providerId: input.seat.providerId } : undefined,
       runId: input.runId,
       target: input.target,
       seatId: input.target === 'synthesis' ? undefined : input.seat.seatId,
@@ -319,8 +325,10 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
       }
     }
 
+    if (deliveryId) await input.callbacks.onDispatched(runSessionId);
     const delivered = await deliverPeerReviewInboxPrompt(
       {
+        deliveryId,
         toSessionId: runSessionId,
         prompt: input.prompt,
         resumeWorkspacePath: input.lockedConfig.cwd,
@@ -339,7 +347,7 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
       };
     }
 
-    await input.callbacks.onDispatched(runSessionId);
+    if (!deliveryId) await input.callbacks.onDispatched(runSessionId);
 
     const probeActivity =
       deps.probeSessionActivityToken ??
@@ -580,6 +588,9 @@ async function abortPeerReviewSession(runSessionId: string): Promise<void> {
 
 export function getPeerReviewRouteDeps(): PeerReviewRouteDeps {
   if (!cachedDeps) {
+    setImmediate(() => {
+      try { sweepReviewInputs(); } catch { console.warn('[peer-review] input cleanup deferred'); }
+    });
     const rustClient = createManagementPeerReviewClient();
     const seatRunner = createPeerReviewSeatRunner({ rustClient });
     const orchestrator = new PeerReviewOrchestrator(
@@ -593,6 +604,7 @@ export function getPeerReviewRouteDeps(): PeerReviewRouteDeps {
           });
         },
         onWaitForUser: async (run) => {
+          releaseInput(run.inputSnapshotId, true);
           const summary = formatPeerReviewImSummary(run);
           if (summary) {
             await mirrorIfChannelBound({

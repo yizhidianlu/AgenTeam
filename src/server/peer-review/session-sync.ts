@@ -175,3 +175,23 @@ export function shouldSuppressPeerReviewTrigger(params: {
 }): boolean {
   return params.isPeerReviewDecisionTurn === true;
 }
+
+export async function appendReviewQuestion(run: PeerReviewRun, snapshot: ReturnType<typeof import('./attachments').loadInput>) {
+  const { activateSessionTranscript, getActiveSessionTranscript } = await import('../SessionStore');
+  const { broadcast } = await import('../sse');
+  const sessionId = run.callerSessionId;
+  const transcript = getActiveSessionTranscript(sessionId) ?? await activateSessionTranscript(sessionId);
+  if (!transcript) throw new Error('Review transcript unavailable');
+  const id = 'review-question-' + run.runId;
+  if (transcript.writer.projection.messages.has(id)) return;
+  const attachments = snapshot.items.map(({ name, path, mimeType, size, id: digest }, index) => ({
+    id: digest + '-' + index, name, path, relativePath: path, size, mimeType, isImage: mimeType.startsWith('image/'),
+  }));
+  const operation: import('../../shared/sessionTranscript').TranscriptOperation = {
+    kind: 'message-create', message: { id, role: 'user', timestamp: new Date(run.createdAtMs).toISOString(),
+      content: snapshot.text, attachments },
+  };
+  transcript.writer.observe(operation, true);
+  await transcript.writer.flush();
+  broadcast('chat:transcript-operation', { sessionId, operation });
+}

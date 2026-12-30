@@ -3691,7 +3691,7 @@ async function main() {
       const peerReviewRouteResponse = await handlePeerReviewRoute(
         pathname,
         request,
-        getPeerReviewRouteDeps(),
+        { ...getPeerReviewRouteDeps(), boundSession: getRuntimeSessionIdForRequest },
       );
       if (peerReviewRouteResponse) {
         return peerReviewRouteResponse;
@@ -12174,6 +12174,7 @@ description: >
             // Rotation advisory only fires at a real idle boundary; a busy
             // runtime keeps accumulating work and never interrupts it.
             {
+              boundSession: getRuntimeSessionIdForRequest,
               isSessionBusy: () => engine.isBusy(),
               // Without hasGoalDependency, the coalescer shares one Goal lookup per
               // Session. Any Goal, lookup failure or 500 ms timeout bypasses batching.

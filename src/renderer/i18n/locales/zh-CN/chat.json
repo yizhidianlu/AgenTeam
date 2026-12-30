@@ -1593,7 +1593,9 @@
       "off": "关闭",
       "oneshot": "本轮", "locked": "常驻", "running": "评审中",
       "advisor": "{{vendor}} 顾问",
-      "attachments": "评审暂不支持附件，请移除后发送",
+      "attachments": "请检查附件类型、数量和大小",
+      "vision": "以下席位无法看图",
+      "invalidInput": "附件无法读取，请重新添加",
       "busy": "已有评审在进行"
     },
     "setup": {

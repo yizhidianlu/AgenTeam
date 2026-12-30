@@ -21,7 +21,12 @@ export interface PeerReviewExecutionInput {
   synthesizerSeat: PeerReviewSeatSpec;
 }
 
+export function prepareReviewInput(transport: PeerReviewTransport, body: unknown) {
+  return transport.post<import('../../../shared/types/peer-review').ReviewInputRef>('/api/peer-review/prepare', body);
+}
+
 export interface PeerReviewStartBody extends PeerReviewExecutionInput {
+  originalText?: string;
   request: CreatePeerReviewRunRequest;
 }
 

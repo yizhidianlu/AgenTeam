@@ -22,6 +22,7 @@ import {
   createTabTransport,
   peerReviewErrorMessage,
   resumePeerReviewRun,
+  prepareReviewInput,
   startPeerReviewRun,
   type PeerReviewTransport,
 } from './peerReviewClient';
@@ -41,7 +42,12 @@ import {
   useSessionPeerReviews,
 } from './peerReviewRunStore';
 
+import type { ImageAttachment } from '@/components/chat-input/types';
+import { imagePayloadForSend } from '@/context/userImageAttachmentProjection';
+import { attachmentSignature } from './peerReviewConfig';
+
 export interface UsePeerReviewComposerOptions {
+  attachmentSignature?: string;
   sessionId: string | null | undefined;
   workspacePath: string | null | undefined;
   messages: readonly Pick<Message, 'role' | 'content'>[];
@@ -55,7 +61,7 @@ export interface UsePeerReviewComposerOptions {
   isColdReadOnlyPreview?: boolean;
   disabled?: boolean;
   materializeOwner?: () => Promise<{ sessionId: string }>;
-  onError?: (message: string) => void;
+  onError?: (message: string, attachment?: boolean) => void;
 }
 
 export interface PeerReviewComposerState {
@@ -83,7 +89,7 @@ export interface PeerReviewComposerState {
   linkTeam: (teamId: string, roundMode?: PeerReviewRoundMode, ids?: string[]) => void;
   startReviewForPrompt: (
     text: string,
-    opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; isDecisionTurn?: boolean },
+    opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; images?: ImageAttachment[]; isDecisionTurn?: boolean },
   ) => Promise<'passthrough' | 'started' | 'rejected'>;
   cancelRun: (runId: string) => Promise<void>;
   resumeRun: (
@@ -183,6 +189,9 @@ export function usePeerReviewComposer(
   const invalidLink = employeesLoaded && isLoading === false && !configError &&
     Array.isArray(projects) && !!prefs.linkedTeamId && !linkedCandidate;
   const armed = armedState && !invalidLink;
+  const retry = useRef<{ signature: string; key: string; ref?: Awaited<ReturnType<typeof prepareReviewInput>> } | null>(null);
+  const generation = useRef(0);
+  useLayoutEffect(() => { generation.current++; }, [options.attachmentSignature, sessionId, armed]);
   const sessionRuns = useSessionPeerReviews(sessionId);
 
   const activeExecutingRun = useMemo(() => {
@@ -283,10 +292,12 @@ export function usePeerReviewComposer(
   const startReviewForPrompt = useCallback(
     async (
       text: string,
-      opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; isDecisionTurn?: boolean },
+      opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; images?: ImageAttachment[]; isDecisionTurn?: boolean },
     ): Promise<'passthrough' | 'started' | 'rejected'> => {
       onError?.('');
+      const version = ++generation.current;
       const check = evaluatePeerReviewSend({
+        images: opts?.images,
         armed: armed || !!opts?.launch || !!activeExecutingRun,
         isDecisionTurn: opts?.isDecisionTurn,
         hasAttachments: opts?.hasAttachments === true,
@@ -294,7 +305,7 @@ export function usePeerReviewComposer(
       });
       if (check.kind === 'passthrough') return 'passthrough';
       if (check.kind === 'reject') {
-        onError?.(t(check.reasonKey));
+        onError?.(t(check.reasonKey), check.reasonKey === 'peerReview.toggle.attachments');
         return 'rejected';
       }
       if (!linkedCandidate || (opts?.launch && opts.launch.teamId !== linkedCandidate.teamId)) {
@@ -309,7 +320,10 @@ export function usePeerReviewComposer(
 
       try {
         const ownerId = materializeOwner ? (await materializeOwner()).sessionId : sessionId;
-        const idempotencyKey = `pr-${ownerId}-${crypto.randomUUID()}`;
+        const signature = JSON.stringify([ownerId, text, attachmentSignature(opts?.images, text), linkedCandidate.teamId]);
+        if (retry.current?.signature !== signature) retry.current = { signature, key: 'pr-' + crypto.randomUUID() };
+        const attempt = retry.current;
+        const idempotencyKey = attempt.key;
         const candidate = await snapshotReviewTeam(linkedCandidate);
         const synthesizerSeat = buildSynthesizerSeat({
           candidate,
@@ -320,9 +334,18 @@ export function usePeerReviewComposer(
         });
         const contextPacket = buildPeerReviewContextPacket(text, messages);
 
-        const res = await withTransport(idempotencyKey, (transport) =>
-          startPeerReviewRun(transport, {
+        const res = await withTransport(idempotencyKey, async (transport) => {
+          if (!attempt.ref && (opts?.images?.length || /(?:^|\s)@\S/.test(text))) {
+            attempt.ref = await prepareReviewInput(transport, { callerSessionId: ownerId, idempotencyKey, text, contextPacket,
+              images: opts?.images?.map(imagePayloadForSend) });
+            if (!attempt.ref?.inputSnapshotId || !attempt.ref.inputSnapshotDigest) {
+              throw Object.assign(new Error(), { errorCode: 'review_input' });
+            }
+          }
+          return startPeerReviewRun(transport, {
+            originalText: text,
             request: {
+              ...attempt.ref,
               callerSessionId: ownerId,
               idempotencyKey,
               teamId: linkedCandidate.teamId,
@@ -334,8 +357,9 @@ export function usePeerReviewComposer(
             advisoryTeamWorkspacePath: linkedCandidate.workspacePath,
             callerWorkspacePath: workspacePath,
             synthesizerSeat,
-          }),
-        );
+          });
+        });
+        if (retry.current === attempt) retry.current = null;
         peerReviewRunStore.follow(res.run, workspacePath);
         if (!prefs.pinned) {
           setArmedState(false);
@@ -343,8 +367,14 @@ export function usePeerReviewComposer(
         setDrawerOpen(false);
         return 'started';
       } catch (error) {
-        if (sessionIdRef.current === sessionId) {
-          onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
+        if (sessionIdRef.current === sessionId && generation.current === version) {
+          const code = (error as { errorCode?: string })?.errorCode;
+          if (code === 'review_vision') onError?.(t('peerReview.toggle.vision') + ' ' + peerReviewErrorMessage(error, ''), true);
+          else if (code === 'review_input') {
+            retry.current = null;
+            onError?.(t('peerReview.toggle.invalidInput'), true);
+          }
+          else onError?.(peerReviewErrorMessage(error, t('peerReview.failed')));
         }
         return 'rejected';
       }

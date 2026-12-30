@@ -329,20 +329,23 @@ it('requires confirmation and patches only legacy template metadata', async () =
 
 async function armedHook() {
   updatePeerReviewPreferences({linkedTeamId:'team', pinned:true});
-  const hook = renderHook(({sessionId,count}) => useReviewComposer({sessionId, workspacePath:'/work',
+  const hook = renderHook(({sessionId,count,signature}) => useReviewComposer({sessionId, attachmentSignature:signature, workspacePath:'/work',
     messages:Array.from({length:count}, () => ({role:'user' as const, content:'message'})),
-    tabApi:{apiGet:vi.fn(), apiPost:start}},send), {initialProps:{sessionId:'a',count:0}});
+    tabApi:{apiGet:vi.fn(), apiPost:start}},send), {initialProps:{sessionId:'a',count:0,signature:'one' as string | undefined}});
   await waitFor(()=>expect(hook.result.current.review.linkedCandidate).toBeTruthy());
   return hook;
 }
+it('allows a materialized image for review', () => {
+  expect(evaluatePeerReviewSend({armed:true, activeExecutingRun:null, hasAttachments:true, images:[{id:'i', file:new File(['hi'],'test.png',{type:'image/png'}), preview:'data:image/png;base64,aGk='}]}).kind).toBe('start_review');
+});
 it.each(['off','session','message','drawer'])('clears attachment alert on %s', async action => {
   const {result,rerender} = await armedHook();
   await act(async()=>{await result.current.startReviewForPrompt('q',{hasAttachments:true});});
   const view = render(result.current.panel);
-  expect(screen.getByRole('alert')).toHaveTextContent('评审暂不支持附件');
+  expect(screen.getByRole('alert')).toHaveTextContent('请检查附件类型');
   if(action==='off') act(()=>result.current.review.setArmed(false));
   else if(action==='drawer') act(()=>result.current.review.openDrawer());
-  else rerender({sessionId:action==='session'?'b':'a',count:action==='message'?1:0});
+  else rerender({signature:'one',sessionId:action==='session'?'b':'a',count:action==='message'?1:0});
   view.rerender(result.current.panel);
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -357,7 +360,7 @@ it.each(['start','cancel','resume'])('ignores a late %s failure from another ses
       : action === 'cancel' ? review.cancelRun('run') : review.resumeRun('run', 'continue_synthesis');
   });
   await waitFor(()=>expect(start).toHaveBeenCalled());
-  rerender({sessionId:'b',count:0});
+  rerender({sessionId:'b',count:0,signature:'one'});
   await act(async()=>{pending.reject(new Error('late')); await request;});
   render(result.current.panel);
   expect(screen.queryByRole('alert')).toBeNull();
@@ -372,4 +375,44 @@ it.each(['projects', 'employees', ''])('preserves stored links and disarms confi
   await waitFor(()=>expect(result.current.review.ready).toBe(true));
   expect(getPeerReviewPreferences().linkedTeamId).toBe('old');
   expect(result.current.review.armed).toBe(Boolean(failure));
+});
+
+it.each(['', 'two'])('clears only the attachment alert on signature change to %s', async signature => {
+  const {result,rerender} = await armedHook();
+  await act(async()=>{await result.current.startReviewForPrompt('q',{hasAttachments:true});});
+  const view = render(result.current.panel);
+  expect(screen.getByRole('alert')).toBeTruthy();
+  rerender({sessionId:'a',count:0,signature});
+  view.rerender(result.current.panel);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+it('reuses the key after lost start response, with only a snapshot on start', async () => {
+  const {result} = await armedHook();
+  const images = [{id:'one', file:new File(['hi'],'test.png',{type:'image/png'}), preview:'data:image/png;base64,aGk='}];
+  const ref = {inputSnapshotId:'frozen',inputSnapshotDigest:'digest'};
+  start.mockResolvedValueOnce(ref).mockRejectedValueOnce(new Error('timeout'));
+  await act(async()=>{
+    expect(await result.current.startReviewForPrompt('',{images})).toBe('rejected');
+    expect(await result.current.startReviewForPrompt('',{images})).toBe('started');
+  });
+  expect(start.mock.calls[0][1].images[0].data).toBe('aGk=');
+  expect(start.mock.calls[1][1].request.inputSnapshotId).toBe('frozen');
+  expect(JSON.stringify(start.mock.calls[1][1])).not.toContain('aGk=');
+  expect(start.mock.calls[2][1].request.idempotencyKey).toBe(start.mock.calls[1][1].request.idempotencyKey);
+});
+
+it('ignores a late image error after replacement within the same session', async () => {
+  const {result,rerender} = await armedHook();
+  const pending = Promise.withResolvers<never>();
+  start.mockReturnValueOnce(pending.promise);
+  let promise!: Promise<unknown>;
+  act(() => { promise = result.current.startReviewForPrompt('@photo.png'); });
+  await waitFor(() => expect(start).toHaveBeenCalled());
+  rerender({sessionId:'a',count:0,signature:'replacement'});
+  await act(async () => {
+    pending.reject(Object.assign(new Error('expired'), {errorCode: 'review_input'}));
+    await promise;
+  });
+  render(result.current.panel);
+  expect(screen.queryByRole('alert')).toBeNull();
 });

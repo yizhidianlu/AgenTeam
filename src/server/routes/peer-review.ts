@@ -19,7 +19,11 @@ import {
 import type { getSessionMetadata } from '../SessionStore';
 import type { loadConfig, loadProjects } from '../utils/admin-config';
 
+import { prepareInput, loadInput, ownerWorkspace, releaseInput, ReviewInputError } from '../peer-review/attachments';
+import { appendReviewQuestion } from '../peer-review/session-sync';
+
 export interface PeerReviewRouteDeps {
+  boundSession?: () => string;
   rustClient: PeerReviewRustClient;
   orchestrator: PeerReviewOrchestrator;
   decisionDispatcher: DecisionDispatchHandler;
@@ -37,6 +41,9 @@ function json(body: unknown, status = 200): Response {
 }
 
 function mapError(err: unknown): Response {
+  if (err instanceof ReviewInputError) {
+    return json({ ok: false, code: err.seats.length ? 'review_vision' : 'review_input', error: err.message, seats: err.seats }, 400);
+  }
   if (err instanceof PeerReviewStartValidationError) {
     return json(
       {
@@ -52,6 +59,7 @@ function mapError(err: unknown): Response {
       err.code === 'run_not_found'
         ? 404
         : err.code === 'revision_conflict' ||
+            err.code === 'input_snapshot_conflict' ||
             err.code === 'stale_fence' ||
             err.code === 'decision_already_consumed' ||
             err.code === 'decision_not_consumed' ||
@@ -99,9 +107,15 @@ export async function handlePeerReviewRoute(
   }
 
   try {
+    if (pathname === '/api/peer-review/prepare' && request.method === 'POST') {
+      try {
+        return json(await prepareInput(await request.json(), deps.boundSession?.()));
+      } catch { throw new ReviewInputError(); }
+    }
     if (pathname === '/api/peer-review/start' && request.method === 'POST') {
       const body = (await request.json()) as {
         request: CreatePeerReviewRunRequest;
+        originalText?: string;
         contextPacket: string;
         advisoryTeamWorkspacePath: string;
         callerWorkspacePath?: string;
@@ -109,6 +123,9 @@ export async function handlePeerReviewRoute(
       };
       if (!body?.request?.callerSessionId || !body?.request?.idempotencyKey || !body?.advisoryTeamWorkspacePath) {
         return json({ ok: false, error: 'Missing required peer-review start fields.' }, 400);
+      }
+      if (body.originalText !== undefined || body.request.inputSnapshotId) {
+        body.request.selectedSeatEmployeeIds ??= body.request.seats.map(s => s.employeeId);
       }
       const normalizedRequest = resolveValidatedPeerReviewStartRequest(
         body.request,
@@ -120,7 +137,44 @@ export async function handlePeerReviewRoute(
           getSessionMetadataImpl: deps.getSessionMetadataImpl,
         },
       );
-      const created = await deps.rustClient.createOrGetRun(normalizedRequest);
+      const callerWorkspacePath = deps.boundSession
+        ? ownerWorkspace(normalizedRequest.callerSessionId, deps.boundSession()) : undefined;
+      if (body.originalText !== undefined && !normalizedRequest.inputSnapshotId) {
+        if (/(?:^|\s)@\S/.test(body.originalText)) throw new ReviewInputError();
+        Object.assign(normalizedRequest, await prepareInput({ ...normalizedRequest, text: body.originalText,
+          contextPacket: body.contextPacket }, deps.boundSession?.()));
+      }
+      let snapshot: ReturnType<typeof loadInput> | undefined;
+      if (normalizedRequest.inputSnapshotId || normalizedRequest.inputSnapshotDigest) {
+        if (!callerWorkspacePath) throw new ReviewInputError();
+        try {
+          snapshot = loadInput(normalizedRequest, [...normalizedRequest.seats, body.synthesizerSeat]);
+          normalizedRequest.inputSnapshotSummary = snapshot.inputSnapshotSummary;
+        } catch (err) { throw err instanceof ReviewInputError ? err : new ReviewInputError(); }
+      }
+      if (snapshot?.items.length) {
+        resolveValidatedPeerReviewStartRequest({ ...normalizedRequest,
+          selectedSeatEmployeeIds: [...normalizedRequest.seats.map(s => s.employeeId), body.synthesizerSeat.employeeId],
+        }, body.advisoryTeamWorkspacePath, deps);
+      }
+      const created = await deps.rustClient.createOrGetRun(normalizedRequest).catch(async error => {
+        if (snapshot) {
+          // A transport error can hide a successful commit. Only collect after confirming absence.
+          const runs = await deps.rustClient.listSessionRuns(normalizedRequest.callerSessionId).catch(() => undefined);
+          if (runs && !runs.some(r => r.inputSnapshotId === normalizedRequest.inputSnapshotId)) {
+            releaseInput(normalizedRequest.inputSnapshotId);
+          }
+        }
+        throw error;
+      });
+      if (snapshot) {
+        try {
+          await appendReviewQuestion(created.run, snapshot);
+        } catch (error) {
+          if (created.created) await deps.orchestrator.cancelRun(created.run.runId, 'review_history_unavailable');
+          throw error;
+        }
+      }
       if (created.created) {
         // Drive asynchronously in background so closing the frontend Tab never aborts the run.
         void deps.orchestrator
@@ -128,7 +182,7 @@ export async function handlePeerReviewRoute(
             request: normalizedRequest,
             contextPacket: body.contextPacket ?? '',
             advisoryTeamWorkspacePath: body.advisoryTeamWorkspacePath,
-            callerWorkspacePath: body.callerWorkspacePath,
+            callerWorkspacePath,
             synthesizerSeat: body.synthesizerSeat,
           })
           .catch((err) => {
@@ -174,6 +228,12 @@ export async function handlePeerReviewRoute(
       };
       const stored = await deps.rustClient.getRun(runId);
       requireAdvisoryProject(stored.teamId, body?.advisoryTeamWorkspacePath, deps.loadProjectsImpl);
+      if (stored.inputSnapshotId) {
+        const seats = stored.seats.map(s => s.spec);
+        resolveValidatedPeerReviewStartRequest({ ...stored, teamId: stored.teamId ?? undefined, seats,
+          selectedSeatEmployeeIds: [...seats.map(s => s.employeeId), body.synthesizerSeat.employeeId],
+        }, body.advisoryTeamWorkspacePath, deps);
+      }
       const run = await deps.orchestrator.resumeRun({
         runId,
         mode: body.mode,
@@ -181,7 +241,7 @@ export async function handlePeerReviewRoute(
         retryTarget: body.retryTarget,
         contextPacket: body.contextPacket ?? '',
         advisoryTeamWorkspacePath: body.advisoryTeamWorkspacePath,
-        callerWorkspacePath: body.callerWorkspacePath,
+        callerWorkspacePath: deps.boundSession ? ownerWorkspace(stored.callerSessionId, deps.boundSession()) : undefined,
         synthesizerSeat: body.synthesizerSeat,
       });
       return json({ ok: true, run });

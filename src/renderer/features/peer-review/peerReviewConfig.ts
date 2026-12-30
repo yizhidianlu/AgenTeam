@@ -332,6 +332,19 @@ export function resolvePeerReviewStopAction(params: {
   return 'none';
 }
 
+import { ALLOWED_IMAGE_MIME_TYPES, USER_IMAGE_ATTACHMENT_MAX_BYTES, USER_IMAGE_ATTACHMENT_MAX_COUNT } from '../../../shared/fileTypes';
+import type { ImageAttachment } from '@/components/chat-input/types';
+
+export function attachmentSignature(images: ImageAttachment[] = [], text = '') {
+  return JSON.stringify([images.map(i => [i.id, i.relativePath, i.file?.lastModified, i.sizeBytes ?? i.file?.size]),
+    text.match(/(?:^|\s)@(?:"[^"]+"|\S+)/g)]);
+}
+
+export function reviewVisionSummary(seats: PeerReviewSeatSpec[], supports: (s: PeerReviewSeatSpec) => boolean) {
+  const unsupported = seats.filter(s => !supports(s));
+  return { supported: seats.length > 0 && !unsupported.length, unsupported };
+}
+
 export type PeerReviewSendCheck =
   | { kind: 'passthrough' }
   | { kind: 'reject'; reasonKey: 'peerReview.toggle.attachments' | 'peerReview.toggle.busy' }
@@ -345,6 +358,7 @@ export function evaluatePeerReviewSend(params: {
   armed: boolean;
   isDecisionTurn?: boolean;
   hasAttachments: boolean;
+  images?: ImageAttachment[];
   activeExecutingRun: PeerReviewRun | null | undefined;
 }): PeerReviewSendCheck {
   if (!params.armed || params.isDecisionTurn) {
@@ -353,7 +367,11 @@ export function evaluatePeerReviewSend(params: {
   if (params.activeExecutingRun && isPeerReviewExecuting(params.activeExecutingRun)) {
     return { kind: 'reject', reasonKey: 'peerReview.toggle.busy' };
   }
-  if (params.hasAttachments) {
+  const images = params.images ?? [];
+  if ((params.hasAttachments && !images.length) || images.length > USER_IMAGE_ATTACHMENT_MAX_COUNT ||
+      images.some(i => !ALLOWED_IMAGE_MIME_TYPES.includes(i.mimeType ?? i.file?.type) ||
+        (i.sizeBytes ?? i.file.size) > USER_IMAGE_ATTACHMENT_MAX_BYTES) ||
+      images.reduce((sum, i) => sum + (i.sizeBytes ?? i.file.size), 0) > 32 * 1024 ** 2) {
     return { kind: 'reject', reasonKey: 'peerReview.toggle.attachments' };
   }
   return { kind: 'start_review' };
