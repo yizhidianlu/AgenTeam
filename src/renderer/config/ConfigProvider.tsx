@@ -29,7 +29,7 @@ import {
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
 } from './types';
-import { syncHubLlmCatalog } from './services/hubAccountService';
+import { attachOrgCatalog, invalidateOrgCatalog, requestOrgCatalog } from '@/features/account/orgCatalog';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
 import { isRuntimeBackedProvider } from '../../shared/providerExecution';
 import type { AgentConfig } from '../../shared/types/agent';
@@ -103,14 +103,14 @@ interface ConfigDiskSnapshot {
     verifyStatus: Record<string, ProviderVerifyStatus>;
 }
 
-async function loadConfigDiskSnapshot(): Promise<ConfigDiskSnapshot> {
+async function loadConfigDiskSnapshot(strictOrg = false): Promise<ConfigDiskSnapshot> {
     // config.json is the authority for provider gates, credentials, and
     // verification. Read it once, then derive every provider-facing state
     // slice from that same snapshot so a refresh cannot mix generations.
     const config = await loadAppConfig();
     const [projects, providers] = await Promise.all([
         loadProjects(),
-        getAllProviders(config),
+        strictOrg ? getAllProviders(config, true) : getAllProviders(config),
     ]);
     return {
         config,
@@ -365,6 +365,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Apply user's primaryModel override directly on the Provider object
         // so ALL consumers see the correct value without needing getEffectivePrimaryModel()
         const withPrimaryOverrides = merged.map(p => {
+            if (isOrgLlmProviderId(p.id)) return p;
             const userPrimary = overrides[p.id];
             if (!userPrimary || (!isRuntimeBackedProvider(p) && !p.models?.some(m => m.model === userPrimary))) return p;
             return { ...p, primaryModel: userPrimary };
@@ -440,9 +441,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         return snapshot;
     }, []);
 
-    const commitReadableConfigDiskSnapshot = useCallback(async (): Promise<ConfigDiskSnapshot | null> => {
+    const commitReadableConfigDiskSnapshot = useCallback(async (strictOrg = false): Promise<ConfigDiskSnapshot | null> => {
         const snapshotRevision = ++diskSnapshotRevisionRef.current;
-        const snapshot = await loadConfigDiskSnapshot();
+        const snapshot = await loadConfigDiskSnapshot(strictOrg);
         return publishConfigDiskSnapshot(snapshot, snapshotRevision);
     }, [publishConfigDiskSnapshot]);
 
@@ -725,8 +726,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         const ac = new AbortController();
 
         const refreshOnConfigEvent = () => {
+            invalidateOrgCatalog();
             if (!isMountedRef.current) return;
-            void refreshConfigFromDisk('config-changed', { syncNativeUiLanguage: true });
+            void refreshConfigFromDisk('config-changed', { syncNativeUiLanguage: true }).then(() => requestOrgCatalog());
         };
         const refreshOnUiLanguageEvent = () => {
             if (!isMountedRef.current) return;
@@ -975,11 +977,9 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
     // start. Rust throttles this and emits `app:config-changed`, which reloads
     // the projected providers above.
     useEffect(() => {
-        if (!isTauriEnvironment()) return;
-        void syncHubLlmCatalog(false).catch((err) => {
-            console.warn('[ConfigProvider] Organization model catalogue sync failed:', err);
-        });
-    }, []);
+        if (isLoading || !isTauriEnvironment()) return;
+        return attachOrgCatalog(async () => (await commitReadableConfigDiskSnapshot(true))?.providers);
+    }, [commitReadableConfigDiskSnapshot, isLoading]);
 
     // Upgrade already configured accounts once, without waiting for Settings.
     // Do not fetch on every credential keystroke or retry an empty feed in a loop.

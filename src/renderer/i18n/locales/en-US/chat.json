@@ -1,4 +1,5 @@
 {
+  "orgModel": {"stale":"Original organization model unavailable","switch":"Switch to {{model}}","unavailable":"Model unavailable. Select another model."},
   "handoff": {
     "short": "Hand off",
     "title": "Hand off to new chat",

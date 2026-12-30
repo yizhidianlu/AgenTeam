@@ -1,3 +1,4 @@
+import { requestOrgCatalog } from '@/features/account/orgCatalog';
 import { useOrganizationGroups } from '../../features/account/ExpiredOrganization';
 import { hasExplicitOrgIcon, OrgEmblem } from '../../features/account/OrgEmblem';
 import { useAccount } from '../../features/account/useAccount';
@@ -269,8 +270,8 @@ function ChatModelPickerContent({
   }, [activeTabId, groups, selectedGroupId]);
 
   useEffect(() => {
-    if (open && resolvedTabId.startsWith('org:')) requestSync();
-  }, [open, resolvedTabId, requestSync]);
+    if (open) requestSync();
+  }, [open, requestSync]);
 
   const activeGroup = useMemo(
     () => groups.find(g => g.id === resolvedTabId),
@@ -777,7 +778,6 @@ function ChatModelPickerContent({
                   title={group.name}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (group.id.startsWith('org:')) requestSync();
                     if (group.id !== resolvedTabId) setStagedKey(null);
                     setActiveTabId(group.id);
                     setKeyboardHighlightKey(null);
@@ -1024,21 +1024,11 @@ function ChatModelPickerContent({
   );
 }
 
-let pendingCatalogSync: Promise<void> | undefined;
-
 function useOrgCatalogSync() {
-  const lastRequest = useRef(-Infinity);
   const [refreshing, setRefreshing] = useState(false);
-  const requestSync = useCallback((manual = false) => {
-    const now = performance.now();
-    if (!manual && now - lastRequest.current < 800) return;
-    lastRequest.current = now;
-    pendingCatalogSync ??= import('@/config/services/hubAccountService')
-      .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(true))
-      .catch(() => {}) // IPC may be unavailable outside Tauri.
-      .finally(() => { pendingCatalogSync = undefined; });
+  const requestSync = useCallback(() => {
     setRefreshing(true);
-    void pendingCatalogSync.then(() => setRefreshing(false));
+    void requestOrgCatalog(true).then(() => setRefreshing(false));
   }, []);
 
   return { refreshing, requestSync };

@@ -1,3 +1,5 @@
+import { OrgModelNotice } from '@/features/account/OrgModelNotice';
+import { requestOrgCatalog, useOrgSelection } from '@/features/account/orgCatalog';
 import { LiteratureHost, LiteraturePill } from '@/features/literature/LiteratureHost';
 import { useLiteratureEnabled } from '@/features/literature/literatureEnabled';
 import { useReviewControls, useReviewSend } from '@/features/peer-review/ReviewComposer';
@@ -922,9 +924,7 @@ export default function Chat({
   // Opening a conversation refreshes the organization model catalogue (quota
   // percentages included). Rust throttles this, so it is cheap per session.
   useEffect(() => {
-    void import('@/config/services/hubAccountService')
-      .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(false))
-      .catch(() => {});
+    void requestOrgCatalog();
   }, []);
   const toast = useToast();
   const { t } = useTranslation('chat');
@@ -964,9 +964,11 @@ export default function Chat({
     agent: currentAgent,
     workspacePath: agentDir,
   });
+  const inheritedSelection = isPendingSessionId(sessionId)
+    ? getInheritedDefaultModel(config.defaultModelSelection, currentAgent?.model, currentProject?.model) : undefined;
   const availableDefault = isPendingSessionId(sessionId)
     ? resolveAvailableDefaultModel(
-        getInheritedDefaultModel(config.defaultModelSelection, currentAgent?.model, currentProject?.model),
+        inheritedSelection,
         providers,
         apiKeys,
         providerVerifyStatus,
@@ -984,7 +986,8 @@ export default function Chat({
     && (currentRuntime === 'builtin')
     && isProviderModelCompatibleWithRuntime(currentRuntime, availableDefault.provider, availableDefault.model)
     ? availableDefault
-    : undefined;
+    : currentRuntime === 'builtin' && inheritedSelection?.providerId.startsWith('org:')
+      ? { ...inheritedSelection, provider: { id: inheritedSelection.providerId } } : undefined;
   const providerUiProviders = useMemo(
     () => projectProvidersForRuntime(providers, currentRuntime),
     [providers, currentRuntime],
@@ -2168,14 +2171,15 @@ export default function Chat({
         : null,
     [rawInPlaceActiveTarget, currentRuntime, currentRuntimeSource, effectiveSelectedProviderId],
   );
-  const turnProviderId = inPlaceActiveTarget?.providerId ?? effectiveSelectedProviderId;
+  // Legacy resolution deliberately drops ids for missing models. Keep the
+  // original organization for validation without changing transport routing.
+  const turnProviderId = inPlaceActiveTarget?.providerId ?? effectiveSelectedProviderId ??
+    (sessionMeta?.providerId?.startsWith('org:') ? sessionMeta.providerId : undefined);
   const orgTurn = useRef(false);
   useEffect(() => {
     const running = isLoading || sessionState === 'running' || sessionState === 'starting';
     if (orgTurn.current && !running) {
-      void import('@/config/services/hubAccountService')
-        .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(false))
-        .catch(() => undefined);
+      void requestOrgCatalog();
     }
     orgTurn.current = running && !!turnProviderId?.startsWith('org:');
   }, [isLoading, sessionState, turnProviderId]);
@@ -4076,7 +4080,7 @@ export default function Chat({
       providerInitRef.current = false;
       return;
     }
-    if (sessionSnapshotOwnsConfig) return;
+    if (sessionSnapshotOwnsConfig || currentProvider?.id.startsWith('org:')) return;
     // #300: when the pinned provider is unavailable, `currentProvider` is a
     // silent first-available fallback (e.g. deepseek). Judging — let alone
     // resetting — the pinned model against the fallback's model list is exactly
@@ -4350,7 +4354,7 @@ export default function Chat({
     )
       return;
     if (waitingForExistingSessionMeta) return;
-    if (sessionSnapshotOwnsConfig) return;
+    if (sessionSnapshotOwnsConfig || currentProvider.id.startsWith('org:')) return;
     // #300: `currentProvider` here is the fallback provider, NOT the session's
     // pinned one — the pinned model legitimately isn't in its model list. Without
     // this guard the effect would "heal" the model to the fallback provider's
@@ -4489,6 +4493,8 @@ export default function Chat({
     }
     // External + no explicit pick → defer to runtime's built-in default.
     if (!modelToPush) return;
+    if (!inputUsesExternalRuntimeControls && turnProviderId?.startsWith('org:') &&
+      !selectedProviderExact?.models.some(item => item.model === modelToPush)) return;
 
     const dedupeKey = `${sessionId}::${modelToPush}`;
     if (lastPushedModelKeyRef.current === dedupeKey) return;
@@ -4505,6 +4511,8 @@ export default function Chat({
     inputUsesExternalRuntimeControls,
     runtimeModel,
     selectedModel,
+    turnProviderId,
+    selectedProviderExact,
     sessionId,
     apiPost,
     configPending,
@@ -5289,8 +5297,10 @@ export default function Chat({
     const deferred = deferredEffortPushRef.current;
     if (deferred === null) return;
     deferredEffortPushRef.current = null;
-    pushReasoningEffort(deferred);
-  }, [isConnected, configPending, pushReasoningEffort]);
+    pushReasoningEffort(effectiveModelProvider?.id.startsWith('org:')
+      ? clampEffortForProviderModel({ effort: deferred, provider: effectiveModelProvider, model: selectedModel })
+      : deferred);
+  }, [isConnected, configPending, pushReasoningEffort, effectiveModelProvider, selectedModel]);
 
   const handleReasoningEffortChange = useCallback(
     async (effort: string) => {
@@ -5300,7 +5310,14 @@ export default function Chat({
         pendingCrossRuntimeEffortRef.current = effort;
         return;
       }
-      if (reasoningEffort === effort && modelSwitchInFlightRef.current === 0) return;
+      if (reasoningEffort === effort && modelSwitchInFlightRef.current === 0) {
+        // An explicit re-selection during attachment still needs to reach the
+        // sidecar under the latest policy. It does not change the snapshot.
+        if (configDispositionRef.current === 'pending' && effectiveModelProvider?.id.startsWith('org:')) {
+          deferredEffortPushRef.current = effort;
+        }
+        return;
+      }
       track('reasoning_effort_switch', {
         source: 'desktop',
         tab_id: tabId,
@@ -5332,6 +5349,7 @@ export default function Chat({
       currentRuntimeSource,
       persistTabConfigChange,
       pushReasoningEffort,
+      effectiveModelProvider,
       guardCronConfigMutation,
     ],
   );
@@ -5342,7 +5360,7 @@ export default function Chat({
   // the SDK default 'high' (the query-time isSdkEffortLevel gate). Reset to
   // 'default' (persisted + pushed via the handler) so UI and wire agree.
   useEffect(() => {
-    if (!effectiveModelProvider) return;
+    if (!effectiveModelProvider || effectiveModelProvider.id.startsWith('org:')) return;
     const disposition = configDispositionRef.current;
     if (disposition !== 'push' && disposition !== 'adopt') return;
     const activeModelEntity = effectiveModelProvider.models.find(
@@ -5463,6 +5481,16 @@ export default function Chat({
   // PERFORMANCE: text is now passed from SimpleChatInput (which manages its own state)
   // This avoids re-rendering Chat on every keystroke.
   // Returns false to signal SimpleChatInput NOT to clear the input (e.g., on rejection).
+  const orgIdle = (sessionState === 'idle' || sessionState === 'error') && !isLoading && !isSessionLoading &&
+    !pendingPermission && !pendingAskUserQuestion && !(pendingEnterPlanMode && pendingEnterPlanMode.resolved === undefined) &&
+    !(pendingExitPlanMode && pendingExitPlanMode.resolved === undefined);
+  const org = useOrgSelection(providers, inputUsesExternalRuntimeControls ? undefined : turnProviderId,
+    inPlaceActiveTarget?.modelId ?? selectedModel, reasoningEffort,
+    isPendingSessionId(sessionId) && !sessionSnapshotOwnsConfig && !initialMessage &&
+    !cronState.isEnabled && !cronState.task && !reviewControls.review.armed &&
+    !reviewControls.review.activeExecutingRun && !historyMessages.length);
+  const orgBlocked = orgIdle && (org.blocked || (!!org.fallback && currentProvider?.id !== turnProviderId && !sessionSnapshotOwnsConfig));
+  const sendModel = org.fallback && !org.blocked ? org.model : effectiveModel;
   const handleSendMessage = useCallback(
     async (
       text: string,
@@ -5473,6 +5501,7 @@ export default function Chat({
       explicitReply?: AsyncQuestionReply,
       retryFailedMessageId?: string,
     ): Promise<boolean | void> => {
+      if (orgBlocked) return false;
       if (!retryFailedMessageId) {
         const uncertain = messagesRef.current.find(message => message.role === 'user' && message.deliveryUnconfirmed && typeof message.content === 'string' && message.content === text.trim());
         if (uncertain) { setUnconfirmedRetry(uncertain); return false; }
@@ -5524,7 +5553,7 @@ export default function Chat({
         // For subscription type, don't send providerEnv (use SDK's default auth)
         const providerRoute = buildBuiltinProviderRoute(
           currentProviderRef.current,
-          effectiveModel,
+          sendModel,
         );
         const providerEnv = providerRoute
           ? undefined
@@ -5608,9 +5637,9 @@ export default function Chat({
         const outgoingReasoningEffort = inputUsesExternalRuntimeControls
           ? undefined
           : clampEffortForProviderModel({
-              effort: reasoningEffort,
+              effort: org.effort,
               provider: effectiveModelProvider,
-              model: effectiveModel,
+              model: sendModel,
               runtime: currentRuntime,
               inputUsesExternalRuntimeControls,
               managedProviderRuntimeActive,
@@ -5619,7 +5648,7 @@ export default function Chat({
           outgoingText,
           images,
           effectivePermissionMode,
-          effectiveModel,
+          sendModel,
           inputUsesExternalRuntimeControls ? undefined : providerEnv,
           undefined,
           // Product-configured runtimes carry provider effort through the Host path.
@@ -5666,8 +5695,8 @@ export default function Chat({
       captureQuestionDraft,
       handoffQuestionDraft,
       effectivePermissionMode,
-      effectiveModel,
-      reasoningEffort,
+      sendModel, orgBlocked, org.effort,
+      effectiveModelProvider, currentRuntime, managedProviderRuntimeActive,
       inputUsesExternalRuntimeControls,
       scrollToBottom,
       pinnedProviderUnavailable,
@@ -7002,6 +7031,7 @@ export default function Chat({
 
   // SessionEngine owns rewind + replay admission as one operation.
   const performRetryFromUserMessage = useCallback((userMsg: typeof messagesRef.current[number]) => {
+    if (orgBlocked) return;
     if (conversationOperationPendingRef.current) return;
     conversationOperationPendingRef.current = true;
     const retrySessionId = sessionIdRef.current;
@@ -7010,7 +7040,7 @@ export default function Chat({
     setRewindStatus('rewinding');
     let queued = false;
     const retryReasoningEffort = clampEffortForProviderModel({
-      effort: reasoningEffort,
+      effort: org.effort,
       provider: effectiveModelProvider,
       model: effectiveModel ?? effectiveModelProvider?.primaryModel,
       runtime: currentRuntime,
@@ -7054,7 +7084,7 @@ export default function Chat({
           if (!queued) setIsLoading(false);
         }
       });
-  }, [apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, effectiveModelProvider, reasoningEffort, currentRuntime, currentRuntimeSource, tabId, inputUsesExternalRuntimeControls, managedProviderRuntimeActive]);
+  }, [apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, effectiveModelProvider, orgBlocked, org.effort, currentRuntime, currentRuntimeSource, tabId, inputUsesExternalRuntimeControls, managedProviderRuntimeActive]);
 
   // Uses refs for messagesRef/toastRef/handleSendMessageRef — deps are all stable → reference stable
   const handleRetry = useCallback(
@@ -8119,6 +8149,11 @@ export default function Chat({
                       onCancel={() => setQuestionDraft(null)}
                     />
                   )}
+            {orgBlocked && <OrgModelNotice fallback={org.fallback}
+              onSwitch={(!sessionMeta?.source || sessionMeta.source === 'desktop') &&
+                !cronState.task && !cronState.isEnabled && !reviewControls.review.armed && !reviewControls.review.activeExecutingRun &&
+                !(activeEmployee && isFixedEmployeeRecord(activeEmployee)) && turnProviderId
+                ? model => void handleProviderChange(turnProviderId, model) : undefined} />}
             <SimpleChatInput
               ref={chatInputRef}
               onSend={questionTarget || cronState.config || goalDraftConfig ? handleSendMessage : review.send}
@@ -8127,7 +8162,7 @@ export default function Chat({
               onStopReview={review.cancel}
               onStop={handleStop}
               active={isActive}
-              sendBlocked={isSessionLoading}
+              sendBlocked={isSessionLoading || orgBlocked}
               isLoading={
                 isLoading ||
                 sessionState === 'running' ||
@@ -8163,7 +8198,7 @@ export default function Chat({
                   ? inPlaceActiveTarget.modelId
                   : inputUsesExternalRuntimeControls
                     ? runtimeModel
-                    : selectedModel
+                    : org.model
               }
               activeProviderGroupId={inPlaceActiveTarget?.providerId ??
                 (effectiveSelectedProviderId?.startsWith('org:') ? effectiveSelectedProviderId : undefined)}
@@ -8178,7 +8213,7 @@ export default function Chat({
                 void changeFastMode(enabled).catch(() => toastRef.current.error(t('shell.toasts.syncFailedRetry')));
               }}
               managedCodexModels={managedProviderRuntimeActive ? codexModels : undefined}
-              reasoningEffort={reasoningEffort}
+              reasoningEffort={org.effort}
               onReasoningEffortChange={handleReasoningEffortChange}
               onCompactContext={onCompactContext}
               permissionMode={inputChromePermissionMode}

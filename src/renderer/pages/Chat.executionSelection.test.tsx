@@ -1,3 +1,4 @@
+import { verifyCatalog } from '@/features/account/orgCatalog.fixture';
 import {
   act,
   fireEvent,
@@ -1350,6 +1351,74 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send.mock.calls[0]?.[2]).toBe(permission);
     },
   );
+
+  it('uses the primary on a pending tab without repairing its project', async () => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = [provider];
+    Object.assign(mocks.config.projects[0], { providerId: provider.id, model: 'gone' });
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const view = render(<Harness runtime="builtin" source={null} sessionId="pending-tab-org"
+        sidecarConfigDisposition="push" />);
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe(provider.primaryModel));
+      fireEvent.click(screen.getByText('Send'));
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+      expect(mocks.send.mock.calls[0][3]).toBe(provider.primaryModel);
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      expect(mocks.config.projects[0].model).toBe('gone');
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it.each([true, false])('never repairs a bound IM session, available=%s', async available => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = available ? [provider, apiProvider] : [apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), source: 'wechat_private',
+      runtime: 'builtin', runtimeSource: undefined, providerExecutionIdentity: undefined,
+      providerId: provider.id, model: 'gone' };
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const view = render(<Harness runtime="builtin" source={null} metadata={metadata} />);
+      await waitFor(() => expect(mocks.input?.sendBlocked).toBe(true));
+      expect(screen.queryByRole('button', { name: /mimo-v2.5/ })).toBeNull();
+      fireEvent.click(screen.getByText('Send'));
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it("defers org repair until idle and only writes after an explicit switch", async () => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = [provider, apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), runtime: 'builtin', runtimeSource: undefined,
+      providerExecutionIdentity: undefined, providerId: provider.id, model: 'gone' };
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const chat = (state: TabContextValue['sessionState']) => <Harness metadata={metadata}
+        runtime="builtin" source={null} sessionState={state} sidecarConfigDisposition="push" />;
+      const view = render(chat('running'));
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe('gone'));
+      for (const state of ['starting', 'running', 'stopping'] as const) {
+        view.rerender(chat(state));
+        expect(mocks.input?.sendBlocked).toBeFalsy();
+      }
+      view.rerender(chat('idle'));
+      await waitFor(() => expect(mocks.input?.sendBlocked).toBe(true));
+      fireEvent.click(screen.getByText('Send'));
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      expect(mocks.post.mock.calls.some(([path]) => path === '/api/model/set')).toBe(false);
+      expect(metadata.model).toBe('gone');
+      fireEvent.click(screen.getByRole('button', { name: /mimo-v2.5/ }));
+      await waitFor(() => expect(mocks.patchSession).toHaveBeenCalledOnce());
+      expect(mocks.patchSession.mock.calls[0][1].model).toBe(provider.primaryModel);
+      view.unmount();
+    } finally { stop(); }
+  });
 
   it("lets an explicit model switch update the owned snapshot and subsequent send", async () => {
     render(

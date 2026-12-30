@@ -1,3 +1,4 @@
+import { verifyCatalog } from '@/features/account/orgCatalog.fixture';
 import * as browser from '@/utils/browserMock';
 import { openExternal } from '@/utils/openExternal';
 import { resetPeerReviewPreferencesForTest } from '@/features/peer-review/peerReviewConfig';
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   apiGetJson: vi.fn(),
   persist: vi.fn(),
+  updateConfig: vi.fn().mockResolvedValue(undefined),
 }));
 
 const detections = {
@@ -83,7 +85,7 @@ vi.mock('@/hooks/useConfig', () => ({
     apiKeys: { deepseek: 'key' },
     providerVerifyStatus: {},
     refreshProviders: vi.fn(),
-    updateConfig: vi.fn().mockResolvedValue(undefined),
+    updateConfig: mocks.updateConfig,
   }),
 }));
 
@@ -856,6 +858,34 @@ describe('Launcher runtime display', () => {
     const runtimeMenu = document.querySelector('[data-runtime-selector-menu]') as HTMLElement;
     fireEvent.click(within(runtimeMenu).getByRole('button', { name: /Claude Code/ }));
     await vi.waitFor(() => expect(mocks.patchAgentConfig).toHaveBeenCalledWith('agent-1', { runtime: 'claude-code' }));
+  });
+
+  it.each([true, false])('previews a verified organization only within its team (available=%s)', async available => {
+    setup({ runtime: 'builtin', providerId: 'org:a', model: 'gone', reasoningEffort: 'high' });
+    if (available) mocks.providers.unshift({ ...mocks.providers[0], id: 'org:a', teamId: '1',
+      primaryModel: 'new', models: [{ model: 'new', modelName: 'New', modelSeries: 'test',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }], defaultReasoningEffort: 'low' }] });
+    const stop = await verifyCatalog(mocks.providers);
+    const launch = vi.fn().mockResolvedValue(undefined);
+    try {
+      const view = renderWithTheme(<ToastProvider><ImagePreviewProvider>
+        <Launcher onLaunchProject={launch} isStarting={false} isActive onOpenNewAgentPanel={vi.fn()} />
+      </ImagePreviewProvider></ToastProvider>);
+      const input = await screen.findByRole('textbox');
+      fireEvent.change(input, { target: { value: 'hello' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      if (available) {
+        await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
+        expect(launch.mock.calls[0][1]).toMatchObject({ reasoningEffort: 'low' });
+        expect(launch.mock.calls[0][1].builtinSelection).toEqual({ providerId: 'org:a', model: 'new' });
+      } else {
+        expect(screen.getByText(/当前模型已不可用|Model unavailable/)).toBeVisible();
+        expect(launch).not.toHaveBeenCalled();
+      }
+      for (const write of [mocks.updateConfig, mocks.patchProject, mocks.patchAgentConfig,
+        mocks.patchAgentProjectConfig, mocks.persist]) expect(write).not.toHaveBeenCalled();
+      view.unmount();
+    } finally { stop(); }
   });
 
   it('clamps stale reasoningEffort during workspace-sync restore and initialMessage creation for hidden and restricted org models', async () => {

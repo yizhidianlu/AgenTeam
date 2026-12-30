@@ -1,3 +1,4 @@
+import { useOrgSelection } from '@/features/account/orgCatalog';
 import { useReviewControls } from '@/features/peer-review/ReviewComposer';
 import { evaluatePeerReviewSend } from '@/features/peer-review/peerReviewConfig';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
@@ -397,10 +398,12 @@ export default function Launcher({
     && isProviderModelCompatibleWithRuntime(selectedRuntime, availableDefault.provider, availableDefault.model)
     ? availableDefault.model
     : undefined;
-  const defaultModel = inheritedAntigravityModel ?? builtinDefaultModel;
+  const inheritedOrg = inheritedRuntimeAllowed && inheritedDefaultSelection?.providerId.startsWith('org:')
+    ? inheritedDefaultSelection : undefined;
+  const defaultModel = inheritedAntigravityModel ?? builtinDefaultModel ?? inheritedOrg?.model;
   const defaultModelProviderId = inheritedAntigravityModel
     ? ANTIGRAVITY_CLI_PROVIDER_ID
-    : (builtinDefaultModel ? availableDefault?.provider.id : undefined);
+    : (builtinDefaultModel ? availableDefault?.provider.id : inheritedOrg?.providerId);
   // The global default's thinking tier is part of the same selection.
   const defaultModelReasoningEffort = defaultModel
     ? inheritedDefaultSelection?.reasoningEffort
@@ -506,10 +509,14 @@ export default function Launcher({
           ? CODEX_PERMISSION_MODES
           : undefined;
 
-  const effectiveLauncherModel = launcherSelectedModel
+  const requestedLauncherModel = launcherSelectedModel
     ?? (launcherAntigravityPicked
       ? inheritedAntigravityModel
-      : (launcherProvider?.id === defaultModelProviderId ? builtinDefaultModel : undefined));
+      : (providerId === defaultModelProviderId ? defaultModel : undefined));
+  const org = useOrgSelection(providers, effectiveLauncherIsExternal ? undefined : providerId,
+    requestedLauncherModel, launcherReasoningEffort, true);
+  const effectiveLauncherModel = org.model;
+  const orgBlocked = org.blocked || (!!org.fallback && launcherProvider?.id !== providerId);
   // When an unavailable saved provider falls back to another builtin provider,
   // the stale saved model must not be displayed next to the fallback provider
   // (nor paired with its subscription quota). Show the same paired model that
@@ -1309,6 +1316,7 @@ export default function Launcher({
         toastRef.current.error(t('toasts.selectWorkspaceFirst'));
         return false;
       }
+      if (orgBlocked || (org.fallback && (cron || review.armed))) return false;
       if (launcherProviderModelIncomplete) {
         toastRef.current.warning(t('toasts.selectCompatibleProviderModel'));
         return false;
@@ -1363,7 +1371,7 @@ export default function Launcher({
         && launcherProvider
         && !isRuntimeBackedProvider(launcherProvider)
         ? clampEffortForProviderModel({
-            effort: launcherReasoningEffort,
+            effort: org.effort,
             provider: launcherProvider,
             model: builtinSelection?.model ?? launcherModelForProvider,
             runtime: effectiveLauncherRuntime,
@@ -1413,7 +1421,7 @@ export default function Launcher({
       };
 
       // Persist launcher settings for next app launch
-      updateConfig({
+      if (!org.fallback) updateConfig({
         launcherLastUsed: {
           providerId: launcherAntigravityPicked ? ANTIGRAVITY_CLI_PROVIDER_ID : launcherProvider?.id,
           model: builtinSelection?.model ?? displayedLauncherModel,
@@ -1542,6 +1550,7 @@ export default function Launcher({
       effectiveLauncherPermissionMode,
       effectiveLauncherModel,
       displayedLauncherModel,
+      orgBlocked, org.fallback, org.effort,
       launcherReasoningEffort,
       launcherWorkspaceMcpEnabled,
       launcherGlobalMcpEnabled,
@@ -1587,6 +1596,8 @@ export default function Launcher({
       {/* The chat side stays mounted (a hidden main) so a draft survives a trip to the knowledge page. */}
       <main className={`min-h-0 flex-1 overflow-hidden ${launcherMode === 'chat' ? 'flex' : 'hidden'}`}>
         <BrandSection
+          orgPreview={!!org.fallback}
+          orgBlocked={orgBlocked || (!!org.fallback && review.armed)}
           projects={visibleProjects}
           selectedProject={selectedWorkspace}
           defaultWorkspacePath={config.defaultWorkspacePath}
@@ -1614,7 +1625,7 @@ export default function Launcher({
           codexFastMode={codexFastMode}
           onCodexFastModeChange={setCodexFastMode}
           managedCodexModels={executionDisplay.runtime === 'codex' && executionDisplay.source === 'managed-provider' ? runtimeModelCatalog.models : undefined}
-          reasoningEffort={launcherReasoningEffort}
+          reasoningEffort={org.effort}
           onReasoningEffortChange={handleLauncherReasoningEffortChange}
           permissionMode={effectiveLauncherPermissionMode}
           onPermissionModeChange={handleLauncherPermissionModeChange}

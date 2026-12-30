@@ -759,6 +759,13 @@ vi.mock('@/config/services/hubAccountService', () => ({
   syncHubLlmCatalog: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock('@/features/account/accountStore', () => ({
+  ...(() => {
+    const snapshot = { status: { state: 'signedIn', baseUrl: 'hub', generation: 1, userId: 'u' }, orgIcons: {} };
+    return { getAccountSnapshot: () => snapshot, subscribeAccount: vi.fn(), retainAccountProjection: vi.fn() };
+  })(),
+}));
+
 describe('organization catalog', () => {
   const sync = vi.mocked(syncHubLlmCatalog);
   const refresh = () => document.querySelector<HTMLButtonElement>('[data-model-picker-catalog-refresh]');
@@ -789,18 +796,26 @@ describe('organization catalog', () => {
     await waitFor(() => expect(sync).toHaveBeenCalledWith(true));
   });
 
-  it('syncs on entering an organization and coalesces rapid tab changes', async () => {
+  it('checks once on personal open, never on tab changes', async () => {
     show(false);
     click('Claude');
     expect(refresh()).toBeNull();
     await vi.dynamicImportSettled();
-    expect(sync).not.toHaveBeenCalled();
+    expect(sync).toHaveBeenCalledOnce();
     click('Acme');
     await waitFor(() => expect(sync).toHaveBeenCalledWith(true));
     click('Claude');
     click('Acme');
     await vi.dynamicImportSettled();
     expect(sync).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes once again on reopening even within 800ms', async () => {
+    show(false);
+    await waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    click('Trigger');
+    click('Trigger');
+    await waitFor(() => expect(sync).toHaveBeenCalledTimes(2));
   });
 
   it('forces sync alongside runtime detection', async () => {
