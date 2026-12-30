@@ -12,17 +12,19 @@ import {
   type PeerReviewOrchestrator,
 } from '../peer-review/orchestrator';
 import {
+  requireAdvisoryProject,
   PeerReviewStartValidationError,
   resolveValidatedPeerReviewStartRequest,
 } from '../peer-review/seat-selection';
 import type { getSessionMetadata } from '../SessionStore';
-import type { loadConfig } from '../utils/admin-config';
+import type { loadConfig, loadProjects } from '../utils/admin-config';
 
 export interface PeerReviewRouteDeps {
   rustClient: PeerReviewRustClient;
   orchestrator: PeerReviewOrchestrator;
   decisionDispatcher: DecisionDispatchHandler;
   homeDir?: string;
+  loadProjectsImpl?: typeof loadProjects;
   loadConfigImpl?: typeof loadConfig;
   getSessionMetadataImpl?: typeof getSessionMetadata;
 }
@@ -113,6 +115,7 @@ export async function handlePeerReviewRoute(
         body.advisoryTeamWorkspacePath,
         {
           homeDir: deps.homeDir,
+          loadProjectsImpl: deps.loadProjectsImpl,
           loadConfigImpl: deps.loadConfigImpl,
           getSessionMetadataImpl: deps.getSessionMetadataImpl,
         },
@@ -169,6 +172,8 @@ export async function handlePeerReviewRoute(
         callerWorkspacePath?: string;
         synthesizerSeat: PeerReviewSeatSpec;
       };
+      const stored = await deps.rustClient.getRun(runId);
+      requireAdvisoryProject(stored.teamId, body?.advisoryTeamWorkspacePath, deps.loadProjectsImpl);
       const run = await deps.orchestrator.resumeRun({
         runId,
         mode: body.mode,

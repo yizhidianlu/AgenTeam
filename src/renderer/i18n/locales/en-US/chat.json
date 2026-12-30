@@ -1606,6 +1606,8 @@
       "rounds": "Review rounds",
       "calls": "{{total}} calls per question ({{seats}} × {{rounds}} + summary) · Read-only",
       "create": "Create team and turn on",
+      "markLegacy": "Mark a legacy advisory team",
+      "confirmMark": "Confirm",
       "linkExisting": "Link existing team",
       "team": "Team",
       "link": "Link and turn on"

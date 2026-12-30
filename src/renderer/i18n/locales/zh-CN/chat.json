@@ -1606,6 +1606,8 @@
       "rounds": "评审轮次",
       "calls": "每次提问 {{total}} 次调用（{{seats}} 席 × {{rounds}} 轮 + 汇总） · 自动只读隔离",
       "create": "创建顾问团队并开启",
+      "markLegacy": "标记已有旧顾问团队",
+      "confirmMark": "确认标记",
       "linkExisting": "关联已有团队",
       "team": "团队",
       "link": "关联并开启"

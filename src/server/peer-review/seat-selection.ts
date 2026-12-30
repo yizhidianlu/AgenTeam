@@ -12,10 +12,12 @@ import type { RuntimeType } from '../../shared/types/runtime';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { readEmployeesStoreStrict } from '../employees/employee-store';
 import { getSessionMetadata } from '../SessionStore';
-import { loadConfig } from '../utils/admin-config';
+import { isEligibleAdvisoryProject } from '../../shared/advisoryTeamPolicy';
+import { loadConfig, loadProjects, type ProjectSlim } from '../utils/admin-config';
 import { resolveEffectivePeerReviewPolicy } from './orchestrator';
 
 export type PeerReviewSeatValidationErrorCode =
+  | 'PEER_REVIEW_NON_ADVISORY_TEAM'
   | typeof PEER_REVIEW_MIN_SEATS_REQUIRED
   | typeof PEER_REVIEW_INVALID_SEAT_SELECTION;
 
@@ -32,6 +34,7 @@ export class PeerReviewStartValidationError extends Error {
 
 export interface ResolvePeerReviewStartDeps {
   homeDir?: string;
+  loadProjectsImpl?: typeof loadProjects;
   loadConfigImpl?: typeof loadConfig;
   getSessionMetadataImpl?: typeof getSessionMetadata;
 }
@@ -47,9 +50,36 @@ function isActiveEmployee(emp: { status?: string }): boolean {
   return !emp.status || emp.status === 'active';
 }
 
+export function requireAdvisoryProject(
+  teamId: string | null | undefined,
+  workspace: string | undefined,
+  readProjects = loadProjects,
+): ProjectSlim {
+  const invalid = new PeerReviewStartValidationError(
+    'PEER_REVIEW_NON_ADVISORY_TEAM',
+    '请选择有效的顾问团队',
+  );
+  if (typeof teamId !== 'string' || !teamId.trim() || typeof workspace !== 'string' || !workspace.trim()) {
+    throw invalid;
+  }
+  let projects: ProjectSlim[];
+  try {
+    projects = readProjects();
+  } catch {
+    throw invalid;
+  }
+  if (!Array.isArray(projects)) throw invalid;
+  const byId = projects.filter(p => p?.id === teamId || p?.agentId === teamId);
+  const byPath = projects.filter(p => typeof p?.path === 'string' && workspacePathsEqual(p.path, workspace));
+  if (byId.length !== 1 || byPath.length !== 1 || byId[0] !== byPath[0] || !isEligibleAdvisoryProject(byId[0])) {
+    throw invalid;
+  }
+  return byId[0];
+}
+
 function resolveTeamContext(
   teamId: string,
-  advisoryTeamWorkspacePath: string | undefined,
+  matchedProject: ProjectSlim,
   loadConfigImpl: typeof loadConfig,
 ): TeamContextInfo {
   const identitySet = new Set<string>([teamId]);
@@ -58,35 +88,24 @@ function resolveTeamContext(
   let teamDefaultModel: string | null = null;
 
   const config = loadConfigImpl();
-  const projects = Array.isArray(config?.projects) ? config.projects : [];
   const agents = Array.isArray(config?.agents) ? config.agents : [];
   const agentsById = new Map(agents.map((a) => [a.id, a]));
 
-  const matchedProject = projects.find(
-    (p) =>
-      p.id === teamId ||
-      p.agentId === teamId ||
-      (advisoryTeamWorkspacePath &&
-        p.path &&
-        workspacePathsEqual(p.path, advisoryTeamWorkspacePath)),
-  );
   const matchedAgent =
     agentsById.get(teamId) ??
-    (matchedProject?.agentId ? agentsById.get(matchedProject.agentId) : undefined) ??
-    (matchedProject ? agentsById.get(matchedProject.id) : undefined);
+    (matchedProject.agentId ? agentsById.get(matchedProject.agentId) : undefined) ??
+    agentsById.get(matchedProject.id);
 
-  if (matchedProject) {
-    identitySet.add(matchedProject.id);
-    if (matchedProject.agentId) identitySet.add(matchedProject.agentId);
-  }
+  identitySet.add(matchedProject.id);
+  if (matchedProject.agentId) identitySet.add(matchedProject.agentId);
   if (matchedAgent) {
     identitySet.add(matchedAgent.id);
     if (matchedAgent.runtime) {
       teamDefaultRuntime = matchedAgent.runtime as RuntimeType;
     }
-    teamDefaultProviderId = matchedAgent.providerId ?? matchedProject?.providerId ?? null;
-    teamDefaultModel = matchedAgent.model ?? matchedProject?.model ?? null;
-  } else if (matchedProject) {
+    teamDefaultProviderId = matchedAgent.providerId ?? matchedProject.providerId ?? null;
+    teamDefaultModel = matchedAgent.model ?? matchedProject.model ?? null;
+  } else {
     teamDefaultProviderId = matchedProject.providerId ?? null;
     teamDefaultModel = matchedProject.model ?? null;
   }
@@ -111,6 +130,8 @@ export function resolveValidatedPeerReviewStartRequest(
   advisoryTeamWorkspacePath: string | undefined,
   deps: ResolvePeerReviewStartDeps = {},
 ): CreatePeerReviewRunRequest {
+  const project = requireAdvisoryProject(request.teamId, advisoryTeamWorkspacePath, deps.loadProjectsImpl);
+  const teamId = request.teamId!;
   const normalizedPolicy = resolveEffectivePeerReviewPolicy(request.policy);
   const loadConfigFn = deps.loadConfigImpl ?? loadConfig;
   const getSessionMetaFn = deps.getSessionMetadataImpl ?? getSessionMetadata;
@@ -123,16 +144,8 @@ export function resolveValidatedPeerReviewStartRequest(
       };
     }
 
-    const teamId = request.teamId?.trim();
-    if (!teamId) {
-      return {
-        ...request,
-        policy: normalizedPolicy,
-      };
-    }
-
     const { employees } = readEmployeesStoreStrict({ homeDir: deps.homeDir });
-    const teamCtx = resolveTeamContext(teamId, advisoryTeamWorkspacePath, loadConfigFn);
+    const teamCtx = resolveTeamContext(teamId, project, loadConfigFn);
     const teamEmployees = employees.filter(
       (emp) => isActiveEmployee(emp as { status?: string }) && teamCtx.identitySet.has(emp.teamAgentId),
     );
@@ -185,17 +198,9 @@ export function resolveValidatedPeerReviewStartRequest(
     }
   }
 
-  const teamId = request.teamId?.trim();
-  if (!teamId) {
-    throw new PeerReviewStartValidationError(
-      PEER_REVIEW_INVALID_SEAT_SELECTION,
-      'teamId is required when selectedSeatEmployeeIds is specified.',
-    );
-  }
-
   const { employees } = readEmployeesStoreStrict({ homeDir: deps.homeDir });
   const byId = new Map(employees.map((emp) => [emp.id, emp]));
-  const teamCtx = resolveTeamContext(teamId, advisoryTeamWorkspacePath, loadConfigFn);
+  const teamCtx = resolveTeamContext(teamId, project, loadConfigFn);
 
   const matchedEmployees = [];
   for (const id of dedupedIds) {

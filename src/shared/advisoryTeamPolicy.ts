@@ -1,7 +1,14 @@
+import { isProjectActiveForUser, type Project } from './config-types';
 import type { CoordinatorGuardrails, EmployeeRecord } from './types/employee';
 import type { RuntimeType } from './types/runtime';
 
 export const ADVISORY_TEAM_TEMPLATE_ID = 'advisory-team';
+
+export function isEligibleAdvisoryProject(
+  project: Pick<Project, 'templateId' | 'internal' | 'hidden' | 'automationTaskAgent' | 'archivedAt'>,
+): boolean {
+  return isProjectActiveForUser(project) && project.templateId === ADVISORY_TEAM_TEMPLATE_ID;
+}
 
 export const ADVISORY_TEAM_COORDINATOR_GUARDRAILS: Readonly<CoordinatorGuardrails> = Object.freeze({
   forbidDirectCodeWrites: true,
