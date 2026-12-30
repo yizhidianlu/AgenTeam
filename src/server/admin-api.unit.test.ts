@@ -5500,6 +5500,54 @@ describe('handleAgentChannelReconnect (#163)', () => {
     );
   });
 
+  it.each([
+    [404, 'agent_not_found', false],
+    [404, 'channel_not_found', false],
+    [409, 'channel_disabled', false],
+    [409, 'agent_claim_conflict', false],
+    [503, 'app_unavailable', true],
+  ] as const)('preserves HTTP %i %s through CLI JSON (#178)', async (httpStatus, reason, retryable) => {
+    const { readLoopbackJson } = await import('./utils/loopback-response');
+    const { handleAgentChannelReconnect, handleHelp } = await import('./admin-api');
+    const cli = await import('../cli/agenteam');
+    const error = 'Cannot reconnect';
+    const upstream = Response.json({ ok: false, error, reason, retryable }, {
+      status: httpStatus, statusText: httpStatus === 404 ? 'Not Found' : '',
+    });
+    managementApiMocks.managementApi.mockResolvedValueOnce(await readLoopbackJson(upstream, 'Management API'));
+    const { positional, flags } = cli.parseArgs(['agent', 'channel', 'restart', 'a1', 'c1', '--json']);
+    expect(cli.validateInternalCliInvocation(positional, flags)).toBeUndefined();
+    expect(cli.validateCliCommand(positional)).toBeUndefined();
+    for (const verb of ['restart', 'reconnect']) {
+      expect(handleHelp({ path: ['agent', 'channel', verb] })).toMatchObject({
+        success: true, data: { text: expect.stringContaining('--channel') },
+      });
+    }
+    const body = cli.buildRequestBody('agent', 'channel', positional.slice(2), flags);
+    const result = await handleAgentChannelReconnect(body as { agentId: string; channelId: string });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      cli.printResult('agent', 'channel', { ...result }, true);
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({
+        success: false, error, reason, code: reason.toUpperCase(), retryable, httpStatus,
+      });
+      expect(cli.commandResultExitCode({ ...result })).toBe(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('keeps upstream codes, retry policy and truncated diagnostics (#178)', async () => {
+    const { handleAgentChannelReconnect } = await import('./admin-api');
+    const payload = { agentId: 'a1', channelId: 'c1' };
+    const body = { ok: false, error: 'busy', code: 'BUSY', reason: 'unavailable', retryable: false };
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: false, error: `Management API 503: ${JSON.stringify(body)}` });
+    expect(await handleAgentChannelReconnect(payload)).toMatchObject({ code: 'BUSY', retryable: false, httpStatus: 503 });
+    const error = 'Management API 404 Not Found: {"ok":false,"error":"truncated';
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: false, error });
+    expect(await handleAgentChannelReconnect(payload)).toEqual({ success: false, error });
+  });
+
   it('propagates structured mgmtError metadata when reconnect is rejected', async () => {
     managementApiMocks.managementApi.mockResolvedValueOnce({
       ok: false,

@@ -6015,27 +6015,35 @@ export function buildRequestBody(
     if (action === 'current') return {};
     if (action === 'set') return { id: rest[0], key: rest[1], value: tryParseJson(rest[2]) };
     if (action === 'channel') {
-      const rawChannelAction = rest[0] || 'list'; // list | add | remove | reconnect (alias: restart)
-      const channelAction = rawChannelAction === 'restart' ? 'reconnect' : rawChannelAction;
-      if (channelAction === 'list') return { agentId: requirePositional(rest[1] ?? flags.agentId as string | undefined, 'agent-id', 'agent channel list', 'agent') };
-      if (channelAction === 'add') return { agentId: rest[1] || flags.agentId, channel: stripGlobalFlags(flags) };
-      if (channelAction === 'remove') return { agentId: requirePositional(rest[1], 'agent-id', 'agent channel remove', 'agent'), channelId: requirePositional(rest[2], 'channel-id', 'agent channel remove', 'channel') };
-      if (channelAction === 'reconnect') {
-        const agentId = requirePositional(
-          rest[1] ?? (flags.agent as string | undefined) ?? (flags.agentId as string | undefined),
-          'agent-id',
-          'agent channel reconnect',
-          'agent',
-        );
-        const channelId = requirePositional(
-          rest[2] ?? (flags.channel as string | undefined) ?? (flags.channelId as string | undefined),
-          'channel-id',
-          'agent channel reconnect',
-          'channel',
-        );
-        return { agentId, channelId };
+      const verb = rest[0] || 'list';
+      const needsChannel = ['remove', 'reconnect', 'restart'].includes(verb);
+      const value = (input: unknown) => typeof input === 'string' ? input.trim() : '';
+      const agentId = value(rest[1] ?? flags.agent ?? flags.agentId);
+      const channelId = value(rest[2] ?? flags.channel ?? flags.channelId);
+      const type = value(flags.type);
+      const missing = !agentId ? 'agent-id' : needsChannel && !channelId ? 'channel-id'
+        : verb === 'add' && !type ? 'type' : undefined;
+      if (missing) {
+        const named = flags.agent !== undefined || flags.agentId !== undefined
+          || (needsChannel && (flags.channel !== undefined || flags.channelId !== undefined));
+        // Never interpolate shell syntax from an untrusted identifier into a retry command.
+        const example = (id: string, key: string) => /^[\w.:@-]+$/u.test(id) ? id : `<${key}>`;
+        const args = [named ? '--agent' : '', example(agentId, 'agent-id')];
+        if (needsChannel) args.push(named ? '--channel' : '', example(channelId, 'channel-id'));
+        if (verb === 'add') args.push('--type', example(type, 'type'));
+        return exitAgentCliError(flags, {
+          code: 'ARGUMENT_REQUIRED',
+          error: `agent channel ${verb} requires <${missing}>.`,
+          suggestedCommand: `agenteam agent channel ${verb} ${args.filter(Boolean).join(' ')}`,
+        }, 1);
       }
-      return { agentId: rest[1] };
+      if (verb === 'add') {
+        const channel = stripGlobalFlags(flags);
+        delete channel.agent;
+        delete channel.agentId;
+        return { agentId, channel };
+      }
+      return needsChannel ? { agentId, channelId } : { agentId };
     }
     return {};
   }
