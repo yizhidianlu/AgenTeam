@@ -332,6 +332,7 @@ fn resolve_dingtalk_attachment_mime(
 
 #[allow(dead_code)]
 pub struct DingtalkAdapter {
+    media_pending_tx: Option<mpsc::Sender<super::inbound_coalesce::InboundMediaPending>>,
     client_id: String,
     client_secret: String,
     /// Whether to use AI Card for streaming replies
@@ -369,6 +370,14 @@ pub struct DingtalkAdapter {
 }
 
 impl DingtalkAdapter {
+    pub(crate) fn with_media_pending_tx(
+        mut self,
+        tx: mpsc::Sender<super::inbound_coalesce::InboundMediaPending>,
+    ) -> Self {
+        self.media_pending_tx = Some(tx);
+        self
+    }
+
     pub fn new(
         config: &ImConfig,
         msg_tx: mpsc::Sender<ImMessage>,
@@ -421,6 +430,7 @@ impl DingtalkAdapter {
             dedup_last_persist_ms: AtomicU64::new(0),
             approval_tx,
             group_event_tx,
+            media_pending_tx: None,
             active_cards: Arc::new(Mutex::new(HashMap::new())),
             known_groups: Arc::new(Mutex::new(known_groups)),
         }
@@ -1394,7 +1404,15 @@ impl DingtalkAdapter {
 
         let mut attachments: Vec<ImAttachment> = Vec::new();
         for resource in &parsed.resources {
-            match self.download_message_file(&resource.download_code).await {
+            match super::inbound_coalesce::with_media_lease(
+                self.media_pending_tx.as_ref(),
+                &source_type,
+                &chat_id,
+                sender_staff_id,
+                self.download_message_file(&resource.download_code),
+            )
+            .await
+            {
                 Ok((bytes, content_type)) => {
                     let mime_type = resolve_dingtalk_attachment_mime(
                         &resource.kind,

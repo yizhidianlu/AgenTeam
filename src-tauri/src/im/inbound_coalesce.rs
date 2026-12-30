@@ -64,6 +64,8 @@ pub(crate) const MEDIA_INFLIGHT_EXTEND_WINDOW: Duration = Duration::from_millis(
 /// Conservative bot-wide extension when an unknown OpenClaw plugin triggers
 /// `media.fetchRemoteMedia` / `media.saveMediaBuffer` without sender context.
 pub(crate) const BOT_WIDE_MEDIA_PENDING_WINDOW: Duration = Duration::from_millis(2500);
+/// Delivery crosses the loopback API after the download promise resolves.
+const MEDIA_COMPLETE_HANDOFF_WINDOW: Duration = Duration::from_millis(1500);
 /// Minimum / maximum accepted TTL for an `InboundMediaPending` signal.
 pub(crate) const MIN_MEDIA_PENDING_TTL: Duration = Duration::from_millis(500);
 pub(crate) const MAX_MEDIA_PENDING_TTL: Duration = Duration::from_millis(8000);
@@ -110,10 +112,82 @@ impl CoalesceKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum InboundMediaLeaseEvent {
+    Begin,
+    Renew,
+    Complete,
+    Failed,
+}
+
+use tokio::sync::mpsc::Sender;
+use InboundMediaLeaseEvent as Event;
+
+struct DownloadGuard<'a> {
+    tx: &'a Sender<InboundMediaPending>,
+    signal: InboundMediaPending,
+    started: Instant,
+    terminal: Event,
+}
+impl DownloadGuard<'_> {
+    fn send(&self, event: Event) {
+        let mut signal = self.signal.clone();
+        signal.event = Some(event);
+        let _ = self.tx.try_send(signal);
+    }
+}
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        self.send(self.terminal);
+        crate::ulog_debug!(
+            "[im] leaseId={} downloadMs={}",
+            self.signal.lease_id.as_deref().unwrap_or_default(),
+            self.started.elapsed().as_millis()
+        );
+    }
+}
+
+pub(crate) async fn with_media_lease<T, E>(
+    tx: Option<&Sender<InboundMediaPending>>,
+    source: &ImSourceType,
+    chat: &str,
+    sender: &str,
+    download: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Some(tx) = tx else { return download.await };
+    let mut signal = InboundMediaPending::scoped(source.clone(), chat, sender);
+    signal.lease_id = Some(uuid::Uuid::new_v4().to_string());
+    let mut guard = DownloadGuard {
+        tx,
+        signal,
+        started: Instant::now(),
+        terminal: Event::Failed,
+    };
+    guard.send(Event::Begin);
+    tokio::pin!(download);
+    let mut ticks = tokio::time::interval(Duration::from_millis(3500));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    loop {
+        tokio::select! {
+            result = &mut download => {
+                if result.is_ok() {
+                    guard.terminal = Event::Complete;
+                }
+                return result;
+            }
+            _ = ticks.tick() => guard.send(Event::Renew),
+        }
+    }
+}
+
 /// Lightweight signal emitted right before an adapter or OpenClaw plugin starts
 /// downloading inbound media (CDN fetch + decrypt).
 #[derive(Debug, Clone)]
 pub(crate) struct InboundMediaPending {
+    pub(crate) lease_id: Option<String>,
+    pub(crate) event: Option<Event>,
     pub(crate) source_type: Option<ImSourceType>,
     pub(crate) chat_id: Option<String>,
     pub(crate) sender_id: Option<String>,
@@ -138,6 +212,8 @@ impl InboundMediaPending {
         count: usize,
     ) -> Self {
         Self {
+            lease_id: None,
+            event: None,
             source_type: Some(source_type),
             chat_id: Some(chat_id.into()),
             sender_id: Some(sender_id.into()),
@@ -164,6 +240,37 @@ struct CoalesceEntry {
     total_attachments: usize,
     has_real_text: bool,
     is_weixin: bool,
+    leased: bool,
+}
+impl CoalesceEntry {
+    fn cap(&self) -> Instant {
+        self.first_received
+            + if self.leased {
+                Duration::from_secs(if self.is_weixin { 45 } else { 25 })
+            } else {
+                max_coalesce_wait_for_flag(self.is_weixin)
+            }
+    }
+    fn finish(self, now: Instant) -> CoalescedBatch {
+        let reason = if self.messages.len() >= MAX_COALESCE_MESSAGES {
+            "max_messages"
+        } else if self.total_attachments >= MAX_COALESCE_ATTACHMENTS {
+            "max_attachments"
+        } else if self.leased && now >= self.cap() {
+            "media_lease_cap"
+        } else {
+            "timer"
+        };
+        crate::ulog_debug!(
+            "[im] coalesceWaitMs={} messageCount={} attachmentCount={} flushReason={}",
+            now.saturating_duration_since(self.first_received)
+                .as_millis(),
+            self.messages.len(),
+            self.total_attachments,
+            reason
+        );
+        merge_coalesced_messages(self.messages)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -180,7 +287,18 @@ struct PendingMediaState {
     remaining: usize,
 }
 
+impl PendingMediaKey {
+    fn matches(&self, key: &CoalesceKey) -> bool {
+        self.chat_id == key.chat_id
+            && self.sender_id == key.sender_id
+            && self.is_group.is_none_or(|g| g == key.is_group)
+    }
+}
+
+// Each channel instance owns a separate coalescer and signal queue.
 pub(crate) struct InboundCoalescer {
+    leases: HashMap<String, (PendingMediaKey, Instant)>,
+    terminated_leases: HashMap<String, Instant>,
     entries: HashMap<CoalesceKey, CoalesceEntry>,
     pending_media: HashMap<PendingMediaKey, PendingMediaState>,
     bot_wide_pending: Option<PendingMediaState>,
@@ -190,6 +308,8 @@ impl InboundCoalescer {
     pub(crate) fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            leases: HashMap::new(),
+            terminated_leases: HashMap::new(),
             pending_media: HashMap::new(),
             bot_wide_pending: None,
         }
@@ -198,6 +318,82 @@ impl InboundCoalescer {
     /// Earliest deadline among all buffered entries, for exact `sleep_until`.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.entries.values().map(|e| e.deadline).min()
+    }
+
+    fn terminate(&mut self, id: String, now: Instant) {
+        self.leases.remove(&id);
+        if self.terminated_leases.len() >= 1024 {
+            if let Some(old) = self
+                .terminated_leases
+                .iter()
+                .min_by_key(|(_, time)| **time)
+                .map(|(k, _)| k.clone())
+            {
+                self.terminated_leases.remove(&old);
+            }
+        }
+        self.terminated_leases
+            .insert(id, now + Duration::from_secs(60));
+    }
+
+    fn lease_event(
+        &mut self,
+        id: String,
+        event: Event,
+        scope: PendingMediaKey,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if self.terminated_leases.contains_key(&id)
+            || self.leases.get(&id).is_some_and(|(s, _)| s != &scope)
+        {
+            return;
+        }
+        let known = self.leases.contains_key(&id);
+        match event {
+            Event::Renew if !known => return,
+            Event::Begin if known => return,
+            Event::Begin | Event::Renew => {
+                self.leases.insert(id, (scope.clone(), now + ttl));
+            }
+            Event::Complete | Event::Failed => {
+                self.terminate(id, now);
+                if !known {
+                    return;
+                }
+            }
+        }
+        for (key, entry) in &mut self.entries {
+            if !scope.matches(key) {
+                continue;
+            }
+            entry.leased = true;
+            let cap = entry.cap();
+            let until = self
+                .leases
+                .values()
+                .filter(|(s, _)| s.matches(key))
+                .map(|(_, end)| *end)
+                .max();
+            if matches!(event, Event::Complete | Event::Failed) {
+                // The file is still crossing the loopback bridge after download finishes.
+                let grace = if event == Event::Complete {
+                    MEDIA_COMPLETE_HANDOFF_WINDOW
+                } else {
+                    SETTLE_AFTER_TEXT_AND_MEDIA
+                };
+                entry.deadline = entry.deadline.min(now + grace);
+            }
+            if let Some(end) = until {
+                entry.deadline = entry.deadline.max(end.min(cap));
+            }
+        }
+    }
+
+    pub(crate) fn bridge_exited(&mut self, now: Instant) {
+        for (id, (scope, _)) in self.leases.clone() {
+            self.lease_event(id, Event::Failed, scope, now, Duration::ZERO);
+        }
     }
 
     /// Record an in-flight media download notification and immediately extend
@@ -220,6 +416,29 @@ impl InboundCoalescer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        if let Some(id) = signal.lease_id {
+            let Some(event) = signal.event else { return };
+            if id.trim().is_empty() || id.len() > 128 {
+                return;
+            }
+            if let (Some(chat), Some(sender)) = (chat_id, sender_id) {
+                self.lease_event(
+                    id,
+                    event,
+                    PendingMediaKey {
+                        chat_id: chat.into(),
+                        sender_id: sender.into(),
+                        is_group: signal.source_type.map(|s| s == ImSourceType::Group),
+                    },
+                    now,
+                    ttl,
+                );
+                return;
+            }
+            if event != Event::Begin {
+                return;
+            }
+        }
         if let (Some(chat_id), Some(sender_id)) = (chat_id, sender_id) {
             let is_group = signal.source_type.map(|st| st == ImSourceType::Group);
             let until = now + ttl;
@@ -246,8 +465,7 @@ impl InboundCoalescer {
                     && key.sender_id == sender_id
                     && is_group.is_none_or(|g| g == key.is_group)
                 {
-                    let hard_cap =
-                        entry.first_received + max_coalesce_wait_for_flag(entry.is_weixin);
+                    let hard_cap = entry.cap();
                     let extended = until.min(hard_cap);
                     if extended > entry.deadline {
                         entry.deadline = extended;
@@ -272,7 +490,7 @@ impl InboundCoalescer {
             },
         });
         for entry in self.entries.values_mut() {
-            let hard_cap = entry.first_received + max_coalesce_wait_for_flag(entry.is_weixin);
+            let hard_cap = entry.cap();
             let extended = until.min(hard_cap);
             if extended > entry.deadline {
                 entry.deadline = extended;
@@ -303,16 +521,28 @@ impl InboundCoalescer {
             self.active_pending_until(&key, now)
         };
 
+        let lease_until = self
+            .leases
+            .values()
+            .filter(|(s, _)| s.matches(&key))
+            .map(|(_, end)| *end)
+            .max();
+        let active_pending_until = active_pending_until.max(lease_until);
         let should_flush_now = {
-            let entry = self.entries.entry(key.clone()).or_insert_with(|| CoalesceEntry {
-                messages: Vec::new(),
-                first_received: now,
-                deadline: now,
-                total_attachments: 0,
-                has_real_text: false,
-                is_weixin,
-            });
+            let entry = self
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| CoalesceEntry {
+                    messages: Vec::new(),
+                    first_received: now,
+                    deadline: now,
+                    total_attachments: 0,
+                    has_real_text: false,
+                    is_weixin,
+                    leased: false,
+                });
             entry.is_weixin |= is_weixin;
+            entry.leased |= lease_until.is_some();
 
             entry.total_attachments += msg.attachments.len();
             if msg_has_real_text {
@@ -345,7 +575,7 @@ impl InboundCoalescer {
                 text_burst_window
             };
 
-            let hard_cap = entry.first_received + max_coalesce_wait_for_flag(entry.is_weixin);
+            let hard_cap = entry.cap();
             let mut target_deadline = (now + wait).min(hard_cap);
             if let Some(pending_until) = active_pending_until {
                 target_deadline = target_deadline.max(pending_until.min(hard_cap));
@@ -377,7 +607,7 @@ impl InboundCoalescer {
     /// a bypass management command from the same sender to preserve ordering).
     pub(crate) fn flush_key(&mut self, key: &CoalesceKey) -> Option<CoalescedBatch> {
         let entry = self.entries.remove(key)?;
-        Some(merge_coalesced_messages(entry.messages))
+        Some(entry.finish(Instant::now()))
     }
 
     /// Drain all entries whose deadline has elapsed at `now`, oldest first.
@@ -394,7 +624,7 @@ impl InboundCoalescer {
         let mut batches = Vec::with_capacity(expired.len());
         for (key, _) in expired {
             if let Some(entry) = self.entries.remove(&key) {
-                batches.push(merge_coalesced_messages(entry.messages));
+                batches.push(entry.finish(now));
             }
         }
         batches
@@ -408,6 +638,8 @@ impl InboundCoalescer {
             .drain()
             .map(|(_, entry)| (entry.first_received, entry.messages))
             .collect();
+        self.leases.clear();
+        self.terminated_leases.clear();
         self.pending_media.clear();
         self.bot_wide_pending = None;
         drained.sort_by_key(|(first_received, _)| *first_received);
@@ -418,6 +650,17 @@ impl InboundCoalescer {
     }
 
     fn prune_expired_pending(&mut self, now: Instant) {
+        self.terminated_leases.retain(|_, end| *end > now);
+        let expired: Vec<_> = self
+            .leases
+            .iter()
+            .filter(|(_, (_, end))| *end <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.terminate(id, now);
+        }
+
         self.pending_media
             .retain(|_, state| state.until > now && state.remaining > 0);
         if self
@@ -779,6 +1022,184 @@ mod tests {
             group_system_prompt: None,
             request_id: openclaw_req_id.unwrap_or("").into(),
             delivery_protocol: openclaw_req_id.map(|_| ImDeliveryProtocol::OpenClawReply),
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_media_pending_guard_releases_on_success_error_and_cancel() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for result in [Ok(()), Err(())] {
+            let actual = with_media_lease(
+                Some(&tx), &ImSourceType::Private, "c", "u", async { result },
+            ).await;
+            assert_eq!(actual, result);
+            let begin = rx.try_recv().unwrap();
+            let end = rx.try_recv().unwrap();
+            assert_eq!(begin.event, Some(Event::Begin));
+            assert_eq!(begin.lease_id, end.lease_id);
+            assert_eq!(end.event, Some(if result.is_ok() { Event::Complete } else { Event::Failed }));
+        }
+        {
+            let pending = with_media_lease(
+                Some(&tx), &ImSourceType::Private, "c", "u",
+                std::future::pending::<Result<(), ()>>(),
+            );
+            tokio::pin!(pending);
+            tokio::select! {
+                _ = &mut pending => panic!("unexpected download completion"),
+                signal = rx.recv() => assert_eq!(signal.unwrap().event, Some(Event::Begin)),
+            }
+        }
+        assert_eq!(rx.try_recv().unwrap().event, Some(Event::Failed));
+    }
+
+    #[test]
+    fn inbound_media_pending_scope_and_concurrent_downloads() {
+        let mut c = InboundCoalescer::new();
+        let t = Instant::now();
+        c.note_media_pending(lease("a", Event::Begin), t);
+        c.note_media_pending(lease("b", Event::Begin), t);
+        let mut wrong = lease("a", Event::Renew);
+        wrong.sender_id = Some("someone-else".into());
+        c.note_media_pending(wrong, t + Duration::from_secs(1));
+        c.push(make_msg(ImPlatform::Telegram, ImSourceType::Private, "c", "u",
+            "id", "hello", 0, None), t + Duration::from_secs(1));
+        c.note_media_pending(lease("b", Event::Complete), t + Duration::from_secs(2));
+        assert_eq!(c.next_deadline(), Some(t + MEDIA_INFLIGHT_EXTEND_WINDOW));
+        c.bridge_exited(t + Duration::from_secs(3));
+        assert!(c.leases.is_empty());
+        assert!(c.next_deadline().unwrap() < t + Duration::from_secs(4));
+    }
+
+    #[test]
+    fn inbound_media_pending_slow() {
+        let mut c = InboundCoalescer::new();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let msg = |id: &str, n| {
+            make_msg(
+                ImPlatform::OpenClaw("weixin".into()),
+                ImSourceType::Private,
+                "c",
+                "u",
+                id,
+                if n == 0 { "text" } else { "" },
+                n,
+                None,
+            )
+        };
+        c.push(msg("text", 0), t);
+
+        for ms in [1500, 5000, 8500, 12000] {
+            assert!(c.drain_expired(at(ms)).is_empty());
+            c.note_media_pending(
+                lease(
+                    "first",
+                    if ms == 1500 {
+                        Event::Begin
+                    } else {
+                        Event::Renew
+                    },
+                ),
+                at(ms),
+            );
+        }
+        c.note_media_pending(lease("first", Event::Complete), at(13500));
+        assert_eq!(c.next_deadline(), Some(at(15000)));
+        assert!(c.drain_expired(at(13600)).is_empty());
+        c.push(msg("image", 1), at(13600));
+        for ms in [14000, 17500, 21000, 24500, 28000] {
+            assert!(c.drain_expired(at(ms)).is_empty());
+            c.note_media_pending(
+                lease(
+                    "second",
+                    if ms == 14000 {
+                        Event::Begin
+                    } else {
+                        Event::Renew
+                    },
+                ),
+                at(ms),
+            );
+        }
+        c.note_media_pending(lease("second", Event::Complete), at(30000));
+        c.push(msg("image2", 1), at(30100));
+        let batches = c.drain_expired(at(36100));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].primary.attachments.len(), 2);
+    }
+
+    fn lease(id: &str, event: Event) -> InboundMediaPending {
+        let mut s = InboundMediaPending::scoped(ImSourceType::Private, "c", "u");
+        s.lease_id = Some(id.into());
+        s.event = Some(event);
+        s
+    }
+    #[test]
+    fn inbound_media_pending_late_renew() {
+        let mut c = InboundCoalescer::new();
+        let t = Instant::now();
+        for event in [
+            Event::Renew,
+            Event::Begin,
+            Event::Renew,
+            Event::Renew,
+            Event::Complete,
+            Event::Renew,
+            Event::Begin,
+        ] {
+            c.note_media_pending(lease("id", event), t);
+            assert!(c.pending_media.is_empty());
+        }
+        c.note_media_pending(lease("late", Event::Failed), t);
+        c.note_media_pending(lease("late", Event::Begin), t);
+        assert!(c.leases.is_empty());
+        let mut wide = lease("wide", Event::Begin);
+        wide.sender_id = None;
+        c.note_media_pending(wide.clone(), t);
+        wide.event = Some(Event::Renew);
+        c.note_media_pending(wide, t + Duration::from_secs(2));
+        assert_eq!(
+            c.bot_wide_pending.unwrap().until,
+            t + BOT_WIDE_MEDIA_PENDING_WINDOW
+        );
+        c.note_media_pending(lease("exit", Event::Begin), t);
+        assert_eq!(c.leases.len(), 1);
+        c.bridge_exited(t);
+        assert!(c.leases.is_empty());
+    }
+
+    #[test]
+    fn inbound_media_pending_caps() {
+        for (platform, base, plain, cap) in [
+            (ImPlatform::Telegram, 1500, 10, 25),
+            (ImPlatform::OpenClaw("weixin".into()), 6500, 20, 45),
+        ] {
+            let mut c = InboundCoalescer::new();
+            let t = Instant::now();
+            c.push(
+                make_msg(
+                    platform,
+                    ImSourceType::Private,
+                    "c",
+                    "u",
+                    "text",
+                    "hello",
+                    0,
+                    None,
+                ),
+                t,
+            );
+            assert_eq!(c.next_deadline(), Some(t + Duration::from_millis(base)));
+            assert_eq!(
+                c.entries.values().next().unwrap().cap(),
+                t + Duration::from_secs(plain)
+            );
+            c.note_media_pending(lease("id", Event::Begin), t);
+            for n in (3..cap).step_by(3) {
+                c.note_media_pending(lease("id", Event::Renew), t + Duration::from_secs(n));
+            }
+            assert_eq!(c.next_deadline(), Some(t + Duration::from_secs(cap)));
         }
     }
 
@@ -1344,6 +1765,8 @@ mod tests {
         coalescer.push(m, t0);
         coalescer.note_media_pending(
             InboundMediaPending {
+                lease_id: None,
+                event: None,
                 source_type: None,
                 chat_id: None,
                 sender_id: None,

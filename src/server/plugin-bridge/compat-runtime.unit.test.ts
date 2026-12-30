@@ -429,6 +429,29 @@ describe('plugin bridge compat runtime dispatch ownership', () => {
     });
   });
 
+  it('sends begin and complete through the runtime even inside the hint throttle window', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response('{}', { status: 503 });
+    });
+    createCompatRuntime(31_426, 'lease-bot', 'openclaw-weixin');
+    const bridge = globalThis as typeof globalThis & {
+      __agenteamWithInboundMediaLease: typeof import('./compat-runtime').withInboundMediaLease;
+      __agenteamNotifyInboundMediaPending: (scope: Record<string, string>) => void;
+    };
+    const scope = { chatId: 'user:wx', senderId: 'weixin:wx', chatType: 'direct' };
+    bridge.__agenteamNotifyInboundMediaPending(scope);
+    expect(await bridge.__agenteamWithInboundMediaLease(scope, async () => 123)).toBe(123);
+    await vi.waitFor(() => expect(bodies).toHaveLength(3));
+    expect(bodies[1]).toMatchObject({
+      botId: 'lease-bot', chatId: 'wx', senderId: 'wx', event: 'begin', leaseId: expect.any(String),
+    });
+    expect(bodies[2]).toMatchObject({
+      event: 'complete', leaseId: bodies[1].leaseId, downloadMs: expect.any(Number),
+    });
+  });
+
   it('forwards scoped and fallback inbound media-pending hints to Rust with throttling', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input);

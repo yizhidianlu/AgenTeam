@@ -908,29 +908,6 @@ impl FeishuAdapter {
         self
     }
 
-    fn notify_media_pending(&self, source_type: &ImSourceType, chat_id: &str, sender_id: &str) {
-        self.notify_media_pending_with_count(source_type, chat_id, sender_id, 1);
-    }
-
-    fn notify_media_pending_with_count(
-        &self,
-        source_type: &ImSourceType,
-        chat_id: &str,
-        sender_id: &str,
-        count: usize,
-    ) {
-        if let Some(ref tx) = self.media_pending_tx {
-            let _ = tx.try_send(
-                super::inbound_coalesce::InboundMediaPending::scoped_with_count(
-                    source_type.clone(),
-                    chat_id,
-                    sender_id,
-                    count,
-                ),
-            );
-        }
-    }
-
     /// Load dedup cache from disk, filtering out expired entries.
     fn load_dedup_cache(path: Option<&std::path::Path>) -> HashMap<String, u64> {
         let path = match path {
@@ -1712,26 +1689,20 @@ impl FeishuAdapter {
             "text" => content["text"].as_str().unwrap_or("").to_string(),
             "post" => {
                 let parsed_post = parse_feishu_post(&content);
-                if !parsed_post.resources.is_empty() {
-                    self.notify_media_pending_with_count(
-                        &source_type,
-                        &chat_id,
-                        &sender_id,
-                        parsed_post.resources.len(),
-                    );
-                }
                 let mut post_text = parsed_post.text;
-                for (idx, resource) in parsed_post.resources.iter().enumerate() {
-                    if idx > 0 {
-                        self.notify_media_pending(&source_type, &chat_id, &sender_id);
-                    }
+                for resource in &parsed_post.resources {
                     let resource_type = match resource.kind {
                         PostResourceKind::Image => "image",
                         PostResourceKind::File => "file",
                     };
-                    match self
-                        .download_resource(&message_id, &resource.file_key, resource_type)
-                        .await
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id,
+                        self.download_resource(&message_id, &resource.file_key, resource_type),
+                    )
+                    .await
                     {
                         Ok((data, content_type)) => {
                             let ext = mime_to_ext(&content_type);
@@ -1797,10 +1768,14 @@ impl FeishuAdapter {
             "image" => {
                 // Image message: {"image_key": "img_v3_xxx"}
                 if let Some(image_key) = content["image_key"].as_str() {
-                    self.notify_media_pending(&source_type, &chat_id, &sender_id);
-                    match self
-                        .download_resource(&message_id, image_key, "image")
-                        .await
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id,
+                        self.download_resource(&message_id, image_key, "image"),
+                    )
+                    .await
                     {
                         Ok((data, content_type)) => {
                             let mime_type =
@@ -1821,9 +1796,16 @@ impl FeishuAdapter {
             "file" => {
                 // File message: {"file_key": "file_v3_xxx", "file_name": "doc.pdf"}
                 if let Some(file_key) = content["file_key"].as_str() {
-                    self.notify_media_pending(&source_type, &chat_id, &sender_id);
                     let file_name = content["file_name"].as_str().unwrap_or("file");
-                    match self.download_resource(&message_id, file_key, "file").await {
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id,
+                        self.download_resource(&message_id, file_key, "file"),
+                    )
+                    .await
+                    {
                         Ok((data, content_type)) => {
                             attachments.push(ImAttachment {
                                 file_name: sanitize_filename(file_name),
@@ -1841,8 +1823,15 @@ impl FeishuAdapter {
             "audio" => {
                 // Audio message: {"file_key": "file_v3_xxx", "duration": 1000}
                 if let Some(file_key) = content["file_key"].as_str() {
-                    self.notify_media_pending(&source_type, &chat_id, &sender_id);
-                    match self.download_resource(&message_id, file_key, "file").await {
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id,
+                        self.download_resource(&message_id, file_key, "file"),
+                    )
+                    .await
+                    {
                         Ok((data, content_type)) => {
                             let ext = mime_to_ext(&content_type);
                             let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
@@ -1862,9 +1851,16 @@ impl FeishuAdapter {
             "media" | "video" => {
                 // Video/media message: {"file_key": "file_v3_xxx", "file_name": "xxx.mp4", "duration": ...}
                 if let Some(file_key) = content["file_key"].as_str() {
-                    self.notify_media_pending(&source_type, &chat_id, &sender_id);
                     let orig_name = content["file_name"].as_str();
-                    match self.download_resource(&message_id, file_key, "file").await {
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id,
+                        self.download_resource(&message_id, file_key, "file"),
+                    )
+                    .await
+                    {
                         Ok((data, content_type)) => {
                             let ext = mime_to_ext(&content_type);
                             let file_name =

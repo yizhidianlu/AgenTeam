@@ -30,7 +30,7 @@ describe('WeCom admission/completion separation (#678)', () => {
     source,
     `// New package build\n${source}\nconst pluginVersion = 'next';`
       .replace('// continue queue even if previous task failed', '// Updated queue comment')
-      .replaceAll('    ', '\t').replaceAll('\n', '\r\n'),
+      .replaceAll('    ', '\t').replace(/\r?\n/g, '\r\n'),
   ])('admits an answer and preserves both renderers across upstream edits (%#)', async (input) => {
     const queue = loadQueue(input);
     const firstEntered = deferred();

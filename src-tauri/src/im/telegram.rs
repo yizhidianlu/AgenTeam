@@ -332,16 +332,6 @@ impl TelegramAdapter {
         self
     }
 
-    fn notify_media_pending(&self, source_type: &ImSourceType, chat_id: &str, sender_id: &str) {
-        if let Some(ref tx) = self.media_pending_tx {
-            let _ = tx.try_send(super::inbound_coalesce::InboundMediaPending::scoped(
-                source_type.clone(),
-                chat_id,
-                sender_id,
-            ));
-        }
-    }
-
     /// Get the bot username (after getMe)
     pub async fn bot_username(&self) -> Option<String> {
         self.bot_username.lock().await.clone()
@@ -1303,25 +1293,19 @@ impl TelegramAdapter {
         let mut attachments: Vec<ImAttachment> = Vec::new();
         let mut text_parts: Vec<String> = Vec::new();
 
-        let has_downloadable_media = message["photo"].as_array().is_some_and(|p| !p.is_empty())
-            || message.get("voice").is_some()
-            || message.get("audio").is_some()
-            || message.get("video").is_some()
-            || message.get("video_note").is_some()
-            || message.get("document").is_some()
-            || message.get("sticker").is_some_and(|s| {
-                !s["is_animated"].as_bool().unwrap_or(false)
-                    && !s["is_video"].as_bool().unwrap_or(false)
-            });
-        if has_downloadable_media {
-            self.notify_media_pending(&source_type, &chat_id, &sender_id_str);
-        }
-
         // 1. Photo (take highest resolution = last element)
         if let Some(photos) = message["photo"].as_array() {
             if let Some(photo) = photos.last() {
                 if let Some(file_id) = photo["file_id"].as_str() {
-                    match self.download_file(file_id).await {
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id_str,
+                        self.download_file(file_id),
+                    )
+                    .await
+                    {
                         Ok((data, name)) => {
                             let mime_type =
                                 super::types::normalize_image_mime("image/jpeg", &data);
@@ -1342,7 +1326,15 @@ impl TelegramAdapter {
         if let Some(voice) = message.get("voice") {
             if let Some(file_id) = voice["file_id"].as_str() {
                 let mime = voice["mime_type"].as_str().unwrap_or("audio/ogg");
-                match self.download_file(file_id).await {
+                match super::inbound_coalesce::with_media_lease(
+                    self.media_pending_tx.as_ref(),
+                    &source_type,
+                    &chat_id,
+                    &sender_id_str,
+                    self.download_file(file_id),
+                )
+                .await
+                {
                     Ok((data, _)) => {
                         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
                         let ext = mime_to_ext(mime);
@@ -1369,7 +1361,15 @@ impl TelegramAdapter {
                     .as_str()
                     .or_else(|| audio["file_name"].as_str())
                     .unwrap_or("audio");
-                match self.download_file(file_id).await {
+                match super::inbound_coalesce::with_media_lease(
+                    self.media_pending_tx.as_ref(),
+                    &source_type,
+                    &chat_id,
+                    &sender_id_str,
+                    self.download_file(file_id),
+                )
+                .await
+                {
                     Ok((data, name)) => {
                         let file_name = audio["file_name"]
                             .as_str()
@@ -1392,7 +1392,15 @@ impl TelegramAdapter {
         if let Some(video) = message.get("video").or(message.get("video_note")) {
             if let Some(file_id) = video["file_id"].as_str() {
                 let mime = video["mime_type"].as_str().unwrap_or("video/mp4");
-                match self.download_file(file_id).await {
+                match super::inbound_coalesce::with_media_lease(
+                    self.media_pending_tx.as_ref(),
+                    &source_type,
+                    &chat_id,
+                    &sender_id_str,
+                    self.download_file(file_id),
+                )
+                .await
+                {
                     Ok((data, _name)) => {
                         let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
                         let ext = mime_to_ext(mime);
@@ -1421,7 +1429,15 @@ impl TelegramAdapter {
                 let mime = doc["mime_type"]
                     .as_str()
                     .unwrap_or("application/octet-stream");
-                match self.download_file(file_id).await {
+                match super::inbound_coalesce::with_media_lease(
+                    self.media_pending_tx.as_ref(),
+                    &source_type,
+                    &chat_id,
+                    &sender_id_str,
+                    self.download_file(file_id),
+                )
+                .await
+                {
                     Ok((data, name)) => {
                         let file_name = doc["file_name"]
                             .as_str()
@@ -1448,7 +1464,15 @@ impl TelegramAdapter {
             if !is_animated && !is_video {
                 // Static WEBP → download as image for Vision
                 if let Some(file_id) = sticker["file_id"].as_str() {
-                    match self.download_file(file_id).await {
+                    match super::inbound_coalesce::with_media_lease(
+                        self.media_pending_tx.as_ref(),
+                        &source_type,
+                        &chat_id,
+                        &sender_id_str,
+                        self.download_file(file_id),
+                    )
+                    .await
+                    {
                         Ok((data, name)) => {
                             let mime_type =
                                 super::types::normalize_image_mime("image/webp", &data);

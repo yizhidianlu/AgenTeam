@@ -1601,7 +1601,7 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                 approval_tx.clone(),
                 dedup_path,
                 group_event_tx.clone(),
-            ))))
+            ).with_media_pending_tx(media_pending_tx.clone()))))
         }
         ImPlatform::OpenClaw(ref channel_id) => {
             // Allocate port for bridge process
@@ -1845,7 +1845,11 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
     // Start platform listen loop (long-poll for Telegram, health watchdog for Bridge)
     let adapter_clone = Arc::clone(&adapter);
     let poll_shutdown_rx = shutdown_rx.clone();
+    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut listening = true;
     let poll_handle = tauri::async_runtime::spawn(async move {
+        // Dropping the sender also wakes the channel on panic or cancellation.
+        let _exit = exit_tx;
         adapter_clone.listen_loop(poll_shutdown_rx).await;
     });
 
@@ -2481,7 +2485,12 @@ async fn create_bot_instance_with_pending_cron_events<R: Runtime>(
                             ready_queue.push_back(batch.primary);
                         }
                     }
-                    Some(signal) = media_pending_rx.recv() => {
+                    _ = &mut exit_rx, if listening => {
+                        listening = false;
+                        media_pending_rx.close();
+                        coalescer.bridge_exited(Instant::now());
+                    }
+                    Some(signal) = media_pending_rx.recv(), if listening => {
                         coalescer.note_media_pending(signal, Instant::now());
                     }
                     // Handle group lifecycle events (bot added/removed from groups)
