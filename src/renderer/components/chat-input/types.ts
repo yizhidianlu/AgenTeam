@@ -163,6 +163,7 @@ export interface SimpleChatInputProps {
   /** Rendered after the Tools menu in the toolbar's left strip (Launcher: runtime). */
   toolbarSuffix?: React.ReactNode;
   reviewPanel?: React.ReactNode;
+  orgModelNotice?: React.ReactNode;
   /** First row inside the composer frame, above attachments and the textarea
    *  (Launcher: current project + runtime). Draft status bars stay above the
    *  frame, so they never compete with this slot. */

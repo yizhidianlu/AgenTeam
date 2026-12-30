@@ -116,6 +116,10 @@ describe('App Shell chrome contract', () => {
     );
     expect(chat).toMatch(/if\s*\(\s*isSessionLoading\s*\|\|\s*\(!text/);
     expect(chat).toContain('sendBlocked={isSessionLoading || orgSendBlocked}');
+    expect(chat).toMatch(/<SimpleChatInput\s+ref=\{chatInputRef\}\s+orgModelNotice=\{orgModelNotice\}/);
+    expect(chat).toContain('const showOrgNotice = orgIdle && orgSendBlocked;');
+    expect(chat).toContain('const orgModelNotice = useMemo(() => showOrgNotice ? (');
+    expect(chat).toContain(') : undefined, [showOrgNotice, org.fallback, switchProviderId]);');
     expect(
       tabProvider.match(/isRestoreActionBlocked/g)?.length ?? 0,
     ).toBeGreaterThanOrEqual(6);

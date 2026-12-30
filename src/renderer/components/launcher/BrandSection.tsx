@@ -539,7 +539,7 @@ export default memo(function BrandSection({
 
   return (
     <section
-      className="theme-launcher-hero relative grid h-full w-full grid-rows-[minmax(10rem,42%)_auto_minmax(0,1fr)] justify-items-center px-12"
+      className="theme-launcher-hero relative grid h-full w-full grid-cols-1 grid-rows-[minmax(10rem,42%)_auto_minmax(0,1fr)] justify-items-center px-4 min-[488px]:px-12"
       style={heroStyle}
       data-theme-hero={resolvedTheme.themeId}
     >
