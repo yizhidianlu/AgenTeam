@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { FixedEmployeeCandidate } from '../../shared/activeEmployee';
 import { validateHandoffEligibility } from '../session-engine/handoff-packet';
 import {
+  createManagementSessionActivityQuery,
   handleHandoffCreateRequest,
   handleHandoffPreviewRequest,
   resolveBoundFixedEmployeeId,
+  resolveHandoffRuntimeState,
 } from '../session-engine/handoff-routes';
 import type { SessionData, SessionMetadata } from '../types/session';
 
@@ -198,5 +200,163 @@ describe('#165 DEF-032 offline handoff eligibility', () => {
     expect(
       validateHandoffEligibility({ ...base, origin: { kind: 'session-inbox', surface: 'session_send' } }),
     ).toMatchObject({ allowed: false, code: 'HANDOFF_UNSUPPORTED' });
+  });
+});
+
+describe('#179 DEF-044 running session offline handoff guard', () => {
+  it.each([
+    { label: 'running', runtimeState: { sessionState: 'running', isBusy: true } },
+    { label: 'starting', runtimeState: { sessionState: 'starting', isBusy: true } },
+    { label: 'stopping', runtimeState: { sessionState: 'stopping', isBusy: false } },
+    { label: 'waiting_user_action', runtimeState: { sessionState: 'waiting_user_action', isBusy: true } },
+    { label: 'busy flag with idle label', runtimeState: { sessionState: 'idle', isBusy: true } },
+  ])(
+    'rejects GET /handoff-preview and POST /handoff with 400 HANDOFF_UNSUPPORTED when session is $label and never creates a session',
+    async ({ runtimeState }) => {
+      const s1 = makeSession({ id: 'sess-running-1' });
+      const baseDeps = makeRouteDeps(new Map([['sess-running-1', s1]]), []);
+      const createSessionSpy = vi.fn(baseDeps.createSession);
+      const publishSpy = vi.fn(baseDeps.publishSessionForHandoff);
+      const deps = {
+        ...baseDeps,
+        createSession: createSessionSpy,
+        publishSessionForHandoff: publishSpy,
+        getSessionRuntimeState: async () => runtimeState,
+      };
+
+      const preview = await handleHandoffPreviewRequest('sess-running-1', deps);
+      expect(preview).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+      });
+
+      const created = await handleHandoffCreateRequest('sess-running-1', '{}', deps);
+      expect(created).toMatchObject({
+        status: 400,
+        body: { success: false, code: 'HANDOFF_UNSUPPORTED' },
+      });
+      expect(createSessionSpy).not.toHaveBeenCalled();
+      expect(publishSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows GET /handoff-preview and POST /handoff (200) once the same session transitions to idle', async () => {
+    const s1 = makeSession({ id: 'sess-transition-1' });
+    let currentState: { sessionState: string; isBusy: boolean } = {
+      sessionState: 'running',
+      isBusy: true,
+    };
+    const baseDeps = makeRouteDeps(new Map([['sess-transition-1', s1]]), []);
+    const createSessionSpy = vi.fn(baseDeps.createSession);
+    const publishSpy = vi.fn(baseDeps.publishSessionForHandoff);
+    const deps = {
+      ...baseDeps,
+      createSession: createSessionSpy,
+      publishSessionForHandoff: publishSpy,
+      getSessionRuntimeState: async () => currentState,
+    };
+
+    expect((await handleHandoffPreviewRequest('sess-transition-1', deps)).status).toBe(400);
+    expect((await handleHandoffCreateRequest('sess-transition-1', '{}', deps)).status).toBe(400);
+    expect(createSessionSpy).not.toHaveBeenCalled();
+
+    currentState = { sessionState: 'idle', isBusy: false };
+
+    const preview = await handleHandoffPreviewRequest('sess-transition-1', deps);
+    expect(preview.status).toBe(200);
+    expect(preview.body).toMatchObject({ success: true, sessionId: 'sess-transition-1' });
+
+    const created = await handleHandoffCreateRequest('sess-transition-1', '{}', deps);
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({
+      success: true,
+      sourceSessionId: 'sess-transition-1',
+      newSessionId: 'sess-handoff-1',
+    });
+    expect(createSessionSpy).toHaveBeenCalledTimes(1);
+    expect(publishSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not block idle, error, or stopped desktop sessions when isBusy is false', () => {
+    const base = makeSession();
+    expect(validateHandoffEligibility(base, { sessionState: 'idle', isBusy: false })).toEqual({ allowed: true });
+    expect(validateHandoffEligibility(base, { sessionState: 'error', isBusy: false })).toEqual({ allowed: true });
+    expect(validateHandoffEligibility(base, { sessionState: 'stopped', isBusy: false })).toEqual({ allowed: true });
+    expect(validateHandoffEligibility(base, { sessionState: undefined, isBusy: false })).toEqual({ allowed: true });
+  });
+
+  it('resolveHandoffRuntimeState reads local SessionEngine on sessionId or boundSessionId match and falls back to remote query on mismatch', async () => {
+    const remoteQuery = vi.fn(async () => ({ sessionState: 'running', isBusy: true }));
+    const matchingEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-local', boundSessionId: 'sess-bound' }),
+      getLiveSessionState: () => ({ sessionState: 'starting', isBusy: true }),
+    };
+
+    expect(
+      await resolveHandoffRuntimeState('sess-local', matchingEngine, remoteQuery),
+    ).toEqual({ sessionState: 'starting', isBusy: true });
+    expect(remoteQuery).not.toHaveBeenCalled();
+
+    expect(
+      await resolveHandoffRuntimeState('sess-bound', matchingEngine, remoteQuery),
+    ).toEqual({ sessionState: 'starting', isBusy: true });
+    expect(remoteQuery).not.toHaveBeenCalled();
+
+    const idleEngine = {
+      getRuntimeIdentity: () => ({ sessionId: 'sess-local' }),
+      getLiveSessionState: () => ({ sessionState: 'idle', isBusy: false }),
+    };
+    expect(
+      await resolveHandoffRuntimeState('sess-local', idleEngine, remoteQuery),
+    ).toEqual({ sessionState: 'idle', isBusy: false });
+    expect(remoteQuery).not.toHaveBeenCalled();
+
+    // Cross-tab Sidecar fallback: engine hosts a different sessionId
+    expect(
+      await resolveHandoffRuntimeState('sess-other-tab', idleEngine, remoteQuery),
+    ).toEqual({ sessionState: 'running', isBusy: true });
+    expect(remoteQuery).toHaveBeenCalledWith('sess-other-tab');
+
+    // Without remote query or when remote query throws, safely returns undefined
+    expect(await resolveHandoffRuntimeState('sess-other-tab', idleEngine)).toBeUndefined();
+    expect(
+      await resolveHandoffRuntimeState('sess-other-tab', idleEngine, async () => {
+        throw new Error('network down');
+      }),
+    ).toBeUndefined();
+  });
+
+  it('createManagementSessionActivityQuery queries /api/session/text-page only when management host is available', async () => {
+    const mockMgmt = vi.fn(async () => ({
+      ok: true,
+      active: true,
+      result: { success: true, session: { state: 'running' } },
+    }));
+
+    const disabledQuery = createManagementSessionActivityQuery(mockMgmt, () => false);
+    expect(await disabledQuery('sess-remote')).toBeUndefined();
+    expect(mockMgmt).not.toHaveBeenCalled();
+
+    const enabledQuery = createManagementSessionActivityQuery(mockMgmt, () => true);
+    expect(await enabledQuery('sess-remote')).toEqual({ sessionState: 'running', isBusy: true });
+    expect(mockMgmt).toHaveBeenCalledWith(
+      '/api/session/text-page',
+      'POST',
+      { sessionId: 'sess-remote', projection: 'activity' },
+      { timeoutMs: 1_500 },
+    );
+
+    const idleMgmt = vi.fn(async () => ({
+      ok: true,
+      active: true,
+      result: { success: true, session: { state: 'idle' } },
+    }));
+    expect(await createManagementSessionActivityQuery(idleMgmt, () => true)('sess-remote')).toEqual({
+      sessionState: 'idle',
+      isBusy: false,
+    });
+
+    const inactiveMgmt = vi.fn(async () => ({ ok: true, active: false }));
+    expect(await createManagementSessionActivityQuery(inactiveMgmt, () => true)('sess-remote')).toBeUndefined();
   });
 });

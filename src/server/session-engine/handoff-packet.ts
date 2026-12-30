@@ -10,6 +10,27 @@ export interface HandoffEligibilityResult {
   error?: string;
 }
 
+export interface HandoffRuntimeState {
+  sessionState?: string | null;
+  isBusy?: boolean;
+}
+
+const ACTIVE_HANDOFF_BLOCKING_STATES = new Set([
+  'running',
+  'starting',
+  'stopping',
+  'waiting_user_action',
+]);
+
+export function isHandoffRuntimeStateActive(
+  state?: HandoffRuntimeState | null,
+): boolean {
+  if (!state) return false;
+  if (state.isBusy === true) return true;
+  const normalized = state.sessionState?.trim().toLowerCase();
+  return Boolean(normalized && ACTIVE_HANDOFF_BLOCKING_STATES.has(normalized));
+}
+
 export interface OfflineHandoffPacketResult {
   sessionId: string;
   title: string;
@@ -86,7 +107,12 @@ export function validateCustomHandoffPacket(
  */
 export function validateHandoffEligibility(
   meta: SessionMetadata,
-  options?: { boundEmployeeId?: string | null; employeeIdVerified?: boolean },
+  options?: {
+    boundEmployeeId?: string | null;
+    employeeIdVerified?: boolean;
+    sessionState?: string | null;
+    isBusy?: boolean;
+  },
 ): HandoffEligibilityResult {
   const originKind = meta.origin?.kind;
   const isNonDesktopOrigin = Boolean(
@@ -133,6 +159,19 @@ export function validateHandoffEligibility(
         error: 'Fixed employee sessions do not support manual offline handoff.',
       };
     }
+  }
+
+  if (
+    isHandoffRuntimeStateActive({
+      sessionState: options?.sessionState,
+      isBusy: options?.isBusy,
+    })
+  ) {
+    return {
+      allowed: false,
+      code: 'HANDOFF_UNSUPPORTED',
+      error: 'Active or running sessions do not support manual offline handoff until the current turn finishes.',
+    };
   }
 
   return { allowed: true };
