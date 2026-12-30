@@ -62,23 +62,9 @@ pub(super) fn prune(
     catalog: Option<&[WireCatalogEntry]>,
     signed_in: bool,
 ) {
-    let skills = root.join("skills");
     let hub = root.join("hub");
-    if [&skills, &hub].iter().any(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir())) {
-        return;
-    }
-    let mut ids = BTreeSet::new();
-    record.installed.retain(|name, receipt| {
-        if name.is_empty() || name.starts_with('.') || name.ends_with('.')
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        {
-            return true;
-        }
-        let path = skills.join(name);
-        if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            return true;
-        }
-        let current = catalog.and_then(|entries| entries.iter().find(|e| e.name == *name));
+    retain_present(root, record, |name, receipt, path| {
+        let current = catalog.and_then(|entries| entries.iter().find(|e| e.name == name));
         if let Some(entry) = current {
             if entry.current.sha256 == receipt.sha256
                 && (entry.visibility.is_some() || entry.team.is_some())
@@ -86,7 +72,7 @@ pub(super) fn prune(
                 receipt.bind(entry);
             }
         }
-        legacy_metadata(&path, receipt);
+        legacy_metadata(path, receipt);
         let public = receipt.visibility.as_deref() == Some("public");
         let known = receipt.team_id.is_some() || receipt.team_slug.is_some();
         if public || (known && member(teams, receipt.team_id.as_deref(), receipt.team_slug.as_deref())
@@ -96,17 +82,65 @@ pub(super) fn prune(
             return true;
         }
         let dest = hub.join(format!(".revoked-{}-{name}", uuid::Uuid::new_v4()));
-        if let Err(error) = fs::rename(&path, dest) {
+        if let Err(error) = fs::rename(path, dest) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 crate::ulog_warn!("[hub-skills] quarantine failed: {}", error);
                 return true;
             }
         }
+        false
+    });
+}
+
+/// Local reads only drop confirmed missing folders. Membership reconciliation
+/// additionally checks the grants of receipts whose directories still exist.
+pub(super) fn prune_missing(root: &Path, record: &mut RecordFile) -> bool {
+    retain_present(root, record, |_, _, _| true)
+}
+
+pub(super) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.ends_with('.')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+fn retain_present(
+    root: &Path,
+    record: &mut RecordFile,
+    mut keep: impl FnMut(&str, &mut InstalledRecord, &Path) -> bool,
+) -> bool {
+    let skills = root.join("skills");
+    let hub = root.join("hub");
+    if [&skills, &hub].iter().any(|p| p.symlink_metadata().is_ok_and(|m| !m.is_dir())) {
+        return false;
+    }
+    let mut ids = BTreeSet::new();
+    record.installed.retain(|name, receipt| {
+        if !valid_name(name) {
+            return true;
+        }
+        let path = skills.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                if keep(name, receipt, &path) {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
+        }
         ids.insert(format!("skill:{name}"));
         false
     });
+    if ids.is_empty() {
+        return false;
+    }
+    clear_overrides(root, &ids);
+    true
+}
+
+fn clear_overrides(root: &Path, ids: &BTreeSet<String>) {
     let config = root.join("config.json");
-    if ids.is_empty() || !config.symlink_metadata().is_ok_and(|m| m.is_file()) {
+    if !config.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return;
     }
     if let Err(error) = crate::config_io::with_config_lock(&config, false, |cfg| {
@@ -162,6 +196,12 @@ mod tests {
             "team":{"id":"id-b","slug":"b"},
             "current":{"version":"1","sha256":"b","size":1,"key_id":"test","signature":"test"}
         }])).unwrap();
+        let mut removed = record.clone();
+        fs::rename(root.join("skills/b"), root.join("backup")).unwrap();
+        prune(root, &mut removed, std::slice::from_ref(&b), Some(&catalog), true);
+        assert!(!removed.installed.contains_key("b"));
+        assert!(!fs::read_to_string(root.join("config.json")).unwrap().contains("skill:b"));
+        fs::rename(root.join("backup"), root.join("skills/b")).unwrap();
         prune(root, &mut record, &[b], Some(&catalog), true);
         assert!(!root.join("skills/legacy").exists());
         assert!(root.join("skills/b").exists());

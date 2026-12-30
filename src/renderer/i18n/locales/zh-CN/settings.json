@@ -2115,6 +2115,9 @@
         "install": "安装",
         "update": "更新",
         "installing": "安装中…",
+        "literature": "论文下载器",
+        "loginInstall": "登录安装",
+        "retry": "重试",
         "installNamed": "安装 {{name}}",
         "updateNamed": "更新 {{name}}",
         "toggleAria": "切换 {{name}}"

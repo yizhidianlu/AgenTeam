@@ -2115,6 +2115,9 @@
         "install": "Install",
         "update": "Update",
         "installing": "Installing…",
+        "literature": "Paper Downloader",
+        "loginInstall": "Sign in to install",
+        "retry": "Retry",
         "installNamed": "Install {{name}}",
         "updateNamed": "Update {{name}}",
         "toggleAria": "Toggle {{name}}"

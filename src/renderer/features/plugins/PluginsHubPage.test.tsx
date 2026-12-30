@@ -1,13 +1,20 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { HUB_ACCOUNT_CHANGED_EVENT } from '@/config/services/hubAccountService';
 import { i18n } from '@/i18n';
 import type { BrowserResourceStatus } from '../../../shared/browserTools';
 import type { UnifiedPluginView } from '../../../shared/unifiedPlugin';
 import { normalizePluginHubCategory, PluginsHubPage } from './PluginsHubPage';
 
+vi.mock('@/features/account/LoginDialog', () => ({
+  LoginDialog: () => <div role="dialog">登录</div>,
+}));
+vi.mock('@/api/apiFetch', () => ({ apiFetch: (...args: unknown[]) => mocks.apiFetch(...args) }));
+
 const mocks = vi.hoisted(() => ({
+  apiFetch: vi.fn(),
   readSkills: vi.fn(),
   plaudStatus: vi.fn(),
   pluginConfig: {} as Record<string, unknown>,
@@ -1148,6 +1155,116 @@ describe('PluginsHubPage (Scheme B)', () => {
         'false',
       );
     });
+    mocks.getHubSkillsState.mockClear();
+    mocks.apiFetch.mockImplementationOnce(async () => {
+      literatureOnDisk = false;
+      return { ok: true };
+    });
+    await user.click(within(drawer).getByRole('button', { name: '卸载插件' }));
+    await user.click(await screen.findByRole('button', { name: '卸载' }));
+    await waitFor(() => expect(mocks.getHubSkillsState).toHaveBeenCalled());
+    expect(mocks.apiFetch).toHaveBeenCalledWith('/api/skill/literature?scope=user', { method: 'DELETE' });
+    expect(await screen.findByRole('button', { name: '安装 学术文献' })).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-hub-public-plugin-card="literature"]')).toHaveLength(1);
+  });
+
+  it.each(['signedOut', 'signedIn'])('keeps legacy literature in one official card when %s', async (state) => {
+    const user = userEvent.setup();
+    let version = '1.0.1';
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    mocks.getHubAccountStatus.mockResolvedValue({ state, teams: [] });
+    mocks.fetchUnifiedPlugins.mockImplementation(async () => ({
+      success: true,
+      plugins: [...buildSamplePlugins(), {
+        id: 'skill:literature', name: '论文下载器', version,
+        category: state === 'signedOut' ? 'community' : 'official',
+        origin: 'custom', enabled: true, effectiveEnabled: true, status: 'ready',
+        description: '', protected: false,
+        capabilities: { skills: ['literature'], commands: [], mcpServers: [], cliTools: [], hooks: [] },
+      }],
+    }));
+    const catalog = () => ({
+      checkedAt: 123, trustedKeys: true,
+      skills: [{
+        name: 'literature', displayName: '论文下载器', description: '', policy: 'optional',
+        currentVersion: '3.0.0', installedVersion: version, visibility: 'public',
+        status: version === '3.0.0' ? 'installed' : 'updateAvailable',
+      }],
+    });
+    mocks.getHubSkillsState.mockResolvedValue(catalog());
+    mocks.installHubSkill.mockImplementation(async () => {
+      version = '3.0.0';
+      return catalog();
+    });
+    render(<PluginsHubPage mcpServers={[]} officialEnabledIds={[]}
+      onAddCustomMcp={vi.fn()} onEditMcp={vi.fn()} />);
+    await waitFor(() => expect(document.querySelector(
+      state === 'signedOut'
+        ? '[data-plugins-grid="official"] [data-plugin-card="skill:literature"]'
+        : '[data-plugins-grid="official"] [data-hub-public-plugin-card="literature"]',
+    )).toBeInTheDocument());
+    if (state === 'signedIn') {
+      await user.click(await screen.findByRole('button', { name: '更新 论文下载器' }));
+      expect(mocks.installHubSkill).toHaveBeenCalledWith('literature');
+      await waitFor(() => expect(screen.queryByRole('button', { name: '更新 论文下载器' })).toBeNull());
+      await user.click(screen.getByText('论文下载器'));
+      const drawer = document.querySelector('[data-plugin-detail-drawer="skill:literature"]') as HTMLElement;
+      expect(await within(drawer).findByText('v3.0.0')).toBeInTheDocument();
+    }
+    expect(document.querySelectorAll('[data-plugins-grid] [data-plugin-card="skill:literature"], [data-hub-public-plugin-card="literature"]')).toHaveLength(1);
+  });
+
+  it('offers login for missing literature before sign-in', async () => {
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    const user = userEvent.setup();
+    render(<PluginsHubPage mcpServers={[]} officialEnabledIds={[]}
+      onAddCustomMcp={vi.fn()} onEditMcp={vi.fn()} />);
+    await user.click(await screen.findByRole('button', { name: '登录安装' }));
+    expect(screen.getByRole('dialog')).toHaveTextContent('登录');
+    expect(screen.getAllByText('论文下载器')).toHaveLength(1);
+
+    mocks.getHubSkillsState.mockResolvedValue({
+      checkedAt: 123,
+      trustedKeys: true,
+      skills: [{
+        name: 'literature', displayName: '论文下载器', description: '',
+        policy: 'optional', visibility: 'public', status: 'notInstalled',
+      }],
+    });
+    const accountListener = mocks.listenWithCleanup.mock.calls.find(
+      ([event]) => event === HUB_ACCOUNT_CHANGED_EVENT,
+    )?.[1];
+    await act(async () => accountListener({ payload: { state: 'signedIn', teams: [] } }));
+    expect(await screen.findByRole('button', { name: '安装 论文下载器' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '登录安装' })).not.toBeInTheDocument();
+    expect(document.querySelectorAll('[data-hub-public-plugin-card="literature"]')).toHaveLength(1);
+  });
+
+  it('retries an unavailable catalog and respects an empty synced catalog', async () => {
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    mocks.getHubAccountStatus.mockResolvedValue({ state: 'signedIn', teams: [] });
+    mocks.getHubSkillsState.mockRejectedValueOnce(new Error('offline'));
+    mocks.syncHubSkills.mockResolvedValue({ trustedKeys: true, checkedAt: 123, skills: [] });
+    const user = userEvent.setup();
+    render(<PluginsHubPage mcpServers={[]} officialEnabledIds={[]}
+      onAddCustomMcp={vi.fn()} onEditMcp={vi.fn()} />);
+    await user.click(await screen.findByRole('button', { name: '重试' }));
+    expect(mocks.syncHubSkills).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByText('论文下载器')).not.toBeInTheDocument());
+  });
+
+  it('keeps organization-only literature out of the official grid before sync completes', async () => {
+    const team = { id: 'org', slug: 'org', name: 'Org' };
+    mocks.isTauriEnvironment.mockReturnValue(true);
+    mocks.getHubAccountStatus.mockResolvedValue({ state: 'signedIn', teams: [team] });
+    mocks.getHubSkillsState.mockResolvedValue({
+      checkedAt: null,
+      skills: [{ name: 'literature', visibility: 'team', policy: 'optional', team, status: 'notInstalled' }],
+    });
+    render(<PluginsHubPage mcpServers={[]} officialEnabledIds={[]}
+      onAddCustomMcp={vi.fn()} onEditMcp={vi.fn()} />);
+    await waitFor(() => expect(mocks.syncHubSkills).toHaveBeenCalled());
+    expect(document.querySelector('[data-hub-public-plugin-card="literature"]')).not.toBeInTheDocument();
   });
 
   it('filters public Hub official plugins with the Team search box', async () => {

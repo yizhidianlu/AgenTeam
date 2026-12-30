@@ -470,14 +470,60 @@ impl HubSkills {
         }
     }
 
+    // Older official releases predate Hub receipts. Only recognize a public
+    // literature upgrade with matching local metadata, never a name alone.
+    fn legacy_literature(&self, entry: &WireCatalogEntry) -> Option<String> {
+        if entry.name != "literature" || entry.visibility.as_deref() != Some("public") {
+            return None;
+        }
+        let dir = self.local_dir(&entry.name)?;
+        let file = dir.join("SKILL.md");
+        let meta = file.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 2_097_152 {
+            return None;
+        }
+        let raw = std::fs::read_to_string(file).ok()?.replace("\r\n", "\n");
+        let (header, _) = raw.strip_prefix("---\n")?.split_once("\n---")?;
+        let fields: serde_yaml::Value = serde_yaml::from_str(header).ok()?;
+        if fields.get("name")?.as_str()? != "literature"
+            || fields.get("displayName")?.as_str()? != "论文下载器"
+            || fields.get("visibility").is_some_and(|v| v.as_str() != Some("public"))
+            || ["source", "origin", "team", "teamSlug", "team_slug", "author"]
+                .iter().any(|key| fields.get(*key).is_some())
+        {
+            return None;
+        }
+        let version = fields.get("version")?.as_str()?;
+        let parse = |v: &str| -> Option<[u64; 3]> {
+            let mut parts = v.split('.');
+            let triple = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+            parts.next().is_none().then_some(triple)
+        };
+        let local = parse(version)?;
+        (matches!(local[0], 1 | 2) && local < parse(&entry.current.version)?)
+            .then(|| version.to_owned())
+    }
+
+    fn local_dir(&self, name: &str) -> Option<PathBuf> {
+        if !reconcile::valid_name(name) {
+            return None;
+        }
+        let skills = self.data_root()?.join("skills");
+        let dir = skills.join(name);
+        (skills.symlink_metadata().ok()?.is_dir() && dir.symlink_metadata().ok()?.is_dir())
+            .then_some(dir)
+    }
+
     fn view(&self, s: &State) -> HubSkillsState {
         let mut skills = Vec::new();
         let catalog = s.catalog.as_deref().unwrap_or(&[]);
         for entry in catalog {
             let installed = s.record.installed.get(&entry.name);
+            let legacy = if installed.is_none() { self.legacy_literature(entry) } else { None };
             let status = match installed {
                 Some(r) if r.version == entry.current.version => HubSkillStatus::Installed,
                 Some(_) => HubSkillStatus::UpdateAvailable,
+                None if legacy.is_some() => HubSkillStatus::UpdateAvailable,
                 None if s.record.conflicts.contains(&entry.name) => HubSkillStatus::Conflict,
                 None => HubSkillStatus::NotInstalled,
             };
@@ -494,7 +540,7 @@ impl HubSkills {
                     name: sanitize_display_name(team.name.as_deref()),
                 }),
                 current_version: Some(entry.current.version.clone()),
-                installed_version: installed.map(|r| r.version.clone()),
+                installed_version: installed.map(|r| r.version.clone()).or(legacy),
                 status,
                 error: s.errors.get(&entry.name).cloned(),
             });
@@ -508,7 +554,25 @@ impl HubSkills {
     }
 
     pub async fn state(&self) -> HubSkillsState {
-        self.view(&*self.state.lock().await)
+        let mut s = self.state.lock().await;
+        if self.refresh_disk(&mut s) {
+            return self.publish(&s);
+        }
+        self.view(&s)
+    }
+
+    fn data_root(&self) -> Option<&Path> {
+        self.record_path.parent()
+            .filter(|dir| dir.ends_with("hub"))
+            .and_then(Path::parent)
+    }
+
+    fn refresh_disk(&self, s: &mut State) -> bool {
+        if self.data_root().is_some_and(|root| reconcile::prune_missing(root, &mut s.record)) {
+            self.persist(s);
+            return true;
+        }
+        false
     }
 
     fn publish(&self, s: &State) -> HubSkillsState {
@@ -532,10 +596,7 @@ impl HubSkills {
             entries.retain(|e| signed_in && reconcile::allowed(e, teams));
         }
         let before = s.record.clone();
-        if let Some(root) = self.record_path.parent()
-            .filter(|dir| dir.ends_with("hub"))
-            .and_then(Path::parent)
-        {
+        if let Some(root) = self.data_root() {
             reconcile::prune(root, &mut s.record, teams,
                 if fresh { s.catalog.as_deref() } else { None }, signed_in);
         }
@@ -584,14 +645,16 @@ impl HubSkills {
                 if installed.is_some_and(|r| r.version == entry.current.version) {
                     continue;
                 }
-                if installed.is_none() && s.record.conflicts.contains(&entry.name) {
+                if installed.is_none() && s.record.conflicts.contains(&entry.name)
+                    && self.legacy_literature(entry).is_none()
+                {
                     continue; // the user's own Skill keeps the name; shown as conflict
                 }
-                changed |= self.install_locked(&mut s, entry).await;
+                changed |= self.install_locked(&mut s, entry, false).await;
             }
         }
         if changed {
-            self.report(&s).await;
+            self.report(&mut s).await;
         }
         self.reconcile_locked(&mut s, &self.account.status().await, false);
         Ok(self.publish(&s))
@@ -612,8 +675,8 @@ impl HubSkills {
         };
         // An explicit request may retry a previous conflict check.
         s.record.conflicts.remove(name);
-        if self.install_locked(&mut s, entry).await {
-            self.report(&s).await;
+        if self.install_locked(&mut s, entry, true).await {
+            self.report(&mut s).await;
         }
         self.reconcile_locked(&mut s, &self.account.status().await, false);
         let view = self.publish(&s);
@@ -624,7 +687,7 @@ impl HubSkills {
     }
 
     /// Download, verify and install one entry. Returns whether the record changed.
-    async fn install_locked(&self, s: &mut State, entry: &WireCatalogEntry) -> bool {
+    async fn install_locked(&self, s: &mut State, entry: &WireCatalogEntry, explicit: bool) -> bool {
         let name = entry.name.clone();
         let fail = |s: &mut State, code: &str| {
             crate::ulog_warn!("[hub-skills] install skipped skill={} code={}", name, code);
@@ -660,7 +723,9 @@ impl HubSkills {
         {
             return fail(s, skill_codes::INSTALL_FAILED);
         }
-        let overwrite = s.record.installed.contains_key(&entry.name);
+        let overwrite = s.record.installed.contains_key(&entry.name)
+            || (explicit && self.local_dir(&entry.name).is_some())
+            || self.legacy_literature(entry).is_some();
         let outcome = self
             .installer
             .install_zip(&zip_path, &entry.name, overwrite)
@@ -705,7 +770,8 @@ impl HubSkills {
     }
 
     /// Best effort: tell Hub which team Skill versions this device runs.
-    async fn report(&self, s: &State) {
+    async fn report(&self, s: &mut State) {
+        self.refresh_disk(s);
         let installed: Vec<_> = s
             .record
             .installed

@@ -1100,6 +1100,9 @@ mod skills_sync {
                 if !overwrite && self.conflict.lock().unwrap().contains(folder) {
                     return Ok(InstallOutcome::Conflict);
                 }
+                let dir = zip_path.ancestors().nth(3).unwrap().join("skills").join(folder);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("SKILL.md"), b"test").unwrap();
                 Ok(InstallOutcome::Installed)
             })
         }
@@ -1133,6 +1136,69 @@ mod skills_sync {
 
     fn status_of(state: &crate::hub_account::skills::HubSkillsState, name: &str) -> HubSkillStatus {
         state.skills.iter().find(|s| s.name == name).unwrap().status
+    }
+
+    #[tokio::test]
+    async fn required_literature_only_adopts_official_legacy_metadata() {
+        let t = setup(trusted()).await;
+        publish(&t.f.hub, &signer(), "literature", "3.0.0", "required", b"new");
+        t.f.hub.catalog.lock().unwrap()[0]["visibility"] = json!("public");
+        let dir = t.f._dir.path().join("skills/literature");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("SKILL.md");
+        let header = "---\nname: literature\ndisplayName: 论文下载器\nversion: 2.0.0\n";
+        std::fs::write(&file, format!("{header}source: custom\n---\n")).unwrap();
+        t.installer.conflict.lock().unwrap().insert("literature".into());
+        let state = t.skills.sync(true).await.unwrap();
+        assert_eq!(status_of(&state, "literature"), HubSkillStatus::Conflict);
+        assert!(!t.installer.calls.lock().unwrap()[0].1);
+        std::fs::write(file, format!("{header}visibility: public\n---\n")).unwrap();
+        let state = t.skills.sync(true).await.unwrap();
+        assert_eq!(status_of(&state, "literature"), HubSkillStatus::Installed);
+        assert!(t.installer.calls.lock().unwrap()[1].1);
+    }
+
+    #[tokio::test]
+    async fn legacy_literature_updates_without_a_receipt() {
+        let t = setup(trusted()).await;
+        let name = "literature";
+        publish(&t.f.hub, &signer(), name, "3.0.0", "optional", b"new");
+        t.f.hub.catalog.lock().unwrap()[0]["visibility"] = json!("public");
+        let dir = t.f._dir.path().join("skills/literature");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"),
+            "---\nname: literature\ndisplayName: 论文下载器\nversion: 1.0.1\n---\n").unwrap();
+        t.installer.conflict.lock().unwrap().insert(name.into());
+        let before = t.skills.sync(true).await.unwrap();
+        let after = t.skills.install(name).await.unwrap();
+        assert_eq!(status_of(&before, name), HubSkillStatus::UpdateAvailable);
+        assert_eq!(before.skills[0].installed_version.as_deref(), Some("1.0.1"));
+        assert_eq!(after.skills[0].installed_version.as_deref(), Some("3.0.0"));
+        assert_eq!(status_of(&after, name), HubSkillStatus::Installed);
+        assert!(t.installer.calls.lock().unwrap()[0].1);
+    }
+
+    #[tokio::test]
+    async fn removed_public_skill_can_be_reinstalled_without_auto_install() {
+        let t = setup(trusted()).await;
+        let name = "literature";
+        publish(&t.f.hub, &signer(), name, "1", "optional", b"bundle");
+        t.f.hub.catalog.lock().unwrap()[0]["visibility"] = json!("public");
+        let hub = t.f.path.parent().unwrap();
+        let dir = hub.parent().unwrap().join("skills").join(name);
+        for _ in 0..2 {
+            let installed = t.skills.install(name).await.unwrap();
+            assert_eq!(status_of(&installed, name), HubSkillStatus::Installed);
+            assert!(dir.join("SKILL.md").is_file());
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(status_of(&t.skills.state().await, name), HubSkillStatus::NotInstalled);
+            let record: serde_json::Value = serde_json::from_slice(&std::fs::read(hub.join("skills.json")).unwrap()).unwrap();
+            assert!(record["installed"].get(name).is_none());
+            assert_eq!(status_of(&t.skills.sync(true).await.unwrap(), name), HubSkillStatus::NotInstalled);
+        }
+        let calls = t.installer.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| !call.1));
     }
 
     #[tokio::test]
