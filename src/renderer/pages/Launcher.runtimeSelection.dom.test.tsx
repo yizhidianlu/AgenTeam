@@ -1,3 +1,5 @@
+import * as browser from '@/utils/browserMock';
+import { openExternal } from '@/utils/openExternal';
 import { resetPeerReviewPreferencesForTest } from '@/features/peer-review/peerReviewConfig';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -35,6 +37,7 @@ const detections = {
   codex: { installed: true },
 };
 
+vi.mock('@/utils/openExternal', () => ({ openExternal: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async () => {}) }));
@@ -167,6 +170,74 @@ describe('Launcher runtime display', () => {
     mocks.persist.mockResolvedValue(undefined);
     await i18n.changeLanguage('en-US');
     setup();
+  });
+
+  function setupExternalRuntime(runtime: 'antigravity' | 'claude-code' | 'codex') {
+    setup({ runtime, runtimePreference: { family: 'external', id: runtime }, providerId: undefined, model: undefined });
+  }
+
+  it.each(['builtin', 'claude-code', 'codex'] as const)(
+    'Antigravity main screen setup stays hidden for %s when the CLI is missing',
+    async runtime => {
+      if (runtime !== 'builtin') setupExternalRuntime(runtime);
+      await act(async () => { renderLauncher(); });
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_detect_runtimes');
+      expect(document.querySelector('[data-antigravity-cli-status]')).toBeNull();
+      expect(screen.queryByText(/Antigravity/i)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['install', '未安装', '安装', '安装中…'],
+    ['update', '需更新', '更新', '更新中…'],
+    ['login', '未登录', '登录', '登录中…'],
+  ])('Antigravity main screen offers %s without opening the picker', async (action, status, label, pendingLabel) => {
+    await i18n.changeLanguage('zh-CN');
+    setupExternalRuntime('antigravity');
+    const pending = Promise.withResolvers<void>();
+    const detect = vi.fn(() => ({
+      ...detections,
+      antigravity: { installed: action !== 'install', reason: action === 'update' ? 'protocol-mismatch' : undefined },
+    }));
+    mocks.invoke.mockImplementation(async (command: string) => {
+      if (command === 'cmd_detect_runtimes') return detect();
+      if (command === 'cmd_antigravity_cli_action') return pending.promise;
+      if (command === 'cmd_kb_list') return [];
+    });
+    mocks.apiFetch.mockImplementation(async (path: string) => path.includes('type=antigravity')
+      ? { ok: false, text: async () => 'not authenticated' }
+      : { ok: true, json: async () => ({}) });
+    renderLauncher();
+    const text = await screen.findByText('Antigravity CLI ' + status);
+    expect(text).toBeVisible();
+    expect(document.querySelector('[data-model-picker-panel]')).toBeNull();
+    const row = within(text.closest<HTMLElement>('[data-antigravity-cli-status]')!);
+    const button = row.getByRole('button', { name: label });
+    const desktop = vi.spyOn(browser, 'isTauriEnvironment').mockReturnValue(true);
+    try {
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent(pendingLabel);
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_antigravity_cli_action', { action });
+      expect(openExternal).not.toHaveBeenCalled();
+    } finally {
+      desktop.mockRestore();
+      await act(async () => pending.resolve());
+    }
+    expect(detect).toHaveBeenCalledTimes(2);
+  });
+
+  it('Antigravity main screen hides setup when ready', async () => {
+    setupExternalRuntime('antigravity');
+    mocks.invoke.mockImplementation(async (command: string) => command === 'cmd_detect_runtimes'
+      ? { ...detections, antigravity: { installed: true } } : []);
+    const catalog = vi.fn(async () => ({ models: [{ value: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' }] }));
+    mocks.apiFetch.mockImplementation(async (path: string) => ({
+      ok: true, json: path.includes('type=antigravity') ? catalog : async () => ({}),
+    }));
+    renderLauncher();
+    await vi.waitFor(() => expect(catalog).toHaveBeenCalled());
+    expect(document.querySelector('[data-antigravity-cli-status]')).toBeNull();
   });
 
   async function openModelPickerIfClosed() {

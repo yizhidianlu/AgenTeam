@@ -480,7 +480,7 @@
       "stopButton": "Stop"
     },
     "settingsModal": {
-      "title": "Scheduled task",
+      "title": "Automation",
       "goalTitle": "Goal Loop",
       "executionMode": "Execution mode",
       "loopModeDescription": "This chat keeps running after each reply, carrying the current context forward until AI marks the goal complete or blocked, or you cancel it.",

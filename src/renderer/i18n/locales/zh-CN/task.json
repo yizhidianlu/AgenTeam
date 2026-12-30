@@ -480,7 +480,7 @@
       "stopButton": "停止"
     },
     "settingsModal": {
-      "title": "定时任务",
+      "title": "自动化任务",
       "goalTitle": "目标模式 Goal Loop",
       "executionMode": "执行模式",
       "loopModeDescription": "当前会话会在每轮回复结束后继续执行，持续推进输入框里的目标，直到 AI 判断完成、受阻，或你手动取消。",

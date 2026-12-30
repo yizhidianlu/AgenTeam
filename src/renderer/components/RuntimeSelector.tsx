@@ -17,6 +17,7 @@ import { RUNTIME_PRESENTATION } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { ANTIGRAVITY_INSTALL_DOCS_URL } from '@/utils/antigravityCatalog';
+import { useAntigravityCatalog } from '@/hooks/useAntigravityCatalog';
 import { useAntigravityCliAction } from '@/config/services/antigravityCliService';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { useToastOptional } from '@/components/Toast';
@@ -139,7 +140,6 @@ export default memo(function RuntimeSelector({
   integratedOnly = false,
 }: RuntimeSelectorProps) {
   const toast = useToastOptional();
-  const agy = useAntigravityCliAction(() => onDetectAgain?.(), toast);
 
   const { t } = useTranslation('chat');
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -164,6 +164,21 @@ export default memo(function RuntimeSelector({
   }, [disabled, open, setOpenState]);
 
   const menuOpen = open && !disabled;
+  const detection = detections.antigravity;
+  const canManageAgy = !!onDetectAgain && !!detection && isTauriEnvironment();
+  const catalog = useAntigravityCatalog({
+    detection,
+    enabled: menuOpen && canManageAgy && !integratedOnly && !detecting && !detectionFailed,
+  });
+  const agy = useAntigravityCliAction(() => {
+    catalog.refresh();
+    onDetectAgain?.();
+  }, toast);
+  const agyAction = !canManageAgy ? undefined
+    : !detection.installed || catalog.readiness === 'not_installed' ? 'install'
+    : detection.reason === 'protocol-mismatch' || catalog.readiness === 'protocol_outdated' ? 'update'
+    : catalog.readiness === 'auth_required' ? 'login' : undefined;
+
   const isPickerVariant = variant === 'picker';
   const popoverZIndex = isPickerVariant ? 270 : 260;
 
@@ -257,9 +272,9 @@ export default memo(function RuntimeSelector({
         </div>
         {availableOptions.map((opt, index) => {
           const detection = detections[opt.type];
-          const installed = opt.type === 'builtin' || (detection?.installed && detection.reason !== 'protocol-mismatch' && IMPLEMENTED_RUNTIMES.has(opt.type));
+          const action = opt.type === 'antigravity' ? agyAction : undefined;
+          const installed = !action && (opt.type === 'builtin' || (detection?.installed && detection.reason !== 'protocol-mismatch' && IMPLEMENTED_RUNTIMES.has(opt.type)));
           const selected = opt.type === (markedValue ?? value);
-          const canManageAgy = opt.type === 'antigravity' && !!onDetectAgain && isTauriEnvironment();
           const installGuide = !installed && !detecting && !detectionFailed
             ? EXTERNAL_CLI_INSTALL_GUIDES[opt.type]
             : undefined;
@@ -299,7 +314,11 @@ export default memo(function RuntimeSelector({
                   <CheckIcon className={`h-3.5 w-3.5 shrink-0 text-[var(--accent)] ${selected ? '' : 'invisible'}`} aria-hidden="true" />
                 ) : (
                   <span className="shrink-0 text-xs text-[var(--ink-subtle)]">
-                    {detecting ? t('runtime.detecting') : detectionFailed ? t('runtime.detectFailed') : opt.type === 'antigravity' ? t(detection?.installed ? 'runtime.upgradeAgy' : 'runtime.installAgy') : detection?.installed && !IMPLEMENTED_RUNTIMES.has(opt.type)
+                    {detecting ? t('runtime.detecting') : detectionFailed ? t('runtime.detectFailed')
+                      : action === 'login' ? t('settings:providers.antigravityCli.notLoggedIn')
+                      : action === 'update' ? t('settings:providers.antigravityCli.needsUpdate')
+                      : action === 'install' ? t('runtime.notInstalled')
+                      : opt.type === 'antigravity' ? t(detection?.installed ? 'runtime.upgradeAgy' : 'runtime.installAgy') : detection?.installed && !IMPLEMENTED_RUNTIMES.has(opt.type)
                       ? t('runtime.comingSoon')
                       : t('runtime.notInstalled')}
                   </span>
@@ -312,19 +331,19 @@ export default memo(function RuntimeSelector({
                   className="ml-[60px] mb-1 rounded px-1.5 py-0.5 text-xs text-[var(--accent)] hover:underline"
                   onClick={(event) => {
                     event.stopPropagation();
-                    if (canManageAgy) {
-                      void agy.onAction(detection?.installed ? 'update' : 'install');
+                    if (action) {
+                      void agy.onAction(action);
                     } else {
                       void openExternal(installGuide.url);
                     }
                   }}
                 >
-                  {canManageAgy
-                    ? t(detection?.installed ? 'settings:providers.antigravityCli.update' : 'settings:providers.antigravityCli.install')
+                  {action
+                    ? t(`settings:providers.antigravityCli.${action}${agy.busyAction === action ? 'Pending' : ''}`)
                     : t(installGuide.labelKey)}
                 </button>
               )}
-              {installGuide && canManageAgy && agy.showDocs && (
+              {installGuide && action && agy.showDocs && (
                 <button type="button" className="ml-2 text-xs text-[var(--accent)] hover:underline"
                   onClick={() => void openExternal(installGuide.url)}>
                   {t('settings:providers.antigravityCli.docs')}
@@ -333,7 +352,7 @@ export default memo(function RuntimeSelector({
             </div>
           );
         })}
-        {onDetectAgain && !integratedOnly && (
+        {onDetectAgain && !isPickerVariant && !integratedOnly && (
           <div className="mx-3 mt-1 border-t border-[var(--line-subtle)] pt-1">
             <button type="button" className="rounded px-1.5 py-1 text-xs font-medium text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] disabled:opacity-50" onClick={onDetectAgain} disabled={detecting}>
               {t('runtime.detectAgain')}
