@@ -65,6 +65,7 @@ import type {
 import { useResolvedTheme } from '@/theme';
 
 interface BrandSectionProps {
+  peerReviewActive?: boolean;
   reviewEntry?: React.ReactNode;
   reviewPanel?: React.ReactNode;
   // Workspace
@@ -189,7 +190,7 @@ export default memo(function BrandSection({
   onSelectWorkspace,
   onAddFolder,
   onSetDefaultWorkspace,
-  reviewEntry, reviewPanel, onSend,
+  peerReviewActive, reviewEntry, reviewPanel, onSend,
   recordingBusy = false,
   attachmentSessionId,
   orgPreview,
@@ -571,6 +572,7 @@ export default memo(function BrandSection({
               {unavailable && <OrgModelNotice />}
               <SimpleChatInput
                 sendBlocked={unavailable}
+                peerReviewActive={!stagedCron && peerReviewActive}
                 reviewPanel={!stagedCron && reviewPanel}
                 toolbarSuffix={stagedCron ? undefined : reviewEntry}
                 ref={inputRef}

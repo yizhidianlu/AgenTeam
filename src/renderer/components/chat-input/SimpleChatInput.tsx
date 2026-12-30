@@ -87,6 +87,7 @@ import { resolveProviderModelEffortConfig } from '@/utils/modelPickerEffort';
 import { retainFocusOnMouseDown } from '@/utils/focusRetention';
 import { detectExcessiveRepetition } from '@/utils/excessiveRepetition';
 import { isProviderAvailable } from '@/config/configService';
+import { attachmentSignature } from '@/features/peer-review/peerReviewConfig';
 import { modelSupportsModality } from '@/config/services/providerService';
 import {
   focusAndRevealTextareaCaret,
@@ -263,6 +264,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   toolbarSuffix,
   reviewPanel,
   orgModelNotice,
+  peerReviewActive,
+  onAttachmentSignatureChange,
   contextHeader,
   contextIndicator,
   onCompactContext,
@@ -1109,6 +1112,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     provider,
     currentModelId,
     isExternalRuntime,
+    peerReviewActive,
     attachmentSessionId,
     inputValueRef,
     textareaRef,
@@ -1126,6 +1130,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   useLayoutEffect(() => {
     imagesRef.current = images;
   }, [images]);
+
+  const lastSignature = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!onAttachmentSignatureChange) return;
+    const signature = attachmentSignature(images, inputValue);
+    if (lastSignature.current === signature) return;
+    lastSignature.current = signature;
+    onAttachmentSignatureChange(signature);
+  }, [images, inputValue, onAttachmentSignatureChange]);
 
   // Insert @references at cursor position or end of input
   // Uses inputValueRef for stable callback (avoids rebuilding on every input change)
@@ -1383,7 +1396,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     const text = inputValue.trim();
     const wireText = serializeInputWithSessionMentions(text, sessionMentionBindingsRef.current);
     if (!wireText && images.length === 0) return;
-    if (images.length > 0 && runtimeSupportsImageInput === false) {
+    if (!peerReviewActive && images.length > 0 && runtimeSupportsImageInput === false) {
       toastRef.current.warning(t('input.runtimeImageUnsupported'));
       return;
     }
@@ -1433,6 +1446,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // image-understanding fallback is unavailable.
     if (
       images.length > 0 &&
+      !peerReviewActive &&
       !isExternalRuntime &&
       !modelSupportsModality(provider, currentModelId, 'image')
     ) {
@@ -1480,7 +1494,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [clearUploads, removeWhere, getUploads, onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [clearUploads, removeWhere, getUploads, onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, peerReviewActive, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
