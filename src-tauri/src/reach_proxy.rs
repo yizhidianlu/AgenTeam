@@ -371,31 +371,68 @@ fn desktop_turn(
     }
 }
 
-fn caller(headers: &HeaderMap, paid: bool) -> Option<String> {
+enum Caller {
+    Ready(String),
+    AwaitingAdoption(tokio::sync::watch::Receiver<()>),
+}
+
+async fn initial_caller(
+    state: &crate::sidecar::ManagedSidecarManager,
+    headers: &HeaderMap,
+    paid: bool,
+    born: fn(&str) -> bool,
+) -> Option<String> {
+    // The first SDK catalog can race the renderer's pending-tab adoption.
+    // Bound the entire wait, including unrelated rekeys. Never retry a paid action.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match caller(state, headers, paid, born)? {
+                Caller::Ready(turn) => return Some(turn),
+                Caller::AwaitingAdoption(mut changes) => changes.changed().await.ok()?,
+            }
+        }
+    })
+    .await
+    .ok()?
+}
+
+fn caller(
+    state: &crate::sidecar::ManagedSidecarManager,
+    headers: &HeaderMap,
+    paid: bool,
+    born: fn(&str) -> bool,
+) -> Option<Caller> {
     let generation = crate::management_api::request_sidecar_generation(headers).ok()?;
     let sidecar = headers.get("x-agenteam-sidecar-id")?.to_str().ok()?;
     let session = headers.get("x-agenteam-session-id")?.to_str().ok()?;
-    let source = crate::management_api::get_sidecar_state()?
-        .lock()
-        .ok()?
-        .resolve_session_process_source(sidecar, generation)?;
-    if source.product_session_id != session
-        || !source.attended_desktop
-        || !crate::session_visibility::session_born_on_desktop(session)
-    {
+    if session.is_empty() || session.starts_with("pending-") {
         return None;
     }
-    desktop_turn(
+    let manager = state.lock().ok()?;
+    let source = manager.resolve_session_process_source(sidecar, generation)?;
+    let turn = desktop_turn(
         source.attended_desktop,
         source.active_turn_origin,
         source.active_turn_id,
         paid,
-    )
+    )?;
+    if source.product_session_id != session {
+        // Subscribe under the same lock as the lookup to avoid losing the rekey.
+        // On wake, resolve the same process generation and validate the exact target.
+        return (!paid && source.product_session_id.starts_with("pending-tab-"))
+            .then(|| Caller::AwaitingAdoption(manager.subscribe_session_rekeys()));
+    }
+    drop(manager);
+    born(session).then_some(Caller::Ready(turn))
 }
 
 async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Delivery> {
     let paid = action != "catalog";
-    let turn = caller(headers, paid).ok_or(DENIED)?;
+    let state = crate::management_api::get_sidecar_state().ok_or(DENIED)?;
+    let born = crate::session_visibility::session_born_on_desktop;
+    let turn = initial_caller(state, headers, paid, born)
+        .await
+        .ok_or(DENIED)?;
     let status = manager().map_err(|_| UNAVAILABLE)?.status().await;
     let team = input["team_id"].as_str().ok_or(DENIED)?;
     let base = status.base_url.ok_or(DENIED)?;
@@ -421,7 +458,7 @@ async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Del
         return Ok((StatusCode::OK, json!({"actions":row["actions"]})));
     }
     forward(status.generation, action, input, || {
-        caller(headers, true).as_ref() == Some(&turn)
+        matches!(caller(state, headers, true, born), Some(Caller::Ready(current)) if current == turn)
     })
     .await
 }
@@ -452,6 +489,105 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn first_tools_list_precedes_tab_upgrade() {
+        use crate::sidecar::{create_sidecar_manager, SidecarOwner};
+        let state = create_sidecar_manager();
+        let pending = "pending-tab-a";
+        let generation = {
+            let mut manager = state.lock().unwrap();
+            manager.insert_test_ready_frontend_sidecar(
+                pending,
+                32001,
+                SidecarOwner::Tab("tab-a".into()),
+            );
+            manager.generation_for(pending).unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-agenteam-sidecar-id", pending.parse().unwrap());
+        headers.insert("x-agenteam-sidecar-generation", generation.into());
+        headers.insert("x-agenteam-session-id", "real".parse().unwrap());
+        let born = |id: &str| id == "real";
+        let mut forged = headers.clone();
+        forged.insert("x-agenteam-session-id", "forged".parse().unwrap());
+        assert!(matches!(
+            caller(&state, &headers, false, born),
+            Some(Caller::AwaitingAdoption(_))
+        ));
+        assert!(caller(&state, &headers, true, born).is_none());
+        let (listed, rejected, upgraded) = tokio::join!(
+            biased;
+            initial_caller(&state, &headers, false, born),
+            initial_caller(&state, &forged, false, |_| true),
+            async { state.lock().unwrap().upgrade_session_id_for_tab(pending, "real", "tab-a") }
+        );
+        assert!(upgraded);
+        assert!(rejected.is_none());
+        assert_eq!(
+            listed,
+            Some(String::new()),
+            "first tools/list must see the adopted tab"
+        );
+        assert_eq!(initial_caller(&state, &headers, false, born).await, listed);
+        assert!(initial_caller(&state, &headers, false, |_| false)
+            .await
+            .is_none());
+        assert!(initial_caller(&state, &headers, true, born).await.is_none());
+        let token = state.lock().unwrap().test_activity_token("real");
+        assert!(state.lock().unwrap().report_session_activity_with_context(
+            &token,
+            crate::session_activity::ActivityReport::Running,
+            Some(crate::session_activity::TurnOriginKind::Desktop),
+            Some("desktop-turn"),
+        ));
+        assert_eq!(
+            initial_caller(&state, &headers, true, born)
+                .await
+                .as_deref(),
+            Some("desktop-turn")
+        );
+        headers.insert("x-agenteam-sidecar-generation", (generation + 1).into());
+        assert!(initial_caller(&state, &headers, false, born)
+            .await
+            .is_none());
+        headers.insert("x-agenteam-sidecar-generation", generation.into());
+        headers.insert("x-agenteam-session-id", "forged".parse().unwrap());
+        assert!(initial_caller(&state, &headers, false, |_| true)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn unadopted_tab_times_out_without_binding_the_requested_session() {
+        use crate::sidecar::{create_sidecar_manager, SidecarOwner};
+        let state = create_sidecar_manager();
+        let pending = "pending-tab-timeout";
+        let generation = {
+            let mut manager = state.lock().unwrap();
+            manager.insert_test_ready_frontend_sidecar(
+                pending,
+                32002,
+                SidecarOwner::Tab("tab-timeout".into()),
+            );
+            manager.generation_for(pending).unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-agenteam-sidecar-id", pending.parse().unwrap());
+        headers.insert("x-agenteam-sidecar-generation", generation.into());
+        headers.insert("x-agenteam-session-id", "unverified".parse().unwrap());
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            initial_caller(&state, &headers, false, |_| true),
+        )
+        .await
+        .expect("catalog wait must be bounded");
+        assert!(result.is_none());
+        assert_eq!(
+            state.lock().unwrap().generation_for(pending),
+            Some(generation)
+        );
+    }
+
     #[test]
     fn only_attended_desktop_turns_can_spend() {
         use crate::session_activity::TurnOriginKind::*;
@@ -464,8 +600,10 @@ mod tests {
             Unknown,
         ] {
             assert!(desktop_turn(true, Some(origin), Some("turn".into()), true).is_none());
+            assert!(desktop_turn(true, Some(origin), Some("turn".into()), false).is_none());
         }
         assert!(desktop_turn(false, Some(Desktop), Some("turn".into()), true).is_none());
+        assert!(desktop_turn(false, None, None, false).is_none());
         assert!(desktop_turn(true, None, None, true).is_none());
         assert!(desktop_turn(true, None, None, false).is_some());
         assert!(desktop_turn(true, Some(Desktop), Some("turn".into()), true).is_some());
