@@ -110,6 +110,8 @@ import { MentionPicker } from './components/MentionPicker';
 import { ComposerPluginPickerPopover } from './ComposerPluginPickerPopover';
 import { FileMentionChips } from './components/FileMentionChips';
 import {
+  findAtomicFileMentionForBackspace,
+  findAtomicFileMentionForDelete,
   formatFileReferenceToken,
   normalizePathLookupKey,
   parseInputFileMentions,
@@ -662,6 +664,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
 
   // Undo stack for file reference insertions
   const undoStack = useUndoStack({ maxSize: 20 });
+
+  const { clear: clearUploads, removeWhere, getAll: getUploads } = undoStack;
+  useLayoutEffect(() => {
+    clearUploads();
+  }, [clearUploads, workspacePath, draftKey, attachmentSessionId]);
 
   // Ref for latest inputValue (for stable insertReferences callback)
   const inputValueRef = useRef(inputValue);
@@ -1370,6 +1377,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         }
         setShowSlashMenu(false);
         setSlashPosition(null);
+        clearUploads();
         onSlashAction(actionName);
         return;
       }
@@ -1413,10 +1421,12 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       // callers can keep using the final receipt (e.g. Launcher persistence).
       // Clear at most once: a later receipt must not erase even an identical
       // next draft or its newly attached context/images.
+      const submittedUploads = new Set(getUploads());
       let submitted = false;
       const clearSubmittedDraft = () => {
         if (submitted) return;
         submitted = true;
+        removeWhere(action => submittedUploads.has(action));
         if (inputValueRef.current === inputValue) {
           inputValueRef.current = '';
           setInputValue('');
@@ -1447,7 +1457,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [clearUploads, removeWhere, getUploads, onSend, images, inputValue, agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
@@ -1484,6 +1494,58 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is a stable ref
   }, [slashPosition, inputValue, slashSearchQuery, handleSkillSelect, onSlashAction, enabledClientActionCommands, showConfigLockedReason]);
 
+  // Restore the selection before the next repeated key, even before the reveal frame.
+  const removalCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const caret = removalCaret.current;
+    if (caret === null) return;
+    removalCaret.current = null;
+    textareaRef.current?.setSelectionRange(caret, caret);
+  }, [inputValue, textareaRef]);
+
+  const commitRemoval = useCallback((nextValue: string, nextCaret: number) => {
+    inputValueRef.current = nextValue;
+    removalCaret.current = nextCaret;
+    setInputValue(nextValue);
+    scheduleCaretReveal(nextCaret);
+  }, [scheduleCaretReveal]);
+
+  const handleRemoveFileMention = useCallback((mention: ParsedFileMention) => {
+    const text = inputValueRef.current;
+    const key = normalizePathLookupKey(mention.path);
+    if (text.slice(mention.start, mention.end) !== mention.raw) {
+      const matches = parseInputFileMentions(text, knownReferenceKinds).filter(m =>
+        m.kind === mention.kind && m.raw === mention.raw && normalizePathLookupKey(m.path) === key);
+      if (matches.length !== 1) return;
+      mention = matches[0];
+    }
+    const { nextValue, nextCaret } = removeFileMentionSpan(text, mention);
+    commitRemoval(nextValue, nextCaret);
+    if (mention.kind !== 'file') return;
+    const upload = getUploads().find(a => normalizePathLookupKey(a.copiedFilePath) === key);
+    if (!upload || parseInputFileMentions(nextValue, knownReferenceKinds).some(m => normalizePathLookupKey(m.path) === key)) return;
+
+    // One physical copy can have multiple records. Retire them before starting I/O.
+    removeWhere(a => normalizePathLookupKey(a.copiedFilePath) === key);
+    if (fileService.isAvailable) {
+      void fileService.deleteFile({ path: upload.copiedFilePath, permanent: true })
+        .then(() => onWorkspaceRefresh?.())
+        .catch(() => { /* Scratch cleanup must not block editing. */ });
+    }
+  }, [commitRemoval, getUploads, removeWhere, knownReferenceKinds, fileService, onWorkspaceRefresh]);
+
+  const handleRemoveAgentMention = useCallback((mention: ParsedInputSessionMention) => {
+    const text = inputValueRef.current;
+    if (text.slice(mention.start, mention.end) !== mention.raw) {
+      const matches = parseInputSessionMentions(text, sessionMentionBindingsRef.current, resolveSessionMentionMeta)
+        .filter(m => m.raw === mention.raw && m.sessionId === mention.sessionId);
+      if (matches.length !== 1) return;
+      mention = matches[0];
+    }
+    const { nextValue, nextCaret } = removeFileMentionSpan(text, mention);
+    commitRemoval(nextValue, nextCaret);
+  }, [commitRemoval]);
+
   const handleKeyDown = useCallback(async (event: React.KeyboardEvent<HTMLElement>) => {
     // Candidate confirmation/navigation belongs to IME before slash/@ menus,
     // permission shortcuts, or message sending can interpret the same key.
@@ -1509,27 +1571,32 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         const batchActions = undoStack.popBatch();
         if (batchActions.length === 0) return;
 
-        // Remove all @references from input
-        let newInputValue = inputValue;
+        let newInputValue = inputValueRef.current;
+        const copies = new Map<string, string>();
         for (const a of batchActions) {
-          if (newInputValue.includes(a.insertedText)) {
-            newInputValue = newInputValue.replace(a.insertedText, '');
-          }
+          const key = normalizePathLookupKey(a.copiedFilePath);
+          const match = parseInputFileMentions(newInputValue, knownReferenceKinds)
+            .find(m => m.kind === 'file' && normalizePathLookupKey(m.path) === key);
+          if (match) newInputValue = removeFileMentionSpan(newInputValue, match).nextValue;
+          copies.set(key, a.copiedFilePath);
         }
+        inputValueRef.current = newInputValue;
         setInputValue(newInputValue);
-
-        // Delete all copied files (PRD 0.2.7: Rust cmd_workspace_delete).
-        if (fileService.isAvailable) {
+        for (const m of parseInputFileMentions(newInputValue, knownReferenceKinds)) {
+          copies.delete(normalizePathLookupKey(m.path));
+        }
+        removeWhere(a => copies.has(normalizePathLookupKey(a.copiedFilePath)));
+        if (fileService.isAvailable && copies.size) {
           let successCount = 0;
           let failCount = 0;
 
-          for (const a of batchActions) {
+          for (const path of copies.values()) {
             try {
               // permanent: scratch cleanup of a file WE just copied in — the
               // user never saw it as workspace content; routing it through
               // the OS trash (the new default) would just pollute the trash.
               await fileService.deleteFile({
-                path: a.copiedFilePath,
+                path,
                 permanent: true,
               });
               successCount++;
@@ -1637,30 +1704,30 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return;
     }
 
-    // Atomic backspace removal for `@AgentName` mentions so deleting never leaves
-    // stray half-IDs or broken partial mentions.
     if (
-      event.key === 'Backspace' &&
-      !mentionPopoverOpen &&
-      !showSlashMenu &&
-      !isComposingRef.current
+      (event.key === 'Backspace' || event.key === 'Delete') &&
+      !mentionPopoverOpen && !showSlashMenu && !isComposingRef.current && !event.nativeEvent.isComposing
     ) {
       const ta = textareaRef.current;
-      if (ta && ta.selectionStart === ta.selectionEnd && ta.selectionStart > 0) {
-        const currentMentions = parseInputSessionMentions(
-          inputValueRef.current,
-          sessionMentionBindingsRef.current,
-          resolveSessionMentionMeta,
-        );
-        const targetMention = findAtomicSessionMentionBeforeCaret(ta.selectionStart, currentMentions);
-        if (targetMention) {
+      if (ta && ta.selectionStart === ta.selectionEnd) {
+        const caret = ta.selectionStart;
+        const text = inputValueRef.current;
+        if (event.key === 'Backspace' && caret > 0) {
+          const agents = parseInputSessionMentions(text, sessionMentionBindingsRef.current, resolveSessionMentionMeta);
+          const agent = findAtomicSessionMentionBeforeCaret(caret, agents);
+          if (agent) {
+            event.preventDefault();
+            commitRemoval(text.slice(0, agent.start) + text.slice(agent.end), agent.start);
+            return;
+          }
+        }
+        const files = parseInputFileMentions(text, knownReferenceKinds);
+        const target = event.key === 'Backspace'
+          ? findAtomicFileMentionForBackspace(caret, files, text)
+          : findAtomicFileMentionForDelete(caret, files, text);
+        if (target) {
           event.preventDefault();
-          const next = `${inputValueRef.current.slice(0, targetMention.start)}${inputValueRef.current.slice(targetMention.end)}`;
-          setInputValue(next);
-          requestAnimationFrame(() => {
-            ta.focus();
-            ta.setSelectionRange(targetMention.start, targetMention.start);
-          });
+          handleRemoveFileMention(target);
           return;
         }
       }
@@ -1679,7 +1746,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       // 'newline' → fall through, the browser inserts the newline.
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPopoverOpen, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, handleSend, handleSkillSelect, handleSlashSelect]);
+  }, [commitRemoval, handleRemoveFileMention, knownReferenceKinds, removeWhere, active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPopoverOpen, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, handleSend, handleSkillSelect, handleSlashSelect]);
 
   // When external callers prefill or users paste raw `@Session-id:<id>` tokens
   // (e.g. "Continue in new conversation" or SessionMenuButton copy), resolve
@@ -1758,17 +1825,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     syncTextareaBackdropScroll(textareaRef.current, backdropRef.current);
   }, [inputValue, showInlineFileHighlight, resizeBump, textareaRef]);
 
-  const handleRemoveFileMention = useCallback((mention: ParsedFileMention) => {
-    const { nextValue, nextCaret } = removeFileMentionSpan(inputValueRef.current, mention);
-    setInputValue(nextValue);
-    scheduleCaretReveal(nextCaret);
-  }, [scheduleCaretReveal]);
-
-  const handleRemoveAgentMention = useCallback((mention: ParsedInputSessionMention) => {
-    const { nextValue, nextCaret } = removeFileMentionSpan(inputValueRef.current, mention);
-    setInputValue(nextValue);
-    scheduleCaretReveal(nextCaret);
-  }, [scheduleCaretReveal]);
 
   const handleTextareaScroll = useCallback((e: React.UIEvent<HTMLTextAreaElement>) => {
     syncTextareaBackdropScroll(e.currentTarget, backdropRef.current);
