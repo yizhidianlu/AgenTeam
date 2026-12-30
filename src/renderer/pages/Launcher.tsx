@@ -489,6 +489,14 @@ export default function Launcher({
     onRedetect: runtimeDetection.retry,
   });
   const agyActions = useAntigravityCliAction(antigravityCatalog.refresh, toast);
+  const agyDetection = runtimeDetections.antigravity;
+  const agySetup = !agyDetection.installed || antigravityCatalog.readiness === 'not_installed'
+    ? { action: 'install', status: 'notInstalled' } as const
+    : agyDetection.reason === 'protocol-mismatch' || antigravityCatalog.readiness === 'protocol_outdated'
+      ? { action: 'update', status: 'needsUpdate' } as const
+      : antigravityCatalog.readiness === 'auth_required'
+        ? { action: 'login', status: 'notLoggedIn' } as const
+        : null;
   const launcherRuntimeModels = effectiveLauncherRuntime === 'claude-code' ? CC_MODELS : runtimeModelCatalog.models;
   const launcherRuntimePermissionModes: RuntimePermissionMode[] | undefined =
     effectiveLauncherRuntime === 'antigravity' ? ANTIGRAVITY_PERMISSION_MODES
@@ -1561,6 +1569,20 @@ export default function Launcher({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]">
+      {launcherMode === 'chat' && !runtimeDetection.detecting && !runtimeDetection.detectionFailed && agySetup && (
+        <div data-antigravity-cli-status={agySetup.action}
+          className="flex shrink-0 items-center justify-center gap-2 pt-2 text-xs text-[var(--ink-muted)]">
+          <span>Antigravity CLI {tSettings(`providers.antigravityCli.${agySetup.status}`)}</span>
+          <button
+            type="button"
+            disabled={!!agyActions.busyAction}
+            onClick={() => void agyActions.onAction(agySetup.action)}
+            className="rounded px-1.5 py-1 font-medium text-[var(--accent)] hover:bg-[var(--hover-bg)] disabled:opacity-50"
+          >
+            {tSettings(`providers.antigravityCli.${agySetup.action}${agyActions.busyAction === agySetup.action ? 'Pending' : ''}`)}
+          </button>
+        </div>
+      )}
       {/* The chat side stays mounted (a hidden main) so a draft survives a trip to the knowledge page. */}
       <main className={`min-h-0 flex-1 overflow-hidden ${launcherMode === 'chat' ? 'flex' : 'hidden'}`}>
         <BrandSection
