@@ -548,7 +548,7 @@ struct Schedule {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Trigger {
+pub(crate) enum Trigger {
     Normal,
     Focus,
     Force,
@@ -575,15 +575,34 @@ async fn fetch_and_project(scheduler: Scheduler) -> Outcome {
     if status.state != AccountState::SignedIn || !is_active(&status, &scheduler) {
         return Err(stale());
     }
-    let catalog: WireCatalog = match manager.authorized(Method::GET, CATALOG_PATH, None).await {
-        Ok(catalog) => catalog,
-        Err(error) => {
-            // An older Hub without the catalogue endpoint must not erase a
-            // working projection; simply keep what is on disk.
-            crate::ulog_info!("[hub-llm] catalogue sync failed code={}", error.code);
-            return Err(error);
-        }
-    };
+    fetch_then_project(
+        manager.authorized(Method::GET, CATALOG_PATH, None),
+        |catalog| project_catalog(&manager, scheduler, status, catalog),
+    )
+    .await
+}
+
+// Only an authoritative, successfully decoded response can reach the disk
+// commit. In particular a transport error must never become an empty catalog.
+async fn fetch_then_project<Fut>(
+    request: impl std::future::Future<Output = Result<WireCatalog, HubAccountError>>,
+    project: impl FnOnce(WireCatalog) -> Fut,
+) -> Outcome
+where
+    Fut: std::future::Future<Output = Outcome>,
+{
+    let catalog = request.await.inspect_err(|error| {
+        crate::ulog_info!("[hub-llm] catalogue sync failed code={}", error.code);
+    })?;
+    project(catalog).await
+}
+
+async fn project_catalog(
+    manager: &super::HubAccountManager,
+    scheduler: Scheduler,
+    status: HubAccountStatus,
+    catalog: WireCatalog,
+) -> Outcome {
     let port = crate::management_api::get_management_port();
     let current = manager.status().await;
     if !same_account(&current, &status) {
@@ -743,7 +762,7 @@ pub async fn sync(force: bool) -> Outcome {
     .await
 }
 
-fn spawn_refresh(trigger: Trigger) {
+pub(crate) fn spawn_refresh(trigger: Trigger) {
     if crate::qa_sandbox::is_qa_sandbox() {
         return;
     }
@@ -755,9 +774,6 @@ fn spawn_refresh(trigger: Trigger) {
 }
 pub fn spawn_sync() {
     spawn_refresh(Trigger::Normal);
-}
-pub fn invalidate() {
-    spawn_refresh(Trigger::Force);
 }
 
 fn prune(keep: &HashSet<String>) -> bool {
@@ -929,6 +945,118 @@ mod tests {
             assert_eq!(count.load(Ordering::Relaxed), if force { 2 } else { 1 });
         }
     }
+    #[tokio::test]
+    async fn catalog_fetch_errors_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(provider_file_name("abc"));
+        let orgs = [org("abc", vec![model("m", "deepseek", true, 0)])];
+        apply_projections(dir.path(), &orgs, 1).unwrap();
+        let initial = fs::read(&path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{CATALOG_PATH}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            CATALOG_PATH,
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"orgs":[]}"#,
+                )
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = dir.path();
+        let mut server = Some(server);
+        for offline in [false, true] {
+            let request = async {
+                let result = crate::local_http::json_client(Duration::from_secs(5))
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status);
+                let response = result.map_err(|error| {
+                    if offline {
+                        assert!(error.is_connect());
+                    } else {
+                        assert_eq!(
+                            error.status(),
+                            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                        );
+                    }
+                    HubAccountError::new("network", "catalog unavailable")
+                })?;
+                response
+                    .json::<WireCatalog>()
+                    .await
+                    .map_err(|_| HubAccountError::new("invalid_response", "catalog invalid"))
+            };
+            let result = fetch_then_project(request, |catalog| async move {
+                apply_projections(root, &catalog.orgs, 1).unwrap();
+                Ok(())
+            })
+            .await;
+            assert_eq!(result.unwrap_err().code, "network");
+            assert_eq!(fs::read(&path).unwrap(), initial);
+            if let Some(task) = server.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_proxy_denials_bypass_recent_success() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::AtomicUsize;
+        let scheduler = Scheduler::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fetch = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { Ok(()) }
+        };
+        run_sync(scheduler.clone(), Trigger::Normal, fetch.clone())
+            .await
+            .unwrap();
+        for (body, expected) in [
+            (r#"{"error":{"code":"device_pop_invalid"}}"#, 1),
+            (
+                r#"{"error":{"code":"forbidden","message":"permission denied"}}"#,
+                1,
+            ),
+            (r#"{"error":{"code":"model_not_allowed"}}"#, 2),
+            (
+                r#"{"error":{"code":"forbidden","message":"You are not a member of this organization"}}"#,
+                3,
+            ),
+        ] {
+            let upstream = axum::http::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(body)
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let response =
+                crate::hub_llm_proxy::upstream_response(upstream.into(), move |trigger| {
+                    tx.send(trigger).unwrap()
+                })
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                body
+            );
+            while let Ok(trigger) = rx.try_recv() {
+                run_sync(scheduler.clone(), trigger, fetch.clone())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), expected, "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn catalog_priority_and_backoff() {
         let scheduler = Scheduler::default();

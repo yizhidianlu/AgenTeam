@@ -404,23 +404,32 @@ fn invalidates_catalog(status: StatusCode, body: &[u8]) -> bool {
     if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
         return false;
     }
-    let revoked = |code: &str| matches!(code.trim(),
-        "model_not_allowed" | "org_membership_revoked" | "org_gateway_disabled");
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-        return ["/error/code", "/error/type", "/code", "/error", "/error/message", "/message", ""]
-            .iter()
-            .filter_map(|path| value.pointer(path)?.as_str())
-            .any(revoked);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return std::str::from_utf8(body).is_ok_and(|code| code.trim() == "model_not_allowed");
+    };
+    // Hub LlmError::not_a_member uses a generic code for both removed
+    // memberships and disabled gateways. A bare 403 is not sufficient.
+    if status == StatusCode::FORBIDDEN
+        && value["error"]["code"] == "forbidden"
+        && value["error"]["message"] == "You are not a member of this organization"
+    {
+        return true;
     }
-    std::str::from_utf8(body).is_ok_and(revoked)
+    ["/error/code", "/error/type", "/code", "/error", "/error/message", "/message", ""]
+        .iter()
+        .filter_map(|path| value.pointer(path)?.as_str())
+        .any(|code| code.trim() == "model_not_allowed")
 }
 
-async fn upstream_response(upstream: reqwest::Response) -> Response {
+pub(crate) async fn upstream_response(
+    upstream: reqwest::Response,
+    notify: impl Fn(crate::hub_account::llm::Trigger),
+) -> Response {
     let status = upstream.status();
     // A quota rejection means the settings card's percentage is stale; refresh
     // the catalogue in the background (Rust throttles this).
     if status == StatusCode::TOO_MANY_REQUESTS && !crate::qa_sandbox::is_qa_sandbox() {
-        crate::hub_account::llm::spawn_sync();
+        notify(crate::hub_account::llm::Trigger::Normal);
     }
     let forwarded: Vec<(axum::http::HeaderName, HeaderValue)> = upstream
         .headers()
@@ -463,7 +472,7 @@ async fn upstream_response(upstream: reqwest::Response) -> Response {
         loop {
             let Some(chunk) = stream.next().await else {
                 if invalidates_catalog(status, &prefix) {
-                    crate::hub_account::llm::invalidate();
+                    notify(crate::hub_account::llm::Trigger::Force);
                 }
                 break;
             };
@@ -592,7 +601,7 @@ async fn proxy_inner(
             tokio::time::sleep(Duration::from_millis(200)).await;
             (base, token)
         }
-        Ok(response) => return upstream_response(response).await,
+        Ok(response) => return upstream_response(response, crate::hub_account::llm::spawn_refresh).await,
         Err(response) => return response,
     };
     let current = manager.status().await;
@@ -600,7 +609,7 @@ async fn proxy_inner(
         return anthropic_error(StatusCode::FORBIDDEN, "permission_error", "组织身份已变更");
     }
     match forward(&manager, &base, &token, request()).await {
-        Ok(response) => upstream_response(response).await,
+        Ok(response) => upstream_response(response, crate::hub_account::llm::spawn_refresh).await,
         Err(response) => response,
     }
 }
