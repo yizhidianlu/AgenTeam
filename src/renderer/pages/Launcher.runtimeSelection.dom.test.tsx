@@ -172,12 +172,28 @@ describe('Launcher runtime display', () => {
     setup();
   });
 
+  function setupExternalRuntime(runtime: 'antigravity' | 'claude-code' | 'codex') {
+    setup({ runtime, runtimePreference: { family: 'external', id: runtime }, providerId: undefined, model: undefined });
+  }
+
+  it.each(['builtin', 'claude-code', 'codex'] as const)(
+    'Antigravity main screen setup stays hidden for %s when the CLI is missing',
+    async runtime => {
+      if (runtime !== 'builtin') setupExternalRuntime(runtime);
+      await act(async () => { renderLauncher(); });
+      expect(mocks.invoke).toHaveBeenCalledWith('cmd_detect_runtimes');
+      expect(document.querySelector('[data-antigravity-cli-status]')).toBeNull();
+      expect(screen.queryByText(/Antigravity/i)).toBeNull();
+    },
+  );
+
   it.each([
     ['install', '未安装', '安装', '安装中…'],
     ['update', '需更新', '更新', '更新中…'],
     ['login', '未登录', '登录', '登录中…'],
   ])('Antigravity main screen offers %s without opening the picker', async (action, status, label, pendingLabel) => {
     await i18n.changeLanguage('zh-CN');
+    setupExternalRuntime('antigravity');
     const pending = Promise.withResolvers<void>();
     const detect = vi.fn(() => ({
       ...detections,
@@ -212,6 +228,7 @@ describe('Launcher runtime display', () => {
   });
 
   it('Antigravity main screen hides setup when ready', async () => {
+    setupExternalRuntime('antigravity');
     mocks.invoke.mockImplementation(async (command: string) => command === 'cmd_detect_runtimes'
       ? { ...detections, antigravity: { installed: true } } : []);
     const catalog = vi.fn(async () => ({ models: [{ value: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon' }] }));

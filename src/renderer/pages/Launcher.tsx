@@ -1569,7 +1569,8 @@ export default function Launcher({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]">
-      {launcherMode === 'chat' && !runtimeDetection.detecting && !runtimeDetection.detectionFailed && agySetup && (
+      {launcherMode === 'chat' && effectiveLauncherRuntime === 'antigravity'
+        && !runtimeDetection.detecting && !runtimeDetection.detectionFailed && agySetup && (
         <div data-antigravity-cli-status={agySetup.action}
           className="flex shrink-0 items-center justify-center gap-2 pt-2 text-xs text-[var(--ink-muted)]">
           <span>Antigravity CLI {tSettings(`providers.antigravityCli.${agySetup.status}`)}</span>
