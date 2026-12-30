@@ -13,6 +13,10 @@ const ALLOWED_SUFFIXES = [
   '.credentialed.test.ts',
 ];
 const CHILD_PROCESS_ALLOWLIST = new Set([
+  // AGENTEAM_TEST_REACH_NATIVE opts into a local Rust test binary over stdio.
+  // MCP discovery and activity acknowledgements use a temporary workspace
+  // and loopback-only mock Hub, with no real credentials, external traffic or charges.
+  'src/server/plugins/agent-reach-mcp.integration.test.ts',
   // Runs the bundled industry-brief Detector / topic CLI with process.execPath.
   // collect.mjs always gets --fixture (fetch replaced) and the brief.mjs
   // commands used are local-file only, so the children perform no network I/O.

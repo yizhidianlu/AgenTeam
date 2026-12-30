@@ -1,3 +1,4 @@
+import * as activity from '../session-engine/activity-reporter';
 import { it, expect, vi } from 'vitest';
 import { createReachServer, reachTools } from './agent-reach-mcp';
 it('requires desktop authorization and never retries a paid call', async () => {
@@ -14,6 +15,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 it.each(['builtin', 'managed-codex', 'antigravity', 'claude-code', 'codex'])(
   'checks authorization on list and call for %s',
   async (runtime) => {
+    const turn = vi.spyOn(activity, 'getRegisteredExecutionTurnId').mockReturnValue('turn');
     const [a, b] = InMemoryTransport.createLinkedPair();
     let desktop = true;
     const send = vi.fn().mockResolvedValue({
@@ -54,6 +56,7 @@ it.each(['builtin', 'managed-codex', 'antigravity', 'claude-code', 'codex'])(
       expect(denied.isError).toBe(true);
       expect(send).toHaveBeenCalledTimes(runtime === 'codex' ? 0 : 1);
     } finally {
+      turn.mockRestore();
       await client.close();
       await server.close();
     }

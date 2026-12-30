@@ -1,9 +1,10 @@
+import { materializePendingSessionConfig } from '@/api/sessionMaterialize';
 import { usePublishPlan } from '@/features/project-management/livePlans';
 import { antigravityToolTelemetryName } from '../../shared/antigravityToolTelemetry';
 import { perfMark } from '@/utils/perfMark';
 import { clearAskUserQuestionDraft } from '@/utils/askUserQuestionDraft';
 import { newDesktopSession } from '@/api/sessionHandoverClient';
-import { releaseTabSession } from '@/api/tauriClient';
+import { releaseTabSession, upgradeSessionId } from '@/api/tauriClient';
 import { transitionDesktopSession } from './desktopSessionTransition';
 import { LOG_SESSION_HEADER } from '../../shared/types/log';
 import { messageCompletionParams } from '@/analytics/conversation';
@@ -6856,6 +6857,7 @@ export default function TabProvider({
   // onSubmitted joins the composer handoff to the immediate local projection.
   // The returned promise remains the backend admission receipt for callers
   // such as startup recovery and async question replies.
+  const firstSendRef = useRef<{ cancelled: boolean } | null>(null);
   const sendMessage = useCallback(
     async (
       text: string,
@@ -6926,7 +6928,8 @@ export default function TabProvider({
       // Detect skill/slash command: /command at start of message (for analytics)
       const skillMatch = trimmed.match(/^\/([a-zA-Z][a-zA-Z0-9_-]*)/);
       const skill = skillMatch ? skillMatch[1] : null;
-      const sessionIdForSend = currentSessionIdRef.current ?? sessionId;
+      if (firstSendRef.current) return false;
+      let sessionIdForSend = currentSessionIdRef.current ?? sessionId;
       const releaseSendTransition = sessionIdForSend
         ? claimSessionOpeningTransition(sessionIdForSend)
         : null;
@@ -6945,6 +6948,69 @@ export default function TabProvider({
             ).surface,
           )
         : undefined;
+
+      const targetClaim: { release?: (() => void) | null } = {};
+      const firstSend = isTauri() && !isCron && birthOrigin?.kind === 'desktop'
+        && analyticsMetaRef.current.runtime === 'builtin' && sessionIdForSend?.startsWith('pending-tab-')
+        ? { cancelled: false } : null;
+      if (firstSend && sessionIdForSend) {
+        firstSendRef.current = firstSend;
+        const pendingSessionId = sessionIdForSend;
+        // Pin the transport for prepare and rollback even if the tab switches.
+        const postPending = createPostJson(tabId, { current: pendingSessionId });
+        const generation = sseRef.current?.getConnectionGeneration();
+        const current = () => isMountedRef.current && currentSessionIdRef.current === pendingSessionId
+          && sseRef.current?.getConnectionGeneration() === generation;
+        let migrated: string | undefined;
+        let admitted = false;
+        try {
+          const result = await materializePendingSessionConfig({
+            pendingSessionId, tabId, workspacePath: agentDir,
+            snapshotPatch: { model, reasoningEffort, permissionMode, providerRoute },
+            canCommit: () => !firstSend.cancelled && current(),
+            transport: {
+              postCurrent: body => postPending('/api/session/materialize', body.phase === 'prepare'
+                ? { ...body, firstSend: { sessionId: pendingSessionId, origin: birthOrigin } } : body),
+              upgradeSessionId: async (from, to, owner) => {
+                if (from === pendingSessionId) {
+                  if (firstSend.cancelled || !current()) return false;
+                  targetClaim.release = claimSessionOpeningTransition(to);
+                  if (!targetClaim.release) return false;
+                }
+                const upgraded = await upgradeSessionId(from, to, owner);
+                // Close may have tried to release the pending key during the
+                // upgrade. Release it again if rollback just restored it.
+                if (upgraded && to === pendingSessionId && !isMountedRef.current) {
+                  await releaseTabSession(to, owner);
+                }
+                return upgraded;
+              },
+            },
+          });
+          migrated = result.sessionId;
+          if (!current()) return false;
+          if (!await adoptMigratedSession(migrated, { sidecarAlreadyMigrated: true })) return false;
+          if (!isMountedRef.current || currentSessionIdRef.current !== migrated) return false;
+          migrated = undefined;
+          setSessionMeta(result.metadata);
+          if (firstSend.cancelled || sseRef.current?.getConnectionGeneration() !== generation) return false;
+          sessionIdForSend = result.sessionId;
+          admitted = true;
+        } catch (error) {
+          if (current() && !firstSend.cancelled) {
+            console.error('[TabProvider] first-send materialization failed', error);
+            setAgentError(appText('tabProvider.sendFailed'));
+          }
+          return false;
+        } finally {
+          if (!admitted) {
+            firstSendRef.current = null;
+            targetClaim.release?.();
+            releaseSendTransition?.();
+            if (migrated) await releaseTabSession(migrated, tabId).catch(console.warn);
+          }
+        }
+      }
 
       // Reset new session flag BEFORE sending - allow message replay to show user's message
       isNewSessionRef.current = false;
@@ -7244,6 +7310,8 @@ export default function TabProvider({
         })
         .finally(() => {
           inFlightDesktopSendIdsRef.current.delete(clientRequestId);
+          if (firstSend) firstSendRef.current = null;
+          targetClaim.release?.();
           releaseSendTransition?.();
         });
 
@@ -7252,11 +7320,12 @@ export default function TabProvider({
       return admission;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- postJson is stable
-    [tabId, sessionId, sidecarConfigDisposition, claimSessionOpeningTransition, setPendingDesktopMessages],
+    [tabId, sessionId, sidecarConfigDisposition, claimSessionOpeningTransition, setPendingDesktopMessages, agentDir, adoptMigratedSession, setAgentError],
   );
 
     // Stop receipt/transport timing never decides the turn outcome.
     const stopResponse = useCallback(async (): Promise<{ success: boolean; alreadyStopped: boolean }> => {
+        if (firstSendRef.current) firstSendRef.current.cancelled = true;
         if (stopTimeoutRef.current) clearTimeout(stopTimeoutRef.current);
         stopTimeoutRef.current = null;
         const targetId = currentSessionIdRef.current;

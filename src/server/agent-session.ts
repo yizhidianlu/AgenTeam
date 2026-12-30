@@ -4335,6 +4335,21 @@ function currentBuiltinReachServer(): McpServerDefinition | undefined {
   return reach?.runtime === 'builtin' ? reach.server : undefined;
 }
 
+// Capture the actual SDK launch map, not the workspace projection. The latter
+// may already contain a grant that arrived while the MCP map was being built.
+const prewarmReach = new WeakMap<Query, { product: string; server?: McpServerEntry }>();
+
+function staleDesktopPrewarm(query: Query): boolean {
+  const launch = prewarmReach.get(query);
+  if (!launch) return false;
+  if (launch.product !== getSessionId()) return true;
+  const desired = currentBuiltinReachServer();
+  const installed = launch.server;
+  if (!desired || !installed) return Boolean(desired) !== Boolean(installed);
+  return installed.type !== 'http' || installed.url !== desired.url
+    || installed.headers?.Authorization !== desired.headers?.Authorization;
+}
+
 // ===== Connector tool policy (connector catalog C3) =====
 // Marketplace connectors only. Classification / quarantine decisions are the
 // shared pure table (src/shared/connector-tool-policy.ts); the baseline is
@@ -6254,6 +6269,7 @@ export async function materializePendingDesktopSession(
     }>;
     origin?: SessionOrigin;
     birthSnapshot?: Partial<SessionMetadata>;
+    firstDesktopSend?: boolean;
   } = {},
 ): Promise<{ success: boolean; sessionId?: string; metadata?: SessionMetadata; error?: string; status?: number }> {
   const phase = request.phase ?? 'commit';
@@ -6261,6 +6277,10 @@ export async function materializePendingDesktopSession(
     return rollbackPendingProductSession(request.preparedSessionId);
   }
   if (phase === 'prepare') {
+    if (request.firstDesktopSend && (currentScenario.type !== 'desktop'
+      || !isLazySessionMaterializationAllowed() || getPendingDesktopMaterialization())) {
+      return { success: false, error: 'Desktop session is no longer pending', status: 409 };
+    }
     const result = await preparePendingProductSession(
       {
         snapshotPatch: request.snapshotPatch,
@@ -6270,7 +6290,7 @@ export async function materializePendingDesktopSession(
         hasActiveWork: getMessageCount() > 0 || queueHasQueuedOrInFlightWork(),
         createPreparedMetadata(priorSessionId) {
           const liveSdkSessionId = lifecycleState.systemInitInfo?.session_id;
-          const targetSessionId = !request.birthSnapshot && liveSdkSessionId && !isPendingSessionId(liveSdkSessionId)
+          const targetSessionId = !request.firstDesktopSend && !request.birthSnapshot && liveSdkSessionId && !isPendingSessionId(liveSdkSessionId)
             ? liveSdkSessionId
             : randomUUID();
           const reusingNativeSession = liveSdkSessionId === targetSessionId;
@@ -6285,6 +6305,7 @@ export async function materializePendingDesktopSession(
           return {
             targetSessionId,
             reusingNativeSession,
+            deferHistory: request.firstDesktopSend,
             snapshotKind,
             metadata: meta,
           };
@@ -9977,10 +9998,13 @@ export async function enqueueUserMessage(
       nextModel,
     });
 
-  if ((providerChanged || crossesProviderHistoryBoundary) && lifecycleState.query) {
+  const replacePrewarm = !isSessionBusy && lifecycleState.preWarming
+    && lifecycleState.query && staleDesktopPrewarm(lifecycleState.query);
+  if ((providerChanged || crossesProviderHistoryBoundary || replacePrewarm) && lifecycleState.query) {
     const fromLabel = configState.currentProviderEnv?.baseUrl ?? 'anthropic';
     const toLabel = effectiveProviderEnv?.baseUrl ?? 'anthropic';
-    if (isDebugMode) console.log(`[agent] provider/history changed from ${fromLabel} to ${toLabel}, restarting session`);
+    if (replacePrewarm) console.log('[agent] Reach binding changed, retiring pre-warmed Query');
+    else if (isDebugMode) console.log(`[agent] provider/history changed from ${fromLabel} to ${toLabel}, restarting session`);
 
     if (providerChanged) {
       // Update provider env BEFORE terminating so the new session picks it up
@@ -9992,8 +10016,14 @@ export async function enqueueUserMessage(
     abortPersistentSession();
     // Wait for the current session to fully terminate before proceeding
     // This prevents race conditions where old session continues processing
-    await awaitSessionTermination(10_000, 'enqueueUserMessage/providerChange');
+    await awaitSessionTermination(10_000, replacePrewarm
+      ? 'enqueueUserMessage/reachChange' : 'enqueueUserMessage/providerChange');
     setQuerySession(null);
+    if (replacePrewarm) {
+      setPreWarmInProgress(false);
+      setSystemInitInfo(null);
+      setSdkControlReady(false);
+    }
     setSessionProcessing(false);
     setSessionState('idle');
     // CRITICAL (v0.2.14 dogfood): the abort above set lifecycleState.abortRequested=true
@@ -10018,8 +10048,8 @@ export async function enqueueUserMessage(
     // during awaitSessionTermination is a legitimate rapid second send behind
     // this ticket. Do not drain that new work as if it belonged to the dead
     // provider session.
-    if (getTurnAdmissionTicket()?.queueId === queueId) {
-      console.log('[agent] provider/history restart preserving turn-mode admission queue');
+    if (replacePrewarm || getTurnAdmissionTicket()?.queueId === queueId) {
+      console.log('[agent] Query restart preserving admission queue');
     } else {
       drainQueueWithCancellation();
     }
@@ -13248,6 +13278,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       if (rewindInputGate) {
         rewoundQueryInputGates.set(activeQuery, rewindInputGate);
       }
+      if (preWarm && currentScenario.type === 'desktop'
+        && process.env.AGENTEAM_SIDECAR_ID?.startsWith('pending-tab-')) {
+        prewarmReach.set(activeQuery, { product: queryProductSessionId, server: sdkMcpServersInitial[REACH_ID] });
+      }
       const initialMcpFingerprint = sdkMcpMapFingerprint(sdkMcpServersInitial, initialMcpBuildFailures);
       setFrozenSdkMcpFingerprint(initialMcpFingerprint);
       const prewarmWindow = getMcpPrewarmWindowForMap(sdkMcpServersInitial);
@@ -15674,7 +15708,9 @@ async function* messageGenerator(
       }
       if (!isTurnInFlight()) {
         promptDrifted = JSON.stringify(await readBuiltinKnowledgeLibraries()) !== builtinKnowledgeScopeAtQuery
-          || await promptGuard.changed();
+          || await promptGuard.changed()
+          // Enqueue can race an unfinished pre-warm before it has a Query.
+          || (!!promotedQuery && staleDesktopPrewarm(promotedQuery));
       }
     } catch (error) {
       const admissionError = error instanceof Error ? error.message : String(error);
@@ -15754,6 +15790,7 @@ async function* messageGenerator(
       });
       continue;
     }
+    if (promotedQuery) prewarmReach.delete(promotedQuery);
     try {
       if (item.channelSnapshot === undefined) {
         const activeSnapshot = item.deliveryMode === 'realtime' ? peekPendingOutputOwner()?.sourceItem?.channelSnapshot : undefined;

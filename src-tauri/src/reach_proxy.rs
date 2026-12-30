@@ -371,37 +371,12 @@ fn desktop_turn(
     }
 }
 
-enum Caller {
-    Ready(String),
-    AwaitingAdoption(tokio::sync::watch::Receiver<()>),
-}
-
-async fn initial_caller(
-    state: &crate::sidecar::ManagedSidecarManager,
-    headers: &HeaderMap,
-    paid: bool,
-    born: fn(&str) -> bool,
-) -> Option<String> {
-    // The first SDK catalog can race the renderer's pending-tab adoption.
-    // Bound the entire wait, including unrelated rekeys. Never retry a paid action.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match caller(state, headers, paid, born)? {
-                Caller::Ready(turn) => return Some(turn),
-                Caller::AwaitingAdoption(mut changes) => changes.changed().await.ok()?,
-            }
-        }
-    })
-    .await
-    .ok()?
-}
-
 fn caller(
     state: &crate::sidecar::ManagedSidecarManager,
     headers: &HeaderMap,
     paid: bool,
     born: fn(&str) -> bool,
-) -> Option<Caller> {
+) -> Option<String> {
     let generation = crate::management_api::request_sidecar_generation(headers).ok()?;
     let sidecar = headers.get("x-agenteam-sidecar-id")?.to_str().ok()?;
     let session = headers.get("x-agenteam-session-id")?.to_str().ok()?;
@@ -417,22 +392,17 @@ fn caller(
         paid,
     )?;
     if source.product_session_id != session {
-        // Subscribe under the same lock as the lookup to avoid losing the rekey.
-        // On wake, resolve the same process generation and validate the exact target.
-        return (!paid && source.product_session_id.starts_with("pending-tab-"))
-            .then(|| Caller::AwaitingAdoption(manager.subscribe_session_rekeys()));
+        return None;
     }
     drop(manager);
-    born(session).then_some(Caller::Ready(turn))
+    born(session).then_some(turn)
 }
 
 async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Delivery> {
     let paid = action != "catalog";
     let state = crate::management_api::get_sidecar_state().ok_or(DENIED)?;
     let born = crate::session_visibility::session_born_on_desktop;
-    let turn = initial_caller(state, headers, paid, born)
-        .await
-        .ok_or(DENIED)?;
+    let turn = caller(state, headers, paid, born).ok_or(DENIED)?;
     let status = manager().map_err(|_| UNAVAILABLE)?.status().await;
     let team = input["team_id"].as_str().ok_or(DENIED)?;
     let base = status.base_url.ok_or(DENIED)?;
@@ -457,9 +427,12 @@ async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Del
             .ok_or(DENIED)?;
         return Ok((StatusCode::OK, json!({"actions":row["actions"]})));
     }
-    forward(status.generation, action, input, || {
-        matches!(caller(state, headers, true, born), Some(Caller::Ready(current)) if current == turn)
-    })
+    forward(
+        status.generation,
+        action,
+        input,
+        || matches!(caller(state, headers, true, born), Some(current) if current == turn),
+    )
     .await
 }
 
@@ -489,8 +462,66 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn first_tools_list_precedes_tab_upgrade() {
+    // Optional cross-process fixture for agent-reach-mcp.integration.test.ts.
+    // No listener, account, real process or paid backend. The JS test owns stdin.
+    #[test]
+    #[ignore = "run via AGENTEAM_TEST_REACH_NATIVE=<app_lib test executable>"]
+    fn reach_native_stdio() {
+        use crate::sidecar::{create_sidecar_manager, SidecarOwner};
+        let state = create_sidecar_manager();
+        let pending = "pending-tab-cold";
+        {
+            let mut manager = state.lock().unwrap();
+            manager.insert_test_ready_frontend_sidecar(
+                pending,
+                32001,
+                SidecarOwner::Tab("cold".into()),
+            );
+            println!(
+                "REACH {}",
+                json!({
+                    "generation": manager.generation_for(pending),
+                    "token": manager.test_activity_token(pending)
+                })
+            );
+        }
+        for line in std::io::stdin().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let mut headers = HeaderMap::new();
+            for key in [
+                "x-agenteam-sidecar-id",
+                "x-agenteam-sidecar-generation",
+                "x-agenteam-session-id",
+            ] {
+                if let Some(value) = request["headers"][key].as_str() {
+                    headers.insert(key, value.parse().unwrap());
+                }
+            }
+            let body = &request["body"];
+            let ok = match request["action"].as_str().unwrap() {
+                "upgrade" => state.lock().unwrap().upgrade_session_id_for_tab(
+                    pending,
+                    body["id"].as_str().unwrap(),
+                    "cold",
+                ),
+                "activity" => state.lock().unwrap().report_session_activity_with_context(
+                    &request["headers"]["x-agenteam-session-activity-token"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
+                    serde_json::from_value(body["activity"].clone()).unwrap(),
+                    serde_json::from_value(body["turnOrigin"].clone()).unwrap(),
+                    body["turnId"].as_str(),
+                ),
+                action => caller(&state, &headers, action != "catalog", |_| true).is_some(),
+            };
+            println!("REACH {}", json!({"ok":ok}));
+        }
+    }
+
+    #[test]
+    fn tab_upgrade_precedes_first_tools_list() {
         use crate::sidecar::{create_sidecar_manager, SidecarOwner};
         let state = create_sidecar_manager();
         let pending = "pending-tab-a";
@@ -510,29 +541,27 @@ mod tests {
         let born = |id: &str| id == "real";
         let mut forged = headers.clone();
         forged.insert("x-agenteam-session-id", "forged".parse().unwrap());
-        assert!(matches!(
-            caller(&state, &headers, false, born),
-            Some(Caller::AwaitingAdoption(_))
-        ));
+        assert!(caller(&state, &headers, false, born).is_none());
         assert!(caller(&state, &headers, true, born).is_none());
-        let (listed, rejected, upgraded) = tokio::join!(
-            biased;
-            initial_caller(&state, &headers, false, born),
-            initial_caller(&state, &forged, false, |_| true),
-            async { state.lock().unwrap().upgrade_session_id_for_tab(pending, "real", "tab-a") }
-        );
-        assert!(upgraded);
-        assert!(rejected.is_none());
+        {
+            let mut manager = state.lock().unwrap();
+            manager.insert_test_ready_frontend_sidecar(
+                "forged",
+                32003,
+                SidecarOwner::Tab("tab-b".into()),
+            );
+            assert!(manager.upgrade_session_id_for_tab(pending, "real", "tab-a"));
+        }
+        assert!(caller(&state, &forged, false, |_| true).is_none());
+        let listed = caller(&state, &headers, false, born);
         assert_eq!(
             listed,
             Some(String::new()),
             "first tools/list must see the adopted tab"
         );
-        assert_eq!(initial_caller(&state, &headers, false, born).await, listed);
-        assert!(initial_caller(&state, &headers, false, |_| false)
-            .await
-            .is_none());
-        assert!(initial_caller(&state, &headers, true, born).await.is_none());
+        assert_eq!(caller(&state, &headers, false, born), listed);
+        assert!(caller(&state, &headers, false, |_| false).is_none());
+        assert!(caller(&state, &headers, true, born).is_none());
         let token = state.lock().unwrap().test_activity_token("real");
         assert!(state.lock().unwrap().report_session_activity_with_context(
             &token,
@@ -541,24 +570,18 @@ mod tests {
             Some("desktop-turn"),
         ));
         assert_eq!(
-            initial_caller(&state, &headers, true, born)
-                .await
-                .as_deref(),
+            caller(&state, &headers, true, born).as_deref(),
             Some("desktop-turn")
         );
         headers.insert("x-agenteam-sidecar-generation", (generation + 1).into());
-        assert!(initial_caller(&state, &headers, false, born)
-            .await
-            .is_none());
+        assert!(caller(&state, &headers, false, born).is_none());
         headers.insert("x-agenteam-sidecar-generation", generation.into());
         headers.insert("x-agenteam-session-id", "forged".parse().unwrap());
-        assert!(initial_caller(&state, &headers, false, |_| true)
-            .await
-            .is_none());
+        assert!(caller(&state, &headers, false, |_| true).is_none());
     }
 
-    #[tokio::test]
-    async fn unadopted_tab_times_out_without_binding_the_requested_session() {
+    #[test]
+    fn unadopted_tab_cannot_claim_the_requested_session() {
         use crate::sidecar::{create_sidecar_manager, SidecarOwner};
         let state = create_sidecar_manager();
         let pending = "pending-tab-timeout";
@@ -575,12 +598,7 @@ mod tests {
         headers.insert("x-agenteam-sidecar-id", pending.parse().unwrap());
         headers.insert("x-agenteam-sidecar-generation", generation.into());
         headers.insert("x-agenteam-session-id", "unverified".parse().unwrap());
-        let result = tokio::time::timeout(
-            Duration::from_secs(4),
-            initial_caller(&state, &headers, false, |_| true),
-        )
-        .await
-        .expect("catalog wait must be bounded");
+        let result = caller(&state, &headers, false, |_| true);
         assert!(result.is_none());
         assert_eq!(
             state.lock().unwrap().generation_for(pending),

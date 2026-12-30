@@ -1,3 +1,4 @@
+import { normalizeSessionOrigin } from '../../shared/session-origin';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { normalizeOfficialToolIds } from '../../shared/official-tools';
 import { getSessionEngine } from '../session-engine';
@@ -165,6 +166,7 @@ export async function handleSessionConfigRoute(
         workspacePath?: string;
         phase?: 'prepare' | 'commit' | 'rollback';
         preparedSessionId?: string;
+        firstSend?: { sessionId: string; origin: unknown };
         snapshotPatch?: SessionEngineSnapshotMaterializePatch;
       };
       if (!payload?.workspacePath || typeof payload.workspacePath !== 'string') {
@@ -186,7 +188,23 @@ export async function handleSessionConfigRoute(
           return jsonResponse({ success: false, error: `Invalid permissionMode '${requestedPermissionMode}' for ${identity.runtimeSource ?? identity.runtime}` }, 400);
         }
       }
+      const first = payload.firstSend;
+      const origin = normalizeSessionOrigin(first?.origin);
+      if (first) {
+        // Rust starts pending tabs without --session-id. The engine already
+        // has an unindexed UUID, while the process retains its bootstrap key.
+        const ctx = getSessionEngine().getCurrentSessionContext();
+        if (payload.phase !== 'prepare' || ctx.runtime !== 'builtin'
+          || process.env.AGENTEAM_SIDECAR_ROLE !== 'session'
+          || !process.env.AGENTEAM_SIDECAR_ID?.startsWith('pending-tab-')
+          || process.env.AGENTEAM_SIDECAR_ID !== first.sessionId
+          || ctx.workspacePath !== payload.workspacePath || origin?.kind !== 'desktop'
+          || ctx.sessionMeta) {
+          return jsonResponse({ success: false, error: 'Invalid desktop first send' }, 409);
+        }
+      }
       const result = await getSessionEngine().materializePendingDesktopSession({
+        ...(first ? { origin, firstDesktopSend: true } : {}),
         workspacePath: payload.workspacePath,
         phase: payload.phase,
         preparedSessionId: payload.preparedSessionId,

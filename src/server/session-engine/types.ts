@@ -470,6 +470,7 @@ export interface SessionEngine {
     origin?: SessionOrigin;
     /** Server-validated creation snapshot; never accepted by the materialize HTTP route. */
     birthSnapshot?: Partial<SessionMetadata>;
+    firstDesktopSend?: boolean;
   }): Promise<SessionEngineMaterializePendingResult>;
   freezeCurrentSessionForImDetach(options?: {
     metadataBirthPending?: boolean;

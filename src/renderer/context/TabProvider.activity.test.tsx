@@ -115,6 +115,7 @@ vi.mock('@/utils/frontendLogger', () => ({
 }));
 
 vi.mock('@/api/tauriClient', () => ({
+  upgradeSessionId: vi.fn(async () => true),
   releaseTabSession: vi.fn(async () => false),
   getTabServerUrl: vi.fn(async () => 'http://127.0.0.1:1234'),
   sessionSidecarFetch: vi.fn(async (
@@ -515,6 +516,51 @@ describe('TabProvider session activity ownership', () => {
     tauriHarness.proxyFetch.mockRejectedValue(new Error('Unexpected proxyFetch call'));
     tauriHarness.isTauri = false;
     tauriHarness.listeners.clear();
+  });
+
+  it.each(['stop', 'close', 'reconnect'])('rolls back a first send interrupted by %s', async action => {
+    tauriHarness.isTauri = true;
+    const events: string[] = [];
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    tauriHarness.proxyFetch.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.endsWith('/api/session/materialize')) events.push(body.phase);
+      if (url.endsWith('/chat/send')) events.push('send');
+      if (body.phase === 'prepare') await gate;
+      return Response.json({ success: true, sessionId: 'real', metadata: { id: 'real' } });
+    });
+    const view = render(<TabProvider tabId="tab-first" agentDir="/tmp/workspace" sessionId="pending-tab-first"
+      claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).toBeTruthy());
+    fireEvent.click(screen.getByText('send message'));
+    await waitFor(() => expect(events).toEqual(['prepare']));
+    if (action === 'close') view.unmount();
+    if (action === 'stop') fireEvent.click(screen.getByText('stop response'));
+    if (action === 'reconnect') sseHarness.state.generation++;
+    resume();
+    await waitFor(() => expect(events).toEqual(['prepare', 'rollback']));
+  });
+
+  it('binds once before system_init and first send even on double click', async () => {
+    tauriHarness.isTauri = true;
+    const events: string[] = [];
+    const metadata = { id: 'real', runtime: 'builtin', agentDir: '/tmp/workspace' };
+    tauriHarness.proxyFetch.mockImplementation(async (url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (url.endsWith('/api/session/materialize')) events.push(body.phase);
+      if (url.endsWith('/chat/send')) events.push('send:' + body.sessionId);
+      return Response.json({ success: true, sessionId: 'real', metadata });
+    });
+    render(<TabProvider tabId="tab-first" agentDir="/tmp/workspace" sessionId="pending-tab-first"
+      onSessionIdChange={async id => { events.push('adopt:' + id); return true; }}
+      claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).toBeTruthy());
+    const button = screen.getByText('send message');
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(events).toContain('send:real'));
+    expect(events).toEqual(['prepare', 'commit', 'adopt:real', 'send:real']);
   });
 
   it.each([

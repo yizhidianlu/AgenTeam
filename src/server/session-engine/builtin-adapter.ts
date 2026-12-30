@@ -991,6 +991,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         snapshotPatch: request.snapshotPatch,
         origin: request.origin,
         birthSnapshot: request.birthSnapshot,
+        firstDesktopSend: request.firstDesktopSend,
       });
     },
 
