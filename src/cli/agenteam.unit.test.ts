@@ -2151,15 +2151,21 @@ describe('agenteam CLI Goal file inputs', () => {
 
       const target = join(workspace, 'target.txt');
       const link = join(workspace, 'link.txt');
-      writeFileSync(target, 'target', 'utf8');
-      symlinkSync(target, link);
+      if (process.platform === 'win32') {
+        // Directory junctions exercise the same lstat guard without SeCreateSymbolicLinkPrivilege.
+        mkdirSync(target);
+        symlinkSync(target, link, 'junction');
+      } else {
+        writeFileSync(target, 'target', 'utf8');
+        symlinkSync(target, link);
+      }
       expect(() => readWorkspaceTextFile(link, workspace)).toThrow(/symlink/);
 
       const oversized = join(workspace, 'oversized.txt');
       writeFileSync(oversized, 'x'.repeat(1024 * 1024 + 1), 'utf8');
       expect(() => readWorkspaceTextFile(oversized, workspace)).toThrow(/exceeds/);
 
-      const nul = join(workspace, 'nul.txt');
+      const nul = join(workspace, 'embedded-nul.txt');
       writeFileSync(nul, 'before\0after', 'utf8');
       expect(() => readWorkspaceTextFile(nul, workspace)).toThrow(/NUL/);
     } finally {
@@ -3354,6 +3360,57 @@ describe('agent channel reconnect CLI contracts (#163)', () => {
       printResult('agent', 'channel', response, true);
       expect(JSON.parse(String(log.mock.calls.at(-1)?.[0]))).toEqual(response);
     } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+describe('agent channel invocation (#178)', () => {
+  function parse(command: string) {
+    const { positional, flags } = parseArgs(command.split(' '));
+    expect(validateInternalCliInvocation(positional, flags)).toBeUndefined();
+    expect(validateCliCommand(positional, !!flags.help)).toBeUndefined();
+    return { positional, flags };
+  }
+
+  it('accepts internal agent list network filtering', () => {
+    const { flags } = parse('agent list --network test');
+    expect(buildRequestBody('agent', 'list', [], flags)).toMatchObject({ network: 'test' });
+  });
+
+  it.each(['reconnect', 'restart', 'remove', 'list', 'add'])('validates %s before request construction', verb => {
+    const pair = !['list', 'add'].includes(verb);
+    const suffix = verb === 'add' ? ' --type telegram' : '';
+    parse(`agent channel ${verb} --help`);
+    for (const args of pair ? ['a1 c1', '--agent a1 --channel c1', '--agent-id a1 --channel-id c1']
+      : ['a1', '--agent a1', '--agent-id a1']) {
+      const { positional, flags } = parse(`agent channel ${verb} ${args}${suffix} --json`);
+      expect(buildRequestBody('agent', 'channel', positional.slice(2), flags)).toEqual({
+        agentId: 'a1', ...(pair ? { channelId: 'c1' } : {}),
+        ...(verb === 'add' ? { channel: { type: 'telegram' } } : {}),
+      });
+    }
+  });
+
+  it.each([
+    ['reconnect', 'reconnect <agent-id> <channel-id>'],
+    ['restart a1', 'restart a1 <channel-id>'],
+    ['reconnect --agent a1', 'reconnect --agent a1 --channel <channel-id>'],
+    ['remove --channel c1', 'remove --agent <agent-id> --channel c1'],
+    ['list', 'list <agent-id>'],
+    ['add', 'add <agent-id> --type <type>'],
+  ])('suggests a valid replacement for %s', (args, expected) => {
+    const { positional, flags } = parse(`agent channel ${args} --json`);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const exit = vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit:${code}`); });
+    try {
+      expect(() => buildRequestBody('agent', 'channel', positional.slice(2), flags)).toThrow('exit:1');
+      const error = JSON.parse(String(log.mock.calls[0]?.[0]));
+      expect(error).toMatchObject({ code: 'ARGUMENT_REQUIRED', suggestedCommand: `agenteam agent channel ${expected}` });
+      const retry = parse(error.suggestedCommand.slice('agenteam '.length));
+      expect(buildRequestBody('agent', 'channel', retry.positional.slice(2), retry.flags)).toBeDefined();
+    } finally {
+      exit.mockRestore();
       log.mockRestore();
     }
   });

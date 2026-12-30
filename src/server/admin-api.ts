@@ -243,6 +243,28 @@ async function sidecarSelf(
   }
 }
 
+// readLoopbackJson wraps non-2xx bodies in a bounded diagnostic. Decode only
+// complete Management API errors, leaving plain text and truncated bodies intact.
+function managementFailureFields(resp: Record<string, unknown>): Record<string, unknown> {
+  const match = typeof resp.error === 'string'
+    && /^Management API ([45]\d\d)(?: [^:\r\n]+)?: (\{[\s\S]*\})$/u.exec(resp.error);
+  if (!match) return resp;
+  try {
+    const body = JSON.parse(match[2]);
+    if (body?.ok !== false || (typeof body.reason !== 'string' && typeof body.code !== 'string')) return resp;
+    return {
+      ...resp,
+      httpStatus: Number(match[1]),
+      reason: body.reason ?? resp.reason,
+      code: body.code ?? resp.code,
+      retryable: body.retryable ?? resp.retryable,
+      error: typeof body.error === 'string' ? body.error : resp.error,
+    };
+  } catch {
+    return resp;
+  }
+}
+
 /**
  * Build an AdminResponse error from a Management API failure, preserving any
  * `recoveryHint` the helper attached (currently: unreachable-backend cases).
@@ -257,6 +279,7 @@ function mgmtError(
   resp: Record<string, unknown>,
   fallbackMsg: string,
 ): AdminResponse {
+  resp = managementFailureFields(resp);
   if (typeof resp.error === 'string' && resp.error.trim().startsWith('{')) {
     try {
       const parsed: unknown = JSON.parse(resp.error);
@@ -277,6 +300,11 @@ function mgmtError(
     response.taskId = resp.taskId;
   }
   if (typeof resp.retryable === 'boolean') response.retryable = resp.retryable;
+  if (typeof resp.httpStatus === 'number') {
+    response.httpStatus = resp.httpStatus;
+    response.retryable ??= [502, 503].includes(resp.httpStatus);
+  }
+  if (!response.code && response.reason && response.httpStatus) response.code = response.reason.toUpperCase();
   const hint = resp.recoveryHint;
   if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
     response.recoveryHint = hint as RecoveryHint;
@@ -298,6 +326,7 @@ function wrapMgmtResponse(mgmt: Record<string, unknown>): AdminResponse {
 // ---------------------------------------------------------------------------
 
 interface AdminResponse<T = unknown> {
+  httpStatus?: number;
   reason?: string;
   stage?: string;
   traceId?: string;
@@ -2645,7 +2674,9 @@ export async function handleAgentChannelReconnect(payload: {
     { timeoutMs: AGENT_LIFECYCLE_LOOPBACK_TIMEOUT_MS },
   );
   if (resp.ok !== true) {
-    return mgmtError(resp, 'Failed to reconnect Agent channel');
+    const failure = mgmtError(resp, 'Failed to reconnect Agent channel');
+    if (!failure.code && failure.reason) failure.code = failure.reason.toUpperCase();
+    return failure;
   }
   const { ok: _ok, ...data } = resp;
   return {
@@ -4671,13 +4702,13 @@ Management:
                                   sync the Project mirror and live channels
   runtime-status                  Runtime drift status across agents
   channel list <agent-id>           List channels
-  channel add <agent-id>            Add a channel
+  channel add <agent-id> --type <type>   Add a channel
   channel remove <a-id> <ch-id>     Remove a channel
   channel reconnect <a-id> <ch-id>  Losslessly reconnect a channel (alias: restart)
 
 Options for 'channel add':
   --type        telegram | feishu | dingtalk (required)
-  --token       Bot token (for telegram)
+  --bot-token   Bot token (for telegram)
   --app-id      App ID (for feishu/dingtalk)
   --app-secret  App Secret (for feishu/dingtalk)
 
@@ -4747,15 +4778,15 @@ Usage: agenteam agent channel <subcommand> [options]
 
 Subcommands:
   list <agent-id>                       List configured channels
-  add <agent-id>                        Add a new channel
+  add <agent-id> --type <type>          Add a new channel
   remove <agent-id> <channel-id>        Remove a channel and stop its runtime
   reconnect <agent-id> <channel-id>     Losslessly stop and restart one enabled channel
                                         (alias: restart; preserves config, credentials,
                                         session bindings, and openclaw-state/)
 
-Options for 'reconnect' (alias: 'restart'):
-  --agent <agent-id>                    Agent ID (alternative to 1st positional arg)
-  --channel <channel-id>                Channel ID (alternative to 2nd positional arg)
+Options:
+  --agent <agent-id>                    Agent ID (alias: --agent-id, all subcommands)
+  --channel <channel-id>                Channel ID (alias: --channel-id, remove/reconnect/restart)
   --json                                Print structured JSON result
 
 Examples:
