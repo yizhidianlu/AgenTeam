@@ -547,8 +547,6 @@ pub struct SidecarManager {
     /// `Lagged` subscribers do a full reconciliation sweep against
     /// `live_sidecar_set()`.
     pub(super) stop_events: tokio::sync::broadcast::Sender<(String, u64)>,
-    // Wake pending desktop handshakes after adoption. A wakeup carries no authority.
-    session_rekeys: tokio::sync::watch::Sender<()>,
     /// Broadcast sender — fires `(session_id, generation)` only when a removal
     /// is *terminal* (no owners remained at the moment of removal). This is the
     /// signal the renderer needs: distinguishes "voluntary release / shutdown /
@@ -595,7 +593,6 @@ impl SidecarManager {
             instance_counter: AtomicU64::new(1),
             recovery_counter: AtomicU64::new(1),
             stop_events,
-            session_rekeys: tokio::sync::watch::channel(()).0,
             terminal_events,
             external_cli_pgids: HashMap::new(),
         }
@@ -718,10 +715,6 @@ impl SidecarManager {
         let id = &self.sidecars.get(session)?.management_id;
         self.resolve_session_process_source(id, generation)
             .filter(|s| s.product_session_id == session)
-    }
-
-    pub(crate) fn subscribe_session_rekeys(&self) -> tokio::sync::watch::Receiver<()> {
-        self.session_rekeys.subscribe()
     }
 
     /// Resolve the logical Session and workspace owned by one exact live
@@ -3058,9 +3051,7 @@ impl SidecarManager {
             upgraded = true;
         }
 
-        if upgraded {
-            self.session_rekeys.send_replace(());
-        } else {
+        if !upgraded {
             ulog_debug!(
                 "[sidecar] No entries found for session {} to upgrade",
                 old_session_id

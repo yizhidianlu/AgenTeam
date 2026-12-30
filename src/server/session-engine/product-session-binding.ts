@@ -31,6 +31,7 @@ export type PendingProductSessionMaterialization = {
   targetSessionId: string;
   reusingNativeSession: boolean;
   snapshotKind: string;
+  deferHistory?: boolean;
 };
 
 export type ProductSessionMaterializationResult = {
@@ -226,6 +227,7 @@ export async function preparePendingProductSession(
       targetSessionId: string;
       reusingNativeSession: boolean;
       snapshotKind: string;
+      deferHistory?: boolean;
       metadata: SessionMetadata;
     };
   },
@@ -312,6 +314,7 @@ export async function preparePendingProductSession(
     targetSessionId: prepared.targetSessionId,
     reusingNativeSession: prepared.reusingNativeSession,
     snapshotKind: prepared.snapshotKind,
+    deferHistory: prepared.deferHistory,
   };
   return { success: true, sessionId: prepared.targetSessionId, metadata: prepared.metadata };
 }
@@ -337,7 +340,7 @@ export async function commitPendingProductSession(options: {
       : null;
     if (
       metadata
-      && metadata.materializationState !== 'prepared'
+      && (metadata.materializationState !== 'prepared' || !metadata.materializationSourceSessionId)
       && (!options.preparedSessionId || options.preparedSessionId === currentProductSessionId)
     ) {
       return { success: true, sessionId: currentProductSessionId, metadata };
@@ -392,7 +395,9 @@ export async function commitPendingProductSession(options: {
   const committedMetadata = await updateSessionMetadataForBinding(
     prepared.targetSessionId,
     {
-      materializationState: undefined,
+      // Ownership commits now. First-send history stays invisible until the
+      // existing first-user admission claim clears the prepared marker.
+      materializationState: prepared.deferHistory ? 'prepared' : undefined,
       materializationSourceSessionId: undefined,
     },
     current => preparedMaterializationOwnsMetadata(prepared, current),

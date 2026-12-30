@@ -27,6 +27,18 @@ function makeTransport() {
 }
 
 describe('materializePendingSessionConfig', () => {
+  it('reverses the Rust upgrade when the tab closes before commit', async () => {
+    const transport = makeTransport();
+    await expect(materializePendingSessionConfig({
+      pendingSessionId: 'pending-tab-a', tabId: 'tab-a', workspacePath: '/tmp/workspace',
+      snapshotPatch: {}, transport, canCommit: () => false,
+    })).rejects.toThrow('Session changed');
+    expect(transport.postForSession.mock.calls.map(([, body]) => body.phase)).toEqual(['rollback']);
+    expect(transport.upgradeSessionId.mock.calls).toEqual([
+      ['pending-tab-a', 'real-session', 'tab-a'], ['real-session', 'pending-tab-a', 'tab-a'],
+    ]);
+  });
+
   it('confirms an already committed binding after a lost acknowledgement without reverting Rust', async () => {
     const transport = makeTransport();
     transport.postForSession.mockRejectedValueOnce(new Error('ack lost'));

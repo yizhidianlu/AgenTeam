@@ -1,3 +1,4 @@
+import { flushPendingSessionActivityReports, getRegisteredExecutionTurnId } from '../session-engine/activity-reporter';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import type { SessionEngineCurrentContext } from '../session-engine/types';
 import { managementRequestHeaders } from '../utils/management-api-client';
@@ -125,8 +126,21 @@ export function createReachServer(
     ),
   }));
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const tool = (await current()).find((t) => t.name === request.params.name);
-    const text = tool ? await tool.call(request.params.arguments) : denied;
+    const turn = getRegisteredExecutionTurnId();
+    let text: string = denied;
+    try {
+      await flushPendingSessionActivityReports();
+      if (turn && turn === getRegisteredExecutionTurnId()) {
+        const tool = (await current()).find((t) => t.name === request.params.name);
+        if (tool) {
+          // Discovery is asynchronous. Reconfirm before spending, never retry the action.
+          await flushPendingSessionActivityReports();
+          if (turn === getRegisteredExecutionTurnId()) text = await tool.call(request.params.arguments);
+        }
+      }
+    } catch {
+      // An unavailable reporter cannot authorize discovery or dispatch.
+    }
     return {
       isError: !text.startsWith('不可信外部文本'),
       content: [{ type: 'text', text }],

@@ -52,6 +52,7 @@ export async function materializePendingSessionConfig(params: {
     workspacePath: string;
     snapshotPatch: SessionSnapshotPatch;
     transport: MaterializeTransport;
+    canCommit?: () => boolean;
 }): Promise<{ sessionId: string; metadata: SessionMetadata }> {
     const postCurrent = params.transport.postCurrent;
     const postForSession = params.transport.postForSession
@@ -63,7 +64,7 @@ export async function materializePendingSessionConfig(params: {
         phase: 'prepare',
         snapshotPatch: params.snapshotPatch,
     });
-    if (!prepare?.success || !prepare.sessionId || !prepare.metadata) {
+    if (!prepare?.success || !prepare.sessionId || prepare.metadata?.id !== prepare.sessionId) {
         throw new Error(prepare?.error ?? 'Failed to prepare pending session materialization.');
     }
 
@@ -73,22 +74,18 @@ export async function materializePendingSessionConfig(params: {
     try {
         rustUpgraded = await upgradeSessionId(params.pendingSessionId, preparedSessionId, params.tabId);
         if (!rustUpgraded) {
-            await postCurrent({
-                workspacePath: params.workspacePath,
-                phase: 'rollback',
-                preparedSessionId,
-            }).catch((rollbackError) => {
-                console.warn('[sessionMaterialize] rollback after Rust upgrade failure failed:', rollbackError);
-            });
             throw new Error(`Failed to upgrade sidecar session id ${params.pendingSessionId} -> ${preparedSessionId}.`);
         }
 
+        if (params.canCommit && !params.canCommit()) {
+            throw new Error('Session changed before materialization commit.');
+        }
         const commit = await postForSession(preparedSessionId, {
             workspacePath: params.workspacePath,
             phase: 'commit',
             preparedSessionId,
         });
-        if (!commit?.success || !commit.sessionId || !commit.metadata) {
+        if (!commit?.success || commit.sessionId !== preparedSessionId || commit.metadata?.id !== preparedSessionId) {
             throw new Error(commit?.error ?? 'Failed to commit pending session materialization.');
         }
         committed = true;
@@ -118,7 +115,7 @@ export async function materializePendingSessionConfig(params: {
                         phase: 'commit',
                         preparedSessionId,
                     }).catch(() => null);
-                    if (confirmed?.success && confirmed.sessionId && confirmed.metadata) {
+                    if (confirmed?.success && confirmed.sessionId === preparedSessionId && confirmed.metadata?.id === preparedSessionId) {
                         return { sessionId: confirmed.sessionId, metadata: confirmed.metadata };
                     }
                 }

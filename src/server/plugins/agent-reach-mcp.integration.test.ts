@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import {
   beforeAll,
   afterAll,
@@ -90,6 +94,7 @@ it('excludes system, IM, cron and unowned sessions', () => {
   expect(servers({ cronTaskId: 'task' })).toEqual([]);
   expect(servers({ origin: undefined })).toEqual([]);
 });
+import * as activity from '../session-engine/activity-reporter';
 import { handleReachMcp } from './agent-reach-mcp';
 import { projectManagedCodexMcpLaunchConfig } from '../runtimes/managed-codex/extensions/mcp-launch-projection';
 import { classifySidecarRequest } from '../sidecar-composition';
@@ -184,7 +189,25 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
           name: 'reach_search',
           arguments: { query: 'example' },
         });
-      const reply = await handleReachMcp(call(), ctx);
+      const turn = vi.spyOn(activity, 'getRegisteredExecutionTurnId').mockReturnValue('desktop-turn');
+      const flush = vi.spyOn(activity, 'flushPendingSessionActivityReports');
+      const countBefore = send.mock.calls.length;
+      flush.mockRejectedValueOnce(new Error('unconfirmed'));
+      const refused = await handleReachMcp(call(), ctx);
+      expect((await refused.json()).result.isError).toBe(true);
+      expect(send).toHaveBeenCalledTimes(countBefore);
+      flush.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('lost after catalog'));
+      expect((await (await handleReachMcp(call(), ctx)).json()).result.isError).toBe(true);
+      expect(send.mock.calls.slice(countBefore).map(([url]) => url.split('/').at(-1))).toEqual(['catalog']);
+      const afterRediscovery = send.mock.calls.length;
+      let acknowledge!: () => void;
+      flush.mockImplementationOnce(() => new Promise<void>(resolve => { acknowledge = resolve; }));
+      const waiting = handleReachMcp(call(), ctx);
+      await vi.waitFor(() => expect(acknowledge).toBeDefined());
+      expect(send).toHaveBeenCalledTimes(afterRediscovery);
+      acknowledge();
+      const reply = await waiting;
+      flush.mockRestore();
       expect((await reply.json()).result.content[0].text).toContain('external');
       expect(
         send.mock.calls.filter(([url]) => url.endsWith('/search')),
@@ -197,6 +220,7 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
         ctx,
       );
       expect((await read.json()).result.content[0].text).toContain('external');
+      turn.mockRestore();
       const count = send.mock.calls.length;
       writeFileSync(join(dir, 'hub', 'reach-' + key('*')), '');
       expect((await handleReachMcp(call(), ctx)).status).toBe(403);
@@ -317,3 +341,174 @@ describe('builtin first query', () => {
     },
   );
 });
+
+it('binds an unindexed builtin UUID before SDK discovery and hides it until admission', async () => {
+  const pending = 'pending-tab-cold';
+  vi.stubEnv('AGENTEAM_SIDECAR_ID', pending);
+  vi.resetModules();
+  const { setSidecarPort: setPort } = await import('../session-core/sidecar-port');
+  setPort(11222);
+  const agent = await import('../agent-session');
+  const sessions = await import('../SessionStore');
+  const { handleSessionConfigRoute } = await import('../routes/session-config');
+  const path = '/api/session/materialize';
+  const post = async (body: object) => {
+    const response = await handleSessionConfigRoute(path, new Request('http://localhost' + path, {
+      method: 'POST', body: JSON.stringify({ workspacePath: dir, ...body }),
+    }));
+    return response!.json();
+  };
+  await agent.initializeAgent(dir, null, undefined, { preWarmDisabled: true });
+  const initial = agent.getSessionId();
+  expect(initial).not.toBe(pending);
+  expect((await agent._buildSdkMcpServersForTest(initial)).servers[REACH_ID]).toBeUndefined();
+  for (const firstSend of [
+    { sessionId: 'pending-tab-other', origin: meta.origin },
+    { sessionId: pending, origin: { kind: 'automation', surface: 'cron' } },
+  ]) expect((await post({ phase: 'prepare', firstSend })).success).toBe(false);
+  const prepared = await post({
+    phase: 'prepare', firstSend: { sessionId: pending, origin: meta.origin },
+    snapshotPatch: { model: 'test-model', reasoningEffort: 'high', permissionMode: 'plan' },
+  });
+  expect(prepared).toMatchObject({ success: true });
+  const id = prepared.sessionId;
+  expect(id).not.toBe(initial);
+  const commit = () => post({ phase: 'commit', preparedSessionId: id });
+  expect(await commit()).toMatchObject({ success: true, sessionId: id });
+  expect(await commit()).toMatchObject({ success: true, sessionId: id });
+  expect(agent.getSessionId()).toBe(id);
+  const row = sessions.getSessionMetadata(id)!;
+  expect(row).toMatchObject({ origin: meta.origin, model: 'test-model', reasoningEffort: 'high', permissionMode: 'plan' });
+  expect(sessions.isHistoryVisibleSession(row)).toBe(false);
+  expect((await agent._buildSdkMcpServersForTest(id)).servers[REACH_ID]).toBeDefined();
+  expect(await agent.claimPreparedMaterializationForTurnAdmission('hello', meta.origin)).toBe(true);
+  expect(sessions.isHistoryVisibleSession(sessions.getSessionMetadata(id)!)).toBe(true);
+  await sessions.releaseSessionTranscriptForBinding(id);
+  setPort(0);
+}, 60000);
+
+// Opt in with the Cargo app_lib test executable (with the Windows CI manifest).
+// Rust owns the binding and authorization. Only Hub responses and model input
+// are deterministic. No system_init, manual reset to a real ID or rekey timer.
+it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately paid call through the native manager', async () => {
+  const child = spawn(process.env.AGENTEAM_TEST_REACH_NATIVE!, [
+    'reach_native_stdio', '--ignored', '--nocapture',
+  ], { windowsHide: true });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function receive() {
+    for (;;) {
+      const line = await lines.next();
+      if (line.done) throw new Error('Native fixture closed');
+      const marker = line.value.indexOf('REACH {');
+      if (marker >= 0) return JSON.parse(line.value.slice(marker + 6));
+    }
+  }
+  const native = async (action: string, body: unknown, headers = {}) => {
+    child.stdin.write(JSON.stringify({ action, body, headers }) + '\n');
+    return (await receive()).ok === true;
+  };
+  const events: string[] = [];
+  let ack!: () => void;
+  const gate = new Promise<void>(resolve => { ack = resolve; });
+  let mcp!: (request: Request) => Promise<Response>;
+  const http = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    const action = req.url!.split('/').at(-1)!;
+    if (action === 'mcp') {
+      const response = await mcp(new Request('http://' + req.headers.host + req.url, {
+        method: 'POST', headers: req.headers as Record<string, string>, body,
+      }));
+      res.writeHead(response.status, { 'content-type': 'application/json' });
+      res.end(await response.text());
+      return;
+    }
+    events.push(action);
+    if (action === 'activity') await gate;
+    const ok = await native(action, JSON.parse(body), req.headers);
+    res.writeHead(ok ? 200 : 403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok, actions: ['search'], status: 'success', replayed: false, data: { text: 'fixture' } }));
+  });
+  try {
+    http.listen(0, '127.0.0.1');
+    await once(http, 'listening');
+    const port = (http.address() as import('node:net').AddressInfo).port;
+    const { generation, token } = await receive();
+    const pending = 'pending-tab-cold';
+    vi.stubEnv('AGENTEAM_SIDECAR_ID', pending);
+    vi.stubEnv('AGENTEAM_MANAGEMENT_PORT', String(port));
+    vi.stubEnv('AGENTEAM_SIDECAR_GENERATION', String(generation));
+    vi.stubEnv('AGENTEAM_SESSION_ACTIVITY_TOKEN', token);
+    vi.resetModules();
+    const { setSidecarPort: setPort } = await import('../session-core/sidecar-port');
+    setPort(port);
+    const agent = await import('../agent-session');
+    const { handleSessionConfigRoute } = await import('../routes/session-config');
+    const { handleReachMcp: handle } = await import('./agent-reach-mcp');
+    const { getSessionEngine } = await import('../session-engine');
+    const reporter = await import('../session-engine/activity-reporter');
+    const { materializePendingSessionConfig } = await import('../../renderer/api/sessionMaterialize');
+    await agent.initializeAgent(dir, null, undefined, { preWarmDisabled: true });
+    const engine = getSessionEngine();
+    mcp = request => handle(request, () => engine.getCurrentSessionContext());
+    const post = async (body: object) => {
+      const path = '/api/session/materialize';
+      const response = await handleSessionConfigRoute(path, new Request('http://localhost' + path, {
+        method: 'POST', body: JSON.stringify(body),
+      }));
+      return response!.json();
+    };
+    const { reachSession } = await import('./agent-reach-mcp-session');
+    const { getSessionMetadata, releaseSessionTranscriptForBinding } = await import('../SessionStore');
+    const result = await materializePendingSessionConfig({
+      pendingSessionId: pending, tabId: 'cold', workspacePath: dir, snapshotPatch: {},
+      transport: {
+        postCurrent: body => post({ ...body, firstSend: { sessionId: pending, origin: meta.origin } }),
+        upgradeSessionId: async (_, id) => {
+          // Negative control: the SDK can already see authorized metadata but
+          // Rust has no matching product binding. No system_init can rescue it.
+          const row = getSessionMetadata(id)!;
+          const { server: early } = reachSession(row)!;
+          const list = await handle(new Request(early.url!, {
+            method: 'POST',
+            headers: { ...early.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          }), () => ({ ...engine.getCurrentSessionContext(), sessionId: id, sessionMeta: row }));
+          expect((await list.json()).result.tools).toEqual([]);
+          expect(events.splice(0)).toEqual(['catalog']);
+          return native('upgrade', { id });
+        },
+        postForSession: (_, body) => post(body),
+      },
+    });
+    const server = (await agent._buildSdkMcpServersForTest(result.sessionId)).servers[REACH_ID] as {
+      url: string; headers: Record<string, string>;
+    };
+    const rpc = async (method: string, params: object) => (await fetch(server.url, {
+      method: 'POST', headers: { ...server.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })).json();
+    expect((await rpc('tools/list', {})).result.tools[0].name).toBe('reach_search');
+    reporter.startSessionActivityReporting(() => ({
+      ...engine,
+      getLiveSessionState: () => ({ ...engine.getLiveSessionState(), sessionState: 'running', isBusy: true }),
+      getExecutionTurnId: () => 'first-turn',
+      getCurrentTurnOrigin: () => 'desktop',
+    }));
+    const reply = rpc('tools/call', { name: 'reach_search', arguments: { query: 'example' } });
+    await vi.waitFor(() => expect(events).toContain('activity'));
+    expect(events).toEqual(['catalog', 'activity']);
+    ack();
+    expect((await reply).result.isError).toBe(false);
+    expect(events).toEqual(['catalog', 'activity', 'catalog', 'search']);
+    await releaseSessionTranscriptForBinding(result.sessionId);
+    setPort(0);
+  } finally {
+    ack();
+    http.close();
+    http.closeAllConnections();
+    child.stdin.end();
+    child.kill();
+  }
+}, 60000);

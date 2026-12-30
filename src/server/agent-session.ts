@@ -6254,6 +6254,7 @@ export async function materializePendingDesktopSession(
     }>;
     origin?: SessionOrigin;
     birthSnapshot?: Partial<SessionMetadata>;
+    firstDesktopSend?: boolean;
   } = {},
 ): Promise<{ success: boolean; sessionId?: string; metadata?: SessionMetadata; error?: string; status?: number }> {
   const phase = request.phase ?? 'commit';
@@ -6261,6 +6262,10 @@ export async function materializePendingDesktopSession(
     return rollbackPendingProductSession(request.preparedSessionId);
   }
   if (phase === 'prepare') {
+    if (request.firstDesktopSend && (currentScenario.type !== 'desktop'
+      || !isLazySessionMaterializationAllowed() || getPendingDesktopMaterialization())) {
+      return { success: false, error: 'Desktop session is no longer pending', status: 409 };
+    }
     const result = await preparePendingProductSession(
       {
         snapshotPatch: request.snapshotPatch,
@@ -6270,7 +6275,7 @@ export async function materializePendingDesktopSession(
         hasActiveWork: getMessageCount() > 0 || queueHasQueuedOrInFlightWork(),
         createPreparedMetadata(priorSessionId) {
           const liveSdkSessionId = lifecycleState.systemInitInfo?.session_id;
-          const targetSessionId = !request.birthSnapshot && liveSdkSessionId && !isPendingSessionId(liveSdkSessionId)
+          const targetSessionId = !request.firstDesktopSend && !request.birthSnapshot && liveSdkSessionId && !isPendingSessionId(liveSdkSessionId)
             ? liveSdkSessionId
             : randomUUID();
           const reusingNativeSession = liveSdkSessionId === targetSessionId;
@@ -6285,6 +6290,7 @@ export async function materializePendingDesktopSession(
           return {
             targetSessionId,
             reusingNativeSession,
+            deferHistory: request.firstDesktopSend,
             snapshotKind,
             metadata: meta,
           };
