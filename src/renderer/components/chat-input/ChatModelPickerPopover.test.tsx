@@ -272,8 +272,9 @@ describe('ChatModelPickerPopover', () => {
     expect(document.querySelector('[data-model-picker-panel]')).toBeInTheDocument();
     expect(gptBtn).toHaveAttribute('data-staged-model-row', '');
     expect(gptBtn).toHaveAttribute('aria-expanded', 'true');
-    expect(rightColumn).toHaveAttribute('data-reasoning-state', 'available');
-    expect(rightColumn).toHaveAttribute('data-reasoning-staged', 'true');
+    const stagedColumn = document.querySelector('[data-reasoning-column]');
+    expect(stagedColumn).toHaveAttribute('data-reasoning-state', 'available');
+    expect(stagedColumn).toHaveAttribute('data-reasoning-staged', 'true');
     const gptEfforts = screen.getByRole('group', { name: '推理强度' });
     expect(within(gptEfforts).queryByText('Max')).not.toBeInTheDocument();
 
@@ -374,7 +375,7 @@ describe('ChatModelPickerPopover', () => {
     await user.click(gptBtn);
     expect(onSelect).not.toHaveBeenCalled();
     expect(gptBtn).toHaveAttribute('data-staged-model-row', '');
-    expect(within(rightColumn).getByRole('button', { name: 'XHigh' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'XHigh' })).toBeVisible();
 
     // Clicking a non-reasoning model while staged commits immediately in one click (clears staged state)
     await user.click(screen.getByRole('button', { name: 'Moonshot Kimi' }));
@@ -843,6 +844,49 @@ describe('organization catalog', () => {
     await waitFor(() => expect(refresh()!.querySelector('.animate-spin')).toBeNull());
     click('Claude');
     expect(screen.getByRole('button', { name: 'Claude Opus 4.6' })).toBeVisible();
+  });
+
+  it.each(['matched', 'missing', 'mixed', 'staged', 'duplicate'])('isolates Neon High from Acme (%s)', async scenario => {
+    const select = vi.fn();
+    const change = vi.fn();
+    const neon = {
+      id: 'neon-high', name: 'Gemini Neon High', groupId: 'antigravity-cli', groupName: 'Antigravity',
+      effortChoices: ['low', 'medium', 'high', 'xhigh'], select: vi.fn(),
+    };
+    const hidden = {
+      id: 'private', name: 'Private', groupId: 'org:acme', groupName: 'Acme',
+      hideReasoningEffort: true, effortChoices: scenario === 'mixed' ? ['high'] : null, select,
+    };
+    const adjustable = { ...hidden, id: 'shared', name: 'Shared', hideReasoningEffort: false,
+      effortChoices: ['low'], select: vi.fn() };
+    const mixed = ['mixed', 'staged', 'duplicate'].includes(scenario);
+    render(<PickerHarness groups={[
+      { id: neon.groupId, name: neon.groupName, iconVendorHint: 'google', models: [neon] },
+      { id: hidden.groupId, name: hidden.groupName, iconVendorHint: 'acme',
+        models: mixed ? [hidden, adjustable] : [hidden] },
+    ]} selectedGroupId={neon.groupId}
+      selectedModelId={scenario === 'missing' ? 'unknown' : scenario === 'duplicate' ? 'shared' : neon.id}
+      activeModelDisplayName={neon.name} activeEffortChoices={neon.effortChoices}
+      reasoningEffort="high" onReasoningEffortChange={change} />);
+    if (scenario === 'staged') click(neon.name);
+    click('Acme');
+    expect(document.querySelector('[data-reasoning-column]')).toBeNull();
+    if (scenario === 'staged') {
+      click('Antigravity');
+      expect(document.querySelector('[data-staged-model-row]')).toBeNull();
+      await waitFor(() => expect(document.querySelector('[data-effort="xhigh"]')).toBeVisible());
+      click('Acme');
+      click('Shared');
+      expect(document.querySelector('[data-effort="xhigh"]')).toBeNull();
+      fireEvent.click(document.querySelector('[data-effort="low"]')!);
+      expect(adjustable.select).toHaveBeenCalledOnce();
+      expect(change).toHaveBeenCalledWith('low');
+    } else {
+      click('Private');
+      expect(select).toHaveBeenCalledOnce();
+      expect(change).not.toHaveBeenCalled();
+      expect(document.querySelector('[data-reasoning-column]')).toBeNull();
+    }
   });
 
   it('hides personal effort on an organization tab and restores it on return', async () => {
