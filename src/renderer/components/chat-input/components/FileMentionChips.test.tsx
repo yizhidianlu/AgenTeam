@@ -30,6 +30,21 @@ function setup(name: string, folder = false, lineRange = '') {
   return { container, trigger, mention, agent, onRemove, onRemoveImage, onRemoveAgent };
 }
 
+it('keeps the hover surface opaque and preserves theme-specific well colors', () => {
+  const { trigger } = setup('report.pdf');
+  expect(trigger.className).not.toContain('hover:bg-[var(--hover-bg)]');
+  expect(trigger).toHaveClass(
+    'enabled:hover:border-[var(--line-strong)]',
+    'enabled:hover:bg-[color-mix(in_srgb,var(--ink-muted)_10%,var(--paper-inset))]',
+  );
+  expect(trigger.querySelector('svg')?.parentElement).toHaveClass(
+    'border-[color:color-mix(in_srgb,var(--chip-tone)_24%,transparent)]',
+    'dark:border-[color:color-mix(in_srgb,var(--chip-tone)_30%,transparent)]',
+    'dark:bg-[color-mix(in_srgb,var(--chip-tone)_16%,var(--paper-elevated))]',
+    'dark:text-[color:color-mix(in_srgb,var(--chip-tone)_78%,var(--ink))]',
+  );
+});
+
 it.each([
   ['a.pdf', 'pdf', 'PDF', 'pdf'],
   ['a.docx', 'word', 'Word', 'word'],

@@ -9,8 +9,9 @@ export function resolveFileTypeLabel(
   const { iconId } = resolveFileIconDescriptor({ name, nodeKind: folder ? "directory" : "file" });
   const tone = FILE_ICON_GLYPHS[iconId].tone;
   const type = (label: string, badge = label) => ({ tone, label, badge });
-  const dot = name.lastIndexOf(".");
-  const ext = dot < 0 ? "" : name.slice(dot + 1).toUpperCase();
+  const base = name.slice(Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\")) + 1);
+  const dot = base.lastIndexOf(".");
+  const ext = base.toLowerCase() === ".env" ? "ENV" : dot > 0 ? base.slice(dot + 1).toUpperCase() : "";
 
   switch (iconId) {
     case "folder":
@@ -30,7 +31,7 @@ export function resolveFileTypeLabel(
     case "rust": return type("Rust", "RS");
     case "json": return type("JSON", "{ }");
     case "archive":
-      return type(name.toLowerCase().endsWith(".tar.gz") ? "TAR.GZ" : ext, "ZIP");
+      return type(base.toLowerCase().endsWith(".tar.gz") ? "TAR.GZ" : ext, "ZIP");
     case "binary": return type(ext, ext.length > 3 ? "BIN" : ext);
   }
 

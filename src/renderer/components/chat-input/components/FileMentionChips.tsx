@@ -135,7 +135,7 @@ function AttachmentChip({ name, lineRange, title, path, folder, src, fileService
         disabled={folder}
         aria-label={name}
         onClick={() => setOpen(true)}
-        className={`flex h-16 max-w-full items-center overflow-hidden rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--paper-inset)] text-xs text-[var(--ink)] enabled:hover:bg-[var(--hover-bg)] focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${src ? 'w-16 gap-2' : 'w-48 gap-2.5 px-2.5 text-left'}`}
+        className={`flex h-16 max-w-full items-center overflow-hidden rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--paper-inset)] text-xs text-[var(--ink)] enabled:hover:border-[var(--line-strong)] enabled:hover:bg-[color-mix(in_srgb,var(--ink-muted)_10%,var(--paper-inset))] focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${src ? 'w-16 gap-2' : 'w-48 gap-2.5 px-2.5 text-left'}`}
       >
         {src ? <img src={src} alt="attachment" className="size-full object-cover" /> : (
           <FileChipContent filename={filename} name={name} folder={folder} />
@@ -180,10 +180,10 @@ function FileChipContent({ filename, name, folder }: { filename: string; name: s
         style={{ '--chip-tone': 'var(--file-icon-' + tone + ')' } as CSSProperties}
         className="flex size-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] border
           bg-[color-mix(in_srgb,var(--chip-tone)_11%,var(--paper-elevated))]
-          border-[color-mix(in_srgb,var(--chip-tone)_24%,transparent)]
+          border-[color:color-mix(in_srgb,var(--chip-tone)_24%,transparent)]
           text-[color:color-mix(in_srgb,var(--chip-tone)_68%,var(--ink))]
           dark:bg-[color-mix(in_srgb,var(--chip-tone)_16%,var(--paper-elevated))]
-          dark:border-[color-mix(in_srgb,var(--chip-tone)_30%,transparent)]
+          dark:border-[color:color-mix(in_srgb,var(--chip-tone)_30%,transparent)]
           dark:text-[color:color-mix(in_srgb,var(--chip-tone)_78%,var(--ink))]"
       >
         <FileIcon name={filename} nodeKind={folder ? 'directory' : 'file'} size="regular" colorMode="inherit" />
