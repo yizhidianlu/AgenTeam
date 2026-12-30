@@ -51,6 +51,7 @@ const CARD = 'rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] 
 
 const AUTH_CODE_GUIDE_URLS: Partial<Record<MailProvider, string>> = {
   netease163: 'https://mail.163.com',
+  wecom_exmail: 'https://exmail.qq.com',
   qq: 'https://wx.mail.qq.com/list/readtemplate?name=app_intro.html#/agreement/authorizationCode',
 };
 
@@ -230,6 +231,11 @@ export function MailPluginConfigSection({ onAccountsChanged }: MailPluginConfigS
   };
   const clientConfigured = Boolean(state?.gmailOAuthClientId);
   const locale = i18n.language;
+  const passwordLabel = t(
+    provider === 'gmail' ? 'mailAccounts.appPasswordLabel'
+      : provider === 'wecom_exmail' ? 'mailAccounts.clientPasswordLabel'
+        : 'mailAccounts.authCodeLabel',
+  );
   const authCodeGuideUrl = AUTH_CODE_GUIDE_URLS[provider];
 
   const policySwitch = (key: 'allowPrivateIm' | 'allowSafeAttachmentsInAuthorizedContexts', label: string) => (
@@ -379,7 +385,7 @@ export function MailPluginConfigSection({ onAccountsChanged }: MailPluginConfigS
           {t('mailAccounts.addTitle')}
         </h3>
         <div
-          className="mt-2.5 flex gap-1.5"
+          className="mt-2.5 flex flex-wrap gap-1.5"
           role="radiogroup"
           aria-label={t('mailAccounts.providerLabel')}
         >
@@ -417,8 +423,8 @@ export function MailPluginConfigSection({ onAccountsChanged }: MailPluginConfigS
             className={INPUT}
           />
           <input
-            aria-label={t(provider === 'gmail' ? 'mailAccounts.appPasswordLabel' : 'mailAccounts.authCodeLabel')}
-            placeholder={t(provider === 'gmail' ? 'mailAccounts.appPasswordLabel' : 'mailAccounts.authCodeLabel')}
+            aria-label={passwordLabel}
+            placeholder={passwordLabel}
             type="password"
             autoComplete="off"
             value={password}

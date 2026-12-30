@@ -1,4 +1,4 @@
-//! Provider presets for the first mail accounts (Gmail, NetEase 163, QQ).
+//! Provider presets for mail accounts.
 //!
 //! Servers are fixed here, never taken from a request, so an account can only
 //! ever connect to its provider's IMAP host. Mailbox names are canonical
@@ -13,13 +13,14 @@ pub enum Provider {
     Gmail,
     Netease163,
     Qq,
+    WecomExmail,
 }
 
 /// How an account proves who it is to the IMAP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
-    /// App password (Gmail) or client authorization code (163, QQ).
+    /// App password (Gmail, WeCom Mail) or client authorization code (163, QQ).
     Password,
     /// OAuth 2.0 access token via XOAUTH2 (Gmail only).
     OAuth,
@@ -42,7 +43,12 @@ pub struct ProviderSpec {
 
 impl Provider {
     #[cfg(test)]
-    pub const ALL: [Provider; 3] = [Provider::Gmail, Provider::Netease163, Provider::Qq];
+    pub const ALL: [Provider; 4] = [
+        Provider::Gmail,
+        Provider::Netease163,
+        Provider::Qq,
+        Provider::WecomExmail,
+    ];
 
     pub fn spec(self) -> ProviderSpec {
         match self {
@@ -62,6 +68,14 @@ impl Provider {
                 subject_search_unreliable: true,
                 supports_oauth: false,
             },
+            Provider::WecomExmail => ProviderSpec {
+                host: "imap.exmail.qq.com",
+                port: 993,
+                drafts_mailbox: "Drafts",
+                requires_id_before_login: false,
+                subject_search_unreliable: false,
+                supports_oauth: false,
+            },
             Provider::Qq => ProviderSpec {
                 host: "imap.qq.com",
                 port: 993,
@@ -78,6 +92,7 @@ impl Provider {
             Provider::Gmail => "gmail",
             Provider::Netease163 => "netease163",
             Provider::Qq => "qq",
+            Provider::WecomExmail => "wecom_exmail",
         }
     }
 

@@ -81,6 +81,7 @@ fn live_providers_through_the_product_module() {
         (Provider::Netease163, "163", "n163"),
         (Provider::Gmail, "gmail", "gmail"),
         (Provider::Qq, "qq", "qq"),
+        (Provider::WecomExmail, "wecom_exmail", "wecom"),
     ] {
         let Some((user, password)) = m0_credential(tag) else {
             println!("[{tag}] SKIP: no M0 credential entry on this machine");

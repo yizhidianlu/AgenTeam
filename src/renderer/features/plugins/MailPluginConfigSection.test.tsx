@@ -27,8 +27,8 @@ const mocks = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
-vi.mock('@/config/services/mailAccountService', () => ({
-  MAIL_PROVIDERS: ['gmail', 'netease163', 'qq'] as const,
+vi.mock('@/config/services/mailAccountService', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/services/mailAccountService')>()),
   isMailCommandError: (err: unknown) => typeof err === 'object' && err !== null && 'code' in err,
   getMailSettings: (...args: unknown[]) => mocks.getMailSettings(...args),
   setMailAccessPolicy: (...args: unknown[]) => mocks.setMailAccessPolicy(...args),
@@ -289,6 +289,15 @@ describe('PluginDetailDrawer — Official Mail Connector', () => {
     expect(mocks.openExternal).toHaveBeenCalledWith(
       'https://wx.mail.qq.com/list/readtemplate?name=app_intro.html#/agreement/authorizationCode',
     );
+
+    expect(screen.getAllByRole('radio')).toHaveLength(4);
+    expect(screen.getByRole('radiogroup')).toHaveClass('flex-wrap');
+    fireEvent.click(screen.getByRole('radio', { name: '企业微信邮箱' }));
+    expect(screen.queryByText('Google OAuth 授权')).not.toBeInTheDocument();
+    expect(document.querySelector('[data-mail-auth-code-guide="wecom_exmail"]')).not.toBeNull();
+    expect(screen.getByLabelText('客户端专用密码')).toHaveAttribute('placeholder', '客户端专用密码');
+    fireEvent.click(screen.getByRole('button', { name: '前往企业微信邮箱' }));
+    expect(mocks.openExternal).toHaveBeenCalledWith('https://exmail.qq.com');
 
     // Switch back to Gmail: Google OAuth returns and auth-code guide disappears
     fireEvent.click(screen.getByRole('radio', { name: 'Gmail' }));

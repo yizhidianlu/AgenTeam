@@ -2680,25 +2680,30 @@
     "providers": {
       "gmail": "Gmail",
       "netease163": "NetEase 163",
-      "qq": "QQ Mail"
+      "qq": "QQ Mail",
+      "wecom_exmail": "WeCom Mail"
     },
     "guide": {
       "gmail": "Turn on 2-Step Verification for your Google account, then create a 16-character app password under Security > App passwords and enter it below. IMAP is on by default in Gmail.",
       "netease163": "In 163 Mail on the web, open Settings > POP3/SMTP/IMAP, turn on IMAP and get a client authorization code. Enter that code below, not your login password.",
-      "qq": "In QQ Mail on the web, open Settings > Account, turn on IMAP and generate an authorization code. Enter that code below, not your QQ password."
+      "qq": "In QQ Mail on the web, open Settings > Account, turn on IMAP and generate an authorization code. Enter that code below, not your QQ password.",
+      "wecom_exmail": "Enable IMAP in WeCom Mail on the web and generate a client password."
     },
     "nameLabel": "Account name",
     "namePlaceholder": "e.g. work",
     "addressLabel": "Email address",
     "appPasswordLabel": "App password",
+    "clientPasswordLabel": "Client password",
     "authCodeLabel": "Authorization code",
     "authCodeGuide": {
       "netease163": "Settings → POP3/SMTP/IMAP → Enable IMAP for auth password",
-      "qq": "Settings → Account → POP3/IMAP → Enable IMAP for auth code"
+      "qq": "Settings → Account → POP3/IMAP → Enable IMAP for auth code",
+      "wecom_exmail": "Enable IMAP and generate a client password"
     },
     "authCodeGuideLink": {
       "netease163": "Open 163 Mail",
-      "qq": "Guide"
+      "qq": "Guide",
+      "wecom_exmail": "Open WeCom Mail"
     },
     "add": "Add and test",
     "added": "Added {{name}}",
