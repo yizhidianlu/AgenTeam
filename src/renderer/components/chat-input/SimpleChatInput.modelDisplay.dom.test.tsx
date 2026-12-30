@@ -278,6 +278,28 @@ describe('Model trigger button display name consistency', () => {
     expect(screen.queryByText(/gemini-4-neon/i)).not.toBeInTheDocument();
   });
 
+  it.each(['chat', 'launcher'] as const)('drops High after selecting a hidden organization model in %s', async mode => {
+    const org = { ...builtinProvider, id: 'org:acme', name: 'Acme', primaryModel: 'private',
+      models: [{ model: 'private', modelName: 'Private', modelSeries: 'claude', hideReasoningEffort: true }] };
+    const onBuiltinModelSelect = vi.fn();
+    const props = { mode, runtime: 'builtin' as const, providers: [builtinProvider, org],
+      reasoningEffort: 'high', onReasoningEffortChange: vi.fn(), onModelChange: vi.fn(), onBuiltinModelSelect };
+    const { unmount } = renderChatInput({ ...props, provider: builtinProvider, selectedModel: 'claude-opus-4-6' });
+    const trigger = () => screen.getByTitle('切换模型');
+    expect(trigger()).toHaveTextContent('High');
+    fireEvent.click(trigger());
+    fireEvent.click(screen.getByTitle('Acme'));
+    fireEvent.click(screen.getByRole('button', { name: 'Private' }));
+    expect(onBuiltinModelSelect).toHaveBeenCalledWith({ providerId: org.id, model: org.primaryModel });
+    unmount();
+    // Even before the parent resets the saved effort, the target policy wins.
+    renderChatInput({ ...props, provider: org, selectedModel: org.primaryModel });
+    expect(trigger()).not.toHaveTextContent('High');
+    fireEvent.click(trigger());
+    expect(await within(document.querySelector<HTMLElement>('[data-model-picker-panel]')!).findByRole('button', { name: 'Private' })).toBeVisible();
+    expect(document.querySelector('[data-reasoning-column]')).toBeNull();
+  });
+
   it('renders official ModelVendorIcon beside the composer model trigger and shows compact effort without divider', () => {
     const { unmount } = renderChatInput({
       runtime: 'builtin',

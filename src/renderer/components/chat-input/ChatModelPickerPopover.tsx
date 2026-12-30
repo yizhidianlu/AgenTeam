@@ -163,7 +163,7 @@ function itemSupportsReasoningEffort(
   item: ModelPickerItem,
   hasEffortHandler: boolean,
 ): boolean {
-  return Boolean(hasEffortHandler && item.effortChoices && item.effortChoices.length > 0);
+  return Boolean(hasEffortHandler && !item.hideReasoningEffort && item.effortChoices && item.effortChoices.length > 0);
 }
 
 function escapeAttrValue(value: string): string {
@@ -211,10 +211,9 @@ function ChatModelPickerContent({
     group.id !== ANTIGRAVITY_CLI_PROVIDER_ID || group.runtimeOnly), [candidates]);
 
   const groups: ModelPickerGroup[] = useOrganizationGroups(visibleGroups, selectedGroupId);
-  const [activeTabId, setActiveTabId] = useState<string>(() => {
-    if (selectedGroupId && groups.some(g => g.id === selectedGroupId)) return selectedGroupId;
-    return groups[0]?.id ?? '';
-  });
+  // Empty means the picker is following the selection or its initial fallback.
+  // Only a rail click pins a tab, even if it happens to be the first group.
+  const [activeTabId, setActiveTabId] = useState('');
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     const targetGroup = groups.find(g => g.id === selectedGroupId);
@@ -283,7 +282,7 @@ function ChatModelPickerContent({
     const fromSelectedGroup = selectedGroupId
       ? groups.find(g => g.id === selectedGroupId)?.models.find(m => isSameModelId(m.id, selectedModelId))
       : undefined;
-    if (fromSelectedGroup || selectedGroupId?.startsWith('org:')) return fromSelectedGroup;
+    if (selectedGroupId) return fromSelectedGroup;
     return allItems.find(m => isSameModelId(m.id, selectedModelId));
   }, [allItems, groups, selectedGroupId, selectedModelId]);
 
@@ -354,13 +353,18 @@ function ChatModelPickerContent({
     commitModelSelect(item);
   }, [commitModelSelect, focusRightColumnEffort, onReasoningEffortChange]);
 
-  // Inspected item driving the right reasoning-effort column: click-locked staged model > active selected model.
-  const inspectedItem = useMemo(() => {
-    if (stagedKey && itemByKey.has(stagedKey)) return itemByKey.get(stagedKey);
-    return selectedItem;
-  }, [itemByKey, selectedItem, stagedKey]);
-
-  const isEffortStaged = Boolean(stagedKey && itemByKey.has(stagedKey));
+  // A tab owns its staged choice. An unresolved CLI selection may only fall back
+  // to active effort metadata on its own tab.
+  const stagedItem = stagedKey ? itemByKey.get(stagedKey) : undefined;
+  const isEffortStaged = stagedItem?.groupId === resolvedTabId
+    && itemSupportsReasoningEffort(stagedItem, Boolean(onReasoningEffortChange));
+  // Settings can open on Auto or an unavailable CLI. Keep its placeholder or
+  // session tiers until explicit navigation, never over an unrelated org catalog.
+  const initialFallback = !activeTabId && !selectedItem && !resolvedTabId.startsWith('org:');
+  const isSelectedTab = initialFallback || resolvedTabId === (selectedGroupId ?? selectedItem?.groupId);
+  const inspectedItem = isEffortStaged ? stagedItem : isSelectedTab ? selectedItem : undefined;
+  const canInspectEffort = Boolean(onReasoningEffortChange && (isEffortStaged || isSelectedTab)
+    && !inspectedItem?.hideReasoningEffort);
 
   const inspectedIsCurrentSelected = Boolean(
     inspectedItem
@@ -370,7 +374,7 @@ function ChatModelPickerContent({
   );
 
   const rightEffortChoices = useMemo(() => {
-    if (!onReasoningEffortChange) return null;
+    if (!canInspectEffort) return null;
     if (inspectedItem) {
       if (inspectedItem.effortChoices === null || inspectedItem.effortChoices === undefined) {
         return null;
@@ -383,35 +387,18 @@ function ChatModelPickerContent({
     if (activeEffortChoices === null || activeEffortChoices === undefined) return null;
     if (activeEffortChoices.length > 0) return activeEffortChoices;
     return reasoningEffort !== REASONING_EFFORT_DEFAULT ? [] : null;
-  }, [activeEffortChoices, inspectedIsCurrentSelected, inspectedItem, onReasoningEffortChange, reasoningEffort]);
+  }, [activeEffortChoices, canInspectEffort, inspectedIsCurrentSelected, inspectedItem, reasoningEffort]);
 
   const rightDefaultEffort = inspectedItem
     ? inspectedItem.defaultReasoningEffort
     : activeDefaultReasoningEffort;
 
-  const rightEffortDescriptions = inspectedItem?.effortDescriptions ?? activeEffortDescriptions;
+  const rightEffortDescriptions = inspectedItem?.effortDescriptions
+    ?? (inspectedIsCurrentSelected || !inspectedItem ? activeEffortDescriptions : undefined);
   const rightModelShortName = shortModelLabel(inspectedItem?.name ?? activeModelDisplayName ?? '');
-  const showRightColumn = useMemo(() => {
-    if (!onReasoningEffortChange) return false;
-    if (inspectedItem?.hideReasoningEffort === true) return false;
-    if (inspectedItem && inspectedItem.groupId !== resolvedTabId) {
-      return activeGroup?.models.some(item =>
-        !item.hideReasoningEffort && (item.effortChoices?.length ?? 0) > 0,
-      ) ?? false;
-    }
-    // Preserve the mixed-catalog layout for same-provider and automatic selection.
-    if (allItems.some(item => (item.effortChoices?.length ?? 0) > 0)) return true;
-    if (
-      selectedItem
-      && selectedItem.effortChoices !== null
-      && selectedItem.effortChoices !== undefined
-      && reasoningEffort !== REASONING_EFFORT_DEFAULT
-    ) {
-      return true;
-    }
-    if (activeEffortChoices && activeEffortChoices.length > 0) return true;
-    return activeEffortChoices !== null && activeEffortChoices !== undefined && reasoningEffort !== REASONING_EFFORT_DEFAULT;
-  }, [activeEffortChoices, activeGroup, allItems, inspectedItem, onReasoningEffortChange, reasoningEffort, resolvedTabId, selectedItem]);
+  // Preserve the unavailable placeholder for a selected model in a mixed catalog.
+  const showRightColumn = canInspectEffort && (rightEffortChoices !== null
+    || allItems.some(item => itemSupportsReasoningEffort(item, true)));
 
   const handleRuntimeChange = useCallback((nextRuntime: RuntimeType) => {
     setActiveTabId('');
@@ -791,6 +778,7 @@ function ChatModelPickerContent({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (group.id.startsWith('org:')) requestSync();
+                    if (group.id !== resolvedTabId) setStagedKey(null);
                     setActiveTabId(group.id);
                     setKeyboardHighlightKey(null);
                   }}
