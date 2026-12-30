@@ -29,6 +29,13 @@ describe('CronTaskSettingsModal taskKind', () => {
     await i18n.changeLanguage('en-US');
   });
 
+  it('labels the Chinese automation dialog with its heading', async () => {
+    await i18n.changeLanguage('zh-CN');
+    render(<CronTaskSettingsModal isOpen onClose={vi.fn()} onConfirm={vi.fn()} initialPrompt="test" />);
+    expect(screen.getByRole('heading', { name: '自动化任务' })).toBeVisible();
+    expect(screen.getByRole('dialog', { name: '自动化任务' })).toHaveAttribute('aria-modal', 'true');
+  });
+
   it('keeps a legacy Loop ordinary when explicit Goal state is absent', () => {
     const onConfirm = vi.fn();
     render(
@@ -41,7 +48,7 @@ describe('CronTaskSettingsModal taskKind', () => {
       />,
     );
 
-    expect(screen.getByRole('heading', { name: 'Scheduled task' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Automation' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({
       taskKind: 'cron',

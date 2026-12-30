@@ -1,8 +1,12 @@
+import * as browser from '@/utils/browserMock';
+import RuntimeSelector from '../RuntimeSelector';
+import { invoke } from '@tauri-apps/api/core';
+import { openExternal } from '@/utils/openExternal';
 import { syncHubLlmCatalog } from '@/config/services/hubAccountService';
 import { useRef, useState } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { i18n } from '@/i18n';
 import {
@@ -856,5 +860,72 @@ describe('organization catalog', () => {
     show(true, undefined, true, hidden);
     expect(document.querySelector('[data-model-picker-panel]')).toHaveAttribute(
       'data-right-column', hidden ? 'collapsed' : 'open');
+  });
+});
+
+const catalog = vi.hoisted(() => ({ readiness: 'ready', refresh: vi.fn() }));
+vi.mock('@/hooks/useAntigravityCatalog', () => ({ useAntigravityCatalog: () => catalog }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@/utils/openExternal', () => ({ openExternal: vi.fn() }));
+
+describe.each(['picker', 'panel', 'launcher'] as const)('Antigravity %s', variant => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh-CN');
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  async function showRuntime(readiness: string) {
+    catalog.readiness = readiness;
+    const retry = vi.fn();
+    const change = vi.fn();
+    const detections = {
+      builtin: { installed: true },
+      codex: { installed: false },
+      'claude-code': { installed: false },
+      antigravity: { installed: readiness !== 'not_installed',
+        reason: readiness === 'protocol_outdated' ? 'protocol-mismatch' as const : undefined },
+    };
+    if (variant === 'picker') {
+      render(<PickerHarness groups={[]} reasoningEffort="default" onSetupProvider={vi.fn()}
+        runtimeControl={{ runtime: 'builtin', runtimeDetections: detections,
+          onRuntimeChange: change, onRuntimeDetectAgain: retry }} />);
+    } else {
+      render(<RuntimeSelector variant={variant} value="builtin" detections={detections}
+        onChange={change} onDetectAgain={retry} />);
+    }
+    vi.spyOn(browser, 'isTauriEnvironment').mockReturnValue(true);
+    fireEvent.click(await screen.findByTitle(/^Runtime:/));
+    const row = await screen.findByTitle('Antigravity CLI');
+    return { row, retry, change };
+  }
+
+  it.each([
+    ['not_installed', '未安装', '安装', 'install'],
+    ['protocol_outdated', '需更新', '更新', 'update'],
+    ['auth_required', '未登录', '登录', 'login'],
+  ])('handles %s through the desktop CLI', async (state, status, label, action) => {
+    const { row, retry } = await showRuntime(state);
+    const button = screen.getByRole('button', { name: label });
+    expect(row).toHaveTextContent(status);
+    expect(row).toBeDisabled();
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(invoke).mockReturnValueOnce(pending.promise);
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(invoke).toHaveBeenCalledWith('cmd_antigravity_cli_action', { action });
+    expect(openExternal).not.toHaveBeenCalled();
+    pending.resolve();
+    await waitFor(() => expect(retry).toHaveBeenCalledTimes(1));
+    expect(catalog.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows selection when ready', async () => {
+    const { row, change } = await showRuntime('ready');
+    expect(row).not.toHaveTextContent('未登录');
+    expect(screen.queryByRole('button', { name: /^(登录|安装|更新)$/ })).toBeNull();
+    fireEvent.click(row);
+    expect(change).toHaveBeenCalledWith('antigravity');
   });
 });

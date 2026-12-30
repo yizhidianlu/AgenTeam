@@ -663,6 +663,7 @@ function ChatModelPickerContent({
         value={runtimeControl.runtime}
         detections={runtimeControl.runtimeDetections}
         detecting={runtimeControl.runtimeDetecting}
+        onDetectAgain={runtimeControl.onRuntimeDetectAgain}
         detectionFailed={runtimeControl.runtimeDetectionFailed}
         valueLabel={runtimeControl.runtimeLabel}
         markedValue={runtimeControl.savedRuntime}

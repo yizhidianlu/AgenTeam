@@ -10,7 +10,7 @@ import {
   AlertIcon,
   CheckIcon,
 } from '@/components/icons';
-import { useState, useCallback, useMemo } from 'react';
+import { useId, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -127,6 +127,7 @@ function CronTaskSettingsForm({
   onConfirm,
   workspacePath,
 }: Omit<CronTaskSettingsModalProps, 'isOpen'>) {
+  const titleId = useId();
   const { t } = useTranslation('task');
   const [taskKind, setTaskKind] = useState<ScheduledTaskKind>(initialConfig?.taskKind ?? 'cron');
   // Execution target: current session (legacy behavior) or new standalone task
@@ -251,12 +252,12 @@ function CronTaskSettingsForm({
     <div className="fixed inset-0 z-50 flex items-center justify-center">
       <div className="absolute inset-0 bg-black/30 backdrop-blur-sm" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }} />
 
-      <div className="relative z-10 flex h-[80vh] w-full max-w-lg flex-col rounded-2xl bg-[var(--paper-elevated)] shadow-xl">
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId} className="relative z-10 flex h-[80vh] w-full max-w-lg flex-col rounded-2xl bg-[var(--paper-elevated)] shadow-xl">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between px-6 py-4">
           <div className="flex items-center gap-2.5">
             <ClockIcon className="h-4 w-4 text-[var(--accent)]" />
-            <h2 className="text-lg font-semibold text-[var(--ink)]">{t(isGoalMode ? 'cron.settingsModal.goalTitle' : 'cron.settingsModal.title')}</h2>
+            <h2 id={titleId} className="text-lg font-semibold text-[var(--ink)]">{t(isGoalMode ? 'cron.settingsModal.goalTitle' : 'cron.settingsModal.title')}</h2>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-[var(--ink-muted)] transition hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]">
             <CloseIcon className="h-4 w-4" />
