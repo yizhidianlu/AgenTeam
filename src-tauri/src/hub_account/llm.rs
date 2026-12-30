@@ -18,12 +18,14 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::types::HubAccountStatus;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Notify};
 
 use super::org_icon;
 use super::types::{AccountState, HubAccountError};
@@ -34,15 +36,13 @@ const PROVIDER_FILE_PREFIX: &str = "org-llm__";
 const PROVIDER_FILE_MARKER: &str = "hub-org-llm";
 const CATALOG_PATH: &str = "/v1/me/llm-catalog";
 const SYNC_MIN_INTERVAL: Duration = Duration::from_secs(60);
-const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(300);
-
-static SYNC_LOCK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static FOREGROUND: AtomicBool = AtomicBool::new(true);
+static WINDOW_CHANGED: Notify = Notify::const_new();
 
 // ------------------------------------------------------------- Hub wire types
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct WireCatalog {
-    #[serde(default)]
     orgs: Vec<WireOrg>,
 }
 
@@ -50,7 +50,7 @@ struct WireCatalog {
 struct WireOrg {
     #[serde(default)]
     team_id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "read_slug")]
     slug: String,
     #[serde(default)]
     name: String,
@@ -66,7 +66,6 @@ struct WireOrg {
     icon_content_type: Option<String>,
     #[serde(default)]
     quota: WireQuota,
-    #[serde(default)]
     models: Vec<WireModel>,
 }
 
@@ -134,7 +133,7 @@ struct WireQuota {
 struct WireModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_group_key: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "read_model_id")]
     model_id: String,
     #[serde(default)]
     display_name: String,
@@ -271,6 +270,22 @@ fn slug_is_safe(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+fn read_slug<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let slug = String::deserialize(de)?;
+    if !slug_is_safe(&slug) {
+        return Err(serde::de::Error::custom("invalid organization slug"));
+    }
+    Ok(slug)
+}
+
+fn read_model_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let id = String::deserialize(de)?;
+    if id.trim().is_empty() {
+        return Err(serde::de::Error::custom("empty model id"));
+    }
+    Ok(id)
+}
+
 fn provider_file_name(slug: &str) -> String {
     format!("{}{}.json", PROVIDER_FILE_PREFIX, slug)
 }
@@ -380,9 +395,7 @@ fn provider_file_for(org: &WireOrg, mgmt_port: u16) -> Option<(String, ProviderF
             trimmed.to_string()
         }
     };
-    let base_url = format!(
-        "http://127.0.0.1:{mgmt_port}/api/hub/llm/{slug}"
-    );
+    let base_url = format!("http://127.0.0.1:{mgmt_port}/api/hub/llm/{slug}");
     Some((
         provider_file_name(slug),
         ProviderFile {
@@ -437,10 +450,7 @@ fn providers_dir() -> Option<PathBuf> {
 
 fn write_atomic(dir: &Path, file_name: &str, file: &ProviderFile) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{file_name}.{}.tmp",
-        std::process::id()
-    ));
+    let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, dir.join(file_name))?;
@@ -449,58 +459,69 @@ fn write_atomic(dir: &Path, file_name: &str, file: &ProviderFile) -> std::io::Re
 
 /// Remove projection files we wrote earlier that are no longer in the catalog.
 /// Files without our marker are never touched.
-fn remove_stale_projections(dir: &Path, keep: &HashSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn remove_stale_projections(dir: &Path, keep: &HashSet<String>) -> std::io::Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
     };
-    for entry in entries.flatten() {
+    let mut changed = false;
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+            || !entry.file_type()?.is_file()
+        {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else { continue };
+        let bytes = fs::read(&path)?;
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
-        if value.get("managedBy").and_then(|v| v.as_str()) != Some(PROVIDER_FILE_MARKER) {
-            continue;
-        }
-        let Some(id) = value.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !keep.contains(id) {
-            if let Err(error) = fs::remove_file(&path) {
-                crate::ulog_warn!("[hub-llm] failed to remove stale projection: {}", error);
-            }
+        if value["managedBy"] == PROVIDER_FILE_MARKER
+            && value["id"].as_str().is_some_and(|id| !keep.contains(id))
+        {
+            fs::remove_file(path)?;
+            changed = true;
         }
     }
+    Ok(changed)
 }
 
-fn apply_projections(orgs: &[WireOrg], mgmt_port: u16) {
-    let Some(dir) = providers_dir() else {
-        crate::ulog_warn!("[hub-llm] AgenTeam data directory unavailable");
-        return;
+// observedAt timestamps the last changed points snapshot, not every poll.
+fn matches_projection(path: &Path, file: &ProviderFile) -> std::io::Result<bool> {
+    let bytes = match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
     };
+    let Ok(mut old) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(false);
+    };
+    let new = serde_json::to_value(file)?;
+    if let Some(at) = old.pointer_mut("/orgQuota/observedAt") {
+        if at.is_i64() && file.org_quota.observed_at.is_some() {
+            *at = new["orgQuota"]["observedAt"].clone();
+        }
+    }
+    Ok(old == new)
+}
+
+fn apply_projections(dir: &Path, orgs: &[WireOrg], port: u16) -> std::io::Result<bool> {
+    if port == 0 {
+        return Err(std::io::Error::other("management port unavailable"));
+    }
     let mut keep = HashSet::new();
-    let mut written = 0usize;
+    let mut changed = false;
     for org in orgs {
-        let Some((file_name, file)) = provider_file_for(org, mgmt_port) else {
+        let Some((name, file)) = provider_file_for(org, port) else {
             continue;
         };
         keep.insert(file.id.clone());
-        match write_atomic(&dir, &file_name, &file) {
-            Ok(()) => written += 1,
-            Err(error) => {
-                crate::ulog_warn!("[hub-llm] failed to write provider projection: {}", error)
-            }
+        if !matches_projection(&dir.join(&name), &file)? {
+            write_atomic(dir, &name, &file)?;
+            changed = true;
         }
     }
-    remove_stale_projections(&dir, &keep);
-    crate::ulog_info!(
-        "[hub-llm] projected {} of {} organization model catalogues",
-        written,
-        orgs.len()
-    );
+    Ok(remove_stale_projections(dir, &keep)? || changed)
 }
 
 fn emit_providers_changed() {
@@ -515,32 +536,77 @@ fn emit_providers_changed() {
 
 // ---------------------------------------------------------------- sync driver
 
-async fn fetch_and_project() -> Result<(), HubAccountError> {
+type Outcome = Result<(), HubAccountError>;
+type Scheduler = Arc<Mutex<Schedule>>;
+#[derive(Default)]
+struct Schedule {
+    flight: Option<watch::Receiver<Option<Outcome>>>,
+    pending_recheck: bool,
+    last: Option<Instant>,
+    failures: usize,
+    failure: Option<(Instant, Duration, HubAccountError)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trigger {
+    Normal,
+    Focus,
+    Force,
+}
+
+// The account callback and the final disk commit serialize here. Never call
+// the account manager under this lock (the callback may hold its locks).
+static ACTIVE: Mutex<Option<(HubAccountStatus, Scheduler)>> = Mutex::new(None);
+
+fn same_account(a: &HubAccountStatus, b: &HubAccountStatus) -> bool {
+    a.generation == b.generation
+        && a.base_url == b.base_url
+        && a.user_id == b.user_id
+        && a.state == b.state
+}
+
+fn stale() -> HubAccountError {
+    HubAccountError::new("catalog_obsolete", "组织目录已过期")
+}
+
+async fn fetch_and_project(scheduler: Scheduler) -> Outcome {
     let manager = super::ready().await?;
     let status = manager.status().await;
-    if status.state != AccountState::SignedIn {
-        if let Some(dir) = providers_dir() {
-            remove_stale_projections(&dir, &HashSet::new());
-        }
-        emit_providers_changed();
-        return Ok(());
+    if status.state != AccountState::SignedIn || !is_active(&status, &scheduler) {
+        return Err(stale());
     }
-    let catalog: WireCatalog = match manager
-        .authorized(Method::GET, CATALOG_PATH, None)
-        .await
-    {
-        Ok(catalog) => catalog,
-        Err(error) => {
-            // An older Hub without the catalogue endpoint must not erase a
-            // working projection; simply keep what is on disk.
-            crate::ulog_info!("[hub-llm] catalogue sync failed code={}", error.code);
-            return Err(error);
-        }
-    };
+    fetch_then_project(
+        manager.authorized(Method::GET, CATALOG_PATH, None),
+        |catalog| project_catalog(&manager, scheduler, status, catalog),
+    )
+    .await
+}
+
+// Only an authoritative, successfully decoded response can reach the disk
+// commit. In particular a transport error must never become an empty catalog.
+async fn fetch_then_project<Fut>(
+    request: impl std::future::Future<Output = Result<WireCatalog, HubAccountError>>,
+    project: impl FnOnce(WireCatalog) -> Fut,
+) -> Outcome
+where
+    Fut: std::future::Future<Output = Outcome>,
+{
+    let catalog = request.await.inspect_err(|error| {
+        crate::ulog_info!("[hub-llm] catalogue sync failed code={}", error.code);
+    })?;
+    project(catalog).await
+}
+
+async fn project_catalog(
+    manager: &super::HubAccountManager,
+    scheduler: Scheduler,
+    status: HubAccountStatus,
+    catalog: WireCatalog,
+) -> Outcome {
     let port = crate::management_api::get_management_port();
     let current = manager.status().await;
-    if current.generation != status.generation || current.state != AccountState::SignedIn {
-        return Ok(());
+    if !same_account(&current, &status) {
+        return Err(stale());
     }
     let orgs: Vec<_> = catalog
         .orgs
@@ -567,77 +633,214 @@ async fn fetch_and_project() -> Result<(), HubAccountError> {
             Some(org)
         })
         .collect();
-    let projected = tauri::async_runtime::spawn_blocking(move || {
-        if port > 0 {
-            apply_projections(&orgs, port);
-        } else {
-            crate::ulog_warn!("[hub-llm] management port unavailable; deferring projection");
+    let changed = tauri::async_runtime::spawn_blocking(move || {
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if !active.as_ref().is_some_and(|(latest, owner)| {
+            Arc::ptr_eq(owner, &scheduler)
+                && same_account(latest, &current)
+                && latest.teams == current.teams
+        }) || port != crate::management_api::get_management_port()
+        {
+            return Err(stale());
         }
+        let dir = providers_dir().ok_or_else(projection_error)?;
+        apply_projections(&dir, &orgs, port).map_err(|error| {
+            crate::ulog_warn!("[hub-llm] projection failed: {}", error);
+            projection_error()
+        })
     })
-    .await;
-    if projected.is_err() {
-        crate::ulog_warn!("[hub-llm] projection task failed");
+    .await
+    .map_err(|_| projection_error())??;
+    if changed {
+        emit_providers_changed();
     }
-    retain_memberships(&manager.status().await);
     Ok(())
 }
 
-/// Fetch the catalogue and refresh local projections. `force` bypasses the
-/// minimum interval; concurrent callers share one in-flight sync.
-pub async fn sync(force: bool) -> Result<(), HubAccountError> {
-    let lock = SYNC_LOCK.get_or_init(|| Mutex::new(None));
-    let mut last = lock.lock().await;
-    if !force {
-        if let Some(at) = *last {
-            if at.elapsed() < SYNC_MIN_INTERVAL {
-                return Ok(());
-            }
-        }
-    }
-    let result = fetch_and_project().await;
-    if result.is_ok() {
-        *last = Some(Instant::now());
-    }
-    result
+fn projection_error() -> HubAccountError {
+    HubAccountError::new("catalog_projection_failed", "组织目录保存失败")
 }
 
-/// Best-effort background sync used by account transitions.
-pub fn spawn_sync() {
+fn is_active(status: &HubAccountStatus, scheduler: &Scheduler) -> bool {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(latest, owner)| {
+            Arc::ptr_eq(owner, scheduler) && same_account(latest, status)
+        })
+}
+
+async fn run_sync<F, Fut>(scheduler: Scheduler, trigger: Trigger, fetch: F) -> Outcome
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Outcome> + Send,
+{
+    let mut rx = {
+        let mut state = scheduler.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, delay, error)) = &state.failure {
+            if at.elapsed() < *delay {
+                return Err(error.clone());
+            }
+        }
+        if let Some(rx) = state.flight.clone() {
+            state.pending_recheck |= trigger == Trigger::Force;
+            rx
+        } else {
+            let min = match trigger {
+                Trigger::Normal => SYNC_MIN_INTERVAL,
+                Trigger::Focus => Duration::from_secs(15),
+                Trigger::Force => Duration::ZERO,
+            };
+            if state.failure.is_none() && state.last.is_some_and(|at| at.elapsed() < min) {
+                return Ok(());
+            }
+            let (tx, rx) = watch::channel(None);
+            state.flight = Some(rx.clone());
+            let worker = scheduler.clone();
+            // The worker survives cancellation of the IPC that started it.
+            tauri::async_runtime::spawn(async move {
+                for attempt in 0..2 {
+                    let result = fetch().await;
+                    let mut state = worker.lock().unwrap_or_else(|e| e.into_inner());
+                    match &result {
+                        Ok(()) => {
+                            state.last = Some(Instant::now());
+                            state.failures = 0;
+                            state.failure = None;
+                            if attempt == 0 && state.pending_recheck {
+                                continue;
+                            }
+                        }
+                        Err(error) => {
+                            let seconds = [5, 15, 45, 120][state.failures.min(3)]
+                                .max(error.retry_after_seconds.unwrap_or_default());
+                            state.failures = state.failures.saturating_add(1);
+                            state.failure =
+                                Some((Instant::now(), Duration::from_secs(seconds), error.clone()));
+                        }
+                    }
+                    state.pending_recheck = false;
+                    state.flight = None;
+                    let _ = tx.send(Some(result));
+                    break;
+                }
+            });
+            rx
+        }
+    };
+    rx.changed().await.map_err(|_| projection_error())?;
+    let result = rx.borrow().clone();
+    result.ok_or_else(projection_error)?
+}
+
+async fn refresh(trigger: Trigger) -> Outcome {
+    let status = super::ready().await?.status().await;
+    if status.state != AccountState::SignedIn {
+        return Ok(());
+    }
+    let scheduler = {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (latest, owner) = active.get_or_insert_with(|| (status.clone(), Scheduler::default()));
+        if !same_account(latest, &status) {
+            return Err(stale());
+        }
+        owner.clone()
+    };
+    run_sync(scheduler.clone(), trigger, move || {
+        fetch_and_project(scheduler.clone())
+    })
+    .await
+}
+
+pub async fn sync(force: bool) -> Outcome {
+    refresh(if force {
+        Trigger::Force
+    } else {
+        Trigger::Normal
+    })
+    .await
+}
+
+pub(crate) fn spawn_refresh(trigger: Trigger) {
     if crate::qa_sandbox::is_qa_sandbox() {
         return;
     }
-    tauri::async_runtime::spawn(async {
-        if let Err(error) = sync(false).await {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = refresh(trigger).await {
             crate::ulog_info!("[hub-llm] background sync failed code={}", error.code);
         }
     });
 }
+pub fn spawn_sync() {
+    spawn_refresh(Trigger::Normal);
+}
 
-/// Membership revocation must not depend on a successful catalogue request.
-pub(super) fn retain_memberships(status: &super::types::HubAccountStatus) {
-    let keep = status.teams.iter()
-        .filter(|_| status.state == AccountState::SignedIn)
+fn prune(keep: &HashSet<String>) -> bool {
+    let Some(dir) = providers_dir() else {
+        return false;
+    };
+    remove_stale_projections(&dir, keep).unwrap_or_else(|error| {
+        crate::ulog_warn!("[hub-llm] pruning failed: {}", error);
+        false
+    })
+}
+
+pub(super) fn retain_memberships(status: &HubAccountStatus) {
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if active
+        .as_ref()
+        .is_some_and(|(old, _)| old.generation > status.generation)
+    {
+        return;
+    }
+    let switched = active
+        .as_ref()
+        .is_some_and(|(old, _)| !same_account(old, status));
+    if switched || active.is_none() {
+        *active = Some((status.clone(), Scheduler::default()));
+    } else if let Some((old, _)) = active.as_mut() {
+        *old = status.clone();
+    }
+    let keep = status
+        .teams
+        .iter()
+        .filter(|_| !switched && status.state == AccountState::SignedIn)
         .map(|team| format!("{ORG_PROVIDER_PREFIX}{}", team.slug))
         .collect();
-    if let Some(dir) = providers_dir() {
-        remove_stale_projections(&dir, &keep);
+    let changed = prune(&keep);
+    drop(active);
+    if changed {
+        emit_providers_changed();
     }
-    emit_providers_changed();
 }
 
-/// Drop every projected organization provider (logout / account switch).
 pub fn clear_projections() {
-    if let Some(dir) = providers_dir() {
-        remove_stale_projections(&dir, &HashSet::new());
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    *active = None;
+    let changed = prune(&HashSet::new());
+    drop(active);
+    if changed {
+        emit_providers_changed();
     }
-    emit_providers_changed();
 }
 
-/// Periodic refresh while the app runs. The catalogue carries today's quota
-/// percentages, so a short cadence keeps the settings card honest.
+pub fn set_foreground(foreground: bool) {
+    if FOREGROUND.swap(foreground, Ordering::Relaxed) != foreground {
+        WINDOW_CHANGED.notify_one();
+        if foreground {
+            spawn_refresh(Trigger::Focus);
+        }
+    }
+}
+
+fn jitter(base: u64, spread: u64) -> Duration {
+    Duration::from_secs(base + (uuid::Uuid::new_v4().as_u128() % u128::from(spread + 1)) as u64)
+}
+
 pub fn start_background_sync() {
     tauri::async_runtime::spawn(async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(jitter(3, 5)).await;
         loop {
             if let Ok(manager) = super::ready().await {
                 manager.pre_refresh().await;
@@ -645,7 +848,17 @@ pub fn start_background_sync() {
             if let Err(error) = sync(false).await {
                 crate::ulog_info!("[hub-llm] periodic sync failed code={}", error.code);
             }
-            tokio::time::sleep(BACKGROUND_SYNC_INTERVAL).await;
+            loop {
+                let delay = if FOREGROUND.load(Ordering::Relaxed) {
+                    jitter(60, 60)
+                } else {
+                    jitter(285, 30)
+                };
+                tokio::select! {
+                    _=tokio::time::sleep(delay)=>break,
+                    _=WINDOW_CHANGED.notified()=>{}
+                }
+            }
         }
     });
 }
@@ -653,6 +866,245 @@ pub fn start_background_sync() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_projection_noop() {
+        let d = tempfile::tempdir().unwrap();
+        let orgs = [org("abc", vec![model("m", "deepseek", true, 0)])];
+        assert!(apply_projections(d.path(), &orgs, 1).unwrap());
+        assert!(!apply_projections(d.path(), &orgs, 1).unwrap());
+        assert!(apply_projections(d.path(), &orgs, 2).unwrap());
+        fs::remove_file(d.path().join(provider_file_name("abc"))).unwrap();
+        assert!(apply_projections(d.path(), &orgs, 2).unwrap());
+        assert!(apply_projections(d.path(), &[], 2).unwrap());
+        assert!(!apply_projections(d.path(), &[], 2).unwrap());
+    }
+    #[test]
+    fn catalog_projection_errors() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(apply_projections(d.path(), &[], 0).is_err());
+    }
+    #[test]
+    fn catalog_write_errors() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(provider_file_name("abc"))).unwrap();
+        assert!(apply_projections(
+            d.path(),
+            &[org("abc", vec![model("m", "deepseek", true, 0)])],
+            1
+        )
+        .is_err());
+    }
+    #[tokio::test]
+    async fn catalog_concurrent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for force in [false, true] {
+            let scheduler = Scheduler::default();
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new().route(
+                CATALOG_PATH,
+                axum::routing::get(move || {
+                    let count = calls.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        r#"{"orgs":[]}"#
+                    }
+                }),
+            );
+            let server = tauri::async_runtime::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let fetch = move || async move {
+                crate::local_http::json_client(Duration::from_secs(5))
+                    .get(format!("http://{addr}{CATALOG_PATH}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                Ok(())
+            };
+            futures::future::try_join_all((0..20).map(|_| {
+                run_sync(
+                    scheduler.clone(),
+                    if force {
+                        Trigger::Force
+                    } else {
+                        Trigger::Normal
+                    },
+                    fetch,
+                )
+            }))
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(count.load(Ordering::Relaxed), if force { 2 } else { 1 });
+        }
+    }
+    #[tokio::test]
+    async fn catalog_fetch_errors_preserve_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(provider_file_name("abc"));
+        let orgs = [org("abc", vec![model("m", "deepseek", true, 0)])];
+        apply_projections(dir.path(), &orgs, 1).unwrap();
+        let initial = fs::read(&path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{CATALOG_PATH}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            CATALOG_PATH,
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"orgs":[]}"#,
+                )
+            }),
+        );
+        let server = tauri::async_runtime::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = dir.path();
+        let mut server = Some(server);
+        for offline in [false, true] {
+            let request = async {
+                let result = crate::local_http::json_client(Duration::from_secs(5))
+                    .get(&url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status);
+                let response = result.map_err(|error| {
+                    if offline {
+                        assert!(error.is_connect());
+                    } else {
+                        assert_eq!(
+                            error.status(),
+                            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                        );
+                    }
+                    HubAccountError::new("network", "catalog unavailable")
+                })?;
+                response
+                    .json::<WireCatalog>()
+                    .await
+                    .map_err(|_| HubAccountError::new("invalid_response", "catalog invalid"))
+            };
+            let result = fetch_then_project(request, |catalog| async move {
+                apply_projections(root, &catalog.orgs, 1).unwrap();
+                Ok(())
+            })
+            .await;
+            assert_eq!(result.unwrap_err().code, "network");
+            assert_eq!(fs::read(&path).unwrap(), initial);
+            if let Some(task) = server.take() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_proxy_denials_bypass_recent_success() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::AtomicUsize;
+        let scheduler = Scheduler::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fetch = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { Ok(()) }
+        };
+        run_sync(scheduler.clone(), Trigger::Normal, fetch.clone())
+            .await
+            .unwrap();
+        for (body, expected) in [
+            (r#"{"error":{"code":"device_pop_invalid"}}"#, 1),
+            (
+                r#"{"error":{"code":"forbidden","message":"permission denied"}}"#,
+                1,
+            ),
+            (r#"{"error":{"code":"model_not_allowed"}}"#, 2),
+            (
+                r#"{"error":{"code":"forbidden","message":"You are not a member of this organization"}}"#,
+                3,
+            ),
+        ] {
+            let upstream = axum::http::Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(body)
+                .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let response =
+                crate::hub_llm_proxy::upstream_response(upstream.into(), move |trigger| {
+                    tx.send(trigger).unwrap()
+                })
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                body
+            );
+            while let Ok(trigger) = rx.try_recv() {
+                run_sync(scheduler.clone(), trigger, fetch.clone())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_priority_and_backoff() {
+        let scheduler = Scheduler::default();
+        run_sync(scheduler.clone(), Trigger::Normal, || async { Ok(()) })
+            .await
+            .unwrap();
+        let before = scheduler.lock().unwrap().last;
+        run_sync(scheduler.clone(), Trigger::Normal, || async {
+            Err(stale())
+        })
+        .await
+        .unwrap();
+        let error = run_sync(scheduler.clone(), Trigger::Force, || async {
+            let mut error = projection_error();
+            error.retry_after_seconds = Some(90);
+            Err(error)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "catalog_projection_failed");
+        assert_eq!(
+            run_sync(scheduler.clone(), Trigger::Force, || async { Ok(()) }).await,
+            Err(error)
+        );
+        let state = scheduler.lock().unwrap();
+        assert_eq!(state.last, before);
+        assert_eq!(state.failure.as_ref().unwrap().1, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn catalog_points_ignore_only_observation_time() {
+        let d = tempfile::tempdir().unwrap();
+        let mut orgs = [org("abc", vec![model("m", "deepseek", true, 0)])];
+        orgs[0].quota.points.points_per_cny = Some(100);
+        assert!(apply_projections(d.path(), &orgs, 1).unwrap());
+        let path = d.path().join(provider_file_name("abc"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["orgQuota"]["observedAt"] = 1.into();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(!apply_projections(d.path(), &orgs, 1).unwrap());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        orgs[0].quota.points.points_per_cny = Some(101);
+        assert!(apply_projections(d.path(), &orgs, 1).unwrap());
+        orgs[0].models[0].hide_reasoning_effort = true;
+        assert!(apply_projections(d.path(), &orgs, 1).unwrap());
+    }
 
     fn org(slug: &str, models: Vec<WireModel>) -> WireOrg {
         WireOrg {
@@ -749,7 +1201,9 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_slugs_and_empty_model_lists() {
-        assert!(provider_file_for(&org("bad/slug", vec![model("m", "deepseek", true, 0)]), 1).is_none());
+        assert!(
+            provider_file_for(&org("bad/slug", vec![model("m", "deepseek", true, 0)]), 1).is_none()
+        );
         assert!(provider_file_for(&org("ok", vec![]), 1).is_none());
     }
 
@@ -782,7 +1236,10 @@ mod tests {
         assert_eq!(file.icon_mode.as_deref(), Some("uploaded"));
         assert_eq!(file.icon_preset.as_deref(), Some("hospital"));
         assert_eq!(file.icon_sha256.as_deref(), Some("a".repeat(64).as_str()));
-        assert_eq!(file.icon_content_type, None, "SVG content type must be dropped");
+        assert_eq!(
+            file.icon_content_type, None,
+            "SVG content type must be dropped"
+        );
     }
 
     #[test]
@@ -802,7 +1259,10 @@ mod tests {
 
         let serialized = serde_json::to_value(projected).expect("serialize model");
         assert_eq!(serialized["hideReasoningEffort"], serde_json::json!(true));
-        assert_eq!(serialized["supportedReasoningEfforts"], serde_json::json!([]));
+        assert_eq!(
+            serialized["supportedReasoningEfforts"],
+            serde_json::json!([])
+        );
         assert!(serialized.get("defaultReasoningEffort").is_none());
     }
 
@@ -811,8 +1271,12 @@ mod tests {
         let mut restricted_model = model("claude-sonnet", "anthropic", true, 0);
         restricted_model.supports_thinking = Some(true);
         restricted_model.hide_reasoning_effort = false;
-        restricted_model.supported_reasoning_efforts =
-            Some(vec!["low".into(), " medium ".into(), "".into(), "low".into()]);
+        restricted_model.supported_reasoning_efforts = Some(vec![
+            "low".into(),
+            " medium ".into(),
+            "".into(),
+            "low".into(),
+        ]);
         restricted_model.default_reasoning_effort = Some(" medium ".into());
 
         let (_name, file) =
@@ -830,7 +1294,10 @@ mod tests {
                 },
             ])
         );
-        assert_eq!(projected.default_reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            projected.default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
 
         let serialized = serde_json::to_value(projected).expect("serialize model");
         assert!(serialized.get("hideReasoningEffort").is_none());
@@ -841,7 +1308,10 @@ mod tests {
                 { "reasoningEffort": "medium" }
             ])
         );
-        assert_eq!(serialized["defaultReasoningEffort"], serde_json::json!("medium"));
+        assert_eq!(
+            serialized["defaultReasoningEffort"],
+            serde_json::json!("medium")
+        );
     }
 
     #[test]
@@ -891,5 +1361,19 @@ mod tests {
             provider_file_for(&org("eentmzk", vec![restricted_model]), 43123).expect("projection");
         let projected = &file.models[0];
         assert_eq!(projected.default_reasoning_effort.as_deref(), Some("low"));
+    }
+}
+#[cfg(test)]
+#[test]
+fn malformed_catalog_is_not_revocation() {
+    for bad in [
+        r#"{}"#,
+        r#"{"orgs":[{"slug":"a"}]}"#,
+        r#"{"orgs":[{"slug":"","models":[]}]}"#,
+    ] {
+        assert!(serde_json::from_str::<WireCatalog>(bad).is_err(), "{bad}");
+    }
+    for good in [r#"{"orgs":[]}"#, r#"{"orgs":[{"slug":"abc","models":[]}]}"#] {
+        assert!(serde_json::from_str::<WireCatalog>(good).is_ok());
     }
 }

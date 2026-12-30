@@ -357,6 +357,11 @@ pub async fn cmd_hub_leave_team(team_id: String) -> Result<HubAccountStatus, Hub
     Ok(status)
 }
 
+#[tauri::command]
+pub fn cmd_hub_llm_catalog_set_foreground(foreground: bool) {
+    llm::set_foreground(foreground);
+}
+
 /// Refresh the organization model catalogue on demand (session open, settings).
 #[tauri::command]
 pub async fn cmd_hub_llm_catalog_sync(force: Option<bool>) -> Result<(), HubAccountError> {

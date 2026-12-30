@@ -394,12 +394,42 @@ async fn forward(
     }
 }
 
-async fn upstream_response(upstream: reqwest::Response) -> Response {
+#[test]
+fn catalog_error_priority() {
+    assert!(invalidates_catalog(StatusCode::FORBIDDEN, br#"{"error":{"code":"model_not_allowed"}}"#));
+    assert!(!invalidates_catalog(StatusCode::BAD_REQUEST, br#"{"error":{"code":"invalid_request"}}"#));
+    assert!(!invalidates_catalog(StatusCode::INTERNAL_SERVER_ERROR, b"model_not_allowed"));
+}
+fn invalidates_catalog(status: StatusCode, body: &[u8]) -> bool {
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return std::str::from_utf8(body).is_ok_and(|code| code.trim() == "model_not_allowed");
+    };
+    // Hub LlmError::not_a_member uses a generic code for both removed
+    // memberships and disabled gateways. A bare 403 is not sufficient.
+    if status == StatusCode::FORBIDDEN
+        && value["error"]["code"] == "forbidden"
+        && value["error"]["message"] == "You are not a member of this organization"
+    {
+        return true;
+    }
+    ["/error/code", "/error/type", "/code", "/error", "/error/message", "/message", ""]
+        .iter()
+        .filter_map(|path| value.pointer(path)?.as_str())
+        .any(|code| code.trim() == "model_not_allowed")
+}
+
+pub(crate) async fn upstream_response(
+    upstream: reqwest::Response,
+    notify: impl Fn(crate::hub_account::llm::Trigger),
+) -> Response {
     let status = upstream.status();
     // A quota rejection means the settings card's percentage is stale; refresh
     // the catalogue in the background (Rust throttles this).
     if status == StatusCode::TOO_MANY_REQUESTS && !crate::qa_sandbox::is_qa_sandbox() {
-        crate::hub_account::llm::spawn_sync();
+        notify(crate::hub_account::llm::Trigger::Normal);
     }
     let forwarded: Vec<(axum::http::HeaderName, HeaderValue)> = upstream
         .headers()
@@ -432,9 +462,37 @@ async fn upstream_response(upstream: reqwest::Response) -> Response {
         }
         return response;
     }
-    // `bytes_stream` hands each decoded chunk straight to the SDK; the body is
-    // never assembled in memory on this side of the hop.
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    // Keep successful SSE streams untouched. Inspect at most 64 KiB of a
+    // potential denial, replaying all bytes (including oversized responses).
+    let body = if matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN) {
+        use futures_util::StreamExt;
+        let mut stream = upstream.bytes_stream();
+        let mut prefix = Vec::new();
+        let mut chunks = Vec::new();
+        loop {
+            let Some(chunk) = stream.next().await else {
+                if invalidates_catalog(status, &prefix) {
+                    notify(crate::hub_account::llm::Trigger::Force);
+                }
+                break;
+            };
+            let inspect = match &chunk {
+                Ok(bytes) if prefix.len() + bytes.len() <= 65536 => {
+                    prefix.extend_from_slice(bytes);
+                    true
+                }
+                _ => false,
+            };
+            chunks.push(chunk);
+            if !inspect {
+                break;
+            }
+        }
+        Body::from_stream(futures_util::stream::iter(chunks).chain(stream))
+    } else {
+        Body::from_stream(upstream.bytes_stream())
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     response.headers_mut().insert("x-should-retry", HeaderValue::from_static("false"));
     for (name, value) in forwarded {
@@ -543,7 +601,7 @@ async fn proxy_inner(
             tokio::time::sleep(Duration::from_millis(200)).await;
             (base, token)
         }
-        Ok(response) => return upstream_response(response).await,
+        Ok(response) => return upstream_response(response, crate::hub_account::llm::spawn_refresh).await,
         Err(response) => return response,
     };
     let current = manager.status().await;
@@ -551,7 +609,7 @@ async fn proxy_inner(
         return anthropic_error(StatusCode::FORBIDDEN, "permission_error", "组织身份已变更");
     }
     match forward(&manager, &base, &token, request()).await {
-        Ok(response) => upstream_response(response).await,
+        Ok(response) => upstream_response(response, crate::hub_account::llm::spawn_refresh).await,
         Err(response) => response,
     }
 }
