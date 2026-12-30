@@ -71,6 +71,7 @@ export interface UpdaterSnapshot {
     generation: number | null;
     errorCode: UpdaterErrorCode | null;
     progress: UpdaterProgress | null;
+    manualDownloadUrl?: string | null;
     notes: string | null;
     skippedVersion: string | null;
     autoCheckEnabled: boolean;
@@ -223,6 +224,7 @@ export function isUpdaterSnapshot(value: unknown): value is UpdaterSnapshot {
             return false;
         }
     }
+    if (value.manualDownloadUrl !== undefined && !isNullableString(value.manualDownloadUrl)) return false;
     if (value.notes !== undefined && !isNullableString(value.notes)) return false;
     if (value.skippedVersion !== undefined && !isNullableString(value.skippedVersion)) return false;
     if (value.autoCheckEnabled !== undefined && typeof value.autoCheckEnabled !== 'boolean') {
@@ -232,10 +234,29 @@ export function isUpdaterSnapshot(value: unknown): value is UpdaterSnapshot {
     return true;
 }
 
+export const MANUAL_DOWNLOAD_URL_PREFIX = 'https://dl.agenteamhub.com/releases/';
+
+export function isAllowedManualDownloadUrl(raw: string | null | undefined): raw is string {
+    if (typeof raw !== 'string' || !raw.startsWith(MANUAL_DOWNLOAD_URL_PREFIX)) return false;
+    try {
+        const url = new URL(raw);
+        return url.protocol === 'https:' && url.hostname === 'dl.agenteamhub.com' &&
+            !url.username && !url.password && !url.hash && !url.search &&
+            url.href === raw && url.pathname.startsWith('/releases/');
+    } catch {
+        return false;
+    }
+}
+
+export function manualInstallerUrl(phase?: string | null, raw?: string | null): string | null {
+    return phase === 'available' && isAllowedManualDownloadUrl(raw) ? raw : null;
+}
+
 export function normalizeUpdaterSnapshot(snapshot: UpdaterSnapshot): UpdaterSnapshot {
     const raw = snapshot as Partial<UpdaterSnapshot>;
     return {
         ...snapshot,
+        manualDownloadUrl: manualInstallerUrl(raw.phase, raw.manualDownloadUrl),
         notes: raw.notes ?? null,
         skippedVersion: raw.skippedVersion ?? null,
         autoCheckEnabled: raw.autoCheckEnabled ?? true,
@@ -787,7 +808,7 @@ export class UpdaterCoordinator {
     }
 
     async downloadAvailable(): Promise<UpdaterSnapshot> {
-        if (this.disposed || !this.port.downloadAvailable) return this.state.snapshot;
+        if (this.disposed || this.state.snapshot.manualDownloadUrl || !this.port.downloadAvailable) return this.state.snapshot;
         if (this.isBusy() || !selectUpdaterSurface(this.state).updateAvailable) return this.state.snapshot;
         const sequence = this.state.snapshot.sequence;
         const operation = Symbol();
@@ -1014,6 +1035,7 @@ export interface UseUpdaterResult {
     updateAvailable: boolean;
     /** Authoritative updater phase */
     updatePhase: UpdaterPhase;
+    manualDownloadUrl: string | null;
     /** Release notes markdown for the active candidate version (null if unavailable) */
     updateNotes: string | null;
     /** Version explicitly skipped by the user (persisted on host) */
@@ -1683,6 +1705,7 @@ export function useUpdater(): UseUpdaterResult {
     return {
         updateReady,
         updateAvailable: surface.updateAvailable,
+        manualDownloadUrl: surface.updateAvailable ? coordinatorState.snapshot.manualDownloadUrl ?? null : null,
         updatePhase: surface.updatePhase,
         updateNotes: surface.updateNotes,
         skippedVersion: surface.skippedVersion,

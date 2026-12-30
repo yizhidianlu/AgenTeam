@@ -33,7 +33,7 @@ pub(crate) async fn check_for_update_with_mode(
 }
 
 #[tauri::command]
-pub(crate) async fn updater_download_available(app: AppHandle) -> UpdaterSnapshot {
+pub(crate) async fn updater_download_available(app: AppHandle) -> Result<UpdaterSnapshot, String> {
     UpdateActions::download(app).await
 }
 

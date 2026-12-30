@@ -1363,3 +1363,23 @@ it('renews the legacy idle timeout only on increasing bytes with unknown total',
     expect(result.current.updateDownloading).toBe(false);
   } finally { unmount(); mocks.invoke.mockReset(); }
 });
+
+const installer = 'https://dl.agenteamhub.com/releases/v0.9.14/AgenTeam_0.9.14_aarch64-unsigned-internal.dmg';
+
+it.each([installer, 'https://evil.com/releases/a.dmg', 'http://dl.agenteamhub.com/releases/a.dmg', 'https://user@dl.agenteamhub.com/releases/a.dmg'])('filters manual installer %s on check', async raw => {
+  mocks.platform = 'darwin-aarch64';
+  captureListeners();
+  const initial = createInitialUpdaterSnapshot({ sequence: 1, runningVersion: '0.9.13' });
+  mocks.invoke.mockImplementation(async command => command === 'updater_get_state' ? initial : {
+    ...initial, sequence: 2, phase: 'available', version: '0.9.14', manualDownloadUrl: raw,
+  });
+  const { result, unmount } = renderHook(() => useUpdater());
+  try {
+    await flush();
+    await act(async () => { expect(await result.current.checkForUpdate()).toBe('available'); });
+    expect(result.current.manualDownloadUrl).toBe(raw === installer ? installer : null);
+    expect(mocks.invoke).not.toHaveBeenCalledWith('updater_download_available');
+  } finally {
+    unmount();
+  }
+});

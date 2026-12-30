@@ -1,3 +1,5 @@
+import { manualInstallerUrl } from '@/hooks/useUpdater';
+import { openExternal } from '@/utils/openExternal';
 import { useEffect, useRef, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CloseIcon, LoaderIcon } from '@/components/icons';
@@ -13,6 +15,7 @@ export interface UpdatePopoverProps {
   notes?: string | null;
   progress?: number | null;
   anchorRef?: RefObject<HTMLElement | null>;
+  manualDownloadUrl?: string | null;
   onDownloadAvailable?: () => void;
   onRestartAndUpdate?: () => void;
   onSkipVersion?: (version: string) => void;
@@ -29,6 +32,7 @@ export default function UpdatePopover({
   notes,
   progress = null,
   anchorRef,
+  manualDownloadUrl,
   onDownloadAvailable,
   onRestartAndUpdate,
   onSkipVersion,
@@ -72,13 +76,15 @@ export default function UpdatePopover({
   const isReady = phase === 'ready';
   const isInstalling = phase === 'installing' || phase === 'authorizing';
 
+  const installer = manualInstallerUrl(phase, manualDownloadUrl);
   const handlePrimaryClick = () => {
     if (isDownloading || isInstalling) return;
     if (isReady) {
       onRestartAndUpdate?.();
       return;
     }
-    onDownloadAvailable?.();
+    if (installer) void openExternal(installer);
+    else onDownloadAvailable?.();
   };
 
   const primaryLabel = isInstalling
@@ -87,7 +93,7 @@ export default function UpdatePopover({
       ? t('updatePopover.downloading')
       : isReady
         ? t('updatePopover.restartUpdate')
-        : t('updatePopover.downloadAndUpdate');
+        : t(installer ? 'updatePopover.downloadInstaller' : 'updatePopover.downloadAndUpdate');
 
   return (
     <div

@@ -2518,6 +2518,7 @@
     "errorVersionMismatch": "更新信息异常，请稍后重试",
     "installing": "安装中…",
     "restartInstall": "重启安装",
+    "downloadInstaller": "下载安装包",
     "downloadAndUpdate": "下载并更新",
     "downloadingShort": "下载中…",
     "skipVersion": "跳过此版本",

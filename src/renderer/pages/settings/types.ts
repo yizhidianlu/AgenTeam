@@ -41,6 +41,7 @@ export interface SettingsProps {
   onSectionChange?: () => void;
   isActive?: boolean;
   updateReady?: boolean;
+  manualDownloadUrl?: string | null;
   updateAvailable?: boolean;
   updatePhase?: UpdaterPhase;
   updateVersion?: string | null;

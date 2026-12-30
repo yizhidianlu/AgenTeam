@@ -2518,6 +2518,7 @@
     "errorVersionMismatch": "Update metadata mismatch. Please try again later.",
     "installing": "Installing...",
     "restartInstall": "Restart to Install",
+    "downloadInstaller": "Download Installer",
     "downloadAndUpdate": "Download & Update",
     "downloadingShort": "Downloading...",
     "skipVersion": "Skip this version",
