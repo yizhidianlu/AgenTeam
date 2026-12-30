@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { authorizeMailTask, prepareMailTaskAuthorization } from './mailAccountService';
+import { addMailAccount, MAIL_PROVIDERS, authorizeMailTask, prepareMailTaskAuthorization } from './mailAccountService';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+
+it('adds a corporate mailbox using the fixed WeCom preset', async () => {
+  expect(MAIL_PROVIDERS).toEqual(['gmail', 'netease163', 'qq', 'wecom_exmail']);
+  await addMailAccount('work', 'wecom_exmail', 'alice@corp.example.org', 'client-password');
+  expect(invoke).toHaveBeenCalledWith('cmd_mail_add_account', {
+    name: 'work', provider: 'wecom_exmail', address: 'alice@corp.example.org', password: 'client-password',
+  });
+});
 
 describe('desktop mail consent IPC', () => {
   it('forwards the challenge and requires an explicit attachment opt-in', async () => {

@@ -6,10 +6,10 @@ import { invoke } from '@tauri-apps/api/core';
  * no command ever returns one. The Agent reaches mail only through the
  * read-and-draft `agenteam mail` commands. See specs/tech_docs/mail_connector.md.
  */
-export type MailProvider = 'gmail' | 'netease163' | 'qq';
+export type MailProvider = 'gmail' | 'netease163' | 'qq' | 'wecom_exmail';
 export type MailAuthKind = 'password' | 'oauth';
 
-export const MAIL_PROVIDERS: readonly MailProvider[] = ['gmail', 'netease163', 'qq'];
+export const MAIL_PROVIDERS: readonly MailProvider[] = ['gmail', 'netease163', 'qq', 'wecom_exmail'];
 
 export interface MailSettingsAccount {
   name: string;

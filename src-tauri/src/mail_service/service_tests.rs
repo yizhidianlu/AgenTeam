@@ -934,3 +934,46 @@ fn a_connection_test_signs_in_lists_folders_and_reads_nothing() {
         MailErrorCode::AccountNotFound
     );
 }
+
+#[test]
+fn wecom_exmail_accepts_corporate_addresses_only_on_the_fixed_password_preset() {
+    let provider: Provider = serde_json::from_str(r#""wecom_exmail""#).unwrap();
+    assert_eq!(
+        serde_json::to_string(&provider).unwrap(),
+        r#""wecom_exmail""#
+    );
+    assert_eq!(provider.as_str(), "wecom_exmail");
+    assert!(Provider::ALL.contains(&provider));
+    let spec = provider.spec();
+    assert_eq!((spec.host, spec.port), ("imap.exmail.qq.com", 993));
+    assert_eq!(spec.drafts_mailbox, "Drafts");
+    assert!(!spec.requires_id_before_login && !spec.subject_search_unreliable);
+    assert!(!provider.allows(AuthKind::OAuth));
+    let f = fixture();
+    let address = "alice@corp.example.org";
+    let secret = MailSecret::Password {
+        value: PASSWORD.into(),
+    };
+    f.store
+        .add("corp", provider, address, AuthKind::Password, &secret)
+        .unwrap();
+    let account = f.store.find("corp").unwrap();
+    assert_eq!(account.provider, provider);
+    assert_eq!(account.address, address);
+    f.egress.allow_session.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.service.test_connection("corp").unwrap_err().code,
+        MailErrorCode::EgressBlocked
+    );
+    assert_eq!(f.loads.load(Ordering::SeqCst), 0);
+    f.egress.allow_session.store(true, Ordering::SeqCst);
+    assert!(!f.store.set_enabled("corp", false).unwrap().enabled);
+    assert_eq!(f.service.test_connection("corp").unwrap(), "Drafts");
+    assert_eq!(
+        f.shared.lock().unwrap().opened_with,
+        vec![(address.to_owned(), true)]
+    );
+    assert!(f.store.set_enabled("corp", true).unwrap().enabled);
+    f.store.remove("corp").unwrap();
+    assert!(f.store.find("corp").is_err());
+}
