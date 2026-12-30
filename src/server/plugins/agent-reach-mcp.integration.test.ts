@@ -132,9 +132,13 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
         meta.id,
       );
       if (url.endsWith('/catalog'))
-        return Response.json({ actions: ['search'] });
-      expect(url).toBe('http://127.0.0.1:11223/api/plugins/agent-reach/search');
-      expect(payload.query).toBe('example');
+        return Response.json({ actions: ['search', 'read'] });
+      if (url.endsWith('/read')) {
+        expect(payload.url).toBe('https://example.org/');
+      } else {
+        expect(url).toBe('http://127.0.0.1:11223/api/plugins/agent-reach/search');
+        expect(payload.query).toBe('example');
+      }
       expect(payload.client_request_id).toMatch(/^[a-f0-9-]{36}$/);
       return Response.json({
         status: 'success',
@@ -174,7 +178,7 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
       const list = await handleReachMcp(req('tools/list', {}), ctx);
       expect(
         (await list.json()).result.tools.map((t: { name: string }) => t.name),
-      ).toEqual(['reach_search']);
+      ).toEqual(['reach_search', 'reach_read']);
       const call = () =>
         req('tools/call', {
           name: 'reach_search',
@@ -185,8 +189,18 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
       expect(
         send.mock.calls.filter(([url]) => url.endsWith('/search')),
       ).toHaveLength(1);
+      const read = await handleReachMcp(
+        req('tools/call', {
+          name: 'reach_read',
+          arguments: { url: 'https://example.org/' },
+        }),
+        ctx,
+      );
+      expect((await read.json()).result.content[0].text).toContain('external');
+      const count = send.mock.calls.length;
       writeFileSync(join(dir, 'hub', 'reach-' + key('*')), '');
       expect((await handleReachMcp(call(), ctx)).status).toBe(403);
+      expect(send).toHaveBeenCalledTimes(count);
       expect(servers({})).toEqual([]);
     } finally {
       vi.unstubAllGlobals();
