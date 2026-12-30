@@ -349,3 +349,14 @@ export function removeFileMentionSpan(text: string, mention: Pick<ParsedFileMent
     nextCaret: removeStart,
   };
 }
+
+export function findAtomicFileMentionForBackspace(caret: number, mentions: readonly ParsedFileMention[], text: string) {
+  return mentions.find(m => m.start < caret && (
+    caret <= m.end || (caret === m.end + 1 && text[m.end] === ' ')
+  )) ?? null;
+}
+
+export function findAtomicFileMentionForDelete(caret: number, mentions: readonly ParsedFileMention[], text: string) {
+  if (caret >= text.length) return null;
+  return mentions.find(m => m.start <= caret && caret < m.end) ?? null;
+}

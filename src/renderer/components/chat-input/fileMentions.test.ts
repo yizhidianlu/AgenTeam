@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  findAtomicFileMentionForBackspace,
+  findAtomicFileMentionForDelete,
   formatFileReferenceToken,
   normalizePathLookupKey,
   parseInputFileMentions,
@@ -146,4 +148,24 @@ describe('input file & folder mention parser', () => {
     expect(removed.nextValue).toBe('检查 @"C:\\My Docs\\folder" 说明');
     expect(removed.nextCaret).toBe(3);
   });
+});
+
+it('targets the correct side of each separator and leaves no quoted fragments', () => {
+  const tokens = ['@"agenteam_files/鲁杰检查 第三章.pdf"', '@"agenteam_files/鲁杰检查 第二章.pdf"', '@src/App.tsx#L10-L20', '@src/components/'];
+  let text = tokens.join(' ') + ' ';
+  const mentions = parseInputFileMentions(text);
+  expect(mentions.map(m => m.raw)).toEqual(tokens);
+  for (const m of mentions) {
+    for (const pos of [m.start + 2, m.end, m.end + 1]) {
+      expect(findAtomicFileMentionForBackspace(pos, mentions, text)).toBe(m);
+    }
+    for (const pos of [m.start, m.start + 2]) {
+      expect(findAtomicFileMentionForDelete(pos, mentions, text)).toBe(m);
+    }
+    expect(findAtomicFileMentionForDelete(m.end, mentions, text)).toBeNull();
+  }
+  expect(findAtomicFileMentionForBackspace(0, mentions, text)).toBeNull();
+  expect(findAtomicFileMentionForDelete(text.length, mentions, text)).toBeNull();
+  for (const m of mentions.reverse()) text = removeFileMentionSpan(text, m).nextValue;
+  expect(text).toBe('');
 });

@@ -8,6 +8,7 @@ import { COMPOSER_HEAVY_DRAFT_CHARS, LINE_HEIGHT, MAX_LINES } from './constants'
 import type { SimpleChatInputHandle, SimpleChatInputProps } from './types';
 
 const fileServiceMocks = vi.hoisted(() => ({
+  deleteFile: vi.fn(async () => ({ success: true })),
   copyPaths: vi.fn(async () => ({ success: true, copiedFiles: [] as Array<{ targetPath: string }> })),
 }));
 
@@ -19,7 +20,7 @@ vi.mock('@/hooks/useWorkspaceFileService', () => ({
     importBase64Files: vi.fn(async () => ({ success: true, files: [] })),
     copyPaths: fileServiceMocks.copyPaths,
     addGitignore: vi.fn(async () => ({ success: true })),
-    deletePath: vi.fn(async () => ({ success: true })),
+    deleteFile: fileServiceMocks.deleteFile,
   }),
 }));
 
@@ -389,5 +390,116 @@ describe('SimpleChatInput file & folder mention visual distinction', () => {
       expect(textarea.scrollTop).toBe(400);
       expect(screen.getByTestId('chat-input-mention-backdrop').scrollTop).toBe(400);
     });
+  });
+});
+
+describe('atomic file removal', () => {
+  const paths = ['第三', '第二', '第一', '第四'].map(n => 'agenteam_files/鲁杰检查 课题四 ' + n + '章 批注版pdf_12261052.pdf');
+  async function upload(files: string[]) {
+    fileServiceMocks.deleteFile.mockClear();
+    fileServiceMocks.copyPaths.mockResolvedValueOnce({ success: true, copiedFiles: files.map(targetPath => ({ targetPath })) });
+    const { ref } = renderComposer();
+    const ta = screen.getByRole('textbox') as HTMLTextAreaElement;
+    await act(async () => {
+      await ref.current?.processDroppedFilePaths?.(files.map(path => '/tmp/' + path.split('/').pop()));
+    });
+    await waitFor(() => expect(ta.value).toContain(files[0]));
+    return ta;
+  }
+
+  it('removes the quoted upload and its undo entry from the trailing space', async () => {
+    const path = 'agenteam_files/文档 (1).pdf';
+    const ta = await upload([path]);
+    expect(ta.value).toBe('@"' + path + '" ');
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    expect(fireEvent.keyDown(ta, { key: 'Backspace' })).toBe(false);
+    expect(ta.value).toBe('');
+    expect(fireEvent.keyDown(ta, { key: 'z', ctrlKey: true })).toBe(true);
+    expect(fileServiceMocks.deleteFile).toHaveBeenCalledExactlyOnceWith({ path, permanent: true });
+  });
+
+  it.each(['Backspace', 'Delete', 'chip'])('cleans four consecutive quoted PDFs via %s', async key => {
+    const ta = await upload(paths);
+    if (key === 'chip') {
+      const buttons = screen.getAllByRole('button', { name: /移除引用|Remove reference/i });
+      expect(buttons).toHaveLength(4);
+      act(() => buttons.forEach(button => button.click()));
+    } else {
+      const pos = key === 'Delete' ? 0 : ta.value.length;
+      ta.setSelectionRange(pos, pos);
+      for (let i = 0; i < 4; i++) {
+        expect(fireEvent.keyDown(ta, { key, repeat: i > 0 })).toBe(false);
+      }
+    }
+    expect(ta.value).toBe('');
+    expect(fileServiceMocks.deleteFile).toHaveBeenCalledTimes(4);
+    for (const path of paths) expect(fileServiceMocks.deleteFile).toHaveBeenCalledWith({ path, permanent: true });
+  });
+
+  it('leaves ordinary keys, selections and composition alone and never deletes manual paths', () => {
+    fileServiceMocks.deleteFile.mockClear();
+    renderComposer();
+    const ta = screen.getByRole('textbox') as HTMLTextAreaElement;
+    for (const key of ['Backspace', 'Delete']) {
+      fireEvent.change(ta, { target: { value: 'plain' } });
+      ta.setSelectionRange(2, 2);
+      expect(fireEvent.keyDown(ta, { key })).toBe(true);
+      for (const value of ['@src/App.tsx', '@src/components/', '@agenteam_files/report.pdf']) {
+        fireEvent.change(ta, { target: { value } });
+        ta.setSelectionRange(1, 3);
+        expect(fireEvent.keyDown(ta, { key })).toBe(true);
+        ta.setSelectionRange(3, 3);
+        fireEvent.compositionStart(ta);
+        expect(fireEvent.keyDown(ta, { key })).toBe(true);
+        fireEvent.compositionEnd(ta);
+        fireEvent.keyDown(ta, { key });
+        expect(ta.value).toBe('');
+      }
+    }
+    expect(fileServiceMocks.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps shared copies until last reference and undoes only remaining uploads after whitespace edits', async () => {
+    const ta = await upload(['agenteam_files/a.pdf', 'agenteam_files/b.pdf']);
+    fireEvent.change(ta, { target: { value: '@agenteam_files/a.pdf @agenteam_files/a.pdf#L10-L20 @agenteam_files/b.pdf' } });
+    ta.setSelectionRange(0, 0);
+    fireEvent.keyDown(ta, { key: 'Delete' });
+    expect(fileServiceMocks.deleteFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(ta, { key: 'Delete' });
+    expect(fileServiceMocks.deleteFile).toHaveBeenCalledExactlyOnceWith({ path: 'agenteam_files/a.pdf', permanent: true });
+    fireEvent.keyDown(ta, { key: 'z', ctrlKey: true });
+    expect(ta.value).toBe('');
+    expect(fileServiceMocks.deleteFile).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([['Backspace', 6], ['Backspace', 26], ['Delete', 0]] as const)(
+    'removes an unquoted upload with %s at offset %i even when cleanup fails', async (key, pos) => {
+      const path = 'agenteam_files/report.pdf';
+      const ta = await upload([path]);
+      expect(ta.value).toBe('@' + path + ' ');
+      fileServiceMocks.deleteFile.mockRejectedValueOnce(new Error('unavailable'));
+      ta.setSelectionRange(pos, pos);
+      fireEvent.keyDown(ta, { key });
+      expect(ta.value).toBe('');
+      expect(fileServiceMocks.deleteFile).toHaveBeenCalledExactlyOnceWith({ path, permanent: true });
+    },
+  );
+
+  it('forgets submitted copies before manual reuse', async () => {
+    const ta = await upload(['agenteam_files/report.pdf']);
+    fireEvent.keyDown(ta, { key: 'Enter' });
+    await waitFor(() => expect(ta.value).toBe(''));
+    fireEvent.change(ta, { target: { value: '@agenteam_files/report.pdf' } });
+    fireEvent.keyDown(ta, { key: 'Backspace' });
+    expect(ta.value).toBe('');
+    expect(fileServiceMocks.deleteFile).not.toHaveBeenCalled();
+  });
+
+  it('removes quoted punctuation and ranges without consuming newlines', () => {
+    renderComposer();
+    const ta = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(ta, { target: { value: '@"src/文档（甲，乙） (1).pdf" @src/App.tsx#L10-L20\n正文' } });
+    act(() => screen.getAllByRole('button', { name: /移除引用|Remove reference/i }).forEach(button => button.click()));
+    expect(ta.value).toBe('\n正文');
   });
 });

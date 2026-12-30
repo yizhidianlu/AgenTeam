@@ -25,6 +25,7 @@ interface UndoStackOptions {
 interface UndoStackResult {
   /** Push a new action onto the stack */
   push: (action: UndoAction) => void;
+  removeWhere: (matches: (action: UndoAction) => boolean) => void;
   /** Pop and return the most recent action */
   pop: () => UndoAction | undefined;
   /** Pop all actions with the same batchId as the top action */
@@ -72,6 +73,11 @@ export function useUndoStack(options: UndoStackOptions = {}): UndoStackResult {
 
     setStackSize(stackRef.current.length);
   }, [maxSize]);
+
+  const removeWhere = useCallback((matches: (action: UndoAction) => boolean) => {
+    stackRef.current = stackRef.current.filter(action => !matches(action));
+    setStackSize(stackRef.current.length);
+  }, []);
 
   const pop = useCallback((): UndoAction | undefined => {
     const action = stackRef.current.pop();
@@ -130,6 +136,7 @@ export function useUndoStack(options: UndoStackOptions = {}): UndoStackResult {
 
   return {
     push,
+    removeWhere,
     pop,
     popBatch,
     peek,
