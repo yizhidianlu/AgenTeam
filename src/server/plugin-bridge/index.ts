@@ -41,7 +41,7 @@ import {
 import { redactPluginBridgeSecrets } from './secret-redaction';
 import { sanitizeOutboundMediaFilename } from './media-filename';
 import { installLarkAdmissionRuntimeGlobals } from './lark-admission';
-import { patchLarkChatQueueSource, patchWecomChatQueueSource, patchImMonitorAdmissionSource, patchChannelLifecycleSource, patchWecomCliSource, patchInboundMediaPendingSource, patchLarkPostSource, patchLarkMergeForwardSource, patchLarkMediaResolverSource, patchLarkEnrichSubstitutionSource, patchWeixinMultiMediaSource, patchWecomMediaTypesSource } from './plugin-compat-patches';
+import { patchLarkChatQueueSource, patchWecomChatQueueSource, patchImMonitorAdmissionSource, patchChannelLifecycleSource, patchWecomCliSource, patchInboundMediaPendingSource, patchLarkPostSource, patchLarkMergeForwardSource, patchLarkMediaResolverSource, patchLarkEnrichSubstitutionSource, patchWeixinModule, patchWecomMediaTypesSource } from './plugin-compat-patches';
 import {
   getGeneralRequestDispatcher,
   initializeProxyStateFromCurrentSettings,
@@ -182,11 +182,14 @@ registerHooks({
     } catch {
       return next(url, context);
     }
-    const isWeixinProcessMessage =
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/src/messaging/process-message.ts') ||
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/dist/src/messaging/process-message.js');
-    const channelPatchKind = isWeixinProcessMessage ? 'weixin'
-      : cleanUrl.endsWith('/@wecom/wecom-openclaw-plugin/dist/src/monitor.js') ? 'wecom'
+    const weixin = cleanUrl.match(/\/@tencent-weixin\/openclaw-weixin\/(?:dist\/)?src\/(messaging\/process-message|messaging\/inbound|monitor\/monitor)\.(?:js|ts)$/);
+    if (weixin) {
+      const kind = weixin[1] === 'monitor/monitor' ? 'monitor'
+        : weixin[1] === 'messaging/inbound' ? 'inbound' : 'processMessage';
+      const patched = patchWeixinModule(src, kind);
+      if (patched) return buildPluginLoadHookResult(cleanUrl, patched, context, next);
+    }
+    const channelPatchKind = cleanUrl.endsWith('/@wecom/wecom-openclaw-plugin/dist/src/monitor.js') ? 'wecom'
       : cleanUrl.endsWith('/@larksuite/openclaw-lark/src/messaging/inbound/dispatch-builders.js') ? 'lark'
       : cleanUrl.endsWith('/@larksuite/openclaw-lark/src/messaging/inbound/dispatch.js') ? 'larkDispatch' : null;
     const channelPatched = channelPatchKind ? patchChannelLifecycleSource(src, channelPatchKind) : null;
@@ -194,26 +197,13 @@ registerHooks({
       console.warn(`[plugin-bridge] ${channelPatchKind} context/delivery patch target not found; loading upstream code`);
     }
     let channelCombined = channelPatched;
-    if (isWeixinProcessMessage) {
-      const mediaHintPatched = patchInboundMediaPendingSource(channelCombined ?? src, 'weixin');
-      if (mediaHintPatched) channelCombined = mediaHintPatched;
-      else console.warn('[plugin-bridge] weixin inbound-media-pending patch target not found; coalescer relies on base window');
-      const multiMediaPatched = patchWeixinMultiMediaSource(channelCombined ?? src, 'processMessage');
-      if (multiMediaPatched) channelCombined = multiMediaPatched;
-      else console.warn('[plugin-bridge] weixin multi-media patch target not found; attachment list may truncate to first item');
-    }
     if (channelPatchKind === 'wecom') {
+      const leased = patchInboundMediaPendingSource(channelCombined ?? src, 'wecom');
+      if (leased) channelCombined = leased;
+      else console.warn('[plugin-bridge] wecom download lease patch target not found');
       const mediaTypesPatched = patchWecomMediaTypesSource(channelCombined ?? src);
       if (mediaTypesPatched) channelCombined = mediaTypesPatched;
       else console.warn('[plugin-bridge] wecom media-types patch target not found; MIME types may misalign with media paths');
-    }
-    const isWeixinInbound =
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/src/messaging/inbound.ts') ||
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/dist/src/messaging/inbound.js');
-    if (isWeixinInbound) {
-      const patched = patchWeixinMultiMediaSource(src, 'inbound');
-      if (patched) return buildPluginLoadHookResult(cleanUrl, patched, context, next);
-      console.warn('[plugin-bridge] weixin inbound multi-media patch target not found; MediaPaths may stay single');
     }
     if (channelCombined) {
       return buildPluginLoadHookResult(cleanUrl, channelCombined, context, next);
@@ -233,20 +223,11 @@ registerHooks({
       }
       console.warn('[plugin-bridge] WeCom admission patch target not found; retaining upstream queue; subsequent input waits for reply completion');
     }
-    const isWeixinMonitor =
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/src/monitor/monitor.ts') ||
-      cleanUrl.endsWith('/@tencent-weixin/openclaw-weixin/dist/src/monitor/monitor.js');
-    const admissionKind = isWeixinMonitor ? 'weixin'
-      : cleanUrl.endsWith('/@sliverp/qqbot/src/gateway.ts') ? 'qq' : null;
+    const admissionKind = cleanUrl.endsWith('/@sliverp/qqbot/src/gateway.ts') ? 'qq' : null;
     if (admissionKind) {
       let combined = patchImMonitorAdmissionSource(src, admissionKind);
       if (!combined) {
         console.warn(`[plugin-bridge] ${admissionKind} admission patch target not found; retaining upstream queue`);
-      }
-      if (admissionKind === 'weixin') {
-        const mediaHintPatched = patchInboundMediaPendingSource(combined ?? src, 'weixinMonitor');
-        if (mediaHintPatched) combined = mediaHintPatched;
-        else console.warn('[plugin-bridge] weixinMonitor inbound-media-pending patch target not found; coalescer relies on base window');
       }
       if (admissionKind === 'qq') {
         const mediaHintPatched = patchInboundMediaPendingSource(combined ?? src, 'qq');

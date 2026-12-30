@@ -33,6 +33,51 @@ import {
   withReplyDispatcher as withShimReplyDispatcher,
 } from './sdk-shim/plugin-sdk/reply-runtime.js';
 
+interface MediaScope {
+  chatId?: string;
+  senderId?: string;
+  chatType?: string;
+  mediaType?: string;
+  ttlMs?: number;
+  count?: number;
+}
+
+type MediaSignal = MediaScope & {
+  leaseId?: string;
+  event?: 'begin' | 'renew' | 'complete' | 'failed';
+  downloadMs?: number;
+};
+
+export async function withInboundMediaLease<T>(
+  scope: MediaScope, fn: () => Promise<T>,
+  notify = (globalThis as { __agenteamNotifyInboundMediaPending?: (signal: MediaSignal) => void })
+    .__agenteamNotifyInboundMediaPending,
+): Promise<T> {
+  const leaseId = randomUUID();
+  const mediaType = ['image', 'file', 'audio', 'video'].includes(scope.mediaType ?? '')
+    ? scope.mediaType : 'media';
+  const send = (event: MediaSignal['event'], downloadMs?: number) => {
+    try {
+      void Promise.resolve(notify?.({ ...scope, leaseId, mediaType, event, downloadMs })).catch(() => {});
+    } catch { /* best effort even when the bridge is shutting down */ }
+  };
+  send('begin');
+  const started = performance.now();
+  const timer = setInterval(() => send('renew'), 3500);
+  timer.unref?.();
+  let completed = false;
+  try {
+    const result = await fn();
+    completed = true;
+    return result;
+  } finally {
+    clearInterval(timer);
+    const downloadMs = Math.round(performance.now() - started);
+    send(completed ? 'complete' : 'failed', downloadMs);
+    console.debug('[plugin-bridge] inbound media', { leaseId, mediaType, downloadMs });
+  }
+}
+
 // ===== Media extraction utilities =====
 
 /** MIME types treated as images for Claude Vision API (base64 content blocks). */
@@ -356,13 +401,7 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
     const normalizedType = chatType === 'group' ? 'group' : chatType ? 'direct' : '';
     recentMediaPending.delete(`${normalizedType}|${chatId}|${senderId}`);
   };
-  const notifyInboundMediaPending = (opts?: {
-    chatId?: string;
-    senderId?: string;
-    chatType?: string;
-    ttlMs?: number;
-    count?: number;
-  }): void => {
+  const notifyInboundMediaPending = (opts?: MediaSignal): void => {
     const rawChat = typeof opts?.chatId === 'string' ? opts.chatId.trim() : '';
     const chatId = rawChat.includes(':') ? rawChat.split(':').slice(1).join(':') : rawChat;
     const rawSender = typeof opts?.senderId === 'string' ? opts.senderId.trim() : '';
@@ -374,8 +413,8 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
     const throttleKey = `${chatType ?? ''}|${chatId}|${senderId}`;
     const now = Date.now();
     const last = recentMediaPending.get(throttleKey);
-    if (!count && last !== undefined && now - last < 400) return;
-    recentMediaPending.set(throttleKey, now);
+    if (!opts?.leaseId && !count && last !== undefined && now - last < 400) return;
+    if (!opts?.leaseId) recentMediaPending.set(throttleKey, now);
     if (recentMediaPending.size > 128) {
       for (const [key, ts] of recentMediaPending) {
         if (now - ts > 10_000) recentMediaPending.delete(key);
@@ -401,6 +440,10 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
           ...(chatType ? { chatType } : {}),
           ...(typeof opts?.ttlMs === 'number' ? { ttlMs: opts.ttlMs } : {}),
           ...(count !== undefined ? { count } : {}),
+          ...(opts?.leaseId ? {
+            leaseId: opts.leaseId, event: opts.event,
+            mediaType: opts.mediaType, downloadMs: opts.downloadMs,
+          } : {}),
         }),
       },
       { timeoutMs: 1_500 },
@@ -411,6 +454,7 @@ export function createCompatRuntime(rustPort: number, botId: string, pluginId: s
   (globalThis as {
     __agenteamNotifyInboundMediaPending?: typeof notifyInboundMediaPending;
   }).__agenteamNotifyInboundMediaPending = notifyInboundMediaPending;
+  Object.assign(globalThis, { __agenteamWithInboundMediaLease: withInboundMediaLease });
 
   // Shim compat version — must match the version in sdk-shim/package.json.
   // Plugins check api.runtime.version (e.g. weixin's assertHostCompatibility)

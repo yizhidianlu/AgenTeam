@@ -220,17 +220,6 @@ export function patchImMonitorAdmissionSource(source: string, kind: keyof typeof
  * degrade independently without affecting safety-critical patches.
  */
 const INBOUND_MEDIA_PENDING_PATCHES = {
-  weixin: {
-    before: `  if (mediaItem) {
-    const label = refMediaItem ? "ref" : "inbound";`,
-    after: `  if (mediaItem) {
-    globalThis.__agenteamNotifyInboundMediaPending?.({
-      chatId: full.from_user_id ?? "",
-      senderId: full.from_user_id ?? "",
-      chatType: "direct",
-    });
-    const label = refMediaItem ? "ref" : "inbound";`,
-  },
   weixinMonitor: {
     before: `const list = resp.msgs ?? [];`,
     after: `const list = resp.msgs ?? [];
@@ -257,35 +246,45 @@ const INBOUND_MEDIA_PENDING_PATCHES = {
       }`,
   },
   larkEnrich: {
-    before: `    const mediaList = await (0, media_resolver_1.downloadResources)({`,
-    after: `    if (ctx.resources?.length) {
-        globalThis.__agenteamNotifyInboundMediaPending?.({
-            chatId: ctx.chatId,
-            senderId: ctx.senderId,
-            chatType: ctx.chatType === 'group' ? 'group' : 'direct',
-            ...(ctx.resources.length > 1 ? { count: ctx.resources.length } : {}),
-        });
-    }
-    const mediaList = await (0, media_resolver_1.downloadResources)({`,
-  },
-  qq: {
-    before: `        if (event.attachments?.length) {
-          const otherAttachments: string[] = [];`,
-    after: `        if (event.attachments?.length) {
-          globalThis.__agenteamNotifyInboundMediaPending?.({
-            chatId: event.type === "group" ? (event.groupOpenid ?? "") : event.type === "c2c" ? event.senderId : (event.channelId ?? ""),
-            senderId: event.senderId,
-            chatType: event.type === "c2c" ? "direct" : "group",
-            ...(event.attachments.length > 1 ? { count: event.attachments.length } : {}),
-          });
-          const otherAttachments: string[] = [];`,
+    before: `const mediaList = await (0, media_resolver_1.downloadResources)({`,
+    after: `const download = (options) => (0, media_resolver_1.downloadResources)(options);
+    const resolveWithLease = (options) => ctx.resources?.length
+      ? globalThis.__agenteamWithInboundMediaLease({
+          chatId: ctx.chatId, senderId: ctx.senderId,
+          chatType: ctx.chatType === 'group' ? 'group' : 'direct',
+        }, () => download(options))
+      : download(options);
+    const mediaList = await resolveWithLease({`,
   },
 } as const;
 
 export function patchInboundMediaPendingSource(
   source: string,
-  kind: keyof typeof INBOUND_MEDIA_PENDING_PATCHES,
+  kind: keyof typeof INBOUND_MEDIA_PENDING_PATCHES | 'qq' | 'wecom',
 ): string | null {
+  if (kind === 'wecom') {
+    return replaceSourceBlocks(source, ['Images', 'Files'].map(kind => {
+      const urls = kind === 'Images' ? 'imageUrls' : 'fileUrls';
+      const download = 'downloadAndSave' + kind;
+      return [download + '({', `((options) => ${urls}.length
+        ? globalThis.__agenteamWithInboundMediaLease({
+            chatId, chatType, senderId: body.from.userid,
+            mediaType: "${kind === 'Images' ? 'image' : 'file'}",
+          }, () => ${download}(options))
+        : ${download}(options))({`];
+    }));
+  }
+  if (kind === 'qq') {
+    const calls = ['downloadFile(wavUrl, downloadDir)', 'downloadFile(attUrl, downloadDir, att.filename)'];
+    return replaceSourceBlocks(source, calls.map(call => [
+      'await ' + call,
+      `await globalThis.__agenteamWithInboundMediaLease({
+        chatId: event.type === "group" ? (event.groupOpenid ?? "") : event.type === "c2c" ? event.senderId : (event.channelId ?? ""),
+        senderId: event.senderId,
+        chatType: event.type === "c2c" ? "direct" : "group",
+      }, () => ${call})`,
+    ]));
+  }
   const patch = INBOUND_MEDIA_PENDING_PATCHES[kind];
   return replaceSourceBlocks(source, [[patch.before, patch.after]]);
 }
@@ -590,14 +589,18 @@ const WEIXIN_PROCESS_MESSAGE_MEDIA_LOOP_PATCH = `  const mediaDownloadStart = Da
       : []);
   for (const downloadableItem of downloadableItems) {
     const label = refMediaItem ? "ref" : "inbound";
-    const downloaded = await downloadMediaFromItem(downloadableItem, {
+    const withLease = globalThis.__agenteamWithInboundMediaLease ?? ((_scope, fn) => fn());
+    const downloaded = await withLease({
+      chatId: full.from_user_id, senderId: full.from_user_id, chatType: "direct",
+      mediaType: downloadableItem.image_item ? "image" : downloadableItem.video_item ? "video" : downloadableItem.voice_item ? "audio" : "file",
+    }, () => downloadMediaFromItem(downloadableItem, {
       cdnBaseUrl: deps.cdnBaseUrl,
       saveMedia: deps.channelRuntime.media.saveMediaBuffer,
       mediaSubdir: getActiveQuoteMediaSubdir(deps.accountId),
       log: deps.log,
       errLog: deps.errLog,
       label,
-    });
+    }));
     if (downloaded.decryptedPicPath) {
       orderedMediaList.push({ path: downloaded.decryptedPicPath, contentType: "image/*" });
     } else if (downloaded.decryptedVideoPath) {
@@ -614,7 +617,7 @@ const WEIXIN_PROCESS_MESSAGE_MEDIA_LOOP_PATCH = `  const mediaDownloadStart = Da
       if (refMediaItem) mediaOpts.referencedMedia = true;
     }
   }
-  if (orderedMediaList.length > 1) mediaOpts.mediaList = orderedMediaList;
+  if (orderedMediaList.length > 0) mediaOpts.mediaList = orderedMediaList;
   const mediaDownloadMs = Date.now() - mediaDownloadStart;`;
 
 const WEIXIN_BODY_FROM_ITEM_LIST = `function bodyFromItemList(itemList?: MessageItem[]): string {
@@ -685,8 +688,12 @@ export function patchWeixinMultiMediaSource(
   if (kind === 'processMessage') {
     return replaceSourceBlocks(source, [[WEIXIN_PROCESS_MESSAGE_MEDIA_LOOP, WEIXIN_PROCESS_MESSAGE_MEDIA_LOOP_PATCH]]);
   }
+  const js = source.includes('function bodyFromItemList(itemList)');
+  const signature = (block: string) => js
+    ? block.replace('itemList?: MessageItem[]): string', 'itemList)').replace('bodyParts: string[]', 'bodyParts')
+    : block;
   return replaceSourceBlocks(source, [
-    [WEIXIN_BODY_FROM_ITEM_LIST, WEIXIN_BODY_FROM_ITEM_LIST_PATCH],
+    [signature(WEIXIN_BODY_FROM_ITEM_LIST), signature(WEIXIN_BODY_FROM_ITEM_LIST_PATCH)],
     [WEIXIN_MSG_CONTEXT_MEDIA, WEIXIN_MSG_CONTEXT_MEDIA_PATCH],
   ]);
 }
@@ -719,6 +726,28 @@ function replaceSourceBlocks(source: string, replacements: ReadonlyArray<readonl
       .join('(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\r\\n]*(?:\\r?\\n|$))*'), 'g');
     if (!pattern.test(result)) return null;
     result = result.replace(pattern, () => after.trim());
+  }
+  return result;
+}
+
+// Keep the loader and fixture tests on the same patch sequence.
+export function patchWeixinModule(src: string, kind: 'processMessage' | 'inbound' | 'monitor'): string | null {
+  let result: string | null = null;
+  const apply = (name: string, patch: (input: string) => string | null) => {
+    const next = patch(result ?? src);
+    if (next) {
+      console.log('[plugin-bridge] weixin ' + name + ' patch applied');
+      result = next;
+    } else {
+      console.warn('[plugin-bridge] weixin ' + name + ' patch target not found');
+    }
+  };
+  if (kind === 'monitor') {
+    apply('admission', input => patchImMonitorAdmissionSource(input, 'weixin'));
+    apply('media preview', input => patchInboundMediaPendingSource(input, 'weixinMonitor'));
+  } else {
+    if (kind === 'processMessage') apply('lifecycle', input => patchChannelLifecycleSource(input, 'weixin'));
+    apply(kind === 'inbound' ? 'inbound media' : 'multi-media + lease', input => patchWeixinMultiMediaSource(input, kind));
   }
   return result;
 }

@@ -4969,6 +4969,8 @@ struct BridgeQuestionResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BridgeInboundMediaPendingPayload {
+    lease_id: Option<String>,
+    event: Option<im::inbound_coalesce::InboundMediaLeaseEvent>,
     bot_id: String,
     #[serde(default)]
     chat_id: Option<String>,
@@ -4980,6 +4982,44 @@ struct BridgeInboundMediaPendingPayload {
     ttl_ms: Option<u64>,
     #[serde(default)]
     count: Option<usize>,
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn inbound_media_pending_full() {
+    let bot = "test-full-189";
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    im::bridge::register_bridge_sender(
+        bot,
+        "weixin",
+        tokio::sync::mpsc::channel(1).0,
+        tokio::sync::mpsc::channel(1).0,
+        tx,
+    )
+    .await;
+    let send =
+        |body| handle_bridge_inbound_media_pending(Json(serde_json::from_value(body).unwrap()));
+    let legacy = serde_json::json!({"botId":bot});
+    assert_eq!(send(legacy.clone()).await.0, 200);
+    assert_eq!(send(legacy.clone()).await.0, 503);
+    assert!(rx.try_recv().unwrap().lease_id.is_none());
+    assert_eq!(
+        send(serde_json::json!({
+            "botId": bot, "chatId": "c", "senderId": "u", "leaseId": "id", "event": "renew"
+        }))
+        .await
+        .0,
+        200
+    );
+    let signal = rx.try_recv().unwrap();
+    assert_eq!(signal.lease_id.as_deref(), Some("id"));
+    assert_eq!(
+        signal.event,
+        Some(im::inbound_coalesce::InboundMediaLeaseEvent::Renew)
+    );
+    drop(rx);
+    assert_eq!(send(legacy).await.0, 503);
+    im::bridge::unregister_bridge_sender(bot).await;
 }
 
 async fn handle_bridge_inbound_media_pending(
@@ -5004,13 +5044,23 @@ async fn handle_bridge_inbound_media_pending(
         .count
         .unwrap_or(1)
         .clamp(1, im::inbound_coalesce::MAX_COALESCE_ATTACHMENTS);
-    let _ = tx.try_send(im::inbound_coalesce::InboundMediaPending {
-        source_type,
-        chat_id: payload.chat_id,
-        sender_id: payload.sender_id,
-        ttl,
-        count,
-    });
+    if tx
+        .try_send(im::inbound_coalesce::InboundMediaPending {
+            lease_id: payload.lease_id,
+            event: payload.event,
+            source_type,
+            chat_id: payload.chat_id,
+            sender_id: payload.sender_id,
+            ttl,
+            count,
+        })
+        .is_err()
+    {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"ok":false,"code":"media_pending_unavailable"})),
+        );
+    }
     (
         axum::http::StatusCode::OK,
         Json(serde_json::json!({"ok": true})),

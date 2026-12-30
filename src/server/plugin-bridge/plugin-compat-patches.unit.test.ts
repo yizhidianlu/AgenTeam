@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { vi, describe, expect, it } from 'vitest';
 import {
   patchChannelLifecycleSource,
   patchImMonitorAdmissionSource,
@@ -70,18 +70,10 @@ const errorResult = (message, extra) => textResult({ error: message, ...extra })
     const previous = globals.__agenteamNotifyInboundMediaPending;
     globals.__agenteamNotifyInboundMediaPending = opts => { hints.push(opts); };
     try {
-      // Weixin process-message.ts
-      const wxSrc = `async function run(full, mediaItem, refMediaItem) {
-  if (mediaItem) {
-    const label = refMediaItem ? "ref" : "inbound";
-    return label;
-  }
-}`;
-      const wxPatched = patchInboundMediaPendingSource(wxSrc, 'weixin');
-      expect(wxPatched).not.toBeNull();
-      const wxRun = new Function(`${wxPatched}; return run;`)();
-      await wxRun({ from_user_id: 'wx-u1' }, { type: 2 }, null);
-
+      vi.stubGlobal('__agenteamWithInboundMediaLease', (opts: Record<string, unknown>, fn: () => unknown) => {
+        hints.push(opts);
+        return fn();
+      });
       // Weixin monitor.ts batch pre-scan (emits before processing text in same getUpdates batch,
       // and reports count > 1 when multiple media items arrive for the same user)
       const wxMonitorSrc = `function poll(resp, handled) {
@@ -116,30 +108,36 @@ const errorResult = (message, extra) => textResult({ error: message, ...extra })
         { downloadResources: async () => [] },
       );
 
+      const wecom = patchInboundMediaPendingSource(`async function run(imageUrls, fileUrls) {
+        const body = { from: { userid: 'wc' } }, chatType = 'direct', chatId = 'wc';
+        const downloadAndSaveImages = async () => [], downloadAndSaveFiles = async () => [];
+        return Promise.all([downloadAndSaveImages({ imageUrls }), downloadAndSaveFiles({ fileUrls })]);
+      }`, 'wecom');
+      const runWecom = new Function(`${wecom}; return run;`)();
+      await runWecom([], []);
+      await runWecom(['image'], []);
+
       // QQ gateway.ts
       const qqSrc = `async function run(event) {
-        if (event.attachments?.length) {
-          const otherAttachments: string[] = [];
-          return otherAttachments;
-        }
+        const downloadFile = async () => 'ok', attUrl = '', downloadDir = '', att = {};
+        if (false) await downloadFile(wavUrl, downloadDir);
+        return await downloadFile(attUrl, downloadDir, att.filename);
 }`;
       const qqPatched = patchInboundMediaPendingSource(qqSrc, 'qq');
       expect(qqPatched).not.toBeNull();
-      const qqRun = new Function(
-        `${qqPatched!
-          .replace('otherAttachments: string[]', 'otherAttachments')}; return run;`,
-      )();
+      const qqRun = new Function(`${qqPatched}; return run;`)();
       await qqRun({ type: 'group', groupOpenid: 'qq-g1', senderId: 'qq-u3', attachments: [{ url: 'https://x' }] });
 
       expect(hints).toEqual([
-        { chatId: 'wx-u1', senderId: 'wx-u1', chatType: 'direct' },
         { chatId: 'wx-u-batch', senderId: 'wx-u-batch', chatType: 'direct' },
         { chatId: 'wx-u-multi', senderId: 'wx-u-multi', chatType: 'direct', count: 2 },
         { chatId: 'oc_group1', senderId: 'ou_u2', chatType: 'group' },
+        { chatId: 'wc', senderId: 'wc', chatType: 'direct', mediaType: 'image' },
         { chatId: 'qq-g1', senderId: 'qq-u3', chatType: 'group' },
       ]);
-      expect(patchInboundMediaPendingSource('function unrelated() {}', 'weixin')).toBeNull();
+      expect(patchInboundMediaPendingSource('function unrelated() {}', 'qq')).toBeNull();
     } finally {
+      vi.unstubAllGlobals();
       globals.__agenteamNotifyInboundMediaPending = previous;
     }
   });
