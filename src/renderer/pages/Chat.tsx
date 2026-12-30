@@ -2679,7 +2679,9 @@ export default function Chat({
     setSessionMeta,
   ]);
 
+  const [attachmentSignature, setAttachmentSignature] = useState('');
   const reviewControls = useReviewControls({
+    attachmentSignature,
     sessionId, workspacePath: agentDir, messages: historyMessages,
     materializeOwner: materializeSessionOwner,
     tabApi: isConnected ? { apiGet, apiPost } : null, isColdReadOnlyPreview,
@@ -2940,6 +2942,7 @@ export default function Chat({
         } else if (launchMessage.peerReview) {
           const outcome = await reviewControls.startReviewForPrompt(launchMessage.text, {
             launch: launchMessage.peerReview,
+            images: launchMessage.images,
             hasAttachments: !!launchMessage.images?.length,
           });
           if (outcome !== 'started') throw new Error(t("tabProvider.sendFailed", { ns: "app" }));
@@ -8166,6 +8169,8 @@ export default function Chat({
             <SimpleChatInput
               ref={chatInputRef}
               orgModelNotice={orgModelNotice}
+              onAttachmentSignatureChange={setAttachmentSignature}
+              peerReviewActive={review.review.armed}
               onSend={questionTarget || cronState.config || goalDraftConfig ? handleSendMessage : review.send}
               reviewPanel={questionTarget || cronState.config || goalDraftConfig ? undefined : review.panel}
               toolbarSuffix={questionTarget || cronState.config || goalDraftConfig ? undefined : review.entry(!!composerConfigLockedReason)}

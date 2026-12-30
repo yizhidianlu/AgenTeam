@@ -74,6 +74,7 @@ interface UseAttachmentHandlingParams {
   provider?: Provider | null;
   currentModelId?: string | null;
   isExternalRuntime: boolean;
+  peerReviewActive?: boolean;
   attachmentSessionId?: string | null;
   inputValueRef: MutableRefObject<string>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -98,6 +99,7 @@ export function useAttachmentHandling({
   provider,
   currentModelId,
   isExternalRuntime,
+  peerReviewActive,
   attachmentSessionId,
   inputValueRef,
   textareaRef,
@@ -344,6 +346,7 @@ export function useAttachmentHandling({
 
     const fallbackImagesToFiles =
       imageFiles.length > 0 &&
+      !peerReviewActive &&
       !isExternalRuntime &&
       !modelSupportsModality(provider, currentModelId, 'image');
 
@@ -423,7 +426,7 @@ export function useAttachmentHandling({
         toastRef.current.error(err instanceof Error ? err.message : t('input.attachments.fileUploadFailed'));
       }
     }
-  }, [fileService, workspacePath, addImage, undoStack, fileToBase64, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, isExternalRuntime, toastRef, insertReferenceText, t]);
+  }, [fileService, workspacePath, addImage, undoStack, fileToBase64, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, peerReviewActive, isExternalRuntime, toastRef, insertReferenceText, t]);
 
   const processDroppedFilePaths = useCallback(async (paths: string[]) => {
     const importScope = currentImportScopeRef.current;
@@ -455,6 +458,7 @@ export function useAttachmentHandling({
 
     const fallbackImagesToFiles =
       imagePaths.length > 0 &&
+      !peerReviewActive &&
       !isExternalRuntime &&
       !modelSupportsModality(provider, currentModelId, 'image');
 
@@ -571,7 +575,7 @@ export function useAttachmentHandling({
         toastRef.current.error(err instanceof Error ? err.message : t('input.attachments.fileCopyFailed'));
       }
     }
-  }, [fileService, workspacePath, addPreparedImageAttachment, undoStack, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, isExternalRuntime, attachmentSessionId, toastRef, insertReferenceText, t]);
+  }, [fileService, workspacePath, addPreparedImageAttachment, undoStack, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, peerReviewActive, isExternalRuntime, attachmentSessionId, toastRef, insertReferenceText, t]);
 
   const handleUploadButtonClick = useCallback(async () => {
     setShowPlusMenu(false);

@@ -1381,7 +1381,7 @@ export default function Launcher({
         : launcherReasoningEffort;
 
       const check = evaluatePeerReviewSend({
-        armed: review.armed && !cron, hasAttachments: !!images?.length, activeExecutingRun: null,
+        armed: review.armed && !cron, hasAttachments: !!images?.length, images, activeExecutingRun: null,
       });
       if (check.kind === 'reject') {
         toastRef.current.error(t(check.reasonKey, { ns: 'chat' }));
@@ -1609,6 +1609,7 @@ export default function Launcher({
           }}
           onAddFolder={onOpenNewAgentPanel}
           onSetDefaultWorkspace={handleSetDefault}
+          peerReviewActive={review.armed}
           reviewEntry={reviewControls.entry()}
           reviewPanel={reviewControls.panel}
           onSend={handleBrandSend}

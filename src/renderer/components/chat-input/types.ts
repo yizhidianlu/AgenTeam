@@ -164,6 +164,8 @@ export interface SimpleChatInputProps {
   toolbarSuffix?: React.ReactNode;
   reviewPanel?: React.ReactNode;
   orgModelNotice?: React.ReactNode;
+  onAttachmentSignatureChange?: (signature: string) => void;
+  peerReviewActive?: boolean;
   /** First row inside the composer frame, above attachments and the textarea
    *  (Launcher: current project + runtime). Draft status bars stay above the
    *  frame, so they never compete with this slot. */
