@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isLiteraturePluginId } from '../../../shared/literatureConfig';
+import { LoginDialog } from '@/features/account/LoginDialog';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -340,6 +342,8 @@ export function PluginsHubPage({
   const [orgPluginCount, setOrgPluginCount] = useState<number | null>(null);
   const [orgSkillNames, setOrgSkillNames] = useState<ReadonlySet<string>>(() => new Set());
   const [hubSkillsState, setHubSkillsState] = useState<HubSkillsState | null>(null);
+  const [showLogin, setShowLogin] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [hubSignedIn, setHubSignedIn] = useState(false);
   const [installingHubSkill, setInstallingHubSkill] = useState<string | null>(null);
   const hubSyncInFlightRef = useRef(false);
@@ -409,6 +413,27 @@ export function PluginsHubPage({
     return () => window.removeEventListener('agenteam:plugins-changed', onChanged);
   }, [loadPlugins]);
 
+  const refreshHubCatalog = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const state = await getHubSkillsState();
+      if (signal?.aborted) return;
+      setHubSkillsState(state);
+      if (state.checkedAt === null && !hubSyncInFlightRef.current) {
+        hubSyncInFlightRef.current = true;
+        try {
+          const synced = await syncHubSkills();
+          if (!signal?.aborted) setHubSkillsState(synced);
+        } catch {
+          // Keep the cached catalog available offline.
+        } finally {
+          hubSyncInFlightRef.current = false;
+        }
+      }
+    } catch {
+      if (!signal?.aborted) setHubSkillsState(null);
+    }
+  }, []);
+
   // Pre-fetch the Hub catalog on desktop so the topbar badge, the community
   // exclusion filter and the public official plugins in the Team tab all
   // reflect joined organizations and the public catalog immediately.
@@ -430,31 +455,6 @@ export function PluginsHubPage({
       setOrgSkillNames(new Set(orgItems.map((item) => item.skill.name)));
     };
 
-    const applyHubCatalog = async () => {
-      if (!latestSignedIn) {
-        if (!controller.signal.aborted) setHubSkillsState(null);
-        return;
-      }
-      try {
-        const state = await getHubSkillsState();
-        if (controller.signal.aborted) return;
-        setHubSkillsState(state);
-        if (state.checkedAt === null && !hubSyncInFlightRef.current) {
-          hubSyncInFlightRef.current = true;
-          try {
-            const synced = await syncHubSkills();
-            if (!controller.signal.aborted) setHubSkillsState(synced);
-          } catch {
-            // Cached catalog stays on screen; install actions surface their own errors.
-          } finally {
-            hubSyncInFlightRef.current = false;
-          }
-        }
-      } catch {
-        if (!controller.signal.aborted) setHubSkillsState(null);
-      }
-    };
-
     const applyAccount = async (account: HubAccountStatus) => {
       if (controller.signal.aborted) return;
       latestSignedIn = account.state === 'signedIn';
@@ -470,7 +470,8 @@ export function PluginsHubPage({
           // Non-blocking badge/filter hint; offline local metadata still filters org plugins.
         }
       }
-      await applyHubCatalog();
+      if (latestSignedIn) await refreshHubCatalog(controller.signal);
+      else setHubSkillsState(null);
     };
 
     void (async () => {
@@ -505,7 +506,7 @@ export function PluginsHubPage({
     return () => {
       controller.abort();
     };
-  }, []);
+  }, [refreshHubCatalog]);
 
   const browserResourceReady = isBrowserResourceReady(browserResourceStatus);
 
@@ -596,11 +597,6 @@ export function PluginsHubPage({
     [enrichedPlugins],
   );
 
-  const officialPlugins = useMemo(
-    () => regularPlugins.filter((p) => p.category === 'official'),
-    [regularPlugins],
-  );
-
   // Installed plugins indexed by Skill name so a public Hub entry can reuse the
   // local plugin card (switch, detail drawer) instead of rendering a duplicate.
   const localPluginBySkillName = useMemo(() => {
@@ -616,7 +612,7 @@ export function PluginsHubPage({
     return map;
   }, [enrichedPlugins]);
 
-  const publicHubPlugins = useMemo<OrgHubSkill[]>(() => {
+  const catalogPlugins = useMemo<OrgHubSkill[]>(() => {
     if (!hubSignedIn || !hubSkillsState) return [];
     return (hubSkillsState.skills ?? [])
       .filter((skill) => {
@@ -626,7 +622,8 @@ export function PluginsHubPage({
         if (orgSkillNames.has(hubSkill.name)) return false;
         const localPlugin = localPluginBySkillName.get(hubSkill.name);
         // Already shipped inside a built-in official plugin: nothing to install.
-        if (localPlugin && (localPlugin.category === 'official' || localPlugin.origin === 'official')) {
+        if (localPlugin && isOrganizationPlugin(localPlugin, orgSkillNames)) return false;
+        if (localPlugin && !isLiteraturePluginId(localPlugin.id) && (localPlugin.category === 'official' || localPlugin.origin === 'official')) {
           return false;
         }
         return true;
@@ -634,9 +631,38 @@ export function PluginsHubPage({
       .map((skill) => skill as OrgHubSkill);
   }, [hubSignedIn, hubSkillsState, localPluginBySkillName, orgSkillNames]);
 
+  const literatureFallback = useMemo<OrgHubSkill | null>(() => {
+    if (!isTauriEnvironment() || localPluginBySkillName.has('literature') ||
+        orgSkillNames.has('literature') || catalogPlugins.some(skill => skill.name === 'literature') ||
+        (hubSignedIn && hubSkillsState?.checkedAt != null)) return null;
+    return {
+      name: 'literature',
+      displayName: t('plugins.hub.hubSkill.literature'),
+      description: '',
+      policy: 'optional',
+      currentVersion: null,
+      installedVersion: null,
+      status: 'notInstalled',
+      error: null,
+    };
+  }, [catalogPlugins, hubSignedIn, hubSkillsState, localPluginBySkillName, orgSkillNames, t]);
+
+  const publicHubPlugins = useMemo(
+    () => literatureFallback ? [...catalogPlugins, literatureFallback] : catalogPlugins,
+    [catalogPlugins, literatureFallback],
+  );
+
   const publicHubSkillNames = useMemo(
     () => new Set(publicHubPlugins.map((skill) => skill.name)),
     [publicHubPlugins],
+  );
+
+  const officialPlugins = useMemo(
+    () => regularPlugins.filter((plugin) => {
+      if (!isLiteraturePluginId(plugin.id)) return plugin.category === 'official';
+      return !isOrganizationPlugin(plugin, orgSkillNames) && !publicHubSkillNames.has('literature');
+    }),
+    [regularPlugins, orgSkillNames, publicHubSkillNames],
   );
 
   const extensionPlugins = useMemo(
@@ -644,6 +670,7 @@ export function PluginsHubPage({
       regularPlugins.filter(
         (p) =>
           (p.category === 'community' || p.category === 'custom') &&
+          !isLiteraturePluginId(p.id) &&
           !isOrganizationPlugin(p, orgSkillNames) &&
           // Public Hub plugins are rendered in the Official grid; never twice.
           !p.capabilities.skills.some((skillName) => publicHubSkillNames.has(skillName)),
@@ -1026,6 +1053,7 @@ export function PluginsHubPage({
             { method: 'DELETE' },
           );
           if (!resp.ok) throw new Error(t('plugins.errors.uninstall'));
+          if (isTauriEnvironment() && hubSignedIn) await refreshHubCatalog();
         } else {
           throw new Error(t('plugins.errors.uninstall'));
         }
@@ -1041,7 +1069,7 @@ export function PluginsHubPage({
         markBusy(plugin.id, false);
       }
     },
-    [loadPlugins, markBusy, refreshConfig, t],
+    [hubSignedIn, loadPlugins, markBusy, refreshConfig, refreshHubCatalog, t],
   );
 
   const totalTeamCatalogCount =
@@ -1220,9 +1248,14 @@ export function PluginsHubPage({
     const isInstalling = installingHubSkill === skill.name;
     const installsBlocked = installingHubSkill !== null || hubSkillsState?.trustedKeys === false;
     const canUpdate = skill.status === 'updateAvailable';
+    const fallbackAction = skill === literatureFallback
+      ? hubSignedIn ? t('plugins.hub.hubSkill.retry') : t('plugins.hub.hubSkill.loginInstall')
+      : null;
     const canInstall = skill.status === 'notInstalled' || skill.status === 'conflict';
     const isInstalled = skill.status === 'installed' || canUpdate;
-    const version = skill.currentVersion ?? skill.installedVersion;
+    const version = canUpdate && skill.installedVersion && skill.currentVersion
+      ? `${skill.installedVersion} → v${skill.currentVersion}`
+      : skill.currentVersion ?? skill.installedVersion;
     const statusLabel = canUpdate
       ? t('plugins.hub.hubSkill.updateAvailable')
       : isInstalled
@@ -1279,18 +1312,27 @@ export function PluginsHubPage({
           {canInstall && (
             <button
               type="button"
-              disabled={installsBlocked}
-              aria-label={t('plugins.hub.hubSkill.installNamed', { name: title })}
+              disabled={fallbackAction ? retrying : installsBlocked}
+              aria-label={fallbackAction ?? t('plugins.hub.hubSkill.installNamed', { name: title })}
               onClick={(e) => {
                 e.stopPropagation();
-                void handleInstallHubSkill(skill);
+                if (!fallbackAction) {
+                  void handleInstallHubSkill(skill);
+                } else if (!hubSignedIn) {
+                  setShowLogin(true);
+                } else {
+                  setRetrying(true);
+                  void syncHubSkills().then(setHubSkillsState).catch(() => {
+                    // Keep the retry action available offline.
+                  }).finally(() => setRetrying(false));
+                }
               }}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[var(--line-strong)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent)] disabled:opacity-50"
             >
               {isInstalling && <LoaderIcon className="h-3 w-3 animate-spin" />}
-              {isInstalling
+              {fallbackAction ?? (isInstalling
                 ? t('plugins.hub.hubSkill.installing')
-                : t('plugins.hub.hubSkill.install')}
+                : t('plugins.hub.hubSkill.install'))}
             </button>
           )}
           {canUpdate && (
@@ -1588,6 +1630,8 @@ export function PluginsHubPage({
           />
         )}
       </div>
+
+      {showLogin && <LoginDialog needsRelogin={false} onClose={() => setShowLogin(false)} />}
 
       {/* Right-side Detail & Configuration Drawer */}
       {selectedPlugin && (
