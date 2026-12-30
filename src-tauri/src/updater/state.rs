@@ -113,6 +113,8 @@ pub struct UpdaterSnapshot {
     pub error_code: Option<UpdaterErrorCode>,
     pub progress: Option<UpdaterProgress>,
     pub updated_at: String,
+    #[serde(default)]
+    pub manual_download_url: Option<String>,
     pub notes: Option<String>,
     pub skipped_version: Option<String>,
     pub auto_check_enabled: bool,
@@ -158,6 +160,7 @@ pub struct CoordinatorCore {
     error_code: Option<UpdaterErrorCode>,
     progress: Option<UpdaterProgress>,
     updated_at: String,
+    manual_download_url: Option<String>,
     notes: Option<String>,
     ready_notes: Option<String>,
     skipped_stable_version: Option<String>,
@@ -190,6 +193,7 @@ impl CoordinatorCore {
             error_code: None,
             progress: None,
             updated_at: now_rfc3339(),
+            manual_download_url: None,
             notes: None,
             ready_notes: None,
             skipped_stable_version: None,
@@ -219,6 +223,7 @@ impl CoordinatorCore {
             error_code: self.error_code,
             progress: self.progress,
             updated_at: self.updated_at.clone(),
+            manual_download_url: self.manual_download_url.clone(),
             notes: self.notes.clone(),
             skipped_version: self.skipped_version_for(self.selected_channel).map(str::to_string),
             auto_check_enabled: self.auto_check_enabled,
@@ -226,6 +231,10 @@ impl CoordinatorCore {
     }
 
     fn touch(&mut self) {
+        // Only Available snapshots can carry a browser-only installer.
+        if self.phase != UpdaterPhase::Available {
+            self.manual_download_url = None;
+        }
         self.sequence = self.sequence.saturating_add(1);
         self.updated_at = now_rfc3339();
     }
@@ -455,6 +464,7 @@ impl CoordinatorCore {
         }
         self.operation_id = None;
         self.phase = UpdaterPhase::Available;
+        self.manual_download_url = None;
         self.error_code = None;
         self.progress = None;
         self.version = Some(version.to_string());
@@ -468,13 +478,33 @@ impl CoordinatorCore {
         true
     }
 
+    pub fn apply_manual_available(
+        &mut self,
+        ticket: &OperationTicket,
+        version: &str,
+        notes: Option<String>,
+        url: String,
+    ) {
+        if self.apply_available(ticket, version, None, None, notes) {
+            self.manual_download_url = Some(url);
+        }
+    }
+
+    pub fn is_manual_download(&self) -> bool {
+        self.manual_download_url.is_some()
+    }
+
     /// Transition from `Available` to `Downloading` upon explicit user action,
     /// preserving candidate version/release_id/generation/notes without UI flicker.
     pub fn begin_download_from_available(
         &mut self,
         total_bytes: Option<u64>,
     ) -> Option<OperationTicket> {
-        if self.is_busy() || self.phase != UpdaterPhase::Available || self.version.is_none() {
+        if self.is_busy()
+            || self.phase != UpdaterPhase::Available
+            || self.version.is_none()
+            || self.is_manual_download()
+        {
             return None;
         }
         self.operation_id = Some(uuid::Uuid::new_v4().to_string());
@@ -1219,6 +1249,7 @@ mod tests {
             "errorCode",
             "progress",
             "updatedAt",
+            "manualDownloadUrl",
             "notes",
             "skippedVersion",
             "autoCheckEnabled",
@@ -1813,5 +1844,14 @@ mod tests {
         assert!(restored.restore_ready_from_cache_with_notes(meta, core.snapshot().notes));
         assert_eq!(restored.snapshot().notes.as_deref(), Some("beta notes"));
         assert!(restored.is_renderable_ready());
+    }
+
+    #[test]
+    fn manual_download_contract() {
+        let mut core = CoordinatorCore::new("0.9.13");
+        let ticket = core.begin_check();
+        assert!(core.apply_available(&ticket, "0.9.14", None, None, None));
+        let wire = serde_json::to_value(core.snapshot()).unwrap();
+        assert_eq!(wire.get("manualDownloadUrl"), Some(&serde_json::Value::Null));
     }
 }

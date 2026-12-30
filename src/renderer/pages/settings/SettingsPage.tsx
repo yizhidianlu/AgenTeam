@@ -48,8 +48,10 @@ import { expandAgenteamUserPath } from '@/utils/appDataDir';
 
 import { track } from '@/analytics';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
+import { openExternal } from '@/utils/openExternal';
 import { useEscapeCloseLayer } from '@/hooks/useEscapeCloseLayer';
 import {
+  manualInstallerUrl,
   updaterErrorCopyKey,
 } from '@/hooks/useUpdater';
 import { Z_CLASS, Z_LAYER } from '@/utils/zLayers';
@@ -381,6 +383,7 @@ export default function Settings({
   onSectionChange,
   isActive,
   updateReady: propUpdateReady,
+  manualDownloadUrl,
   updateAvailable = false,
   updatePhase,
   updateVersion: propUpdateVersion,
@@ -400,6 +403,7 @@ export default function Settings({
   onSetAutoCheck,
   onRestartAndUpdate,
 }: SettingsProps) {
+  const installer = manualInstallerUrl(updatePhase, manualDownloadUrl);
   const linuxDesktop = isLinuxDesktop();
   const settingsUpdateIssueKey = updaterErrorCopyKey(updateErrorCode);
   const restrictEgress = useEgressRestrictionEnabled();
@@ -5562,10 +5566,10 @@ export default function Settings({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => void onDownloadAvailable?.()}
+                              onClick={() => void (installer ? openExternal(installer) : onDownloadAvailable?.())}
                               className="rounded-lg bg-[var(--success)] px-3 py-1.5 text-xs font-medium text-[var(--on-success)] transition-colors hover:opacity-90"
                             >
-                              {tSettings('about.downloadAndUpdate')}
+                              {tSettings(installer ? 'about.downloadInstaller' : 'about.downloadAndUpdate')}
                             </button>
                           )}
                         </div>

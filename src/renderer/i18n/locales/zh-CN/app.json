@@ -170,6 +170,7 @@
     "close": "关闭",
     "skipVersion": "跳过此版本",
     "later": "稍后",
+    "downloadInstaller": "下载安装包",
     "downloadAndUpdate": "下载并更新",
     "downloading": "下载中…",
     "downloadingPercent": "正在下载 {{percent}}%",

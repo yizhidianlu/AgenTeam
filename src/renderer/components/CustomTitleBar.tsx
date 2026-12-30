@@ -50,6 +50,7 @@ interface CustomTitleBarProps {
      *  new version once the replacement commits. */
     updatePreparing?: boolean;
     /** Callback when user confirms download from the popover */
+    manualDownloadUrl?: string | null;
     onDownloadAvailable?: () => void;
     /** Callback when user clicks "Restart to Update" inside the popover */
     onRestartAndUpdate?: () => void;
@@ -88,6 +89,7 @@ export default function CustomTitleBar({
     updateChannel = 'stable',
     updateInstalling,
     updatePreparing,
+    manualDownloadUrl,
     onDownloadAvailable,
     onRestartAndUpdate,
     onSkipVersion,
@@ -296,6 +298,7 @@ export default function CustomTitleBar({
                                     notes={updateNotes}
                                     progress={updateProgress}
                                     anchorRef={updatePillRef}
+                                    manualDownloadUrl={manualDownloadUrl}
                                     onDownloadAvailable={onDownloadAvailable}
                                     onRestartAndUpdate={onRestartAndUpdate}
                                     onSkipVersion={onSkipVersion}

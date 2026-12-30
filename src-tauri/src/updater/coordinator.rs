@@ -12,6 +12,7 @@
 //! - Logs and diagnostic output never contain presigned URL query strings,
 //!   `Authorization`/`Bearer`, PoP signatures, admin tokens or R2 secrets.
 
+mod manual;
 #[cfg(windows)]
 pub(super) mod selfcheck;
 
@@ -2284,6 +2285,15 @@ async fn fetch_public_manifest(
     initial_url: &str,
     cancel: &Arc<AtomicBool>,
 ) -> PublicFetchResult {
+    fetch_public(running_version, initial_url, cancel, None).await
+}
+
+async fn fetch_public(
+    running_version: &str,
+    initial_url: &str,
+    cancel: &Arc<AtomicBool>,
+    manual_method: Option<Method>,
+) -> PublicFetchResult {
     let fail = |outcome: PublicFetchOutcome| PublicFetchResult {
         outcome,
         body: Vec::new(),
@@ -2304,6 +2314,9 @@ async fn fetch_public_manifest(
         if cancel.load(Ordering::SeqCst) {
             return fail(PublicFetchOutcome::Gate(GateError::Cancelled));
         }
+        if manual_method.is_some() && !manual::allowed(&current_url) {
+            return fail(PublicFetchOutcome::Network(UpdaterErrorCode::IntegrityError));
+        }
         if !is_allowed_download_url(current_url.as_str()) {
             return fail(PublicFetchOutcome::Network(UpdaterErrorCode::ServerError));
         }
@@ -2311,9 +2324,11 @@ async fn fetch_public_manifest(
             Ok(rx) => rx,
             Err(error) => return fail(PublicFetchOutcome::Gate(error)),
         };
-        let request = client
-            .get(current_url.clone())
-            .header(reqwest::header::ACCEPT, "application/json");
+        let request = if manual_method == Some(Method::HEAD) {
+            client.head(current_url.clone())
+        } else {
+            client.get(current_url.clone()).header(reqwest::header::ACCEPT, "application/json")
+        };
         let response = match await_with_gate(request.send(), cancel, &mut rx).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
@@ -2346,6 +2361,9 @@ async fn fetch_public_manifest(
         if status != 200 {
             log_transfer_failure("manifest", 0, current_url.as_str(), Some(status), "http");
             return fail(PublicFetchOutcome::HttpStatus(status));
+        }
+        if manual_method == Some(Method::HEAD) {
+            return PublicFetchResult { outcome: PublicFetchOutcome::Body, body: Vec::new() };
         }
         match read_capped_body(response, cancel, &mut rx, MAX_METADATA_BODY_BYTES).await {
             Ok(body) => {
@@ -3333,7 +3351,37 @@ async fn run_stable_check(
         return current_snapshot();
     };
     let fetch = fetch_public_manifest(&running_version, &endpoint_url, cancel).await;
-    match fetch.outcome {
+    let mut outcome = fetch.outcome;
+    if manual::should_probe(std::env::consts::OS, &endpoint_url, outcome) {
+        let running = running_version.as_str();
+        match manual::probe(std::env::consts::ARCH, running, |method, url| async move {
+            fetch_public(running, &url, cancel, Some(method)).await
+        }).await {
+            Err(failure) => outcome = failure,
+            Ok(None) => return apply_no_update_current(app, ticket, cancel, None)
+                .unwrap_or_else(current_snapshot),
+            Ok(Some(candidate)) => {
+                let mut state = lock_runtime();
+                if !state.core.is_current(ticket) {
+                    return state.core.snapshot();
+                }
+                state.pending_available = None;
+                if resolve_candidate_skip_locked(
+                    &mut state, UpdaterChannel::Stable, &candidate.version, mode,
+                ) == SkipDecision::SuppressAsSkipped {
+                    state.core.apply_no_update(ticket, Some(candidate.version));
+                } else {
+                    candidate.apply(&mut state.core, ticket);
+                }
+                clear_active_cancel_if_same(&mut state, cancel);
+                let snapshot = state.core.snapshot();
+                drop(state);
+                emit_snapshot(app, &snapshot);
+                return snapshot;
+            }
+        }
+    }
+    match outcome {
         PublicFetchOutcome::Gate(GateError::Blocked) => {
             if let Some(snapshot) = apply_egress_current(app, ticket, cancel) {
                 emit_legacy_failed(app, "");
@@ -4273,7 +4321,7 @@ impl crate::updater_commands::UpdateActions {
         check_for_update_inner(app, CheckMode::Manual).await
     }
 
-    pub(crate) async fn download(app: AppHandle) -> UpdaterSnapshot {
+    pub(crate) async fn download(app: AppHandle) -> Result<UpdaterSnapshot, String> {
         download_available(app).await
     }
 
@@ -4297,20 +4345,23 @@ pub(crate) async fn check_for_update_auto(app: AppHandle) -> UpdaterSnapshot {
 /// Start downloading the currently `Available` release on explicit user action.
 /// Single-flight and idempotent: returns current snapshot if already busy,
 /// already `Ready`, or not in `Available` phase.
-pub(crate) async fn download_available(app: AppHandle) -> UpdaterSnapshot {
+pub(crate) async fn download_available(app: AppHandle) -> Result<UpdaterSnapshot, String> {
     ensure_initialized(&app);
     if super::current_update_disabled_reason().is_some() {
-        return current_snapshot();
+        return Ok(current_snapshot());
     }
     let setup = {
         let mut state = lock_runtime();
+        if state.core.is_manual_download() {
+            return Err("MANUAL_DOWNLOAD_REQUIRED".into());
+        }
         if !stable_runtime(&state) || state.core.is_busy() || state.core.phase() != UpdaterPhase::Available {
-            return state.core.snapshot();
+            return Ok(state.core.snapshot());
         }
         match (state.core.effective_channel(), state.pending_available.clone()) {
             (UpdaterChannel::Stable, Some(PendingAvailableCandidate::Stable { manifest, target })) => {
                 let Some(ticket) = state.core.begin_download_from_available(None) else {
-                    return state.core.snapshot();
+                    return Ok(state.core.snapshot());
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 state.active_cancel = Some(cancel.clone());
@@ -4336,7 +4387,7 @@ pub(crate) async fn download_available(app: AppHandle) -> UpdaterSnapshot {
                 let Some(ticket) =
                     state.core.begin_download_from_available(Some(manifest.size_bytes))
                 else {
-                    return state.core.snapshot();
+                    return Ok(state.core.snapshot());
                 };
                 let cancel = Arc::new(AtomicBool::new(false));
                 state.active_cancel = Some(cancel.clone());
@@ -4352,7 +4403,7 @@ pub(crate) async fn download_available(app: AppHandle) -> UpdaterSnapshot {
                     },
                 )
             }
-            _ => return state.core.snapshot(),
+            _ => return Ok(state.core.snapshot()),
         }
     };
     let (snapshot, ticket, cancel, candidate) = setup;
@@ -4378,7 +4429,7 @@ pub(crate) async fn download_available(app: AppHandle) -> UpdaterSnapshot {
     drop(guard);
     let mut state = lock_runtime();
     clear_active_cancel_if_same(&mut state, &cancel);
-    state.core.snapshot()
+    Ok(state.core.snapshot())
 }
 
 fn skip_version_locked(
@@ -5005,6 +5056,12 @@ pub(super) async fn prepare_install(app: &AppHandle) -> InstallPrepOutcome {
             return InstallPrepOutcome::Failed {
                 snapshot: state.core.snapshot(),
                 message: "UPDATE_IN_PROGRESS".to_string(),
+            };
+        }
+        if state.core.is_manual_download() {
+            return InstallPrepOutcome::Failed {
+                snapshot: state.core.snapshot(),
+                message: "MANUAL_DOWNLOAD_REQUIRED".into(),
             };
         }
         if !stable_ready(&state) {

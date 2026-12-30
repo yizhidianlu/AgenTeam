@@ -405,6 +405,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const updater = useUpdater();
   const {
     updateReady = false,
+    manualDownloadUrl,
     updateAvailable = false,
     updatePhase = 'idle',
     updateNotes = null,
@@ -5356,6 +5357,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const settingsUpdaterBinding = useMemo(
     () => ({
       updateReady,
+      manualDownloadUrl,
       updateAvailable,
       updatePhase,
       updateVersion,
@@ -5384,6 +5386,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       setAutoCheckEnabled,
       skipUpdateVersion,
       skippedVersion,
+      manualDownloadUrl,
       updateAvailable,
       updateChecking,
       updateDownloading,
@@ -5543,6 +5546,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
               sessionDismissedVersion={sessionDismissedVersion}
               updateInstalling={updateInstalling}
               updatePreparing={updatePreparing}
+              manualDownloadUrl={manualDownloadUrl}
               onDownloadAvailable={() => void downloadAvailableUpdate?.()}
               onRestartAndUpdate={() => void handleRestartAndUpdate()}
               onSkipVersion={(ver) => void skipUpdateVersion?.(ver)}

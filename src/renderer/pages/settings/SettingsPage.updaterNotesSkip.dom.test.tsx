@@ -7,6 +7,7 @@ import { DEFAULT_CONFIG, type AppConfig, type Project, type Provider } from '@/c
 import Settings from './SettingsPage';
 
 const settingsMocks = vi.hoisted(() => ({
+  openExternal: vi.fn(),
   config: {} as AppConfig,
   updateConfig: vi.fn(),
   invoke: vi.fn(),
@@ -18,6 +19,7 @@ const configNoop = vi.fn();
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: settingsMocks.invoke }));
 vi.mock('@/components/MonacoEditor', () => ({ default: () => null }));
+vi.mock('@/utils/openExternal', () => ({ openExternal: settingsMocks.openExternal }));
 vi.mock('@/components/SettingsHelperInbox', () => ({ default: () => null }));
 vi.mock('@/components/UnifiedLogsPanel', () => ({ UnifiedLogsPanel: () => null }));
 vi.mock('@/components/WorkspaceConfigPanel', () => ({ default: () => null }));
@@ -101,6 +103,22 @@ describe('Settings About updater notes, skip version, and auto-check', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('opens the official manual installer in the browser', () => {
+    const manualDownloadUrl = 'https://dl.agenteamhub.com/releases/v0.9.14/AgenTeam_0.9.14_aarch64-unsigned-internal.dmg';
+    const onDownloadAvailable = vi.fn();
+    renderAbout({ updateAvailable: true, updatePhase: 'available', updateVersion: '0.9.14', manualDownloadUrl, onDownloadAvailable });
+    fireEvent.click(screen.getByRole('button', { name: '下载安装包' }));
+    expect(settingsMocks.openExternal).toHaveBeenCalledWith(manualDownloadUrl);
+    expect(onDownloadAvailable).not.toHaveBeenCalled();
+  });
+
+  it('rejects an untrusted installer', () => {
+    settingsMocks.openExternal.mockClear();
+    renderAbout({ updateAvailable: true, updatePhase: 'available', updateVersion: '0.9.14', manualDownloadUrl: 'https://evil.com/releases/a.dmg' });
+    expect(screen.queryByRole('button', { name: '下载安装包' })).toBeNull();
+    expect(settingsMocks.openExternal).not.toHaveBeenCalled();
   });
 
   it('renders release notes card with Download & Update and Skip this version in available phase', () => {
