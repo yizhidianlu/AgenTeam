@@ -3643,7 +3643,7 @@ pub struct RuntimeDetectionResult {
     pub reason: Option<String>,
 }
 
-const CLI_FINGERPRINT_CACHE_VERSION: u32 = 1;
+const CLI_FINGERPRINT_CACHE_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 struct CliBinaryFingerprint {
@@ -3665,6 +3665,44 @@ struct CliFingerprintDiskPayload {
     entries: HashMap<String, CliFingerprintCacheEntry>,
 }
 
+fn is_cacheable_cli_detection_result(result: &RuntimeDetectionResult) -> bool {
+    if !result.installed {
+        return result.version.is_none()
+            && result.readiness.as_deref() == Some("unavailable")
+            && result.reason.as_deref() == Some("artifact-missing");
+    }
+
+    let has_version = result
+        .version
+        .as_deref()
+        .is_some_and(|version| !version.trim().is_empty());
+    if !has_version {
+        return false;
+    }
+
+    matches!(
+        (result.readiness.as_deref(), result.reason.as_deref()),
+        (Some("ready"), None) | (Some("unavailable"), Some("protocol-mismatch"))
+    )
+}
+
+fn is_transient_runtime_detection_failure(result: &RuntimeDetectionResult) -> bool {
+    matches!(
+        result.reason.as_deref(),
+        Some("probe-timeout") | Some("probe-failed")
+    ) || (result.installed
+        && result
+            .version
+            .as_deref()
+            .is_none_or(|version| version.trim().is_empty()))
+}
+
+fn runtime_detection_results_have_transient_failure(
+    results: &HashMap<String, RuntimeDetectionResult>,
+) -> bool {
+    results.values().any(is_transient_runtime_detection_failure)
+}
+
 struct CliFingerprintStore {
     entries: HashMap<String, CliFingerprintCacheEntry>,
     disk_path: Option<PathBuf>,
@@ -3672,14 +3710,40 @@ struct CliFingerprintStore {
 
 impl CliFingerprintStore {
     fn load(disk_path: Option<PathBuf>) -> Self {
-        let entries = disk_path
+        let loaded = disk_path
             .as_deref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|raw| serde_json::from_str::<CliFingerprintDiskPayload>(&raw).ok())
-            .filter(|payload| payload.version == CLI_FINGERPRINT_CACHE_VERSION)
-            .map(|payload| payload.entries)
-            .unwrap_or_default();
-        Self { entries, disk_path }
+            .filter(|payload| {
+                payload.version == 1 || payload.version == CLI_FINGERPRINT_CACHE_VERSION
+            });
+
+        let Some(payload) = loaded else {
+            return Self {
+                entries: HashMap::new(),
+                disk_path,
+            };
+        };
+
+        let original_len = payload.entries.len();
+        let entries: HashMap<String, CliFingerprintCacheEntry> = payload
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| is_cacheable_cli_detection_result(&entry.result))
+            .collect();
+        let needs_persist = entries.len() != original_len
+            || payload.version != CLI_FINGERPRINT_CACHE_VERSION;
+
+        let store = Self { entries, disk_path };
+        if needs_persist {
+            store.persist();
+        }
+        store
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.persist();
     }
 
     fn persist(&self) {
@@ -3753,11 +3817,10 @@ where
     let fingerprint = compute_cli_binary_fingerprint(resolved_path);
     {
         let guard = store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = guard
-            .entries
-            .get(binary_name)
-            .filter(|entry| entry.fingerprint == fingerprint)
-        {
+        if let Some(entry) = guard.entries.get(binary_name).filter(|entry| {
+            entry.fingerprint == fingerprint
+                && is_cacheable_cli_detection_result(&entry.result)
+        }) {
             return (entry.result.clone(), true);
         }
     }
@@ -3774,14 +3837,18 @@ where
     };
 
     let mut guard = store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.entries.insert(
-        binary_name.to_string(),
-        CliFingerprintCacheEntry {
-            fingerprint,
-            result: result.clone(),
-        },
-    );
-    guard.persist();
+    if is_cacheable_cli_detection_result(&result) {
+        guard.entries.insert(
+            binary_name.to_string(),
+            CliFingerprintCacheEntry {
+                fingerprint,
+                result: result.clone(),
+            },
+        );
+        guard.persist();
+    } else if guard.entries.remove(binary_name).is_some() {
+        guard.persist();
+    }
     (result, false)
 }
 
@@ -3792,7 +3859,7 @@ struct RuntimeDetectionCache {
 }
 
 const RUNTIME_DETECTION_CACHE_TTL: Duration = Duration::from_secs(30);
-const RUNTIME_DETECTION_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+const RUNTIME_DETECTION_VERSION_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct RuntimeDetectionState {
     cache: Option<RuntimeDetectionCache>,
@@ -3843,7 +3910,9 @@ fn runtime_detection_gate_decision(
     };
 
     if let Some(cache) = state.cache.as_ref() {
-        if should_use_runtime_detection_cache(now, cache.detected_at, ttl) {
+        if should_use_runtime_detection_cache(now, cache.detected_at, ttl)
+            && !runtime_detection_results_have_transient_failure(&cache.results)
+        {
             return RuntimeDetectionGateDecision::CacheHit(clone_runtime_detection_cache_results(
                 cache,
             ));
@@ -3966,27 +4035,50 @@ fn runtime_not_distributed() -> RuntimeDetectionResult {
 #[tauri::command]
 pub async fn cmd_detect_runtimes<R: Runtime>(
     _app_handle: AppHandle<R>,
+    force: Option<bool>,
 ) -> HashMap<String, RuntimeDetectionResult> {
-    tauri::async_runtime::spawn_blocking(detect_runtimes_blocking)
+    let force_redetect = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || detect_runtimes_blocking(force_redetect))
         .await
         // spawn_blocking only errors if the task panics — fall back to empty
         // detections (renderer's default is all-not-installed) rather than crash.
         .unwrap_or_else(|_| HashMap::new())
 }
 
-// Let a probe started before installation finish before discarding its snapshot.
-pub(crate) fn invalidate_runtime_detection() {
-    let gate = runtime_detection_gate();
+fn invalidate_runtime_detection_in(
+    gate: &RuntimeDetectionGate,
+    fingerprint_store: &Mutex<CliFingerprintStore>,
+) {
     let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
     while state.in_progress {
         state = gate.done.wait(state).unwrap_or_else(|e| e.into_inner());
     }
     state.cache = None;
+    let mut store = fingerprint_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    store.clear();
 }
 
-fn detect_runtimes_blocking() -> HashMap<String, RuntimeDetectionResult> {
+// Let a probe started before installation finish before discarding its snapshot.
+pub(crate) fn invalidate_runtime_detection() {
+    invalidate_runtime_detection_in(runtime_detection_gate(), cli_fingerprint_cache());
+}
+
+fn detect_runtimes_blocking_with<F>(
+    gate: &RuntimeDetectionGate,
+    fingerprint_store: &Mutex<CliFingerprintStore>,
+    force: bool,
+    run_detection: F,
+) -> HashMap<String, RuntimeDetectionResult>
+where
+    F: FnOnce() -> HashMap<String, RuntimeDetectionResult>,
+{
+    if force {
+        invalidate_runtime_detection_in(gate, fingerprint_store);
+    }
+
     let now = Instant::now();
-    let gate = runtime_detection_gate();
     match runtime_detection_gate_decision(gate, now, RUNTIME_DETECTION_CACHE_TTL) {
         RuntimeDetectionGateDecision::CacheHit(results) => {
             emit_perf_trace(
@@ -4014,7 +4106,7 @@ fn detect_runtimes_blocking() -> HashMap<String, RuntimeDetectionResult> {
     let start = trace_start();
     emit_perf_trace(PerfTrace::new(PerfTraceName::Runtime, "detect_start"));
 
-    let results = run_runtime_detection();
+    let results = run_detection();
 
     emit_perf_trace(
         PerfTrace::new(PerfTraceName::Runtime, "detect_done")
@@ -4028,6 +4120,124 @@ fn detect_runtimes_blocking() -> HashMap<String, RuntimeDetectionResult> {
     results
 }
 
+fn detect_runtimes_blocking(force: bool) -> HashMap<String, RuntimeDetectionResult> {
+    detect_runtimes_blocking_with(
+        runtime_detection_gate(),
+        cli_fingerprint_cache(),
+        force,
+        run_runtime_detection,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliProbeOutput {
+    Ok { stdout: String, stderr: String },
+    TimedOut,
+    Failed,
+}
+
+fn extract_cli_version(stdout: &str, stderr: &str) -> Option<String> {
+    let stdout_trimmed = stdout.trim();
+    if !stdout_trimmed.is_empty() {
+        return Some(stdout_trimmed.to_string());
+    }
+    let stderr_trimmed = stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        return Some(stderr_trimmed.to_string());
+    }
+    None
+}
+
+fn evaluate_cli_probe<F>(
+    binary_name: &str,
+    path: &Path,
+    mut run_probe: F,
+) -> RuntimeDetectionResult
+where
+    F: FnMut(&[&str]) -> CliProbeOutput,
+{
+    let path_str = path.to_string_lossy().to_string();
+    let version = match run_probe(&["--version"]) {
+        CliProbeOutput::Ok { stdout, stderr } => match extract_cli_version(&stdout, &stderr) {
+            Some(version) => version,
+            None => {
+                return RuntimeDetectionResult {
+                    installed: true,
+                    version: None,
+                    path: Some(path_str),
+                    readiness: Some("unavailable".to_string()),
+                    reason: Some("probe-failed".to_string()),
+                };
+            }
+        },
+        CliProbeOutput::TimedOut => {
+            return RuntimeDetectionResult {
+                installed: true,
+                version: None,
+                path: Some(path_str),
+                readiness: Some("unavailable".to_string()),
+                reason: Some("probe-timeout".to_string()),
+            };
+        }
+        CliProbeOutput::Failed => {
+            return RuntimeDetectionResult {
+                installed: true,
+                version: None,
+                path: Some(path_str),
+                readiness: Some("unavailable".to_string()),
+                reason: Some("probe-failed".to_string()),
+            };
+        }
+    };
+
+    if binary_name != "agy" {
+        return RuntimeDetectionResult {
+            installed: true,
+            version: Some(version),
+            path: Some(path_str),
+            readiness: Some("ready".to_string()),
+            reason: None,
+        };
+    }
+
+    match run_probe(&["acp", "--help"]) {
+        CliProbeOutput::Ok { stdout, stderr } => {
+            let combined = format!("{stdout}\n{stderr}");
+            if combined.contains("--process-per-session") {
+                RuntimeDetectionResult {
+                    installed: true,
+                    version: Some(version),
+                    path: Some(path_str),
+                    readiness: Some("ready".to_string()),
+                    reason: None,
+                }
+            } else {
+                RuntimeDetectionResult {
+                    installed: true,
+                    version: Some(version),
+                    path: Some(path_str),
+                    readiness: Some("unavailable".to_string()),
+                    reason: Some("protocol-mismatch".to_string()),
+                }
+            }
+        }
+        CliProbeOutput::TimedOut => RuntimeDetectionResult {
+            installed: true,
+            version: Some(version),
+            path: Some(path_str),
+            readiness: Some("unavailable".to_string()),
+            reason: Some("probe-timeout".to_string()),
+        },
+        CliProbeOutput::Failed => RuntimeDetectionResult {
+            installed: true,
+            version: Some(version),
+            path: Some(path_str),
+            readiness: Some("unavailable".to_string()),
+            reason: Some("probe-failed".to_string()),
+        },
+    }
+}
+
 fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
     let resolved = if binary_name == "agy" {
         crate::antigravity_cli::resolve()
@@ -4036,56 +4246,88 @@ fn detect_cli(binary_name: &str) -> RuntimeDetectionResult {
     };
     let (result, _cache_hit) =
         detect_cli_with_cache(cli_fingerprint_cache(), binary_name, resolved.as_deref(), |path| {
-            let version = detect_cli_output(path, &["--version"]);
-            let compatible = binary_name != "agy"
-                || detect_cli_output(path, &["acp", "--help"])
-                    .is_some_and(|help| help.contains("--process-per-session"));
-            RuntimeDetectionResult {
-                installed: true,
-                version,
-                path: Some(path.to_string_lossy().to_string()),
-                readiness: Some(if compatible { "ready" } else { "unavailable" }.to_string()),
-                reason: (!compatible).then(|| "protocol-mismatch".to_string()),
-            }
+            evaluate_cli_probe(binary_name, path, |args| {
+                detect_cli_output_with_timeout(path, args, RUNTIME_DETECTION_VERSION_TIMEOUT)
+            })
         });
     result
 }
 
-
-fn detect_cli_output(path: &Path, args: &[&str]) -> Option<String> {
+fn detect_cli_output_with_timeout(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> CliProbeOutput {
     // MUST use process_cmd::new() to prevent Windows console flash.
     let mut cmd = crate::process_cmd::new(path);
     cmd.args(args)
         // npm shims use /usr/bin/env node; resolve Node in the same environment
         // that selected the CLI, rather than the GUI application's minimal PATH.
-        .env("PATH", crate::system_binary::augmented_path())
-        .stdout(Stdio::piped())
+        .env("PATH", crate::system_binary::augmented_path());
+    crate::proxy_config::apply_to_subprocess(&mut cmd);
+    detect_cli_output_with_cmd(cmd, timeout)
+}
+
+fn detect_cli_output_with_cmd(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> CliProbeOutput {
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
-    crate::proxy_config::apply_to_subprocess(&mut cmd);
 
     let start = Instant::now();
-    let mut child = cmd.spawn().ok()?;
+    let Ok(mut child) = cmd.spawn() else {
+        return CliProbeOutput::Failed;
+    };
+
+    // Drain stdout and stderr concurrently on OS threads so large help output
+    // cannot fill the OS pipe buffer and deadlock `try_wait()` into a false timeout.
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let output = child.wait_with_output().ok()?;
+                let stdout_bytes = stdout_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
                 if status.success() {
-                    return String::from_utf8(if output.stdout.is_empty() { output.stderr } else { output.stdout })
-                        .ok()
-                        .map(|s| s.trim().to_string());
+                    return CliProbeOutput::Ok {
+                        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+                    };
                 }
-                return None;
+                return CliProbeOutput::Failed;
             }
             Ok(None) => {
-                if start.elapsed() >= RUNTIME_DETECTION_VERSION_TIMEOUT {
+                if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return CliProbeOutput::TimedOut;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CliProbeOutput::Failed;
+            }
         }
     }
 }
@@ -4326,6 +4568,341 @@ mod runtime_detection_cache_tests {
         assert_eq!(fifth.reason.as_deref(), Some("artifact-missing"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_v1_disk_cache_self_heals_on_load_preserving_healthy_entries() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let agy_bin = dir.path().join("agy.exe");
+        let codex_bin = dir.path().join("codex.exe");
+        let cache_path = dir.path().join("runtime-detection-v1.json");
+        std::fs::write(&agy_bin, b"fake-agy-binary").expect("write agy");
+        std::fs::write(&codex_bin, b"fake-codex-binary").expect("write codex");
+
+        let agy_fp = compute_cli_binary_fingerprint(Some(&agy_bin));
+        let codex_fp = compute_cli_binary_fingerprint(Some(&codex_bin));
+        let poisoned = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "agy": {
+                    "fingerprint": agy_fp,
+                    "result": {
+                        "installed": true,
+                        "version": null,
+                        "path": agy_bin.to_string_lossy().to_string(),
+                        "readiness": "unavailable",
+                        "reason": "protocol-mismatch"
+                    }
+                },
+                "codex": {
+                    "fingerprint": codex_fp,
+                    "result": {
+                        "installed": true,
+                        "version": "0.177.3",
+                        "path": codex_bin.to_string_lossy().to_string(),
+                        "readiness": "ready"
+                    }
+                }
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_string(&poisoned).unwrap()).expect("write cache");
+
+        let store = Mutex::new(CliFingerprintStore::load(Some(cache_path.clone())));
+
+        // Disk file should be sanitized immediately to version 2 without poisoned agy entry.
+        let disk_raw = std::fs::read_to_string(&cache_path).expect("read sanitized cache");
+        let disk_payload: CliFingerprintDiskPayload =
+            serde_json::from_str(&disk_raw).expect("parse sanitized cache");
+        assert_eq!(disk_payload.version, CLI_FINGERPRINT_CACHE_VERSION);
+        assert!(!disk_payload.entries.contains_key("agy"));
+        assert!(disk_payload.entries.contains_key("codex"));
+
+        // Healthy codex entry stays cached.
+        let (codex_res, codex_hit) =
+            detect_cli_with_cache(&store, "codex", Some(&codex_bin), |_| {
+                unreachable!("healthy codex entry should remain cached");
+            });
+        assert!(codex_hit);
+        assert_eq!(codex_res.version.as_deref(), Some("0.177.3"));
+
+        // Poisoned agy entry is discarded and reprobed to ready.
+        let mut probed = false;
+        let (agy_res, agy_hit) = detect_cli_with_cache(&store, "agy", Some(&agy_bin), |p| {
+            probed = true;
+            evaluate_cli_probe("agy", p, |args| match args {
+                ["--version"] => CliProbeOutput::Ok {
+                    stdout: "1.6.5\n".to_string(),
+                    stderr: String::new(),
+                },
+                ["acp", "--help"] => CliProbeOutput::Ok {
+                    stdout: String::new(),
+                    stderr: "Usage: agy acp --process-per-session\n".to_string(),
+                },
+                _ => CliProbeOutput::Failed,
+            })
+        });
+        assert!(!agy_hit, "poisoned v1 entry must not be served from cache");
+        assert!(probed, "must reprobe after discarding poisoned entry");
+        assert_eq!(agy_res.readiness.as_deref(), Some("ready"));
+        assert_eq!(agy_res.version.as_deref(), Some("1.6.5"));
+        assert_eq!(agy_res.reason, None);
+    }
+
+    #[test]
+    fn all_external_clis_never_cache_transient_version_timeout_or_failure() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let cache_path = dir.path().join("runtime-detection-v1.json");
+        let store = Mutex::new(CliFingerprintStore::load(Some(cache_path.clone())));
+
+        for (binary, probe_outcome, expected_reason) in [
+            ("agy", CliProbeOutput::TimedOut, "probe-timeout"),
+            ("claude", CliProbeOutput::TimedOut, "probe-timeout"),
+            ("codex", CliProbeOutput::TimedOut, "probe-timeout"),
+            ("agy", CliProbeOutput::Failed, "probe-failed"),
+            ("claude", CliProbeOutput::Failed, "probe-failed"),
+            (
+                "codex",
+                CliProbeOutput::Ok {
+                    stdout: "   \n".to_string(),
+                    stderr: String::new(),
+                },
+                "probe-failed",
+            ),
+        ] {
+            let bin_path = dir.path().join(format!("{binary}-{expected_reason}.bin"));
+            std::fs::write(&bin_path, b"cli-binary").expect("write bin");
+
+            let (first, hit1) = detect_cli_with_cache(&store, binary, Some(&bin_path), |p| {
+                evaluate_cli_probe(binary, p, |_| probe_outcome.clone())
+            });
+            assert!(!hit1);
+            assert!(first.installed);
+            assert_eq!(first.version, None);
+            assert_eq!(first.readiness.as_deref(), Some("unavailable"));
+            assert_eq!(first.reason.as_deref(), Some(expected_reason));
+
+            // Must not be stored in memory or on disk.
+            {
+                let guard = store.lock().unwrap();
+                assert!(
+                    !guard.entries.contains_key(binary),
+                    "{binary} transient {expected_reason} must not enter memory cache"
+                );
+            }
+
+            // Next call immediately reprobes and recovers to ready.
+            let mut reprobed = false;
+            let (second, hit2) = detect_cli_with_cache(&store, binary, Some(&bin_path), |p| {
+                reprobed = true;
+                evaluate_cli_probe(binary, p, |args| match args {
+                    ["--version"] => CliProbeOutput::Ok {
+                        stdout: "2.0.0\n".to_string(),
+                        stderr: String::new(),
+                    },
+                    ["acp", "--help"] => CliProbeOutput::Ok {
+                        stdout: "--process-per-session".to_string(),
+                        stderr: String::new(),
+                    },
+                    _ => CliProbeOutput::Failed,
+                })
+            });
+            assert!(!hit2);
+            assert!(reprobed);
+            assert_eq!(second.readiness.as_deref(), Some("ready"));
+            assert_eq!(second.version.as_deref(), Some("2.0.0"));
+            assert_eq!(second.reason, None);
+
+            // Clear between subcases for same binary name.
+            store.lock().unwrap().clear();
+        }
+    }
+
+    #[test]
+    fn agy_acp_help_timeout_or_failure_is_not_protocol_mismatch_and_not_cached() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let bin_path = dir.path().join("agy.exe");
+        let cache_path = dir.path().join("runtime-detection-v1.json");
+        std::fs::write(&bin_path, b"agy-binary").expect("write bin");
+        let store = Mutex::new(CliFingerprintStore::load(Some(cache_path)));
+
+        for (acp_outcome, expected_reason) in [
+            (CliProbeOutput::TimedOut, "probe-timeout"),
+            (CliProbeOutput::Failed, "probe-failed"),
+        ] {
+            let (res, hit) = detect_cli_with_cache(&store, "agy", Some(&bin_path), |p| {
+                evaluate_cli_probe("agy", p, |args| match args {
+                    ["--version"] => CliProbeOutput::Ok {
+                        stdout: "1.6.5".to_string(),
+                        stderr: String::new(),
+                    },
+                    ["acp", "--help"] => acp_outcome.clone(),
+                    _ => CliProbeOutput::Failed,
+                })
+            });
+            assert!(!hit);
+            assert!(res.installed);
+            assert_eq!(res.version.as_deref(), Some("1.6.5"));
+            assert_eq!(res.readiness.as_deref(), Some("unavailable"));
+            assert_eq!(res.reason.as_deref(), Some(expected_reason));
+            assert_ne!(res.reason.as_deref(), Some("protocol-mismatch"));
+            assert!(!store.lock().unwrap().entries.contains_key("agy"));
+        }
+    }
+
+    #[test]
+    fn agy_confirmed_protocol_mismatch_is_detected_and_cached() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let bin_path = dir.path().join("old-agy.exe");
+        let cache_path = dir.path().join("runtime-detection-v1.json");
+        std::fs::write(&bin_path, b"old-agy-binary").expect("write bin");
+        let store = Mutex::new(CliFingerprintStore::load(Some(cache_path)));
+
+        let (first, hit1) = detect_cli_with_cache(&store, "agy", Some(&bin_path), |p| {
+            evaluate_cli_probe("agy", p, |args| match args {
+                ["--version"] => CliProbeOutput::Ok {
+                    stdout: String::new(),
+                    stderr: "0.9.0\n".to_string(),
+                },
+                ["acp", "--help"] => CliProbeOutput::Ok {
+                    stdout: "Usage: agy acp --legacy-mode".to_string(),
+                    stderr: String::new(),
+                },
+                _ => CliProbeOutput::Failed,
+            })
+        });
+        assert!(!hit1);
+        assert!(first.installed);
+        assert_eq!(first.version.as_deref(), Some("0.9.0"));
+        assert_eq!(first.readiness.as_deref(), Some("unavailable"));
+        assert_eq!(first.reason.as_deref(), Some("protocol-mismatch"));
+
+        let (second, hit2) = detect_cli_with_cache(&store, "agy", Some(&bin_path), |_| {
+            unreachable!("confirmed protocol-mismatch with version should be cached");
+        });
+        assert!(hit2);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn agy_acp_help_checks_combined_stdout_and_stderr() {
+        let path = Path::new("agy");
+        let stderr_only = evaluate_cli_probe("agy", path, |args| match args {
+            ["--version"] => CliProbeOutput::Ok {
+                stdout: "1.6.5".to_string(),
+                stderr: String::new(),
+            },
+            ["acp", "--help"] => CliProbeOutput::Ok {
+                stdout: "Usage: agy acp".to_string(),
+                stderr: "Flags:\n  --process-per-session  isolate sessions\n".to_string(),
+            },
+            _ => CliProbeOutput::Failed,
+        });
+        assert_eq!(stderr_only.readiness.as_deref(), Some("ready"));
+        assert_eq!(stderr_only.reason, None);
+    }
+
+    #[test]
+    fn detect_cli_output_with_cmd_kills_slow_child_and_returns_timed_out() {
+        if std::env::var_os("AGY_PROBE_TIMEOUT_TEST_CHILD").is_some() {
+            std::thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        let mut cmd = crate::process_cmd::new(std::env::current_exe().expect("current_exe"));
+        cmd.args([
+            "--exact",
+            "commands::runtime_detection_cache_tests::detect_cli_output_with_cmd_kills_slow_child_and_returns_timed_out",
+            "--nocapture",
+        ])
+        .env("AGY_PROBE_TIMEOUT_TEST_CHILD", "1");
+
+        let started = Instant::now();
+        let output = detect_cli_output_with_cmd(cmd, Duration::from_millis(40));
+        assert_eq!(output, CliProbeOutput::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout probe must return promptly without waiting for child exit"
+        );
+    }
+
+    #[test]
+    fn runtime_detection_gate_bypasses_30s_cache_when_results_contain_transient_failure() {
+        let gate = test_gate();
+        let mut results = HashMap::new();
+        results.insert(
+            "antigravity".to_string(),
+            RuntimeDetectionResult {
+                installed: true,
+                version: None,
+                path: Some("/bin/agy".to_string()),
+                readiness: Some("unavailable".to_string()),
+                reason: Some("probe-timeout".to_string()),
+            },
+        );
+        finish_runtime_detection(&gate, Instant::now(), &results);
+
+        assert!(matches!(
+            runtime_detection_gate_decision(&gate, Instant::now(), Duration::from_secs(30)),
+            RuntimeDetectionGateDecision::RunDetection
+        ));
+    }
+
+    #[test]
+    fn invalidate_and_force_redetect_clear_both_gate_and_fingerprint_caches() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let bin_path = dir.path().join("agy.exe");
+        let cache_path = dir.path().join("runtime-detection-v1.json");
+        std::fs::write(&bin_path, b"agy-v1").expect("write bin");
+
+        let gate = test_gate();
+        let store = Mutex::new(CliFingerprintStore::load(Some(cache_path.clone())));
+        let mut probe_runs = 0usize;
+
+        let make_run = |runs: &mut usize, version: &str| {
+            let mut map = HashMap::new();
+            let (res, _hit) = detect_cli_with_cache(&store, "agy", Some(&bin_path), |p| {
+                *runs += 1;
+                RuntimeDetectionResult {
+                    installed: true,
+                    version: Some(version.to_string()),
+                    path: Some(p.to_string_lossy().to_string()),
+                    readiness: Some("ready".to_string()),
+                    reason: None,
+                }
+            });
+            map.insert("antigravity".to_string(), res);
+            map
+        };
+
+        // 1. Cold run populates both gate and fingerprint cache.
+        let first = detect_runtimes_blocking_with(&gate, &store, false, || make_run(&mut probe_runs, "1.6.5"));
+        assert_eq!(probe_runs, 1);
+        assert_eq!(first["antigravity"].version.as_deref(), Some("1.6.5"));
+
+        // 2. Non-forced call within 30s hits gate cache (backwards compatible).
+        let second = detect_runtimes_blocking_with(&gate, &store, false, || {
+            unreachable!("non-forced call within TTL should hit gate cache");
+        });
+        assert_eq!(second, first);
+
+        // 3. Explicit invalidate clears both gate cache and memory+disk fingerprint cache.
+        invalidate_runtime_detection_in(&gate, &store);
+        assert!(gate.state.lock().unwrap().cache.is_none());
+        assert!(store.lock().unwrap().entries.is_empty());
+        let persisted: CliFingerprintDiskPayload = serde_json::from_str(
+            &std::fs::read_to_string(&cache_path).expect("read cleared cache"),
+        )
+        .expect("parse cleared cache");
+        assert!(persisted.entries.is_empty());
+
+        // 4. Next call reprobes and repopulates both layers.
+        let third = detect_runtimes_blocking_with(&gate, &store, false, || make_run(&mut probe_runs, "1.6.5"));
+        assert_eq!(probe_runs, 2);
+        assert_eq!(third["antigravity"].version.as_deref(), Some("1.6.5"));
+
+        // 5. force=true bypasses both 30s gate and unchanged-binary fingerprint cache.
+        let fourth = detect_runtimes_blocking_with(&gate, &store, true, || make_run(&mut probe_runs, "1.6.6"));
+        assert_eq!(probe_runs, 3);
+        assert_eq!(fourth["antigravity"].version.as_deref(), Some("1.6.6"));
     }
 }
 

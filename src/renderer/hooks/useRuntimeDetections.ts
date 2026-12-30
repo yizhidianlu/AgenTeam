@@ -19,7 +19,10 @@ export function useRuntimeDetections(enabled = true) {
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
-    void invoke<RuntimeDetections>('cmd_detect_runtimes')
+    const detectPromise = request > 0
+      ? invoke<RuntimeDetections>('cmd_detect_runtimes', { force: true })
+      : invoke<RuntimeDetections>('cmd_detect_runtimes');
+    void detectPromise
       .then(detections => {
         if (!cancelled) setSnapshot({ request, detections });
       })
