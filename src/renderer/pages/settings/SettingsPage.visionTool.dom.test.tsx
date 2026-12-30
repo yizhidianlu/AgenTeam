@@ -14,6 +14,7 @@ import { REACT_LOG_EVENT } from "@/utils/frontendLogger";
 import { ToastProvider } from "@/components/Toast";
 import { DEFAULT_CONFIG, type AppConfig, type Provider } from "@/config/types";
 import { dismissTopmost } from "@/utils/closeLayer";
+import * as catalog from '@/features/account/orgCatalog';
 import Settings from "./SettingsPage";
 
 const settingsMocks = vi.hoisted(() => ({
@@ -190,6 +191,20 @@ describe("Settings image-understanding enable flow", () => {
       }
       return { success: true, data: {} };
     });
+  });
+
+  it.each(['providers', 'general'] as const)('checks %s only on entry', section => {
+    const sync = vi.spyOn(catalog, 'requestOrgCatalog').mockResolvedValue(undefined);
+    try {
+      const page = (active: boolean) => <ToastProvider><Settings mode="settings" initialSection={section} isActive={active} /></ToastProvider>;
+      const view = render(page(true));
+      view.rerender(page(true));
+      view.rerender(page(false));
+      expect(sync).toHaveBeenCalledOnce();
+      view.rerender(page(true));
+      expect(sync).toHaveBeenCalledTimes(2);
+      view.unmount();
+    } finally { sync.mockRestore(); }
   });
 
   it("portals a drawer-opened config dialog above the drawer backdrop and dismisses only the dialog", async () => {

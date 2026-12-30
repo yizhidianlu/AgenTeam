@@ -1,4 +1,6 @@
 import React from 'react';
+import { verifyCatalog } from '@/features/account/orgCatalog.fixture';
+import { useOrgSelection } from '@/features/account/orgCatalog';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -179,6 +181,28 @@ describe('ConfigProvider external config invalidation', () => {
       agentProjections: [],
       diagnostics: [],
     });
+  });
+
+  it('does not release a verified block while unrelated events reload config', async () => {
+    const providers = [{ ...provider('org:a'), teamId: '1' }];
+    mocks.providers = providers;
+    function Guard() {
+      const current = useConfigData();
+      const selection = useOrgSelection(current.providers, 'org:a', 'gone', undefined, false);
+      return <output data-testid="guard">{String(selection.blocked)}</output>;
+    }
+    const view = render(<ConfigProvider><Guard /></ConfigProvider>);
+    await waitFor(() => expect(mocks.listeners.has('app:config-changed')).toBe(true));
+    const stop = await verifyCatalog(providers);
+    try {
+      await waitFor(() => expect(screen.getByTestId('guard')).toHaveTextContent('true'));
+      for (const event of ['app:config-changed', 'agent:config-changed', 'im:bot-config-changed']) {
+        act(() => mocks.listeners.get(event)?.());
+        expect(screen.getByTestId('guard')).toHaveTextContent('true');
+        await act(async () => { await Promise.resolve(); });
+        expect(screen.getByTestId('guard')).toHaveTextContent('true');
+      }
+    } finally { view.unmount(); stop(); }
   });
 
   it('keeps persisted config intact after asynchronous startup maintenance', async () => {

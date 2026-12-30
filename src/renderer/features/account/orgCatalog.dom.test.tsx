@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { attachOrgCatalog, requestOrgCatalog, useOrgSelection } from './orgCatalog';
+import { orgAdmissionBlocked, attachOrgCatalog, requestOrgCatalog, useOrgSelection } from './orgCatalog';
 
 const host = vi.hoisted(() => ({
   account: { state: 'signedIn', baseUrl: 'hub', userId: 'u', generation: 1, teams: [{ slug: 'a', id: '1' }] },
@@ -59,6 +59,10 @@ it('requires post-sync reload, rejects failure, account changes, logout and unre
     await new Promise<void>(resolve => { finish = resolve; });
     return providers;
   });
+  // Start a new account generation so this is the first load, not a
+  // revalidation that must keep the previous verified decision in force.
+  host.account.generation++;
+  host.change();
   const pending = requestOrgCatalog();
   await Promise.resolve();
   const { result } = renderHook(() => useOrgSelection(providers, 'org:a', 'old', 'high', false));
@@ -89,6 +93,10 @@ it('previews only the same team, hides or clamps effort without changing inputs'
   const original = structuredClone(providers);
   const select = (model: string, id = 'org:a', list = providers) =>
     renderHook(() => useOrgSelection(list, id, model, 'high', true)).result.current;
+  expect(orgAdmissionBlocked(providers, 'org:a', 'old')).toBe(true);
+  expect(orgAdmissionBlocked(providers, 'org:a', 'new')).toBe(false);
+  expect(orgAdmissionBlocked(providers, 'org:b', 'old')).toBe(true);
+  expect(orgAdmissionBlocked(providers, 'personal', 'old')).toBe(false);
   expect(select('old')).toMatchObject({ model: 'new', effort: 'low', blocked: false });
   expect(select('hidden').effort).toBeUndefined();
   expect(select('new').effort).toBe('low');
@@ -96,4 +104,30 @@ it('previews only the same team, hides or clamps effort without changing inputs'
   expect(select('old', 'personal')).toMatchObject({ model: 'old', effort: 'high', blocked: false });
   expect(select('old', 'org:a', []).blocked).toBe(false);
   expect(providers).toEqual(original);
+});
+
+it('follows a pending Normal with exactly one Force', async () => {
+  await requestOrgCatalog();
+  let finish!: () => void;
+  host.sync.mockClear().mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+  const normal = requestOrgCatalog();
+  const forces = Array.from({ length: 10 }, () => requestOrgCatalog(true));
+  finish();
+  await Promise.all([normal, ...forces]);
+  expect(host.sync.mock.calls).toEqual([[false], [true]]);
+});
+
+it('keeps blocking throughout a same-directory reload', async () => {
+  await requestOrgCatalog();
+  const { result } = renderHook(() => useOrgSelection(providers, 'org:a', 'gone', undefined, false));
+  let finish!: () => void;
+  read.mockImplementationOnce(async () => {
+    await new Promise<void>(resolve => { finish = resolve; });
+    return providers;
+  });
+  const pending = requestOrgCatalog();
+  await act(async () => { await Promise.resolve(); });
+  expect(result.current.blocked).toBe(true);
+  await act(async () => { finish(); await pending; });
+  expect(result.current.blocked).toBe(true);
 });

@@ -29,7 +29,7 @@ import {
     shouldAutoUpdateManagedCodexRuntime,
     withManagedCodexProviderCatalog,
 } from './types';
-import { attachOrgCatalog, invalidateOrgCatalog, requestOrgCatalog } from '@/features/account/orgCatalog';
+import { attachOrgCatalog, recheckChangedCatalog } from '@/features/account/orgCatalog';
 import type { RuntimeModelInfo } from '../../shared/types/runtime';
 import { isRuntimeBackedProvider } from '../../shared/providerExecution';
 import type { AgentConfig } from '../../shared/types/agent';
@@ -703,6 +703,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
                 ? commitReadableConfigDiskSnapshot()
                 : commitConfigDiskSnapshot());
             if (!snapshot) return;
+            if (reason === 'config-changed') recheckChangedCatalog(snapshot.providers);
             const nextUiLanguage = normalizeUiLanguage(snapshot.config.uiLanguage);
             if (options.syncNativeUiLanguage && previousUiLanguage !== nextUiLanguage) {
                 await syncNativeUiLanguageFromConfig();
@@ -726,9 +727,8 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         const ac = new AbortController();
 
         const refreshOnConfigEvent = () => {
-            invalidateOrgCatalog();
             if (!isMountedRef.current) return;
-            void refreshConfigFromDisk('config-changed', { syncNativeUiLanguage: true }).then(() => requestOrgCatalog());
+            void refreshConfigFromDisk('config-changed', { syncNativeUiLanguage: true });
         };
         const refreshOnUiLanguageEvent = () => {
             if (!isMountedRef.current) return;

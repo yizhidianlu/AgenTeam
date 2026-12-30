@@ -1,5 +1,5 @@
 import { OrgModelNotice } from '@/features/account/OrgModelNotice';
-import { requestOrgCatalog, useOrgSelection } from '@/features/account/orgCatalog';
+import { legacyOrgId, requestOrgCatalog, useOrgSelection } from '@/features/account/orgCatalog';
 import { LiteratureHost, LiteraturePill } from '@/features/literature/LiteratureHost';
 import { useLiteratureEnabled } from '@/features/literature/literatureEnabled';
 import { useReviewControls, useReviewSend } from '@/features/peer-review/ReviewComposer';
@@ -2174,7 +2174,8 @@ export default function Chat({
   // Legacy resolution deliberately drops ids for missing models. Keep the
   // original organization for validation without changing transport routing.
   const turnProviderId = inPlaceActiveTarget?.providerId ?? effectiveSelectedProviderId ??
-    (sessionMeta?.providerId?.startsWith('org:') ? sessionMeta.providerId : undefined);
+    (sessionMeta?.providerId?.startsWith('org:') ? sessionMeta.providerId :
+      !sessionMeta?.providerId ? legacyOrgId(sessionMeta?.model, providers) : undefined);
   const orgTurn = useRef(false);
   useEffect(() => {
     const running = isLoading || sessionState === 'running' || sessionState === 'starting';
@@ -5489,7 +5490,7 @@ export default function Chat({
     isPendingSessionId(sessionId) && !sessionSnapshotOwnsConfig && !initialMessage &&
     !cronState.isEnabled && !cronState.task && !reviewControls.review.armed &&
     !reviewControls.review.activeExecutingRun && !historyMessages.length);
-  const orgBlocked = orgIdle && (org.blocked || (!!org.fallback && currentProvider?.id !== turnProviderId && !sessionSnapshotOwnsConfig));
+  const orgSendBlocked = org.blocked || (!!org.fallback && currentProvider?.id !== turnProviderId && !sessionSnapshotOwnsConfig);
   const sendModel = org.fallback && !org.blocked ? org.model : effectiveModel;
   const handleSendMessage = useCallback(
     async (
@@ -5501,7 +5502,7 @@ export default function Chat({
       explicitReply?: AsyncQuestionReply,
       retryFailedMessageId?: string,
     ): Promise<boolean | void> => {
-      if (orgBlocked) return false;
+      if (orgSendBlocked) return false;
       if (!retryFailedMessageId) {
         const uncertain = messagesRef.current.find(message => message.role === 'user' && message.deliveryUnconfirmed && typeof message.content === 'string' && message.content === text.trim());
         if (uncertain) { setUnconfirmedRetry(uncertain); return false; }
@@ -5695,7 +5696,7 @@ export default function Chat({
       captureQuestionDraft,
       handoffQuestionDraft,
       effectivePermissionMode,
-      sendModel, orgBlocked, org.effort,
+      sendModel, orgSendBlocked, org.effort,
       effectiveModelProvider, currentRuntime, managedProviderRuntimeActive,
       inputUsesExternalRuntimeControls,
       scrollToBottom,
@@ -5761,9 +5762,9 @@ export default function Chat({
   // Force-execute a queued message (interrupt current AI response)
   const handleForceExecuteQueued = useCallback(
     async (queueId: string) => {
-      await forceExecuteQueuedMessage(queueId);
+      if (!orgSendBlocked) await forceExecuteQueuedMessage(queueId);
     },
-    [forceExecuteQueuedMessage],
+    [forceExecuteQueuedMessage, orgSendBlocked],
   );
 
   // Stable callbacks for SimpleChatInput (extracted from inline arrows to enable memo)
@@ -6313,6 +6314,7 @@ export default function Chat({
   // control operation; DSH uses the same SessionEngine capability. Neither
   // path inserts a synthetic user message into the transcript.
   const handleCompactContext = useCallback(() => {
+    if (orgSendBlocked) return;
     if (nativeRuntimeCompactSupported) {
       void apiPost<{ success: boolean; error?: string }>(
         '/api/session/compact',
@@ -6356,6 +6358,7 @@ export default function Chat({
     effectiveModel,
     effectivePermissionMode,
     nativeRuntimeCompactSupported,
+    orgSendBlocked,
     pinnedProviderUnavailable,
     reasoningEffort,
     sendMessage,
@@ -7031,7 +7034,7 @@ export default function Chat({
 
   // SessionEngine owns rewind + replay admission as one operation.
   const performRetryFromUserMessage = useCallback((userMsg: typeof messagesRef.current[number]) => {
-    if (orgBlocked) return;
+    if (orgSendBlocked) return;
     if (conversationOperationPendingRef.current) return;
     conversationOperationPendingRef.current = true;
     const retrySessionId = sessionIdRef.current;
@@ -7084,7 +7087,7 @@ export default function Chat({
           if (!queued) setIsLoading(false);
         }
       });
-  }, [apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, effectiveModelProvider, orgBlocked, org.effort, currentRuntime, currentRuntimeSource, tabId, inputUsesExternalRuntimeControls, managedProviderRuntimeActive]);
+  }, [apiPost, setIsLoading, pauseAutoScroll, t, warnRewindFileOutcome, retryCurrentSessionRestore, effectiveModel, effectiveModelProvider, orgSendBlocked, org.effort, currentRuntime, currentRuntimeSource, tabId, inputUsesExternalRuntimeControls, managedProviderRuntimeActive]);
 
   // Uses refs for messagesRef/toastRef/handleSendMessageRef — deps are all stable → reference stable
   const handleRetry = useCallback(
@@ -8149,7 +8152,7 @@ export default function Chat({
                       onCancel={() => setQuestionDraft(null)}
                     />
                   )}
-            {orgBlocked && <OrgModelNotice fallback={org.fallback}
+            {orgIdle && orgSendBlocked && <OrgModelNotice fallback={org.fallback}
               onSwitch={(!sessionMeta?.source || sessionMeta.source === 'desktop') &&
                 !cronState.task && !cronState.isEnabled && !reviewControls.review.armed && !reviewControls.review.activeExecutingRun &&
                 !(activeEmployee && isFixedEmployeeRecord(activeEmployee)) && turnProviderId
@@ -8162,7 +8165,7 @@ export default function Chat({
               onStopReview={review.cancel}
               onStop={handleStop}
               active={isActive}
-              sendBlocked={isSessionLoading || orgBlocked}
+              sendBlocked={isSessionLoading || orgSendBlocked}
               isLoading={
                 isLoading ||
                 sessionState === 'running' ||

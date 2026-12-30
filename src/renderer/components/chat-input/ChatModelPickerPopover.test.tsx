@@ -4,7 +4,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { openExternal } from '@/utils/openExternal';
 import { syncHubLlmCatalog } from '@/config/services/hubAccountService';
 import { useRef, useState } from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { attachOrgCatalog, requestOrgCatalog, useOrgSelection } from '@/features/account/orgCatalog';
+import { act, renderHook, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -757,12 +758,15 @@ describe('ChatModelPickerPopover', () => {
 
 vi.mock('@/config/services/hubAccountService', () => ({
   syncHubLlmCatalog: vi.fn().mockResolvedValue(undefined),
+  getHubAccountStatus: async () => ({ state: 'signedIn', baseUrl: 'hub', generation: 1, userId: 'u',
+    teams: [{ id: '1', slug: 'acme' }] }),
+  setHubCatalogForeground: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('@/features/account/accountStore', () => ({
   ...(() => {
     const snapshot = { status: { state: 'signedIn', baseUrl: 'hub', generation: 1, userId: 'u' }, orgIcons: {} };
-    return { getAccountSnapshot: () => snapshot, subscribeAccount: vi.fn(), retainAccountProjection: vi.fn() };
+    return { getAccountSnapshot: () => snapshot, subscribeAccount: () => vi.fn(), retainAccountProjection: () => vi.fn() };
   })(),
 }));
 
@@ -789,6 +793,23 @@ describe('organization catalog', () => {
   beforeEach(async () => {
     sync.mockReset().mockResolvedValue(undefined);
     await i18n.changeLanguage('zh-CN');
+  });
+
+  it('verifies the post-open projection and keeps the listed model usable', async () => {
+    const providers = [{ id: 'org:acme', teamId: '1', primaryModel: 'acme-model',
+      models: [{ model: 'acme-model', hideReasoningEffort: true }] }];
+    let loaded = false;
+    const stop = attachOrgCatalog(async () => loaded ? providers : []);
+    try {
+      await requestOrgCatalog();
+      sync.mockClear();
+      loaded = true;
+      show(false);
+      const { result } = renderHook(() => useOrgSelection(providers, 'org:acme', 'acme-model', 'high', false));
+      await waitFor(() => expect(result.current.effort).toBeUndefined());
+      expect(result.current.blocked).toBe(false);
+      expect(sync.mock.calls).toEqual([[true]]);
+    } finally { act(stop); }
   });
 
   it('forces sync on opening an organization', async () => {

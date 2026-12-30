@@ -23,43 +23,58 @@ function publish(next?: Proof) {
   proof = next;
   listeners.forEach(listener => listener());
 }
-export function invalidateOrgCatalog() {
-  publish();
+export function recheckChangedCatalog(providers: Providers) {
+  if (proof?.data !== fingerprint(providers)) void requestOrgCatalog();
+}
+
+// Model-only legacy snapshots have no stable team identity. Never guess the
+// organization from a slug-like prefix or offer a cross-team replacement.
+export function legacyOrgId(model: string | undefined, providers: Providers) {
+  if (!model?.startsWith('org:')) return undefined;
+  const matches = providers.filter(p => p.id.startsWith('org:') && p.models.some(m => m.model === model));
+  return matches.length === 1 ? matches[0].id : 'org:';
 }
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 let reload: (() => Promise<Providers | undefined>) | undefined;
-let flight: Promise<void> | undefined;
+let flight: { forced: boolean; promise: Promise<void>; followup?: Promise<void> } | undefined;
 let epoch = 0;
 
 export function requestOrgCatalog(force = false): Promise<void> {
   const account = identity();
   if (!account) return Promise.resolve();
-  if (flight) return flight;
   const ticket = epoch;
-  flight = (async () => {
+  if (flight) {
+    if (!force || flight.forced) return flight.promise;
+    // A Normal IPC may be a cache hit. Queue one Force for all callers.
+    return flight.followup ??= flight.promise.then(() => {
+      if (ticket === epoch) return requestOrgCatalog(true);
+    });
+  }
+  const promise = (async () => {
     try {
       await syncHubLlmCatalog(force);
       if (ticket !== epoch || !reload) return;
       // Normal can return Ok for a recent successful sync. Ok alone never
       // verifies anything. Require a committed post-sync read and host identity.
-      publish();
       const providers = await reload();
-      if (!providers || ticket !== epoch) return;
+      if (ticket !== epoch) return;
+      if (!providers) return publish();
       const status = await getHubAccountStatus();
       if (ticket === epoch && JSON.stringify(identity(status)) === JSON.stringify(account)
         && JSON.stringify(identity()) === JSON.stringify(account)) {
         publish({ account, data: fingerprint(providers), teams: status.teams });
-      }
+      } else if (ticket === epoch) publish();
     } catch {
       if (ticket === epoch) publish();
     } finally {
       if (ticket === epoch) flight = undefined;
     }
   })();
-  return flight;
+  flight = { forced: force, promise };
+  return promise;
 }
 
 export function attachOrgCatalog(read: NonNullable<typeof reload>) {
@@ -107,6 +122,19 @@ export function useOrgSelection(providers: Providers, providerId: string | undef
   const snapshot = useSyncExternalStore(subscribe, () => proof);
   const org = providerId?.startsWith('org:');
   const data = useMemo(() => org ? fingerprint(providers) : undefined, [providers, org]);
+  return projectSelection(snapshot, providers, providerId, model, effort, preview, data);
+}
+
+// Re-read the latest proof after asynchronous sidecar startup, before /chat/send
+// takes ownership of a draft. This also covers Launcher auto-send.
+export function orgAdmissionBlocked(providers: Providers, providerId?: string, model?: string) {
+  if (!proof || !providerId?.startsWith('org:')) return false;
+  return projectSelection(proof, providers, providerId, model, undefined, false, fingerprint(providers)).blocked;
+}
+
+function projectSelection(snapshot: Proof | undefined, providers: Providers, providerId: string | undefined,
+  model: string | undefined, effort: string | undefined, preview: boolean, data: string | undefined) {
+  const org = providerId?.startsWith('org:');
   const provider = org ? providers.find(p => p.id === providerId) : undefined;
   const result = resolveOrgModelAvailability({
     providerId: providerId ?? '', modelId: model ?? provider?.primaryModel ?? '', reasoningEffort: effort,
