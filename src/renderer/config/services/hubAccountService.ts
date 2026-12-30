@@ -92,6 +92,9 @@ export const logoutHub = () => invoke<HubAccountStatus>('cmd_hub_logout');
 
 export const refreshHubProfile = () => invoke<HubAccountStatus>('cmd_hub_refresh_profile');
 
+export const setHubCatalogForeground = (foreground: boolean) =>
+  invoke<void>('cmd_hub_llm_catalog_set_foreground', { foreground });
+
 /**
  * Re-read the signed-in account's organization model catalogue and refresh the
  * local `org:<slug>` provider projection. Rust throttles non-forced calls, so

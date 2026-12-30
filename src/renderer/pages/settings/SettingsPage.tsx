@@ -1,3 +1,4 @@
+import { requestOrgCatalog } from '@/features/account/orgCatalog';
 import { resolveModelEntryDisplayName } from '@/utils/modelDisplayName';
 import { ExpiredOrganizations } from '../../features/account/ExpiredOrganization';
 import { SubscriptionReportContext } from '@/config/useLiveSubscriptionStatus';
@@ -2922,11 +2923,8 @@ export default function Settings({
   // Organization model cards carry today's quota, so refresh the Hub catalogue
   // when the providers section opens (Rust throttles the call).
   useEffect(() => {
-    if (activeSection !== 'providers') return;
-    void import('@/config/services/hubAccountService')
-      .then(({ syncHubLlmCatalog }) => syncHubLlmCatalog(false))
-      .catch(() => {});
-  }, [activeSection]);
+    if (isActive !== false && (activeSection === 'providers' || activeSection === 'general')) void requestOrgCatalog();
+  }, [activeSection, isActive]);
   // Proxy preferences use the configured catalog, independent of live card
   // visibility. Missing/hidden IDs stay in persisted intent until an explicit edit.
   const proxyScope = useMemo(

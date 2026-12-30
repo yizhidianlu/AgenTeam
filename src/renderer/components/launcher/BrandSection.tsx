@@ -24,6 +24,7 @@ import { resolveSupportedLocale } from '../../../shared/i18n';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
 import { ProductWordmark } from '@/components/brand/ProductWordmark';
 import DropZoneOverlay from '@/components/DropZoneOverlay';
+import { OrgModelNotice } from '@/features/account/OrgModelNotice';
 import SimpleChatInput, {
   type ImageAttachment,
   type SimpleChatInputHandle,
@@ -89,6 +90,8 @@ interface BrandSectionProps {
   recordingBusy?: boolean;
   /** Pending session id used for launcher-staged user attachments. */
   attachmentSessionId?: string | null;
+  orgPreview?: boolean;
+  orgBlocked?: boolean;
   isStarting?: boolean;
   // Provider/Model (pass-through to SimpleChatInput)
   provider?: Provider | null;
@@ -189,6 +192,8 @@ export default memo(function BrandSection({
   reviewEntry, reviewPanel, onSend,
   recordingBusy = false,
   attachmentSessionId,
+  orgPreview,
+  orgBlocked,
   isStarting,
   provider,
   providers,
@@ -274,6 +279,7 @@ export default memo(function BrandSection({
   // Keeps "user closed launcher mid-edit → no orphan cron" the default.
   const [showCronSettings, setShowCronSettings] = useState(false);
   const [stagedCron, setStagedCron] = useState<CronSettingsResult | null>(null);
+  const unavailable = orgBlocked || (!!orgPreview && !!stagedCron);
   const [cronOpenPreset, setCronOpenPreset] =
     useState<CronInitialConfig | null>(null);
 
@@ -562,7 +568,9 @@ export default memo(function BrandSection({
               className="relative"
               {...(canAcceptFileDrop ? htmlFileDragHandlers : {})}
             >
+              {unavailable && <OrgModelNotice />}
               <SimpleChatInput
+                sendBlocked={unavailable}
                 reviewPanel={!stagedCron && reviewPanel}
                 toolbarSuffix={stagedCron ? undefined : reviewEntry}
                 ref={inputRef}

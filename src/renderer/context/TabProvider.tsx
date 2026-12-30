@@ -50,6 +50,7 @@ import {
   birthContextForSurface,
 } from '@/analytics';
 import type { PendingSessionBirthContext } from '@/analytics';
+import { orgAdmissionBlocked } from '@/features/account/orgCatalog';
 import { useConfigData } from '@/config/useConfigData';
 import type { DispatchFailedDraftSnapshot } from '@/utils/dispatchFailedRecovery';
 import { getProjectAgent } from '@/config/services/agentConfigService';
@@ -1144,7 +1145,9 @@ export default function TabProvider({
   // Reads through config to look up the agent bound to this tab's agentDir;
   // returns ('unknown' / null) when no agent is bound, which is itself a
   // useful signal (means launcher / no-agent session).
-  const { config: appConfig, projects: configProjects } = useConfigData();
+  const { config: appConfig, projects: configProjects, providers } = useConfigData();
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
   // sendMessage is a useCallback keyed only on [tabId] (exhaustive-deps off), so
   // reading appConfig directly inside it would capture a stale render. Mirror it
   // into a ref (updated every render) so the per-send background-agent policy echo
@@ -6915,6 +6918,8 @@ export default function TabProvider({
         const materialized = await onEnsureSessionSidecarRef.current();
         if (!materialized || !isMountedRef.current) return false;
       }
+      const route = providerRoute?.kind === 'provider' ? providerRoute : undefined;
+      if (orgAdmissionBlocked(providersRef.current, route?.providerId ?? providerEnv?.providerId, route?.model ?? model)) return false;
       const hasImages = !!(images && images.length > 0);
       const visibleQueueText = queueDisplayText(trimmed, hasImages);
 

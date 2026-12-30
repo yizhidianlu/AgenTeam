@@ -1,4 +1,5 @@
 {
+  "orgModel": {"stale":"原组织模型已失效","switch":"切换为 {{model}}","unavailable":"当前模型已不可用，请重新选择"},
   "handoff": {
     "short": "开新会话接力",
     "title": "开新会话接力",

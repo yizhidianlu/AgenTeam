@@ -95,7 +95,7 @@ export async function atomicModifyCustomProvider(
     });
 }
 
-export async function loadCustomProviders(): Promise<Provider[]> {
+export async function loadCustomProviders(strictOrg = false): Promise<Provider[]> {
     if (isBrowserDevMode()) {
         return [];
     }
@@ -120,20 +120,21 @@ export async function loadCustomProviders(): Promise<Provider[]> {
                     const content = await readTextFile(filePath);
                     const parsed = JSON.parse(content);
                     if (!parsed.id || !parsed.name || !parsed.config || !Array.isArray(parsed.models)) {
+                        if (strictOrg && entry.name.startsWith('org-llm__')) throw new Error('Invalid organization projection');
                         console.warn('[configService] Invalid provider file, skipping:', entry.name);
                         continue;
                     }
                     const p = parsed as Provider;
                     if (isOrgLlmProviderId(p.id)) {
                         if (!memberships) {
-                            const account = await getHubAccountStatus().catch(() => null);
+                            const account = strictOrg ? await getHubAccountStatus() : await getHubAccountStatus().catch(() => null);
                             memberships = new Set(account?.state === 'signedIn'
                                 ? account.teams?.map(team => 'org:' + team.slug) : []);
                         }
                         if (!memberships.has(p.id)) continue;
                     }
                     // 若 primaryModel 不在 models 中（如删除模型后未正确保存），自动修正并持久化
-                    if (p.models.length > 0) {
+                    if (!isOrgLlmProviderId(p.id) && p.models.length > 0) {
                         const modelIds = p.models.map((m: { model: string }) => m.model);
                         if (!modelIds.includes(p.primaryModel)) {
                             p.primaryModel = p.models[0].model;
@@ -150,6 +151,7 @@ export async function loadCustomProviders(): Promise<Provider[]> {
                     }
                     providers.push(p);
                 } catch (parseError) {
+                    if (strictOrg && entry.name.startsWith('org-llm__')) throw parseError;
                     console.error('[configService] Failed to parse provider file:', entry.name, parseError);
                 }
             }
@@ -160,18 +162,19 @@ export async function loadCustomProviders(): Promise<Provider[]> {
         }
         return providers;
     } catch (error) {
+        if (strictOrg) throw error;
         console.error('[configService] Failed to load custom providers:', error);
         return [];
     }
 }
 
-export async function getAllProviders(config?: AppConfig): Promise<Provider[]> {
+export async function getAllProviders(config?: AppConfig, strictOrg = false): Promise<Provider[]> {
     const effectiveConfig = config ?? await loadAppConfig();
     if (isBrowserDevMode()) {
         return withManagedCodexProviderCatalog(PRESET_PROVIDERS, effectiveConfig);
     }
 
-    const customProviders = await loadCustomProviders();
+    const customProviders = await loadCustomProviders(strictOrg);
     return withManagedCodexProviderCatalog([...PRESET_PROVIDERS, ...customProviders], effectiveConfig);
 }
 

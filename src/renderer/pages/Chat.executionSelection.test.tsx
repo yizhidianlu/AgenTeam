@@ -1,3 +1,5 @@
+import { requestOrgCatalog } from '@/features/account/orgCatalog';
+import { verifyCatalog } from '@/features/account/orgCatalog.fixture';
 import {
   act,
   fireEvent,
@@ -1350,6 +1352,148 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send.mock.calls[0]?.[2]).toBe(permission);
     },
   );
+
+  it('uses the primary on a pending tab without repairing its project', async () => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = [provider];
+    Object.assign(mocks.config.projects[0], { providerId: provider.id, model: 'gone' });
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const view = render(<Harness runtime="builtin" source={null} sessionId="pending-tab-org"
+        sidecarConfigDisposition="push" />);
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe(provider.primaryModel));
+      fireEvent.click(screen.getByText('Send'));
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+      expect(mocks.send.mock.calls[0][3]).toBe(provider.primaryModel);
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      expect(mocks.config.projects[0].model).toBe('gone');
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it.each([true, false])('never repairs a bound IM session, available=%s', async available => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = available ? [provider, apiProvider] : [apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), source: 'wechat_private',
+      runtime: 'builtin', runtimeSource: undefined, providerExecutionIdentity: undefined,
+      providerId: provider.id, model: 'gone' };
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const view = render(<Harness runtime="builtin" source={null} metadata={metadata} />);
+      await waitFor(() => expect(mocks.input?.sendBlocked).toBe(true));
+      expect(screen.queryByRole('button', { name: /mimo-v2.5/ })).toBeNull();
+      fireEvent.click(screen.getByText('Send'));
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it('projects a hidden org effort without changing session, runtime slots or project', async () => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1',
+      models: apiProvider.models.map(item => ({ ...item, hideReasoningEffort: true })) };
+    mocks.config.providers = [provider];
+    const metadata = { ...ownedMetadata(), runtime: 'builtin' as const, runtimeSource: undefined,
+      providerExecutionIdentity: undefined, providerId: provider.id, model: provider.primaryModel,
+      reasoningEffort: 'high', reasoningEffortByRuntime: { codex: 'low' } };
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const view = render(<Harness runtime="builtin" source={null} metadata={metadata} sidecarConfigDisposition="push" />);
+      await waitFor(() => expect(mocks.input?.provider?.id).toBe('org:a'));
+      expect(mocks.input?.reasoningEffort).toBeUndefined();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      expect(metadata.reasoningEffortByRuntime).toEqual({ codex: 'low' });
+      expect(metadata.reasoningEffort).toBe('high');
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it.each([true, false])('rejects Enter when an org model disappears mid-turn, remaining=%s', async remaining => {
+    mocks.realPicker = true;
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = [provider, apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), runtime: 'builtin', runtimeSource: undefined,
+      providerExecutionIdentity: undefined, providerId: provider.id, model: 'explicit-api-model',
+      providerRoute: { kind: 'provider', providerId: provider.id, model: 'explicit-api-model' } };
+    const stop = await verifyCatalog(mocks.config.providers, () => mocks.config.providers);
+    try {
+      const chat = () => <Harness metadata={metadata} runtime="builtin" source={null} sessionState="running" />;
+      const view = render(chat());
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe('explicit-api-model'));
+      expect(mocks.input?.sendBlocked).toBeFalsy();
+      mocks.config.providers = remaining ? [{ ...provider, models: provider.models.slice(0, 1) }, apiProvider] : [apiProvider];
+      view.rerender(chat());
+      await act(async () => { await requestOrgCatalog(); });
+      expect(mocks.input?.sendBlocked).toBe(true);
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: 'queued follow-up' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(screen.queryByText(/原组织模型已失效|当前模型已不可用/)).toBeNull();
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it.each(['org:retired', 'org:a/gone'])('blocks legacy model-only %s even while busy', async model => {
+    mocks.config.providers = [apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), runtime: 'builtin', runtimeSource: undefined,
+      providerExecutionIdentity: undefined, providerId: undefined, model };
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const chat = (state: TabContextValue['sessionState']) => <Harness metadata={metadata}
+        runtime="builtin" source={null} sessionState={state} />;
+      const view = render(chat('running'));
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe(model));
+      expect(mocks.input?.sendBlocked).toBe(true);
+      fireEvent.click(screen.getByText('Send'));
+      expect(mocks.send).not.toHaveBeenCalled();
+      view.rerender(chat('idle'));
+      expect(screen.getByText(/当前模型已不可用|Model unavailable/)).toBeVisible();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      view.unmount();
+    } finally { stop(); }
+  });
+
+  it("defers org repair until idle and only writes after an explicit switch", async () => {
+    const provider = { ...apiProvider, id: 'org:a', teamId: '1' };
+    mocks.config.providers = [provider, apiProvider];
+    const metadata: SessionMetadata = { ...ownedMetadata(), runtime: 'builtin', runtimeSource: undefined,
+      providerExecutionIdentity: undefined, providerId: provider.id, model: 'gone' };
+    mocks.patchSession.mockImplementation(async (_id: string, patch: Partial<SessionMetadata>) => ({ ...metadata, ...patch }));
+    const stop = await verifyCatalog(mocks.config.providers);
+    try {
+      const chat = (state: TabContextValue['sessionState']) => <Harness metadata={metadata}
+        runtime="builtin" source={null} sessionState={state} sidecarConfigDisposition="push" />;
+      const view = render(chat('running'));
+      await waitFor(() => expect(mocks.input?.selectedModel).toBe('gone'));
+      for (const state of ['starting', 'running', 'stopping'] as const) {
+        view.rerender(chat(state));
+        fireEvent.click(screen.getByText('Send'));
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(mocks.input?.sendBlocked).toBe(true);
+        expect(screen.queryByRole('button', { name: /mimo-v2.5/ })).toBeNull();
+      }
+      view.rerender(chat('idle'));
+      await waitFor(() => expect(mocks.input?.sendBlocked).toBe(true));
+      fireEvent.click(screen.getByText('Send'));
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.patchSession).not.toHaveBeenCalled();
+      expect(mocks.patchProject).not.toHaveBeenCalled();
+      expect(mocks.post.mock.calls.some(([path]) => path === '/api/model/set')).toBe(false);
+      expect(metadata.model).toBe('gone');
+      fireEvent.click(screen.getByRole('button', { name: /mimo-v2.5/ }));
+      await waitFor(() => expect(mocks.patchSession).toHaveBeenCalledOnce());
+      expect(mocks.patchSession.mock.calls[0][1].model).toBe(provider.primaryModel);
+      await waitFor(() => expect(mocks.input?.sendBlocked).toBeFalsy());
+      fireEvent.click(screen.getByText('Send'));
+      await waitFor(() => expect(mocks.send.mock.calls[0]?.[3]).toBe(provider.primaryModel));
+      view.unmount();
+    } finally { stop(); }
+  });
 
   it("lets an explicit model switch update the owned snapshot and subsequent send", async () => {
     render(

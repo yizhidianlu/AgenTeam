@@ -115,7 +115,7 @@ describe('App Shell chrome contract', () => {
       "isSessionLoading && sessionRestoreMode === 'live-recovery'",
     );
     expect(chat).toMatch(/if\s*\(\s*isSessionLoading\s*\|\|\s*\(!text/);
-    expect(chat).toContain('sendBlocked={isSessionLoading}');
+    expect(chat).toContain('sendBlocked={isSessionLoading || orgSendBlocked}');
     expect(
       tabProvider.match(/isRestoreActionBlocked/g)?.length ?? 0,
     ).toBeGreaterThanOrEqual(6);

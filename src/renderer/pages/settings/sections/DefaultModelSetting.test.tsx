@@ -90,6 +90,19 @@ describe('DefaultModelSetting', () => {
     mocks.toastError.mockReset();
   });
 
+  it('removes a withdrawn model from an open picker without saving the replacement', async () => {
+    const updateConfig = vi.fn();
+    const props = { selection: { providerId: 'org:eentmzk', model: 'org-hidden' }, updateConfig };
+    const view = render(<DefaultModelSetting {...props} runtime="builtin" />);
+    fireEvent.click(screen.getByRole('button', { name: '默认模型' }));
+    expect(screen.getAllByText('内部推理模型').length).toBeGreaterThan(0);
+    mocks.providers = [{ ...orgHiddenProvider, models: orgHiddenProvider.models.slice(1) }, regularDeepSeekProvider];
+    view.rerender(<DefaultModelSetting {...props} runtime="builtin" />);
+    expect(screen.queryByText('内部推理模型')).toBeNull();
+    await vi.waitFor(() => expect(screen.getByText('临床推理模型')).toBeVisible());
+    expect(updateConfig).not.toHaveBeenCalled();
+  });
+
   it('suppresses stale effort badge and hides reasoning column for hidden org model even in a mixed catalog', () => {
     const updateConfig = vi.fn().mockResolvedValue(undefined);
     render(
