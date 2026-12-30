@@ -387,6 +387,97 @@ it('binds an unindexed builtin UUID before SDK discovery and hides it until admi
   setPort(0);
 }, 60000);
 
+it('preWarm=true retires browser-only Queries at binding and again when Reach becomes available', async () => {
+  const grant = join(dir, 'hub', 'reach-' + key(team));
+  writeFileSync(grant, 'off');
+  vi.stubEnv('AGENTEAM_SIDECAR_ID', 'pending-tab-prewarm');
+  vi.resetModules();
+  const launches: Array<{ servers: Record<string, unknown>; interrupt: ReturnType<typeof vi.fn> }> = [];
+  const deliveries: number[] = [];
+  const query = vi.fn(({ options, prompt }) => {
+    let finish!: () => void;
+    const closed = new Promise<void>(resolve => { finish = resolve; });
+    const interrupt = vi.fn(async () => finish());
+    launches.push({ servers: options.mcpServers, interrupt });
+    const generation = launches.length;
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            const input = await Promise.race([prompt[Symbol.asyncIterator]().next(), closed]);
+            if (input && !input.done) deliveries.push(generation);
+            await closed;
+            return { done: true };
+          },
+        };
+      },
+      initializationResult: async () => ({ commands: [] }),
+      mcpServerStatus: async () => Object.keys(options.mcpServers).map(name => ({ name, status: 'connected' })),
+      interrupt, close: finish,
+      setModel: async () => {}, setPermissionMode: async () => {}, applyFlagSettings: async () => {},
+    };
+  });
+  vi.doMock('../tools/channel-messaging', async () => ({
+    ...await vi.importActual<typeof import('../tools/channel-messaging')>('../tools/channel-messaging'),
+    readChannelPromptOptions: async () => ({ channelBound: false }),
+    readChannelScope: async () => null,
+  }));
+  vi.doMock('@anthropic-ai/claude-agent-sdk', async () => ({
+    ...await vi.importActual<typeof import('@anthropic-ai/claude-agent-sdk')>('@anthropic-ai/claude-agent-sdk'),
+    query,
+  }));
+  const agent = await import('../agent-session');
+  const lifecycle = await import('../builtin-session/lifecycle');
+  const config = await import('../builtin-session/config');
+  const sessions = await import('../SessionStore');
+  const { setSidecarPort: setPort } = await import('../session-core/sidecar-port');
+  const browser = { id: 'agenteam-browser', name: 'browser', isBuiltin: true, type: 'http' as const, url: 'http://127.0.0.1:11222/browser', headers: { Authorization: 'Bearer fixture' } };
+  setPort(11222);
+  try {
+    config.setCurrentMcpServers([browser]);
+    await agent.initializeAgent(dir);
+    await vi.waitFor(() => expect(launches).toHaveLength(1), { timeout: 10000 });
+    expect(lifecycle.isPreWarmInProgress()).toBe(true);
+    expect(Object.keys(launches[0].servers)).toEqual(['agenteam-browser']);
+    const prepared = await agent.materializePendingDesktopSession({
+      phase: 'prepare', firstDesktopSend: true, origin: meta.origin,
+    });
+    expect(prepared.success).toBe(true);
+    const committed = await agent.materializePendingDesktopSession({
+      phase: 'commit', preparedSessionId: prepared.sessionId,
+    });
+    expect(committed.success).toBe(true);
+    expect(launches[0].interrupt).toHaveBeenCalled();
+    config.setCurrentMcpServers([browser]);
+    await vi.waitFor(() => expect(launches).toHaveLength(2), { timeout: 10000 });
+    expect(lifecycle.isPreWarmInProgress()).toBe(true);
+    expect(Object.keys(launches[1].servers)).toEqual(['agenteam-browser']);
+    writeFileSync(grant, 'on');
+    const { NO_CHANNEL_DELIVERY } = await import('../session-core/channel-delivery');
+    const receipt = await agent.enqueueUserMessage('hello', [], undefined, undefined, undefined, undefined,
+      { source: 'desktop' }, undefined, undefined, undefined, meta.origin,
+      { fromDesktopChatSend: true, sessionBirthOrigin: meta.origin, channelDelivery: NO_CHANNEL_DELIVERY });
+    expect(receipt.error).toBeUndefined();
+    expect(receipt.queueId).toBeTruthy();
+    expect(launches[1].interrupt).toHaveBeenCalled();
+    await vi.waitFor(() => expect(launches).toHaveLength(3), { timeout: 10000 });
+    const { reachSession } = await import('./agent-reach-mcp-session');
+    const expected = reachSession(sessions.getSessionMetadata(committed.sessionId!))!.server;
+    expect(launches[2].servers[REACH_ID]).toMatchObject({ url: expected.url, headers: expected.headers });
+    await vi.waitFor(() => expect(deliveries).toEqual([3]), { timeout: 10000 });
+  } finally {
+    lifecycle.setPreWarmDisabled(true);
+    lifecycle.clearPreWarmTimer();
+    await launches.at(-1)?.interrupt();
+    await lifecycle.getSessionTerminationPromise();
+    await sessions.releaseSessionTranscriptForBinding(agent.getSessionId());
+    setPort(0);
+    vi.doUnmock('../tools/channel-messaging');
+    vi.doUnmock('@anthropic-ai/claude-agent-sdk');
+    writeFileSync(grant, 'on');
+  }
+}, 60000);
+
 // Opt in with the Cargo app_lib test executable (with the Windows CI manifest).
 // Rust owns the binding and authorization. Only Hub responses and model input
 // are deterministic. No system_init, manual reset to a real ID or rekey timer.
