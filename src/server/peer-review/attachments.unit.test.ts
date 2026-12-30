@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, utimesSync, mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -12,6 +12,9 @@ import { resolveImagePayloads } from '../runtimes/image-payload';
 import { releaseInput, prepareInput, loadInput, issueImages, validateReviewBudget, readReviewFile } from './attachments';
 import { handlePeerReviewRoute, type PeerReviewRouteDeps } from '../routes/peer-review';
 import { writeEmployees } from '../employees/employee-store';
+import { PeerReviewOrchestrator } from './orchestrator';
+import { sweepReviewInputs } from './input-storage';
+import * as management from '../utils/management-api-client';
 import * as rust from './rust-client';
 import { appendReviewQuestion } from './session-sync';
 
@@ -88,6 +91,13 @@ it('issues distinct session references, deduplicates repeats and appends one ori
   const run = { ...owner, ...ref, runId: 'x', createdAtMs: 0 } as PeerReviewRun;
   await appendReviewQuestion(run, snapshot);
   await appendReviewQuestion(run, snapshot);
+  const client = { submitDecision: async () => ({ ...run, phase: 'decided', outbox: [] }) } as unknown as rust.PeerReviewRustClient;
+  const orch = new PeerReviewOrchestrator(client, vi.fn());
+  await orch.submitDecisionAndDispatch({ runId: 'x', action: 'confirm', expectedRevision: 1, submissionId: 'confirm', selections: {} },
+    { dispatchDecisionToMainSession: vi.fn() });
+  expect(existsSync(join(dir, 'peer-reviews/inputs', ref.inputSnapshotId))).toBe(false);
+  expect(existsSync(store.getAttachmentPath(a[0].relativePath))).toBe(false);
+  expect(readFileSync(store.getAttachmentPath(snapshot.images[0].path))).toEqual(png);
   expect(observe).toHaveBeenCalledTimes(1);
   expect(messages.get('review-question-x').attachments[0].relativePath).toMatch(/^owner\//);
 });
@@ -147,4 +157,37 @@ it('rejects a blind synthesizer and a forged owner before Rust creation', async 
   expect(await (await start('owner'))?.json()).toMatchObject({ code: 'review_vision', seats: ['lead (lead)'] });
   expect(await (await start('different'))?.json()).toMatchObject({ code: 'review_input' });
   expect(createOrGetRun).not.toHaveBeenCalled();
+});
+
+it.each(['succeeded', 'failed'])('disposes of document output after %s conversion', async state => {
+  writeFileSync(join(workspace, 'notes.docx'), 'PK');
+  const documents = join(dir, 'peer-reviews/inputs/documents');
+  let output = '';
+  vi.spyOn(management, 'managementApi').mockImplementation(async (_path, _method, body) => {
+    output = String(body?.outputRoot);
+    mkdirSync(join(output, 'job'), { recursive: true });
+    const documentPath = join(output, 'job/document.md');
+    writeFileSync(documentPath, 'private text');
+    return { ok: true, job: { state, output: { documentPath } } };
+  });
+  const prepared = prepareInput({ ...owner, text: '@notes.docx', contextPacket: 'question' }, 'owner');
+  if (state === 'failed') await expect(prepared).rejects.toThrow();
+  else expect(loadInput({ ...owner, ...await prepared }, []).contextPacket).toContain('private text');
+  expect(output).toBeTruthy();
+  expect(existsSync(output)).toBe(false);
+  expect(readdirSync(documents)).toEqual([]);
+});
+
+it('sweeps crashed conversion output without manifests and preserves in-flight output', () => {
+  const documents = join(dir, 'peer-reviews/inputs/documents');
+  const stale = join(documents, 'conversion-abcdef');
+  const active = join(documents, 'conversion-ghijkl');
+  for (const d of [stale, active]) {
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'document.md'), 'private');
+  }
+  utimesSync(stale, new Date(0), new Date(0));
+  sweepReviewInputs();
+  expect(existsSync(stale)).toBe(false);
+  expect(readFileSync(join(active, 'document.md'), 'utf8')).toBe('private');
 });

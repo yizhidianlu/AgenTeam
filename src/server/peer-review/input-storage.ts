@@ -1,4 +1,5 @@
 import { constants, closeSync, existsSync, fstatSync, lstatSync, readdirSync, rmSync, openSync, readSync, realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import type { PeerReviewRun } from '../../shared/types/peer-review';
 import { resolveAgenteamDataDir } from '../utils/data-root';
@@ -61,8 +62,39 @@ export function releaseInput(id?: string, keepManifest = false) {
   if (!keepManifest) rmSync(join(root(), id), { force: true });
 }
 
+const documentsDir = () => join(root(), 'documents');
+
+export async function withConversionDirectory<T>(convert: (outputRoot: string) => Promise<T>) {
+  const documents = documentsDir();
+  await mkdir(documents, { recursive: true, mode: 0o700 });
+  check(!lstatSync(documents).isSymbolicLink());
+  const output = await mkdtemp(join(documents, 'conversion-'));
+  try {
+    return await convert(output);
+  } finally {
+    await rm(output, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+function sweepConversions() {
+  const documents = documentsDir();
+  if (!existsSync(documents) || lstatSync(documents).isSymbolicLink()) return;
+  // Shared by Sidecars. Allow an hour of inactivity, well beyond the conversion poll window.
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const entry of readdirSync(documents, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() ||
+        !/^(?:conversion-[A-Za-z0-9]{6}|\d{8}_[a-f0-9]+)$/.test(entry.name)) continue;
+    const path = join(documents, entry.name);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat?.isDirectory() && !stat.isSymbolicLink() && stat.mtimeMs < cutoff) {
+      rmSync(path, { recursive: true, force: true });
+    }
+  }
+}
+
 export function sweepReviewInputs(deletedOwner?: string) {
-  if (!existsSync(root())) return;
+  if (!existsSync(root()) || lstatSync(root()).isSymbolicLink()) return;
+  sweepConversions();
   if (!readdirSync(root()).some(f => /^[a-f0-9]{64}$/.test(f))) return;
   const runs = join(dirname(root()), 'runs');
   const live = new Map<string, PeerReviewRun>();

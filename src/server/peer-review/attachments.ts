@@ -9,7 +9,7 @@ import { resolveImagePayload } from '../runtimes/image-payload';
 import type { ImagePayload } from '../runtimes/types';
 import { ANTIGRAVITY_INLINE_MEDIA_SAFE_BUDGET_BYTES } from '../runtimes/media-budget-guard';
 import { withFrozenReviewFiles } from './context-packet';
-import { check, readReviewFile, root, ReviewInputError } from './input-storage';
+import { check, readReviewFile, root, ReviewInputError, withConversionDirectory } from './input-storage';
 export { readReviewFile, releaseInput, sweepReviewInputs, ReviewInputError } from './input-storage';
 import { detectImageMimeFromBuffer } from '../utils/image-mime';
 import { lookupModelModalitySupport } from '../utils/model-capabilities';
@@ -33,7 +33,11 @@ export function ownerWorkspace(session: string, bound: string | undefined) {
 }
 
 async function extractDocument(sourcePath: string) {
-  let response = await managementApi('/api/document/convert', 'POST', { sourcePath, outputRoot: join(root(), 'documents') });
+  return withConversionDirectory(outputRoot => convertDocument(sourcePath, outputRoot));
+}
+
+async function convertDocument(sourcePath: string, outputRoot: string) {
+  let response = await managementApi('/api/document/convert', 'POST', { sourcePath, outputRoot });
   for (let i = 0; i < 240; i++) {
     const job = response.job as { jobId: string; state: string; output: { documentPath: string } };
     check(response.ok && job);
@@ -47,6 +51,8 @@ async function extractDocument(sourcePath: string) {
     await delay(500);
     response = await managementApi('/api/document/status?jobId=' + encodeURIComponent(job.jobId));
   }
+  const jobId = (response.job as { jobId?: string } | undefined)?.jobId;
+  if (jobId) await managementApi('/api/document/cancel', 'POST', { jobId });
   throw new ReviewInputError();
 }
 

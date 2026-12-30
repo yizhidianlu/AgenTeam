@@ -192,6 +192,18 @@ export class PeerReviewOrchestrator {
     };
   }
 
+  private releaseTerminalInput(run: PeerReviewRun): PeerReviewRun {
+    if (run.phase === 'decided' || run.phase === 'cancelled' || run.phase === 'failed') {
+      try { releaseInput(run.inputSnapshotId); }
+      catch { console.warn('[peer-review] terminal input cleanup deferred'); }
+    }
+    return run;
+  }
+
+  private async readRun(runId: string): Promise<PeerReviewRun> {
+    return this.releaseTerminalInput(await this.rustClient.getRun(runId));
+  }
+
   private rememberDraft(runId: string, key: string, content: string): void {
     let map = this.draftContents.get(runId);
     if (!map) {
@@ -335,7 +347,7 @@ export class PeerReviewOrchestrator {
       }),
     );
 
-    return this.rustClient.getRun(run.runId);
+    return this.readRun(run.runId);
   }
 
   private async executeRound2(
@@ -390,7 +402,7 @@ export class PeerReviewOrchestrator {
       }),
     );
 
-    return this.rustClient.getRun(run.runId);
+    return this.readRun(run.runId);
   }
 
   private readSeatDraft(run: PeerReviewRun, seatId: string, round: 'r1' | 'r2'): string {
@@ -451,7 +463,7 @@ export class PeerReviewOrchestrator {
         errorCode: 'PEER_REVIEW_READONLY_GUARDRAIL_REQUIRED',
         errorMessage: msg,
       });
-      return this.rustClient.getRun(run.runId);
+      return this.readRun(run.runId);
     }
 
     const synthResult = await this.runWithTimeouts({
@@ -485,7 +497,7 @@ export class PeerReviewOrchestrator {
         blindSuspect: audit.blindSuspect,
         toolAuditHits: audit.toolAuditHits,
       });
-      return this.rustClient.getRun(run.runId);
+      return this.readRun(run.runId);
     }
 
     const rawMarkdown = synthResult.rawContent;
@@ -554,7 +566,7 @@ export class PeerReviewOrchestrator {
       });
     }
 
-    const finalRun = await this.rustClient.getRun(run.runId);
+    const finalRun = await this.readRun(run.runId);
     if (finalRun.cardPayload) {
       await this.lifecycleHooks?.onCardUpdated?.(finalRun);
     }
@@ -854,7 +866,7 @@ export class PeerReviewOrchestrator {
       }
     }
     const res = await this.rustClient.cancelRun(runId, reason);
-    if (res.run?.phase === 'cancelled') releaseInput(res.run.inputSnapshotId);
+    if (res.run) this.releaseTerminalInput(res.run);
     if (this.abortSession) {
       await Promise.all(
         res.inFlightRunSessionIds.map(async (sid) => {
@@ -884,7 +896,7 @@ export class PeerReviewOrchestrator {
     synthesizerSeat: PeerReviewSeatSpec;
     homeDir?: string;
   }): Promise<PeerReviewRun> {
-    let run = await this.rustClient.getRun(params.runId);
+    let run = await this.readRun(params.runId);
     if (run.inputSnapshotId) {
       const frozen = loadInput(run, [...run.seats.map(s => s.spec), params.synthesizerSeat]);
       params = { ...params, contextPacket: frozen.contextPacket, callerWorkspacePath: frozen.workspace };
@@ -995,7 +1007,7 @@ export class PeerReviewOrchestrator {
         getOtherSeatSessionIds: () => siblingIds,
       });
     }
-    const finalRun = await this.rustClient.getRun(run.runId);
+    const finalRun = await this.readRun(run.runId);
     if (finalRun.cardPayload) {
       await this.lifecycleHooks?.onCardUpdated?.(finalRun);
     }
@@ -1014,7 +1026,7 @@ export class PeerReviewOrchestrator {
     req: SubmitPeerReviewDecisionRequest,
     dispatcher: DecisionDispatchHandler,
   ): Promise<PeerReviewRun> {
-    const decidedRun = await this.rustClient.submitDecision(req.runId, req);
+    const decidedRun = this.releaseTerminalInput(await this.rustClient.submitDecision(req.runId, req));
     const pendingOutbox = decidedRun.outbox.find(
       (entry) => entry.submissionId === req.submissionId && entry.status === 'pending',
     );

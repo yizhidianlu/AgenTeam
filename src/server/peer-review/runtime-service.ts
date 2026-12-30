@@ -313,6 +313,12 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
       });
     }
 
+    // The target Sidecar authorizes against sessions.json, not this process's V2 projection.
+    const transcript = getActiveSessionTranscript(runSessionId);
+    if (transcript && !await transcript.writer.flush()) {
+      return { status: 'failed', runSessionId, failedBeforeDispatch: true, errorCode: 'seat_metadata_unpublished' };
+    }
+
     // Remove any stale staging artifact for this (runId, target, attempt) before dispatch
     const stagingPath = captureOnly
       ? resolvePeerReviewStagingPath(input.runId, input.target, input.attempt, deps.dataDir)
