@@ -50,7 +50,8 @@ beforeEach(async () => {
             workspaceIds: ['A'],
             teamName: 'Alpha',
             conflict: 'v',
-            external: '新内容',
+            body: '# USER.md\n<!-- 指导 -->\n背景\n偏好\n## 近期观察\n- 旧',
+            external: '# USER.md\n<!-- 指导 -->\n背景\n偏好\n## 近期观察\n- 旧\n- **新内容**',
           },
         ],
         proposals: [{ section: 'preferences', operationId: 'op', text: '茶' }],
@@ -1204,4 +1205,19 @@ it('excludes journals, pending, and feed rows from primary counts while keeping 
   fireEvent.click(foldSummary!);
   expect(await screen.findByText('每日日志 1')).toBeTruthy();
   expect(screen.getByText('每日日志 5')).toBeTruthy();
+});
+
+it('focuses the review card and comparison on actual changes', async () => {
+  render(<MemoryCenter />);
+  await click('待确认');
+  const card = (await screen.findByText('对照合并')).closest('article')!;
+  expect(card.textContent).toContain('新增 1 行');
+  expect(card.textContent).toContain('新内容');
+  expect(card.textContent).not.toMatch(/USER.md|指导|\*\*/);
+  await click('对照合并');
+  expect(document.querySelector('.memory-diff')?.textContent).not.toContain('USER.md');
+  await click('展开未变更内容');
+  expect(document.querySelector('.memory-diff')?.textContent).toContain('USER.md');
+  expect(document.querySelector('.memory-diff')?.textContent).not.toContain('指导');
+  expect((screen.getByLabelText('合并结果') as HTMLTextAreaElement).value).toContain('<!-- 指导 -->');
 });

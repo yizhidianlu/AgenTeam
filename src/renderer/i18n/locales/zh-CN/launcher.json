@@ -116,6 +116,15 @@
       "journals": "日志 · 只读",
       "scrim": "关闭遮罩",
       "close": "关闭",
+      "diff": {
+        "added": "新增 {{count}} 行",
+        "modified": "修改 {{count}} 行",
+        "removed": "删除 {{count}} 行",
+        "same": "无差异",
+        "format": "仅注释或格式变化",
+        "expand": "展开未变更内容",
+        "fold": "收起未变更内容"
+      },
       "compare": "对照合并",
       "readonly": "只读",
       "retain": "已锁定 · 整轮撤销时保留",

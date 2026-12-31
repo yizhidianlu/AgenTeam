@@ -1,0 +1,43 @@
+.memory-diff,
+.memory-diff-summary {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.memory-diff-summary {
+  white-space: pre-wrap;
+}
+.memory-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: auto;
+  max-height: 40vh;
+  background: var(--line);
+}
+.memory-diff-grid > * {
+  background: var(--paper-elevated);
+  padding: 4px 8px;
+  white-space: pre-wrap;
+  font-family: var(--font-code);
+}
+.memory-diff-grid > strong {
+  position: sticky;
+  top: 0;
+  background: var(--paper-inset);
+}
+.memory-diff-grid > .added {
+  --tint: var(--success);
+}
+.memory-diff-grid > .removed {
+  --tint: var(--error);
+}
+.memory-diff-grid > :is(.added, .removed) {
+  background: color-mix(in srgb, var(--tint) 15%, var(--paper-elevated));
+  color: color-mix(in srgb, var(--tint) 35%, var(--ink));
+}
