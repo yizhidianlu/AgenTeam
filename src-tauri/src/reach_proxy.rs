@@ -35,6 +35,8 @@ const NO_ACCESS: &str = "当前组织未开启该插件或无可用权限，请�
 const NETWORK: &str = "连接组织服务超时或网络异常，请检查网络后重试";
 const SERVICE: &str = "组织服务返回异常，请稍后重试";
 const SAVE: &str = "保存本地插件设置失败，请重试";
+const REVOKED: &str = "调用发出前桌面会话授权已变更或标签页已切走，本次请求未发送且未扣费。";
+const AUTH: &str = "请检查登录、设备密钥和时钟";
 const PENDING: &str = "请求结果待核，请勿自动重试";
 
 // Only fixed local messages may reach diagnostics. Do not log a reqwest
@@ -465,7 +467,7 @@ fn delivered(code: u16, v: Value) -> Result<Delivery> {
             Ok((StatusCode::OK, v))
         }
         403 => Err(DENIED.into()),
-        401 => Err("请检查登录、设备密钥和时钟".into()),
+        401 => Err(AUTH.into()),
         429 => Ok((
             StatusCode::TOO_MANY_REQUESTS,
             json!({"message":v["message"].as_str().unwrap_or("组织额度已用完")}),
@@ -480,7 +482,7 @@ async fn forward(
     generation: u64,
     action: &str,
     input: Value,
-    still_attended: impl Fn() -> bool,
+    mut still_attended: impl FnMut() -> bool,
 ) -> Result<Delivery> {
     let bytes = validate(action, &input)?;
     let c = catalog(generation)
@@ -494,7 +496,7 @@ async fn forward(
                 .as_array()
                 .is_some_and(|a| a.iter().any(|x| x == action))
     }) {
-        return Err(DENIED.into());
+        return Err(NO_ACCESS.into());
     }
     let m = manager()?;
     let path = format!("/v1/org-plugins/agent-reach/{action}");
@@ -507,11 +509,14 @@ async fn forward(
         let sig = m
             .sign_device_pop(&message)
             .await
-            .map_err(|_| failure("sign", DENIED))?;
+            .map_err(|_| failure("sign", AUTH))?;
         admit().await?;
-        current(&m, generation).await?;
-        if !still_attended() || !consent(&c.base, &c.user, team).1 {
-            return Err(DENIED.into());
+        let current_account = current(&m, generation).await.map_err(|_| REVOKED)?;
+        if !still_attended()
+            || !current_account.teams.iter().any(|t| t.id == team)
+            || !consent(&c.base, &c.user, team).1
+        {
+            return Err(REVOKED.into());
         }
         let response = client()?
             .post(format!("{}{path}", c.base))
@@ -566,69 +571,169 @@ fn desktop_turn(
     }
 }
 
+#[derive(Default)]
+struct Audit {
+    generation: Option<u64>,
+    tab: bool,
+    bg: bool,
+    unattended: bool,
+    origin: Option<crate::session_activity::TurnOriginKind>,
+    has_turn: bool,
+    matches: bool,
+    born: Option<bool>,
+}
+
+type Denial = (&'static str, &'static str);
+const INVALID: Denial = ("invalid_sidecar_headers", "会话标识无效，请重新打开会话");
+const RETIRED: Denial = ("sidecar_process_mismatch", "会话进程已变更，请在新回合重试");
+const UNCONFIRMED: Denial = (
+    "turn_unconfirmed",
+    "桌面会话活动状态或当前执行回合未确认，请保持标签页打开后重试。",
+);
+const BACKGROUND: &str = "当前回合由后台自动续跑或非桌面渠道触发，无法调用组织付费插件；请在桌面会话标签页重新发起请求。";
+
+fn header<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    h.get(key)?.to_str().ok().filter(|v| !v.trim().is_empty())
+}
+
+fn check_caller(
+    state: &crate::sidecar::ManagedSidecarManager,
+    headers: &HeaderMap,
+    paid: bool,
+    born: fn(&str) -> bool,
+    a: &mut Audit,
+) -> std::result::Result<String, Denial> {
+    *a = Audit::default();
+    a.generation = crate::management_api::request_sidecar_generation(headers).ok();
+    let generation = a.generation.ok_or(INVALID)?;
+    let sidecar = header(headers, "x-agenteam-sidecar-id").ok_or(INVALID)?;
+    let session = header(headers, "x-agenteam-session-id")
+        .filter(|id| !id.starts_with("pending-"))
+        .ok_or(INVALID)?;
+    let manager = state.lock().map_err(|_| RETIRED)?;
+    let source = manager
+        .resolve_session_process_source(sidecar, generation)
+        .ok_or(RETIRED)?;
+    if source.product_session_id != session {
+        return Err(("session_id_mismatch", "会话身份已变更，请重新打开会话"));
+    }
+    (a.tab, a.bg, a.unattended) = manager.reach_owners(session).ok_or(RETIRED)?;
+    drop(manager);
+    a.origin = source.active_turn_origin;
+    a.has_turn = source.active_turn_id.is_some();
+    a.matches =
+        a.has_turn && source.active_turn_id.as_deref() == header(headers, "x-agenteam-turn-id");
+    a.born = Some(born(session));
+    if a.unattended {
+        return Err((
+            "shared_unattended_owner",
+            "当前会话正与自动化任务或后台智能体共享执行环境，已阻止组织付费插件调用。",
+        ));
+    }
+    if !source.attended_desktop {
+        return Err((
+            "desktop_tab_unattended",
+            "当前会话未在前台桌面标签页打开（或已切至后台），请保持该会话标签页打开后重试。",
+        ));
+    }
+    if a.born != Some(true) {
+        return Err(("session_not_born_on_desktop", BACKGROUND));
+    }
+    if a.origin
+        .is_some_and(|o| o != crate::session_activity::TurnOriginKind::Desktop)
+    {
+        return Err(("non_desktop_turn_origin", BACKGROUND));
+    }
+    let turn = desktop_turn(
+        source.attended_desktop,
+        a.origin,
+        source.active_turn_id,
+        paid,
+    )
+    .ok_or(UNCONFIRMED)?;
+    if paid && !a.matches {
+        return Err(("turn_mismatch", UNCONFIRMED.1));
+    }
+    Ok(turn)
+}
+
+#[cfg(test)]
 fn caller(
     state: &crate::sidecar::ManagedSidecarManager,
     headers: &HeaderMap,
     paid: bool,
     born: fn(&str) -> bool,
 ) -> Option<String> {
-    let generation = crate::management_api::request_sidecar_generation(headers).ok()?;
-    let sidecar = headers.get("x-agenteam-sidecar-id")?.to_str().ok()?;
-    let session = headers.get("x-agenteam-session-id")?.to_str().ok()?;
-    if session.is_empty() || session.starts_with("pending-") {
-        return None;
-    }
-    let manager = state.lock().ok()?;
-    let source = manager.resolve_session_process_source(sidecar, generation)?;
-    let turn = desktop_turn(
-        source.attended_desktop,
-        source.active_turn_origin,
-        source.active_turn_id,
-        paid,
-    )?;
-    if source.product_session_id != session {
-        return None;
-    }
-    drop(manager);
-    born(session).then_some(turn)
+    check_caller(state, headers, paid, born, &mut Audit::default()).ok()
 }
 
-async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Delivery> {
+fn classify(message: String) -> Denial {
+    match message.as_str() {
+        LOGIN => ("account_not_signed_in", LOGIN),
+        STALE => ("account_stale_generation", STALE),
+        EXPIRED => ("account_expired", EXPIRED),
+        NO_ACCESS => ("no_org_access", NO_ACCESS),
+        REVOKED => ("post_sign_revoked", REVOKED),
+        DENIED => ("hub_denied", DENIED),
+        AUTH => ("hub_auth_failed", AUTH),
+        NETWORK => ("hub_network_error", NETWORK),
+        "网络出口受限" => ("egress_restricted", "网络出口受限"),
+        "请求参数无效" => ("invalid_input", "请求参数无效"),
+        PENDING => ("outcome_pending", PENDING),
+        _ => ("hub_service_error", SERVICE),
+    }
+}
+
+async fn dispatch(
+    headers: &HeaderMap,
+    action: &str,
+    input: Value,
+    a: &mut Audit,
+) -> std::result::Result<Delivery, Denial> {
     let paid = action != "catalog";
-    let state = crate::management_api::get_sidecar_state().ok_or(DENIED)?;
+    let state = crate::management_api::get_sidecar_state().ok_or(RETIRED)?;
     let born = crate::session_visibility::session_born_on_desktop;
-    let turn = caller(state, headers, paid, born).ok_or(DENIED)?;
-    let status = manager()?.status().await;
-    let team = input["team_id"].as_str().ok_or(DENIED)?;
-    let base = status.base_url.ok_or(DENIED)?;
-    let user = status.user_id.ok_or(DENIED)?;
-    if status.state != AccountState::SignedIn
-        || !status.teams.iter().any(|t| t.id == team)
-        || headers.get("x-reach-scope").and_then(|h| h.to_str().ok())
-            != Some(scope_key(&base, &user, team).as_str())
-        || !consent(&base, &user, team).1
-    {
-        return Err(DENIED.into());
+    let turn = check_caller(state, headers, paid, born, a)?;
+    let status = manager().map_err(classify)?.status().await;
+    let team = input["team_id"]
+        .as_str()
+        .ok_or(("invalid_input", "请求参数无效"))?;
+    let login = ("account_not_signed_in", LOGIN);
+    if status.state == AccountState::NeedsRelogin {
+        return Err(("account_expired", EXPIRED));
+    }
+    if status.state != AccountState::SignedIn {
+        return Err(login);
+    }
+    let base = status.base_url.ok_or(login)?;
+    let user = status.user_id.ok_or(login)?;
+    if !status.teams.iter().any(|t| t.id == team) {
+        return Err(("team_membership_denied", "当前账号不属于该组织，请刷新授权"));
+    }
+    if header(headers, "x-reach-scope") != Some(scope_key(&base, &user, team).as_str()) {
+        return Err(("scope_mismatch", "组织已变更，请刷新授权"));
+    }
+    if !consent(&base, &user, team).1 {
+        return Err(("plugin_not_active", "插件已停用或组织已切换，请刷新授权"));
     }
     if !paid {
         if input.as_object().is_none_or(|o| o.len() != 1) {
-            return Err(DENIED.into());
+            return Err(("invalid_input", "请求参数无效"));
         }
         let row = catalog(status.generation)
-            .await?
+            .await
+            .map_err(classify)?
             .rows
             .into_iter()
             .find(|r| r["team_id"] == team && r["active"] == true)
-            .ok_or(DENIED)?;
+            .ok_or(("no_org_access", NO_ACCESS))?;
         return Ok((StatusCode::OK, json!({"actions":row["actions"]})));
     }
-    forward(
-        status.generation,
-        action,
-        input,
-        || matches!(caller(state, headers, true, born), Some(current) if current == turn),
-    )
+    forward(status.generation, action, input, || {
+        check_caller(state, headers, true, born, a).is_ok_and(|current| current == turn)
+    })
     .await
+    .map_err(classify)
 }
 
 fn error_status(message: &str) -> StatusCode {
@@ -648,14 +753,58 @@ pub(crate) async fn handle(
         crate::ulog_warn!("[reach] unsupported action");
         return (StatusCode::NOT_FOUND, Json(Value::Null));
     }
-    match dispatch(&headers, &action, input).await {
-        Ok((status, body)) => (status, Json(body)),
-        Err(message) => {
-            crate::ulog_warn!("[reach] dispatch {}: {}", action, message);
-            let status = error_status(&message);
-            (status, Json(json!({"message":message})))
+    let safe = |key: &str, n| {
+        header(&headers, key)
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(n)
+            .collect::<String>()
+    };
+    let call_id = safe("x-reach-call-id", 64);
+    let mut a = Audit::default();
+    let (code, message, status, mut body) = match dispatch(&headers, &action, input, &mut a).await {
+        Ok((StatusCode::OK, body)) => return (StatusCode::OK, Json(body)),
+        Ok((status, body)) => ("quota_exhausted", "组织额度已用完", status, body),
+        Err((code, message)) => {
+            let status = match code {
+                "outcome_pending" | "hub_service_error" | "hub_network_error"
+                | "egress_restricted" => error_status(message),
+                _ => StatusCode::FORBIDDEN,
+            };
+            (code, message, status, json!({}))
         }
+    };
+    let stage = match code {
+        "post_sign_revoked" => "post_sign",
+        "turn_unconfirmed" | "turn_mismatch" | "non_desktop_turn_origin" => "activity",
+        "account_expired"
+        | "account_not_signed_in"
+        | "account_stale_generation"
+        | "team_membership_denied" => "account",
+        "plugin_not_active" | "scope_mismatch" | "no_org_access" => "scope",
+        "egress_restricted" => "egress",
+        "quota_exhausted" | "outcome_pending" | "hub_denied" | "hub_service_error"
+        | "hub_network_error" | "hub_auth_failed" => {
+            if action == "catalog" {
+                "catalog"
+            } else {
+                "forward"
+            }
+        }
+        _ => "caller",
+    };
+    let retry = a.tab && !a.unattended && matches!(code, "turn_unconfirmed" | "turn_mismatch");
+    crate::ulog_warn!("[reach] call_id={} stage={} action={} code={} sidecar_gen={:?} has_tab={} has_bg_completion={} has_unattended_owner={} turn_origin={:?} has_turn_id={} turn_matches={} born_on_desktop={:?} session_prefix={}",
+        call_id,stage,action,code,a.generation,a.tab,a.bg,a.unattended,a.origin,a.has_turn,a.matches,a.born,safe("x-agenteam-session-id",8));
+    if body["message"].is_null() {
+        body["message"] = json!(message);
     }
+    body["code"] = json!(code);
+    body["stage"] = json!(stage);
+    body["call_id"] = json!(call_id);
+    body["retryable_activity_sync"] = json!(retry);
+    (status, Json(body))
 }
 
 #[cfg(test)]
@@ -691,6 +840,7 @@ mod tests {
                 "x-agenteam-sidecar-id",
                 "x-agenteam-sidecar-generation",
                 "x-agenteam-session-id",
+                "x-agenteam-turn-id",
             ] {
                 if let Some(value) = request["headers"][key].as_str() {
                     headers.insert(key, value.parse().unwrap());
@@ -768,6 +918,10 @@ mod tests {
             Some(crate::session_activity::TurnOriginKind::Desktop),
             Some("desktop-turn"),
         ));
+        assert!(caller(&state, &headers, true, born).is_none());
+        headers.insert("x-agenteam-turn-id", "old".parse().unwrap());
+        assert!(caller(&state, &headers, true, born).is_none());
+        headers.insert("x-agenteam-turn-id", "desktop-turn".parse().unwrap());
         assert_eq!(
             caller(&state, &headers, true, born).as_deref(),
             Some("desktop-turn")
@@ -959,6 +1113,104 @@ mod integration {
     }
 
     #[tokio::test]
+    async fn reach_owner_matrix() {
+        use crate::session_activity::{ActivityReport::Running, TurnOriginKind::*};
+        use crate::sidecar::{create_sidecar_manager, SidecarOwner::*};
+        async fn verify(g: u64, calls: Calls) {
+            cmd_reach_toggle(g, TEAM.into(), true).await.unwrap();
+            let state = create_sidecar_manager();
+            let tab = Tab("t".into());
+            let (generation, token) = {
+                let mut m = state.lock().unwrap();
+                m.insert_test_ready_frontend_sidecar("s", 32001, tab.clone());
+                let generation = m.generation_for("s").unwrap();
+                let token = m.test_activity_token("s");
+                (generation, token)
+            };
+            let mut h = HeaderMap::new();
+            h.insert("x-agenteam-sidecar-id", "s".parse().unwrap());
+            h.insert("x-agenteam-session-id", "s".parse().unwrap());
+            h.insert("x-agenteam-sidecar-generation", generation.into());
+            h.insert("x-agenteam-turn-id", "turn".parse().unwrap());
+            let active = |origin| {
+                assert!(state.lock().unwrap().report_session_activity_with_context(
+                    &token,
+                    Running,
+                    Some(origin),
+                    Some("turn")
+                ))
+            };
+            let check = || check_caller(&state, &h, true, |_| true, &mut Audit::default());
+            let allowed = || check().is_ok();
+            assert_eq!(check().unwrap_err().0, "turn_unconfirmed");
+            for origin in [
+                ImPrivate,
+                ImGroup,
+                Automation,
+                SessionInbox,
+                PeerReview,
+                Unknown,
+            ] {
+                active(origin);
+                assert_eq!(check().unwrap_err().0, "non_desktop_turn_origin");
+            }
+            active(Desktop);
+            for o in [Task("a".into()), Goal("a".into()), Agent("a".into())] {
+                state.lock().unwrap().add_session_owner("s", o.clone());
+                assert_eq!(check().unwrap_err().0, "shared_unattended_owner");
+                let _ = state.lock().unwrap().remove_session_owner("s", &o);
+            }
+            assert!(allowed());
+            assert!(caller(&state, &h, false, |_| true).is_some());
+            state
+                .lock()
+                .unwrap()
+                .add_session_owner("s", BackgroundCompletion("s".into()));
+            let _ = state.lock().unwrap().remove_session_owner("s", &tab);
+            assert_eq!(check().unwrap_err().0, "desktop_tab_unattended");
+            let mut old = h.clone();
+            old.insert("x-agenteam-sidecar-generation", (generation + 1).into());
+            assert_eq!(
+                check_caller(&state, &old, true, |_| true, &mut Audit::default())
+                    .unwrap_err()
+                    .0,
+                "sidecar_process_mismatch"
+            );
+            let body = json!({"team_id":TEAM,"query":"sample","client_request_id":uuid::Uuid::new_v4().to_string()});
+            state.lock().unwrap().add_session_owner("s", tab.clone());
+            assert!(allowed());
+            let err = forward(g, "search", body, || {
+                let _ = state.lock().unwrap().remove_session_owner("s", &tab);
+                allowed()
+            })
+            .await
+            .unwrap_err();
+            assert!(calls.paid.lock().unwrap().is_empty());
+            assert!(err.contains("未扣费"));
+        }
+        run(0, 200, verify).await;
+    }
+
+    #[tokio::test]
+    async fn reach_scope_revoked_at_signing() {
+        async fn verify(g: u64, calls: Calls) {
+            let base = manager().unwrap().status().await.base_url.unwrap();
+            for (key, value) in [(TEAM, "off"), ("*", "other")] {
+                cmd_reach_toggle(g, TEAM.into(), true).await.unwrap();
+                let body = json!({"team_id":TEAM,"query":"sample","client_request_id":uuid::Uuid::new_v4().to_string()});
+                let result = forward(g, "search", body, || {
+                    save(&preference(&base, "user-1", key).unwrap(), value).unwrap();
+                    true
+                })
+                .await;
+                assert_eq!(result.unwrap_err(), REVOKED);
+                assert!(calls.paid.lock().unwrap().is_empty());
+            }
+        }
+        run(0, 200, verify).await;
+    }
+
+    #[tokio::test]
     async fn toggle_refresh_and_consent() {
         run(1, 200, async |g, calls| {
             let toggle = |active| cmd_reach_toggle(g, TEAM.into(), active);
@@ -1016,7 +1268,7 @@ mod integration {
             });
             let attended = std::cell::Cell::new(true);
             let result = forward(g, "search", body, || attended.replace(false)).await;
-            assert_eq!(result.unwrap_err(), DENIED);
+            assert_eq!(result.unwrap_err(), REVOKED);
             assert_eq!(calls.paid.lock().unwrap().len(), 1);
         })
         .await;
@@ -1024,7 +1276,7 @@ mod integration {
 
     #[tokio::test]
     async fn only_auth_rejection_can_replay_paid_action() {
-        for code in [500, 504, 0, 401] {
+        for code in [403, 500, 504, 0, 401] {
             run(0, code, async |g, calls| {
                 cmd_reach_toggle(g, TEAM.into(), true).await.unwrap();
                 let body = json!({
@@ -1043,7 +1295,10 @@ mod integration {
                     assert_eq!(result.unwrap().0, StatusCode::OK);
                 } else {
                     assert_eq!(log.len(), 1);
-                    assert_eq!(result.unwrap_err(), PENDING);
+                    assert_eq!(
+                        result.unwrap_err(),
+                        if code == 403 { DENIED } else { PENDING }
+                    );
                 }
             })
             .await;
