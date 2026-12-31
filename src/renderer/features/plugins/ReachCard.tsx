@@ -1,6 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
+// Tauri may also reject with internal errors containing paths or URLs.
+const safeMessages = new Set([
+  "账号状态已变更，请点击“刷新授权”后重试",
+  "登录状态已过期，请重新登录账号",
+  "请先登录账号",
+  "未获组织授权，请刷新或联系管理员",
+  "当前组织未开启该插件或无可用权限，请刷新授权",
+  "连接组织服务超时或网络异常，请检查网络后重试",
+  "网络出口受限",
+  "保存本地插件设置失败，请重试",
+  "组织授权状态未知，请刷新",
+  "组织服务返回异常，请稍后重试",
+  "组织授权刷新失败，请稍后重试",
+]);
+
+function diagnostic(error: unknown) {
+  const message = error instanceof Error ? error.message : error;
+  return typeof message === "string" && safeMessages.has(message)
+    ? message
+    : "设置失败，请刷新授权";
+}
+
 interface Preference {
   active: boolean;
   consent: boolean;
@@ -19,6 +41,7 @@ export function useReachCatalog(generation?: number) {
     error?: boolean;
   }>();
   const sequence = useRef(0);
+  const owner = useRef(0);
   const refresh = useCallback(async () => {
     const request = ++sequence.current;
     if (generation === undefined) return;
@@ -26,7 +49,8 @@ export function useReachCatalog(generation?: number) {
       const rows = await invoke<Row[]>("cmd_reach_catalog", { generation });
       if (sequence.current === request)
         setCatalog({ generation, rows: rows ?? [] });
-    } catch {
+    } catch (error) {
+      console.warn("[ReachCard] catalog failed:", diagnostic(error));
       if (sequence.current === request)
         setCatalog({ generation, rows: [], error: true });
     }
@@ -41,12 +65,15 @@ export function useReachCatalog(generation?: number) {
     };
     return () => {
       cancelled = true;
+      owner.current += 1;
       invalidate();
     };
   }, [refresh]);
   async function toggle(teamId: string, active: boolean) {
+    if (generation === undefined) throw new Error("请先登录账号");
+    const account = owner.current;
     await invoke("cmd_reach_toggle", { generation, teamId, active });
-    await refresh();
+    if (owner.current === account) await refresh();
   }
   return {
     rows: catalog && catalog.generation === generation ? catalog.rows : [],
@@ -69,15 +96,17 @@ export function ReachCard({
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   async function toggle() {
     setBusy(true);
-    setFailed(false);
+    setErrorMessage(null);
     try {
       await update(!state.active);
       setConfirming(false);
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      const message = diagnostic(error);
+      console.warn("[ReachCard] toggle failed:", message);
+      setErrorMessage(message);
     } finally {
       setBusy(false);
     }
@@ -92,7 +121,15 @@ export function ReachCard({
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <button type="button" disabled={busy} onClick={refresh}>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setErrorMessage(null);
+              setConfirming(false);
+              void refresh?.();
+            }}
+          >
             刷新授权
           </button>
           <button
@@ -125,7 +162,10 @@ export function ReachCard({
             <button
               type="button"
               disabled={busy}
-              onClick={() => setConfirming(false)}
+              onClick={() => {
+                setConfirming(false);
+                setErrorMessage(null);
+              }}
             >
               取消
             </button>
@@ -140,7 +180,11 @@ export function ReachCard({
           </div>
         </div>
       )}
-      {failed && <p role="alert">设置失败，请刷新授权</p>}
+      {errorMessage && (
+        <p role="alert" className="text-xs text-[var(--error)]">
+          {errorMessage}
+        </p>
+      )}
     </article>
   );
 }

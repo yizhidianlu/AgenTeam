@@ -463,7 +463,7 @@ async fn speech_poll(
     Json(json!({"job_id":id, "state":"succeeded","segments":[]})).into_response()
 }
 
-async fn start_hub() -> (String, Shared) {
+async fn start_hub(extra: Router) -> (String, Shared) {
     let hub = Shared::default();
     let app = Router::new()
         .route("/v1/auth/challenge", post(challenge))
@@ -496,7 +496,7 @@ async fn start_hub() -> (String, Shared) {
         .route("/v1/skills/{name}/versions/{version}/bundle", get(bundle))
         .route("/v1/devices/current/skills", axum::routing::put(report))
         .route("/v1/teams/{team_id}/icon", get(get_team_icon))
-        .with_state(hub.clone());
+        .with_state(hub.clone()).merge(extra);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tauri::async_runtime::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -531,7 +531,11 @@ impl Fixture {
         self.hub.speech_failure.store(true, Ordering::SeqCst);
     }
     pub(crate) async fn new() -> Self {
-        let (base, hub) = start_hub().await;
+        Self::with_routes(Router::new()).await
+    }
+
+    pub(crate) async fn with_routes(extra: Router) -> Self {
+        let (base, hub) = start_hub(extra).await;
         let dir = tempfile::tempdir().unwrap();
         Fixture {
             path: dir.path().join("hub").join("account.json"),
@@ -543,6 +547,12 @@ impl Fixture {
             base,
             hub,
         }
+    }
+
+    pub(crate) fn seed_team(&self, id: &str) {
+        *self.hub.teams.lock().unwrap() = vec![json!({
+            "id":id,"slug":"demo","name":"Demo","role":"member","joined_at":"2026-01-01T00:00:00Z"
+        })];
     }
 
     fn manager(&self) -> HubAccountManager {

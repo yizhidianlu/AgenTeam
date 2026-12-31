@@ -1,12 +1,122 @@
-use crate::hub_account::{manager, types::AccountState};
+use crate::hub_account::{types::AccountState, HubAccountManager};
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
+#[cfg(test)]
+tokio::task_local! {
+    static FIXTURE: (std::sync::Arc<HubAccountManager>, std::path::PathBuf);
+}
+
+fn manager() -> Result<std::sync::Arc<HubAccountManager>> {
+    #[cfg(test)]
+    if let Ok(m) = FIXTURE.try_with(|(m, _)| m.clone()) {
+        return Ok(m);
+    }
+    crate::hub_account::manager().map_err(|_| failure("manager", UNAVAILABLE))
+}
+
+fn data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Ok(root) = FIXTURE.try_with(|(_, root)| root.clone()) {
+        return Some(root);
+    }
+    crate::app_dirs::agenteam_data_dir()
+}
+
 type Result<T> = std::result::Result<T, String>;
 const UNAVAILABLE: &str = "组织授权状态未知，请刷新";
 const DENIED: &str = "未获组织授权，请刷新或联系管理员";
+const STALE: &str = "账号状态已变更，请点击“刷新授权”后重试";
+const EXPIRED: &str = "登录状态已过期，请重新登录账号";
+const LOGIN: &str = "请先登录账号";
+const NO_ACCESS: &str = "当前组织未开启该插件或无可用权限，请刷新授权";
+const NETWORK: &str = "连接组织服务超时或网络异常，请检查网络后重试";
+const SERVICE: &str = "组织服务返回异常，请稍后重试";
+const SAVE: &str = "保存本地插件设置失败，请重试";
 const PENDING: &str = "请求结果待核，请勿自动重试";
+
+// Only fixed local messages may reach diagnostics. Do not log a reqwest
+// error, account error, payload, or untrusted renderer argument verbatim.
+fn failure(stage: &str, message: &str) -> String {
+    crate::ulog_warn!("[reach] {}: {}", stage, message);
+    message.to_owned()
+}
+
+fn token_error(e: crate::hub_account::types::HubAccountError) -> String {
+    use crate::hub_account::types::codes;
+    failure(
+        "token",
+        match e.code.as_str() {
+            codes::NEEDS_RELOGIN | codes::SIGNED_OUT => EXPIRED,
+            codes::NETWORK => NETWORK,
+            _ => "组织授权刷新失败，请稍后重试",
+        },
+    )
+}
+
+fn transport(e: reqwest::Error, paid: bool) -> String {
+    crate::ulog_warn!(
+        "[reach] paid={} timeout={} connect={} decode={} status={:?}",
+        paid,
+        e.is_timeout(),
+        e.is_connect(),
+        e.is_decode(),
+        e.status()
+    );
+    if paid {
+        PENDING
+    } else if e.is_decode() {
+        SERVICE
+    } else {
+        NETWORK
+    }
+    .into()
+}
+
+async fn current(
+    m: &HubAccountManager,
+    generation: u64,
+) -> Result<crate::hub_account::types::HubAccountStatus> {
+    let status = m.status().await;
+    if status.generation != generation {
+        crate::ulog_warn!(
+            "[reach] stale generation={} current={}",
+            generation,
+            status.generation
+        );
+        // OrgPluginsSection owns a local status snapshot. Repair a missed
+        // account event, never apply the old click to the replacement account.
+        if let Some(app) = crate::logger::get_app_handle() {
+            use tauri::Emitter;
+            let _ = app.emit(crate::hub_account::CHANGED_EVENT, status);
+        }
+        return Err(STALE.into());
+    }
+    if status.state != AccountState::SignedIn {
+        return Err(failure("account", LOGIN));
+    }
+    Ok(status)
+}
+
+async fn refresh(
+    m: &HubAccountManager,
+    generation: u64,
+    base: &str,
+    rejected: &str,
+) -> Result<String> {
+    admit().await?;
+    current(m, generation).await?;
+    let (issuer, token) = m
+        .refresh_after_rejection(rejected)
+        .await
+        .map_err(token_error)?;
+    if issuer != base {
+        return Err(failure("issuer", STALE));
+    }
+    Ok(token)
+}
 
 fn canonical(path: &str, time: &str, nonce: &str, bytes: &[u8]) -> (String, String) {
     let hash = format!("{:x}", Sha256::digest(bytes));
@@ -120,7 +230,7 @@ fn scope_key(base: &str, user: &str, team: &str) -> String {
 
 fn preference(base: &str, user: &str, team: &str) -> Result<std::path::PathBuf> {
     let key = scope_key(base, user, team);
-    Ok(crate::app_dirs::agenteam_data_dir()
+    Ok(data_dir()
         .ok_or(UNAVAILABLE)?
         .join("hub")
         .join(format!("reach-{key}")))
@@ -146,6 +256,10 @@ fn consent(base: &str, user: &str, team: &str) -> (bool, bool) {
 }
 
 async fn admit() -> Result<()> {
+    #[cfg(test)]
+    if FIXTURE.try_with(|_| ()).is_ok() {
+        return Ok(());
+    }
     admission(
         crate::egress_restriction::admit_async(crate::egress_restriction::ADMISSION_HOLD_TIMEOUT)
             .await,
@@ -153,18 +267,29 @@ async fn admit() -> Result<()> {
 }
 
 fn admission(verdict: Result<Option<std::net::IpAddr>>) -> Result<()> {
-    verdict.map(|_| ()).map_err(|_| "网络出口受限".into())
+    verdict
+        .map(|_| ())
+        .map_err(|_| failure("egress", "网络出口受限"))
 }
 
 fn client() -> Result<reqwest::Client> {
+    #[cfg(test)]
+    if FIXTURE.try_with(|_| ()).is_ok() {
+        return Ok(crate::local_http::json_client(Duration::from_millis(800)));
+    }
     // External Hub only, following the user's general proxy like hub_llm_proxy.
     #[allow(clippy::disallowed_methods)]
     let builder = reqwest::Client::builder()
-        .http1_only()
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(format!(
+            "AgenTeam/{} ({})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        ))
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(180));
-    crate::proxy_config::build_client_with_proxy(builder).map_err(|_| UNAVAILABLE.into())
+    crate::proxy_config::build_client_with_proxy(builder).map_err(|_| failure("client", NETWORK))
 }
 
 struct Catalog {
@@ -175,31 +300,44 @@ struct Catalog {
 }
 
 async fn catalog(generation: u64) -> Result<Catalog> {
-    let m = manager().map_err(|_| UNAVAILABLE)?;
-    let status = m.status().await;
-    if status.state != AccountState::SignedIn || status.generation != generation {
-        return Err(DENIED.into());
-    }
-    let user = status.user_id.ok_or(DENIED)?;
+    let m = manager()?;
+    let status = current(&m, generation).await?;
+    let user = status.user_id.ok_or(LOGIN)?;
     admit().await?;
-    let (base, token) = m.access_token().await.map_err(|_| DENIED)?;
-    admit().await?;
-    let response = client()?
-        .get(format!("{base}/v1/me/org-plugins"))
-        .bearer_auth(&token)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| UNAVAILABLE)?;
-    let body = match response.status().as_u16() {
-        404 => Value::Null,
-        200 => response.json::<Value>().await.map_err(|_| UNAVAILABLE)?,
-        403 => return Err(DENIED.into()),
-        _ => return Err(UNAVAILABLE.into()),
+    let (base, mut token) = m.access_token().await.map_err(token_error)?;
+    let mut retried = false;
+    let body = loop {
+        admit().await?;
+        current(&m, generation).await?;
+        let response = client()?
+            .get(format!("{base}/v1/me/org-plugins"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| transport(e, false))?;
+        let code = response.status().as_u16();
+        if code != 200 {
+            crate::ulog_warn!("[reach] catalog HTTP {} retried={}", code, retried);
+        }
+        match code {
+            401 if !retried => {
+                token = refresh(&m, generation, &base, &token).await?;
+                retried = true;
+            }
+            401 => return Err(EXPIRED.into()),
+            404 => break Value::Null,
+            200 => {
+                break response
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| transport(e, false))?
+            }
+            403 => return Err(DENIED.into()),
+            _ => return Err(SERVICE.into()),
+        }
     };
-    if m.status().await.generation != generation {
-        return Err(DENIED.into());
-    }
+    let status = current(&m, generation).await?;
     let mut rows = vec![];
     for team in status.teams {
         let Some(row) = body["teams"]
@@ -239,18 +377,56 @@ async fn catalog(generation: u64) -> Result<Catalog> {
 
 #[tauri::command]
 pub async fn cmd_reach_catalog(generation: u64) -> Result<Vec<Value>> {
-    Ok(catalog(generation).await?.rows)
+    Ok(catalog(generation)
+        .await
+        .map_err(|e| failure("catalog", &e))?
+        .rows)
 }
 
 #[tauri::command]
 pub async fn cmd_reach_toggle(generation: u64, team_id: String, active: bool) -> Result<()> {
-    let m = manager().map_err(|_| UNAVAILABLE)?;
-    let status = m.status().await;
-    if status.state != AccountState::SignedIn
-        || status.generation != generation
-        || !status.teams.iter().any(|t| t.id == team_id)
-    {
-        return Err(DENIED.into());
+    toggle(generation, team_id, active)
+        .await
+        .map_err(|e| failure("toggle", &e))
+}
+
+fn save(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    let write = || -> std::io::Result<()> {
+        let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(content.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    };
+    let mut retries = 0;
+    loop {
+        match write() {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && retries < 3
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(32 | 33))) =>
+            {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                crate::ulog_warn!("[reach] save kind={:?} os={:?}", e.kind(), e.raw_os_error());
+                return Err(SAVE.into());
+            }
+        }
+    }
+}
+
+async fn toggle(generation: u64, team_id: String, active: bool) -> Result<()> {
+    let m = manager()?;
+    let status = current(&m, generation).await?;
+    if !status.teams.iter().any(|t| t.id == team_id) {
+        return Err(failure("membership", DENIED));
     }
     if active
         && !catalog(generation)
@@ -259,24 +435,22 @@ pub async fn cmd_reach_toggle(generation: u64, team_id: String, active: bool) ->
             .iter()
             .any(|r| r["team_id"] == team_id)
     {
-        return Err(DENIED.into());
+        return Err(NO_ACCESS.into());
     }
     let base = status.base_url.ok_or(DENIED)?;
     let user = status.user_id.ok_or(DENIED)?;
     let path = preference(&base, &user, &team_id)?;
     let selected = preference(&base, &user, "*")?;
-    if m.status().await.generation != generation {
-        return Err(DENIED.into());
-    }
+    current(&m, generation).await?;
     // The tool arguments never choose a billing organization. Exactly one
     // organization per account is active, independently of remembered consent.
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE.lock().map_err(|_| UNAVAILABLE)?;
     if active {
-        crate::task::write_atomic_text(&path, "on").map_err(|_| UNAVAILABLE)?;
-        crate::task::write_atomic_text(&selected, &team_id).map_err(|_| UNAVAILABLE)?;
+        save(&path, "on")?;
+        save(&selected, &team_id)?;
     } else if consent(&base, &user, &team_id).1 {
-        crate::task::write_atomic_text(&selected, "").map_err(|_| UNAVAILABLE)?;
+        save(&selected, "")?;
     }
     Ok(())
 }
@@ -309,7 +483,9 @@ async fn forward(
     still_attended: impl Fn() -> bool,
 ) -> Result<Delivery> {
     let bytes = validate(action, &input)?;
-    let c = catalog(generation).await?;
+    let c = catalog(generation)
+        .await
+        .map_err(|e| failure("forward catalog", &e))?;
     let team = input["team_id"].as_str().ok_or(DENIED)?;
     if !c.rows.iter().any(|r| {
         r["team_id"] == team
@@ -320,34 +496,53 @@ async fn forward(
     }) {
         return Err(DENIED.into());
     }
-    let m = manager().map_err(|_| UNAVAILABLE)?;
+    let m = manager()?;
     let path = format!("/v1/org-plugins/agent-reach/{action}");
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let time = chrono::Utc::now().timestamp().to_string();
-    let (hash, message) = canonical(&path, &time, &nonce, &bytes);
-    let sig = m.sign_device_pop(&message).await.map_err(|_| DENIED)?;
-    admit().await?;
-    if !still_attended()
-        || m.status().await.generation != generation
-        || !consent(&c.base, &c.user, team).1
-    {
-        return Err(DENIED.into());
+    let mut token = c.token;
+    let mut retried = false;
+    loop {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let time = chrono::Utc::now().timestamp().to_string();
+        let (hash, message) = canonical(&path, &time, &nonce, &bytes);
+        let sig = m
+            .sign_device_pop(&message)
+            .await
+            .map_err(|_| failure("sign", DENIED))?;
+        admit().await?;
+        current(&m, generation).await?;
+        if !still_attended() || !consent(&c.base, &c.user, team).1 {
+            return Err(DENIED.into());
+        }
+        let response = client()?
+            .post(format!("{}{path}", c.base))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .header("X-Hub-Nonce", nonce)
+            .header("X-Hub-Timestamp", time)
+            .header("X-Hub-Body-SHA256", hash)
+            .header("X-Hub-Device-Sig", sig)
+            .body(bytes.clone())
+            .send()
+            .await
+            .map_err(|e| transport(e, true))?;
+        let code = response.status().as_u16();
+        if code != 200 {
+            crate::ulog_warn!("[reach] forward HTTP {} retried={}", code, retried);
+        }
+        // Hub rejects authentication/PoP before creating a usage event. Other
+        // failures can be post-charge. Never replay an ambiguous outcome.
+        if code == 401 && !retried {
+            token = refresh(&m, generation, &c.base, &token).await?;
+            retried = true;
+            continue;
+        }
+        let body = if matches!(code, 200 | 429) {
+            response.json().await.map_err(|e| transport(e, true))?
+        } else {
+            Value::Null
+        };
+        return delivered(code, body);
     }
-    let response = client()?
-        .post(format!("{}{path}", c.base))
-        .bearer_auth(c.token)
-        .header("content-type", "application/json")
-        .header("X-Hub-Nonce", nonce)
-        .header("X-Hub-Timestamp", time)
-        .header("X-Hub-Body-SHA256", hash)
-        .header("X-Hub-Device-Sig", sig)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|_| PENDING)?;
-    let code = response.status().as_u16();
-    let body = response.json().await.unwrap_or(Value::Null);
-    delivered(code, body)
 }
 use axum::{
     extract::Path,
@@ -403,7 +598,7 @@ async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Del
     let state = crate::management_api::get_sidecar_state().ok_or(DENIED)?;
     let born = crate::session_visibility::session_born_on_desktop;
     let turn = caller(state, headers, paid, born).ok_or(DENIED)?;
-    let status = manager().map_err(|_| UNAVAILABLE)?.status().await;
+    let status = manager()?.status().await;
     let team = input["team_id"].as_str().ok_or(DENIED)?;
     let base = status.base_url.ok_or(DENIED)?;
     let user = status.user_id.ok_or(DENIED)?;
@@ -436,24 +631,28 @@ async fn dispatch(headers: &HeaderMap, action: &str, input: Value) -> Result<Del
     .await
 }
 
+fn error_status(message: &str) -> StatusCode {
+    match message {
+        DENIED | LOGIN | STALE | EXPIRED | NO_ACCESS => StatusCode::FORBIDDEN,
+        PENDING => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 pub(crate) async fn handle(
     Path(action): Path<String>,
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     if !matches!(action.as_str(), "catalog" | "search" | "read") {
+        crate::ulog_warn!("[reach] unsupported action");
         return (StatusCode::NOT_FOUND, Json(Value::Null));
     }
     match dispatch(&headers, &action, input).await {
         Ok((status, body)) => (status, Json(body)),
         Err(message) => {
-            let status = if message == DENIED {
-                StatusCode::FORBIDDEN
-            } else if message == PENDING {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
+            crate::ulog_warn!("[reach] dispatch {}: {}", action, message);
+            let status = error_status(&message);
             (status, Json(json!({"message":message})))
         }
     }
@@ -628,6 +827,24 @@ mod tests {
     }
 
     #[test]
+    fn error_contract() {
+        for reason in [DENIED, LOGIN, STALE, EXPIRED, NO_ACCESS] {
+            assert_eq!(error_status(reason), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(error_status(PENDING), StatusCode::GATEWAY_TIMEOUT);
+        for reason in [SERVICE, NETWORK, UNAVAILABLE] {
+            assert_eq!(error_status(reason), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(
+            token_error(crate::hub_account::types::HubAccountError::new(
+                "network",
+                "Bearer SECRET"
+            )),
+            NETWORK
+        );
+    }
+
+    #[test]
     fn contract() {
         let mut input = serde_json::json!({"team_id":uuid::Uuid::new_v4().to_string(),"client_request_id":uuid::Uuid::new_v4().to_string(),"query":"文"});
         assert!(validate("search", &input).is_ok());
@@ -663,6 +880,173 @@ mod tests {
             "file:///etc/hosts",
         ] {
             assert!(!public_link(s));
+        }
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
+    use std::sync::{Arc, Mutex};
+    const TEAM: &str = "31f760fb-322c-4b80-a742-b28b98524648";
+
+    type PaidCall = (String, String, Value);
+
+    #[derive(Default)]
+    struct Calls {
+        catalog: Arc<Mutex<Vec<String>>>,
+        paid: Arc<Mutex<Vec<PaidCall>>>,
+    }
+
+    async fn run(reject: usize, code: u16, check: impl AsyncFnOnce(u64, Calls)) {
+        let calls = Calls::default();
+        let gets = calls.catalog.clone();
+        let posts = calls.paid.clone();
+        let catalog_route = get(move |h: HeaderMap| async move {
+            let mut log = gets.lock().unwrap();
+            log.push(h["authorization"].to_str().unwrap().to_owned());
+            if log.len() <= reject {
+                return (StatusCode::UNAUTHORIZED, Json(Value::Null));
+            }
+            (
+                StatusCode::OK,
+                Json(
+                    json!({"teams":[{"team_id":TEAM,"agent_reach":{"enabled":true,"daily_remaining":1,"monthly_remaining":2,"actions":["search"]}}]}),
+                ),
+            )
+        });
+        let paid_route = post(move |h: HeaderMap, Json(body): Json<Value>| async move {
+            let n = {
+                let mut log = posts.lock().unwrap();
+                log.push((
+                    h["authorization"].to_str().unwrap().to_owned(),
+                    h["x-hub-nonce"].to_str().unwrap().to_owned(),
+                    body,
+                ));
+                log.len()
+            };
+            if code == 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            if n == 1 && code != 0 {
+                return (StatusCode::from_u16(code).unwrap(), Json(Value::Null));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"status":"success","replayed":false,"data":{}})),
+            )
+        });
+        let app = Router::new()
+            .route("/v1/me/org-plugins", catalog_route)
+            .route("/v1/org-plugins/agent-reach/search", paid_route);
+        let fixture = crate::hub_account::tests::Fixture::with_routes(app).await;
+        fixture.seed_team(TEAM);
+        let m = Arc::new(fixture.signed_in().await);
+        let status = m.refresh_profile().await.unwrap();
+        assert_eq!(status.teams[0].id, TEAM);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dir.path().starts_with(std::env::temp_dir()));
+        FIXTURE
+            .scope((m, dir.path().to_owned()), async {
+                assert_eq!(data_dir().unwrap(), dir.path());
+                check(status.generation, calls).await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn toggle_refresh_and_consent() {
+        run(1, 200, async |g, calls| {
+            let toggle = |active| cmd_reach_toggle(g, TEAM.into(), active);
+            let m = manager().unwrap();
+            let status = m.status().await;
+            let state = || consent(status.base_url.as_ref().unwrap(), "user-1", TEAM);
+            assert_eq!(state(), (false, false));
+            toggle(true).await.unwrap();
+            {
+                let gets = calls.catalog.lock().unwrap();
+                assert_eq!(gets.len(), 2);
+                assert_ne!(gets[0], gets[1]);
+            }
+            assert_eq!(state(), (true, true));
+            toggle(false).await.unwrap();
+            assert_eq!(state(), (true, false));
+            toggle(true).await.unwrap();
+            assert_eq!(state(), (true, true));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn repeated_rejection_stops() {
+        run(3, 200, async |g, calls| {
+            let error = cmd_reach_toggle(g, TEAM.into(), true).await.unwrap_err();
+            assert_eq!(calls.catalog.lock().unwrap().len(), 2);
+            assert_eq!(error, "登录状态已过期，请重新登录账号");
+            assert!(!data_dir().unwrap().join("hub").exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stale_generation_does_not_write() {
+        run(0, 200, async |g, calls| {
+            let error = cmd_reach_toggle(g + 1, TEAM.into(), true)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "账号状态已变更，请点击“刷新授权”后重试");
+            assert!(calls.catalog.lock().unwrap().is_empty());
+            assert!(!data_dir().unwrap().join("hub").exists());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn revoked_turn_cannot_replay() {
+        run(0, 401, async |g, calls| {
+            cmd_reach_toggle(g, TEAM.into(), true).await.unwrap();
+            let body = json!({
+                "team_id": TEAM,
+                "client_request_id": uuid::Uuid::new_v4().to_string(),
+                "query": "sample"
+            });
+            let attended = std::cell::Cell::new(true);
+            let result = forward(g, "search", body, || attended.replace(false)).await;
+            assert_eq!(result.unwrap_err(), DENIED);
+            assert_eq!(calls.paid.lock().unwrap().len(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn only_auth_rejection_can_replay_paid_action() {
+        for code in [500, 504, 0, 401] {
+            run(0, code, async |g, calls| {
+                cmd_reach_toggle(g, TEAM.into(), true).await.unwrap();
+                let body = json!({
+                    "team_id": TEAM,
+                    "client_request_id": uuid::Uuid::new_v4().to_string(),
+                    "query": "sample"
+                });
+                let result = forward(g, "search", body.clone(), || true).await;
+                let log = calls.paid.lock().unwrap();
+                if code == 401 {
+                    assert_eq!(log.len(), 2);
+                    assert_ne!(log[0].0, log[1].0);
+                    assert_ne!(log[0].1, log[1].1);
+                    assert_eq!(log[0].2, body);
+                    assert_eq!(log[1].2, body);
+                    assert_eq!(result.unwrap().0, StatusCode::OK);
+                } else {
+                    assert_eq!(log.len(), 1);
+                    assert_eq!(result.unwrap_err(), PENDING);
+                }
+            })
+            .await;
         }
     }
 }
