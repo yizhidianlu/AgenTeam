@@ -2868,6 +2868,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       tabId: string,
       sessionId: string,
       agentDir: string,
+      forReset = false,
     ): Promise<{ isNew: boolean } | null> => {
       const tabStillTargetsSession = () =>
         tabWorkspaceController
@@ -2883,7 +2884,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         const result = await ensureSessionSidecar(
           sessionId,
           agentDir,
-          'tab',
+          forReset ? 'tab_reset' : 'tab',
           tabId,
         );
         ownerAcquired = true;
@@ -2893,7 +2894,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           return null;
         }
 
-        const reconciled = await reconcileSessionTabActivation(
+        // Activation releases BackgroundCompletion. During reset the Rust
+        // handover must see any background owner that arrived after ensure.
+        const reconciled = forReset || await reconcileSessionTabActivation(
           sessionId,
           tabId,
         );
@@ -2933,7 +2936,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       tabId: string,
       sessionId: string,
       agentDir: string,
-      options?: { silentError?: boolean },
+      options?: { silentError?: boolean; forReset?: boolean },
     ): Promise<boolean> => {
       const silentError = options?.silentError === true;
       if (!silentError) {
@@ -2945,6 +2948,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           tabId,
           sessionId,
           agentDir,
+          options?.forReset,
         );
         if (!result) return false;
         setTabErrors((current) =>
@@ -2970,6 +2974,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         );
         return true;
       } catch (error) {
+        if (options?.forReset) throw error;
         if (silentError) {
           console.warn(
             `[App] Background attach for existing session ${sessionId} in tab ${tabId} deferred:`,

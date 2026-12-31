@@ -12,7 +12,14 @@ interface DesktopSessionTransitionOptions {
   reportError: (message: string) => void;
 }
 
-function desktopTransitionError(): string {
+function desktopTransitionError(error?: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  if (/The Tab no longer owns this Session|Session owners changed|Employee (session|turn) ownership changed/.test(reason)) {
+    return String(i18n.t('chat:shell.toasts.sessionOwnershipLost'));
+  }
+  if (/retained_identity|Employee turn already in progress/.test(reason)) {
+    return String(i18n.t('chat:shell.toasts.sessionRetained'));
+  }
   return String(i18n.t('chat:shell.toasts.newConversationFailed'));
 }
 
@@ -37,7 +44,7 @@ export async function transitionDesktopSession(
     });
     if (result.createNewSidecar && options.employeeId) {
       // A parallel pending Tab is not a committed successor of this employee.
-      reportError(desktopTransitionError());
+      reportError(desktopTransitionError('retained_identity'));
       return false;
     }
     if (result.createNewSidecar) return await onNewSidecar?.(sessionId) ?? false;
@@ -62,7 +69,7 @@ export async function transitionDesktopSession(
         console.error('[Chat] Failed to release migrated Tab owner after adoption failure:', releaseError);
       });
     }
-    reportError(desktopTransitionError());
+    reportError(desktopTransitionError(err));
     return false;
   }
 }

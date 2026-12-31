@@ -50,7 +50,16 @@ describe('transitionDesktopSession', () => {
       oldSessionId: 'old-session', tabId: 'tab-1', employeeId: 'desk',
     });
     expect(mocks.adoptMigratedSession).not.toHaveBeenCalled();
-    expect(mocks.reportError).toHaveBeenCalledOnce();
+    expect(mocks.reportError).toHaveBeenCalledWith('当前会话正在运行或仍有绑定，暂时无法开启新轮次');
+  });
+
+  it.each([
+    ['The Tab no longer owns this Session', '当前标签页已失去会话控制权，请重新打开会话'],
+    ['retained_identity', '当前会话正在运行或仍有绑定，暂时无法开启新轮次'],
+  ])('explains %s without attributing it to AI', async (error, message) => {
+    mocks.newDesktopSession.mockRejectedValueOnce(error);
+    await expect(runTransition('desk')).resolves.toBe(false);
+    expect(mocks.reportError).toHaveBeenCalledWith(message);
   });
 
   it('fails closed when migration returns no target', async () => {
@@ -60,7 +69,7 @@ describe('transitionDesktopSession', () => {
 
     expect(mocks.adoptMigratedSession).not.toHaveBeenCalled();
     expect(mocks.releaseMigratedTabOwner).not.toHaveBeenCalled();
-    expect(mocks.reportError).toHaveBeenCalledWith('新任务创建失败');
+    expect(mocks.reportError).toHaveBeenCalledWith('无法开启新对话，请重试');
   });
 
   it('releases the migrated Tab owner when renderer adoption is refused', async () => {
@@ -70,7 +79,7 @@ describe('transitionDesktopSession', () => {
     await expect(runTransition()).resolves.toBe(false);
 
     expect(mocks.releaseMigratedTabOwner).toHaveBeenCalledWith('new-session', 'tab-1');
-    expect(mocks.reportError).toHaveBeenCalledWith('新任务创建失败');
+    expect(mocks.reportError).toHaveBeenCalledWith('无法开启新对话，请重试');
   });
 
   it('fails closed without owner cleanup when migration never committed', async () => {
@@ -79,7 +88,7 @@ describe('transitionDesktopSession', () => {
     await expect(runTransition()).resolves.toBe(false);
 
     expect(mocks.releaseMigratedTabOwner).not.toHaveBeenCalled();
-    expect(mocks.reportError).toHaveBeenCalledWith('新任务创建失败');
+    expect(mocks.reportError).toHaveBeenCalledWith('无法开启新对话，请重试');
   });
   it('consumes admitted background completion even when the old turn finishes before the UI callback', async () => {
     const background = vi.fn(async () => true);

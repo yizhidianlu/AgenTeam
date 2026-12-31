@@ -82,7 +82,7 @@ export interface ChatRenderBinding {
     tabId: string,
     sessionId: string,
     agentDir: string,
-    options?: { silentError?: boolean },
+    options?: { silentError?: boolean; forReset?: boolean },
   ) => Promise<boolean>;
   onClearInitialMessage: (tabId: string) => void;
   onSidecarConfigAdopted: (tabId: string) => void;

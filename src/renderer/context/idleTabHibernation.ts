@@ -69,6 +69,7 @@ export async function wakeHibernatedTabSession(
   sessionId: string,
   workspacePath: string,
   tabId: string,
+  forReset = false,
 ): Promise<void> {
   if (!isTauri()) {
     return;
@@ -76,7 +77,7 @@ export async function wakeHibernatedTabSession(
   await invoke('cmd_ensure_session_sidecar', {
     sessionId,
     workspacePath,
-    ownerType: 'tab',
+    ownerType: forReset ? 'tab_reset' : 'tab',
     ownerId: tabId,
   });
 }
@@ -144,7 +145,7 @@ export interface IdleTabHibernateControllerDeps {
   disconnectSseSilently: () => Promise<void>;
   reconnectSse: () => Promise<void>;
   hibernateBackend: (sessionId: string) => Promise<{ hibernated: boolean; reason: string }>;
-  wakeBackend: (sessionId: string, agentDir: string) => Promise<void>;
+  wakeBackend: (sessionId: string, agentDir: string, forReset?: boolean) => Promise<void>;
   onHibernatedChange: (hibernated: boolean) => void;
   onResetServerUrlCache: () => void;
   setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
@@ -157,7 +158,7 @@ export interface IdleTabHibernateController {
   /** Cancel any pending timer without changing hibernated state. */
   cancelTimer(): void;
   /** Single-flight transparent wake for any operation requiring a live Sidecar. */
-  ensureAwake(): Promise<void>;
+  ensureAwake(forReset?: boolean): Promise<void>;
   /** Reset local hibernation state (e.g., on session switch / unmount). */
   reset(): void;
   /** True while the Tab is currently hibernated. */
@@ -269,7 +270,7 @@ export function createIdleTabHibernateController(
     }, snapshot.hibernateMs);
   };
 
-  const ensureAwake = async (): Promise<void> => {
+  const ensureAwake = async (forReset = false): Promise<void> => {
     if (disposed || !hibernated) return;
     if (wakePromise) {
       return wakePromise;
@@ -283,7 +284,7 @@ export function createIdleTabHibernateController(
     }
 
     const task = (async () => {
-      await deps.wakeBackend(targetSessionId, targetAgentDir);
+      await deps.wakeBackend(targetSessionId, targetAgentDir, forReset);
       if (disposed) return;
       deps.onResetServerUrlCache();
       setHibernatedState(false);

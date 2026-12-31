@@ -75,7 +75,7 @@ describe('createIdleTabHibernateController', () => {
     vi.useRealTimers();
   });
 
-  it('hibernates an idle background Tab after the configured timeout and preserves frontend state', async () => {
+  it.each([false, true])('hibernates and wakes without losing frontend state (forReset=%s)', async forReset => {
     let snapshot = makeSnapshot({ hibernateMs: 12 * 60 * 1000 });
     const historyPreserved = [{ id: 'm1', content: 'kept intact' }];
     const draftText = 'unsent composer draft';
@@ -132,9 +132,9 @@ describe('createIdleTabHibernateController', () => {
     expect(controller.isHibernated()).toBe(true);
 
     // Concurrent send / write requests transparently wake the Sidecar once (single-flight).
-    await Promise.all([controller.ensureAwake(), controller.ensureAwake()]);
+    await Promise.all([controller.ensureAwake(forReset), controller.ensureAwake()]);
     expect(wakeBackend).toHaveBeenCalledTimes(1);
-    expect(wakeBackend).toHaveBeenCalledWith('session-1', '/workspace/demo');
+    expect(wakeBackend).toHaveBeenCalledWith('session-1', '/workspace/demo', forReset);
     expect(reconnectSse).toHaveBeenCalledTimes(1);
     expect(controller.isHibernated()).toBe(false);
     expect(draftText).toBe('unsent composer draft');

@@ -806,7 +806,7 @@ interface TabProviderProps {
   /** True when opened via the cold history read-only Global Sidecar fast path (ISS-016 P1-1 / A1). */
   coldReadOnly?: boolean;
   /** Materialize the dedicated Session Sidecar on demand (e.g. first send in a cold read-only Tab). */
-  onEnsureSessionSidecar?: (options?: { silentError?: boolean }) => Promise<boolean>;
+  onEnsureSessionSidecar?: (options?: { silentError?: boolean; forReset?: boolean }) => Promise<boolean>;
   /** Whether this Tab is currently visible — fed into TabActiveContext for useTabActive() consumers */
   isActive?: boolean;
   /** Callback when generating state changes (for close confirmation) */
@@ -2271,16 +2271,27 @@ export default function TabProvider({
     const success = await transitionDesktopSession({
       sessionId: sourceId,
       tabId,
-      newDesktopSession,
+      newDesktopSession: async args => {
+        if (isSidecarHibernatedRef.current) {
+          await idleHibernateControllerRef.current?.ensureAwake(true);
+        } else if (coldReadOnlyRef.current) {
+          const attached = await onEnsureSessionSidecarRef.current?.({ silentError: true, forReset: true });
+          if (!attached) throw new Error('The Tab no longer owns this Session');
+        }
+        if (!isMountedRef.current || currentSessionIdRef.current !== sourceId || isSidecarHibernatedRef.current) {
+          throw new Error('The Tab no longer owns this Session');
+        }
+        return newDesktopSession(args);
+      },
       employeeId: options?.employeeId,
       onNewSidecar: options?.onNewSidecar,
       adoptMigratedSession,
       releaseMigratedTabOwner: releaseTabSession,
-      reportError: message => { setAgentError(message); toast?.error(message); },
+      reportError: message => toast?.error(message),
     });
     if (success) setPendingSessionBirth(tabId, birthContextForSurface('new_chat_button'));
     return success;
-  }, [tabId, adoptMigratedSession, setAgentError, toast]);
+  }, [tabId, adoptMigratedSession, toast]);
 
   const trackSessionNewForBirth = useCallback(
     (
@@ -8929,8 +8940,8 @@ export default function TabProvider({
       },
       hibernateBackend: (targetSessionId) =>
         hibernateIdleTabSession(targetSessionId, tabId),
-      wakeBackend: async (targetSessionId, targetAgentDir) => {
-        await wakeHibernatedTabSession(targetSessionId, targetAgentDir, tabId);
+      wakeBackend: async (targetSessionId, targetAgentDir, forReset) => {
+        await wakeHibernatedTabSession(targetSessionId, targetAgentDir, tabId, forReset);
       },
       onHibernatedChange: (next) => {
         isSidecarHibernatedRef.current = next;
