@@ -45,7 +45,7 @@ export function profileDiff(current = '', incoming = '') {
     inserted = [];
   }
   // Bound work for unrelated documents. On exhaustion show the complete replacement.
-  const parts = diffArrays(left, right, { maxEditLength: 1024, timeout: 60 });
+  const parts = diffArrays(left, right, { maxEditLength: 1024 });
   if (!parts) {
     deleted = left;
     inserted = right;

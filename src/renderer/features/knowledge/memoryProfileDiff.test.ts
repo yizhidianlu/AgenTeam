@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { profileDiff, visibleRows, stripComments } from './memoryProfileDiff';
 
 it('hides multiline guidance, preserving real lines and incomplete comments', () => {
@@ -15,4 +15,19 @@ it('pairs replacements and separates distant changes with context', () => {
   expect(profileDiff('a\nb', 'a').counts.removed).toBe(1);
   expect(profileDiff('a', 'a\nb').counts.added).toBe(1);
   expect(profileDiff('', 'a').counts.added).toBe(1);
+});
+
+it('keeps large diffs deterministic across clock jumps and the edit limit', () => {
+  const base = Array.from({ length: 3000 }, (_, i) => String(i));
+  const edited = [...base];
+  edited[1500] = 'new';
+  let now = 0;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 100));
+  try {
+    expect(profileDiff(base.join('\n'), edited.join('\n')).counts.modified).toBe(1);
+    const replacement = base.map((line) => 'new ' + line);
+    expect(profileDiff(base.join('\n'), replacement.join('\n')).counts.modified).toBe(base.length);
+  } finally {
+    clock.mockRestore();
+  }
 });
