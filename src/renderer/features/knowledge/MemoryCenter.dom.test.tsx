@@ -1221,3 +1221,26 @@ it('focuses the review card and comparison on actual changes', async () => {
   expect(document.querySelector('.memory-diff')?.textContent).not.toContain('指导');
   expect((screen.getByLabelText('合并结果') as HTMLTextAreaElement).value).toContain('<!-- 指导 -->');
 });
+
+it('scrolls only the comparison grid to the first change when focused again', async () => {
+  const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.matches('.memory-diff-grid')) return new DOMRect(0, 100, 210, 220);
+    if (this.matches('.memory-diff-grid > strong')) return new DOMRect(0, 100, 100, 28);
+    if (this.matches('.memory-diff-grid > .added')) return new DOMRect(0, 500, 100, 150);
+    return new DOMRect();
+  });
+  try {
+    render(<MemoryCenter />);
+    await click('待确认');
+    await click('对照合并');
+    const grid = document.querySelector<HTMLElement>('.memory-diff-grid')!;
+    expect(grid.scrollTop).toBeGreaterThanOrEqual(330);
+    expect(grid.scrollTop).toBeLessThanOrEqual(372);
+    await click('展开未变更内容');
+    expect(grid.scrollTop).toBe(0);
+    await click('收起未变更内容');
+    expect(grid.scrollTop).toBeGreaterThanOrEqual(330);
+  } finally {
+    rect.mockRestore();
+  }
+});

@@ -41,3 +41,17 @@
   background: color-mix(in srgb, var(--tint) 15%, var(--paper-elevated));
   color: color-mix(in srgb, var(--tint) 35%, var(--ink));
 }
+
+@media (max-width: 480px) {
+  .mem-root .mem-dialog:has(.memory-diff) {
+    padding: 12px;
+  }
+  .memory-diff-grid {
+    max-height: min(28vh, 220px);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .memory-diff-grid > * {
+    padding: 4px;
+  }
+}

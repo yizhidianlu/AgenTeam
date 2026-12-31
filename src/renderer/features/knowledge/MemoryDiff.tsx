@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { profileDiff, visibleRows } from './memoryProfileDiff';
 import './MemoryDiff.css';
@@ -34,6 +34,21 @@ export function MemoryDiff({
           .join(' · ')
       : t('memory.ui.diff.' + status);
   const first = rows.find((r) => r.kind !== 'same');
+  const gridRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    if (!grid) return;
+    grid.scrollTop = 0;
+    if (expanded) return;
+
+    // Keep the dialog and its actions still. Only scroll past context that hides a change.
+    const change = grid.querySelector(':scope > .added, :scope > .removed')?.getBoundingClientRect();
+    const header = grid.querySelector(':scope > strong')?.getBoundingClientRect();
+    if (change && header && change.bottom > grid.getBoundingClientRect().bottom) {
+      grid.scrollTop = Math.max(0, change.top - header.bottom);
+    }
+  }, [expanded, rows]);
+
   if (compact)
     return (
       <div className="memory-diff-summary">
@@ -52,7 +67,7 @@ export function MemoryDiff({
         )}
       </div>
       {(expanded || first) && (
-        <div className="memory-diff-grid">
+        <div ref={gridRef} className="memory-diff-grid">
           <strong>{t('memory.ui.old')}</strong>
           <strong>{t('memory.ui.incoming')}</strong>
           {(expanded ? rows : focus).map((row, i) =>
