@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { i18n } from '@/i18n';
 import type { HubAccountStatus, HubSkillsState } from '@/config/services/hubAccountService';
@@ -672,10 +672,15 @@ describe('OrgPluginsSection', () => {
   });
 });
 
+let catalogFailure=false;
 let showReach = false;
+afterEach(() => {
+  showReach = false;
+  catalogFailure = false;
+});
 vi.mock('@tauri-apps/api/core', async (original) => ({
   ...await original<typeof import('@tauri-apps/api/core')>(),
-  invoke: async (cmd: string) => cmd === 'cmd_reach_catalog' && showReach ? [{
+  invoke: async (cmd: string) => cmd === 'cmd_reach_catalog' && showReach ? catalogFailure ? Promise.reject('网络出口受限') : [{
     team_id: SIGNED_IN_MULTI_TEAMS.teams![0].id, daily_remaining: 9, monthly_remaining: 99,
     consent: false, active: false,
   }] : undefined,
@@ -688,4 +693,29 @@ it('shows an authorized cloud plugin independently of the installed skills', asy
   mocks.getHubSkillsState.mockResolvedValue(buildCatalogWithPublicAndOrgSkills());
   render(<OrgPluginsSection />);
   expect(await screen.findByText('Agent Reach Cloud')).toBeInTheDocument();
+
+  const grid=document.querySelector('[data-org-plugins-list]')!;
+  expect(grid).toHaveTextContent('Agent Reach Cloud');
+  expect(grid).toHaveTextContent('术前评估助手');
+  expect(grid).toHaveTextContent('未启用 · 今日 9 · 本月 99 · EENT 麻醉科');
+  fireEvent.click(screen.getByRole('tab',{name:'EENT 麻醉科 · 3'}));
+  expect(screen.getByText('未启用 · 今日 9 · 本月 99')).toBeVisible();
+  catalogFailure=true;
+  fireEvent.click(screen.getByLabelText('刷新授权'));
+  fireEvent.click(await screen.findByText('网络出口受限'));
+  expect(screen.getByRole('dialog')).toHaveTextContent('99 次');
+  expect(screen.queryByText('组织授权状态未知 · 重新加载')).toBeNull();
+});
+
+it('keeps a grid retry entry before the first successful catalog',async()=>{
+  showReach=true;
+  catalogFailure=true;
+  mocks.listenWithCleanup.mockResolvedValue(()=>{});
+  mocks.getHubAccountStatus.mockResolvedValue({...SIGNED_IN_MULTI_TEAMS,teams:SIGNED_IN_MULTI_TEAMS.teams!.slice(0,1)});
+  mocks.getHubSkillsState.mockResolvedValue({...buildCatalogWithPublicAndOrgSkills(),skills:[]});
+  render(<OrgPluginsSection/>);
+  const retry=await screen.findByText('重试');
+  catalogFailure=false;
+  fireEvent.click(retry);
+  expect((await screen.findByText('未启用 · 今日 9 · 本月 99')).closest('[data-org-plugins-list]')).toBeTruthy();
 });
