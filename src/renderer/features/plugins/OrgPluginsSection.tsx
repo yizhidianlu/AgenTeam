@@ -317,7 +317,10 @@ export function OrgPluginsSection({
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
-  const visibleReach = reach.rows.filter(row =>
+  const reachRows = reach.error && !reach.rows.length
+    ? teams.map(team => ({ team_id: team.id, active: false, consent: false, daily_remaining: null, monthly_remaining: null }))
+    : reach.rows;
+  const visibleReach = reachRows.filter(row =>
     (selectedTeamId === 'all' || selectedTeamId === row.team_id) &&
     (!normalizedQuery || 'agent reach cloud'.includes(normalizedQuery) ||
       teams.find(t => t.id === row.team_id)?.name.toLowerCase().includes(normalizedQuery)));
@@ -651,18 +654,12 @@ export function OrgPluginsSection({
         </p>
       )}
 
-      {reach.error && <button type="button" onClick={reach.refresh} className="text-sm text-[var(--ink)]">
-        组织授权状态未知 · 重新加载
-      </button>}
-      {visibleReach.map(row => <ReachCard key={accountStatus?.generation + ':' + row.team_id}
-        state={row} team={teams.find(t => t.id === row.team_id)?.name ?? ''}
-        refresh={reach.refresh} update={active => reach.toggle(row.team_id, active)} />)}
-      {visibleReach.length > 0 && visibleItems.length === 0 ? null : skillsLoading && visibleItems.length === 0 ? (
+      {skillsLoading && !visibleItems.length && !visibleReach.length ? (
         <div className="flex items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] py-10 text-sm text-[var(--ink-muted)]">
           <LoaderIcon className="mr-2 h-4 w-4 animate-spin" />
           <span>{t('plugins.hub.org.loading')}</span>
         </div>
-      ) : visibleItems.length === 0 ? (
+      ) : !visibleItems.length && !visibleReach.length ? (
         <div
           className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--paper-elevated)] px-4 py-10 text-center text-sm text-[var(--ink-muted)]"
           data-org-plugins-empty
@@ -674,6 +671,22 @@ export function OrgPluginsSection({
           className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
           data-org-plugins-list
         >
+          {visibleReach.map(row => {
+            const team = teams.find(item => item.id === row.team_id);
+            return (
+              <ReachCard
+                key={accountStatus?.generation + ':' + row.team_id}
+                state={row}
+                team={team?.name ?? ''}
+                organization={team}
+                teamId={row.team_id}
+                showTeamName={selectedTeamId === 'all' && teams.length > 1}
+                catalogError={reach.error}
+                refresh={reach.refresh}
+                update={active => reach.toggle(row.team_id, active)}
+              />
+            );
+          })}
           {visibleItems.map(({ skill, teamName }) => {
             const isInstalled =
               skill.status === 'installed' ||
