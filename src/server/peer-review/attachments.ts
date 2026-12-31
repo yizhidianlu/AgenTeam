@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PeerReviewRun, PeerReviewSeatSpec, ReviewInputRef } from '../../shared/types/peer-review';
-import { getAttachmentPath, getPersistedSessionMetadata } from '../SessionStore';
+import { getActiveSessionTranscript, getAttachmentPath, getPersistedSessionMetadata } from '../SessionStore';
 import { resolveImagePayload } from '../runtimes/image-payload';
 import type { ImagePayload } from '../runtimes/types';
 import { ANTIGRAVITY_INLINE_MEDIA_SAFE_BUDGET_BYTES } from '../runtimes/media-budget-guard';
@@ -25,11 +25,27 @@ type Snapshot = { owner: string; workspace: string; text: string; contextPacket:
 const key = (o: Owner) => sha(JSON.stringify([o.callerSessionId, o.idempotencyKey]));
 const safeId = (id: string) => /^[\w-]{1,160}$/.test(id);
 
+export async function publishedOwnerWorkspace(session: string, bound: () => string) {
+  check(safeId(session) && bound() === session);
+  const active = getActiveSessionTranscript(session);
+  if (active) {
+    check(!active.metadata.materializationSourceSessionId && active.metadata.materializationState !== 'prepared');
+    check(await active.writer.flush());
+  }
+  // Recheck binding after I/O, using the same disk authority as seat delivery.
+  return ownerWorkspace(session, bound());
+}
+
 export function ownerWorkspace(session: string, bound: string | undefined) {
   check(safeId(session) && bound === session);
   const meta = getPersistedSessionMetadata(session);
   check(meta?.agentDir && !meta.hidden && !meta.peerReviewRunContext);
-  return validateCallerWorkspacePath(meta.agentDir);
+  check(!meta.materializationSourceSessionId && meta.materializationState !== 'prepared');
+  try {
+    return validateCallerWorkspacePath(meta.agentDir);
+  } catch {
+    throw new ReviewInputError();
+  }
 }
 
 async function extractDocument(sourcePath: string) {
