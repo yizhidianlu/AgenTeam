@@ -320,6 +320,24 @@ describe('FloatingAssistant (ATM Assistant)', () => {
     expect(container.querySelector('[data-floating-assistant-panel]')).toBeNull();
   });
 
+  it.each([[340, 760, 533], [480, 800, 572]])('keeps the default trigger clear of composer hints at %ix%i', (width, height, top) => {
+    vi.stubGlobal('innerWidth', width);
+    vi.stubGlobal('innerHeight', height);
+    try {
+      const { container } = renderAssistant(<FloatingAssistant />);
+      const trigger = container.querySelector<HTMLElement>('[data-floating-assistant-trigger]')!;
+      const bottom = parseFloat(trigger.style.top) + 56;
+      expect(bottom).toBeLessThanOrEqual(top);
+      // Leave room for stacked goal/status and expanded review rows, and
+      // the Launcher notice in grid row two (42% of the hero).
+      expect(bottom).toBeLessThanOrEqual(top - 160);
+      expect(bottom).toBeLessThanOrEqual(height * 0.42);
+      expect(trigger.style.left).toBe(`${width - 68}px`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps default non-occluding 80% vertical right-edge ratio consistent across 1280x800 and 1920x1080 fullscreen resize', () => {
     const setViewport = (width: number, height: number) => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });

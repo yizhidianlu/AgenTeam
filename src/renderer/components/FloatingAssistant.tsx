@@ -167,7 +167,10 @@ export function floatingPositionToRatio(
 }
 
 export function getDefaultFloatingTriggerPosition(viewport: ViewportSize): FloatingPoint {
-  return ratioToFloatingPosition(DEFAULT_FLOATING_POSITION_RATIO, viewport);
+  // On narrow screens the composer spans the right edge. Keep the default
+  // above both the Launcher title and the Chat status / review bars.
+  const ratio = viewport.width < 768 ? { rx: 1, ry: 0.15 } : DEFAULT_FLOATING_POSITION_RATIO;
+  return ratioToFloatingPosition(ratio, viewport);
 }
 
 export function clampFloatingTriggerPosition(
@@ -1272,7 +1275,11 @@ export function FloatingAssistant({
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const position = useMemo(
-    () => dragPosition ?? ratioToFloatingPosition(ratio, viewport),
+    () => dragPosition ?? (
+      ratio.rx === DEFAULT_FLOATING_POSITION_RATIO.rx && ratio.ry === DEFAULT_FLOATING_POSITION_RATIO.ry
+        ? getDefaultFloatingTriggerPosition(viewport)
+        : ratioToFloatingPosition(ratio, viewport)
+    ),
     [dragPosition, ratio, viewport],
   );
 
