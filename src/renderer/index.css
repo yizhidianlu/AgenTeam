@@ -935,7 +935,9 @@ html[data-color-scheme='dark'] .agenteam-wordmark {
 }
 
 .theme-launcher-hero[data-theme-hero] .theme-launcher-hero-title .agenteam-wordmark {
-  font-size: min(1.75em, 15.75vw);
+  /* Reserve the 64px rail and 12px on each side. The loaded wordmark
+     spans 5.57em, so the cap reaches the original 70px at 480px. */
+  font-size: min(1.75em, calc((100vw - 88px) / 5.6));
 }
 
 /* Only stacked status bars share a top edge. The notice is a separate sibling. */

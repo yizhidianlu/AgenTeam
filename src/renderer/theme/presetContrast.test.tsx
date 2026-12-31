@@ -1089,3 +1089,12 @@ it('keeps the neutral active palette on the document for controls outside the si
     "html[data-color-scheme='dark'] --peer-review-active-ink: var(--ink)",
   ]);
 });
+
+it('reserves the sidebar and both gutters for the narrow launcher wordmark', () => {
+  const css = readFileSync(resolve(import.meta.dirname, '../index.css'), 'utf8');
+  let fontSize: string | undefined;
+  parse(css).walkRules('.theme-launcher-hero[data-theme-hero] .theme-launcher-hero-title .agenteam-wordmark', rule => {
+    rule.walkDecls('font-size', decl => { fontSize = decl.value; });
+  });
+  expect(fontSize).toBe('min(1.75em, calc((100vw - 88px) / 5.6))');
+});
