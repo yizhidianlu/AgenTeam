@@ -748,26 +748,6 @@
   cursor: pointer;
   flex: none;
 }
-.mem-root .cand-inline-diff {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.mem-root .cand-diff-box {
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--cd-bg);
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--ink-secondary);
-}
-.mem-root .cand-diff-box strong {
-  display: block;
-  color: var(--ink-muted);
-  margin-bottom: 2px;
-  font-weight: 600;
-}
 
 /* 画像双栏阅读卡 */
 .mem-root .prof-card {
@@ -1358,26 +1338,6 @@
   clear: both;
 }
 
-.mem-root .diff-cols {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-.mem-root .diff-pane {
-  padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--cd-sub);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.mem-root .diff-pane h4 {
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 600;
-  color: var(--ink-muted);
-}
 
 .mem-root .steps-bar {
   display: flex;
@@ -1491,11 +1451,6 @@ details[open] > .mem-copy > span:first-child {
 }
 
 /* ===== 响应式整窗断点（100% 对齐 design-lock §4.2 & §4.4：≥1280 192px侧栏+并排抽屉；<1280 184px+覆盖抽屉+18%遮罩；≤980 168px） ===== */
-@container mem (max-width: 560px) {
-  .mem-root .cand-inline-diff {
-    grid-template-columns: 1fr;
-  }
-}
 @media (max-width: 1279px) {
   .mem-cols > aside.sub-nav {
     width: 184px;
@@ -1532,9 +1487,6 @@ details[open] > .mem-copy > span:first-child {
   }
   .mem-scroll {
     padding: 16px 16px 24px;
-  }
-  .mem-root .diff-cols {
-    grid-template-columns: 1fr;
   }
 }
 @media (max-width: 760px) {

@@ -116,6 +116,15 @@
       "journals": "Journal · Read only",
       "scrim": "Dismiss overlay",
       "close": "Close",
+      "diff": {
+        "added": "Added {{count}}",
+        "modified": "Modified {{count}}",
+        "removed": "Removed {{count}}",
+        "same": "No changes",
+        "format": "Comments or formatting only",
+        "expand": "Show unchanged lines",
+        "fold": "Hide unchanged lines"
+      },
       "compare": "Compare and merge",
       "readonly": "Read only",
       "retain": "Locked · Kept when undoing a round",

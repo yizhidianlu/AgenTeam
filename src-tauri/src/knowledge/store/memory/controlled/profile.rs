@@ -252,6 +252,106 @@ pub(super) fn sync(f: &StoreFiles, policy: &Policy, request: &Review) -> StoreRe
     Ok(sync_with(f, policy, request, &paths, &teams, None)?.0)
 }
 
+// Keep the section boundary in authority coordinates, but compare both sides
+// using the same team projection as publication. A heading may itself be hidden.
+fn team_projection(body: &str, global: &str) -> String {
+    if global.trim().is_empty() {
+        return body.to_owned();
+    }
+    let seen: BTreeSet<_> = global.lines().map(str::trim).collect();
+    body.split_inclusive('\n')
+        .filter(|line| line.trim().is_empty() || !seen.contains(line.trim()))
+        .collect()
+}
+
+fn appended_body(doc: &Profile, global: &str, raw: &str) -> Option<String> {
+    // No accepted additions or rollback here, so render is exactly project(body).
+    let end = chapter_range(&doc.body, "近期观察")?.end;
+    if project(&doc.body) != doc.body {
+        return None;
+    }
+    let (prefix, suffix) = doc.body.split_at(end);
+    let left = team_projection(prefix, global);
+    let right = team_projection(suffix, global);
+    if digest(&format!("{left}{right}")) != doc.sha256 {
+        return None;
+    }
+    let extra = raw.strip_prefix(&left)?.strip_suffix(&right)?;
+    let candidate = format!("{prefix}{extra}{suffix}");
+    (candidate.len() as u64 <= LIMIT && observation_append(&doc.body, &candidate))
+        .then_some(candidate)
+}
+
+// The normal JSON backup and conflict preview must remain redacted. If the
+// vault is locked, retain the conflict and retry from the untouched disk.
+fn backup_sensitive_append(f: &StoreFiles, id: &str, sha: &str, raw: &str) -> StoreResult<()> {
+    let key = format!("memory/profile-backups/{id}/{sha}.enc");
+    if !storage_join(&f.root, &key).exists() {
+        if let Ok(bytes) = crate::privacy::vault_seal(&key, sha, raw.as_bytes()) {
+            write_app_data_file_no_follow(&f.app, &format!("knowledge/{key}"), &bytes)
+                .map_err(|_| KbStoreUnavailable)?;
+        }
+    }
+    Ok(())
+}
+
+// Both chapter_range and Markdown must agree on the section boundary.
+fn observation_append(body: &str, raw: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let Some(range) = chapter_range(body, "近期观察") else {
+        return false;
+    };
+    let (prefix, suffix) = body.split_at(range.end);
+    let Some(extra) = raw
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    if extra.trim().is_empty()
+        || (!prefix.ends_with('\n') && !extra.starts_with('\n') && !extra.starts_with("\r\n"))
+        || (!suffix.is_empty() && !extra.ends_with('\n'))
+        || extra
+            .lines()
+            .any(|line| line.contains(['\r', '\0']) || line.trim_start().starts_with('#'))
+        || extra.contains("<!--")
+        || Parser::new(extra).any(|event| {
+            matches!(
+                event,
+                Event::Start(
+                    Tag::CodeBlock(_) | Tag::BlockQuote(_) | Tag::HtmlBlock | Tag::Heading { .. }
+                ) | Event::Rule
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+            )
+        })
+    {
+        return false;
+    }
+    let mut found = false;
+    let mut boundary = suffix.is_empty();
+    for (event, span) in Parser::new(raw).into_offset_iter() {
+        if let Event::Start(Tag::Heading { .. }) = event {
+            if raw[span.clone()].trim_end() == "## 近期观察" {
+                if found
+                    || span.start >= range.start
+                    || body[span.start..range.start].trim_end() != "## 近期观察"
+                {
+                    return false;
+                }
+                found = true;
+            } else if found {
+                if span.start < prefix.len() + extra.len() {
+                    return false;
+                }
+                boundary |= span.start == prefix.len() + extra.len();
+            }
+        }
+    }
+    found && boundary
+}
+
 fn sync_with(
     f: &StoreFiles,
     policy: &Policy,
@@ -303,20 +403,48 @@ fn sync_with(
             doc.pending = None;
         }
 
-        if actual != doc.sha256 && doc.conflict.as_ref() != Some(&actual) {
+        let denied = !agents.is_empty() && agents.iter().all(|id| policy.blocked.contains(id));
+        let mut absorbed = false;
+        if actual != doc.sha256 {
+            let new_conflict = doc.conflict.as_ref() != Some(&actual);
             doc.conflict = Some(actual.clone());
             if let Some(raw) = &current {
-                let safe = project(raw);
-                f.write_json(
-                    &format!("memory/profile-backups/{id}/{}.json", digest(&safe)),
-                    &safe,
-                )?;
+                let candidate = if path != GLOBAL
+                    && !selected
+                    && !denied
+                    && doc.pending.is_none()
+                    && doc.locks.is_empty()
+                    && doc.accepted.is_empty()
+                    && !doc.rolled_back
+                {
+                    appended_body(&doc, &global, raw)
+                } else {
+                    None
+                };
+                if new_conflict || candidate.is_some() {
+                    let safe = project(raw);
+                    if new_conflict {
+                        f.write_json(
+                            &format!("memory/profile-backups/{id}/{}.json", digest(&safe)),
+                            &safe,
+                        )?;
+                    }
+                    if let Some(body) = candidate {
+                        if safe != *raw {
+                            backup_sensitive_append(f, &id, &actual, raw)?;
+                        } else if project(&body) == body && team_projection(&body, &global) == *raw {
+                            doc.version = doc.version.checked_add(1).ok_or(KbLimitExceeded)?;
+                            doc.body = body;
+                            doc.sha256 = actual.clone();
+                            doc.conflict = None;
+                            absorbed = true;
+                        }
+                    }
+                }
             }
-        }
-        if doc.conflict.is_some() && actual == doc.sha256 {
+        } else {
             doc.conflict = None;
         }
-        let denied = !agents.is_empty() && agents.iter().all(|id| policy.blocked.contains(id));
         if selected {
             if request.version != Some(doc.version) || request.expected.as_ref() != Some(&actual) {
                 return Err(KbJobConflict);
@@ -398,12 +526,7 @@ fn sync_with(
         if denied {
             desired.clear()
         } else if path != GLOBAL && !doc.rolled_back && !global.trim().is_empty() {
-            // Native Claude discovers this rule itself. Project only the team supplement.
-            let seen: BTreeSet<_> = global.lines().map(str::trim).collect();
-            desired = desired
-                .split_inclusive('\n')
-                .filter(|l| l.trim().is_empty() || !seen.contains(l.trim()))
-                .collect();
+            desired = team_projection(&desired, &global);
         }
         let receipt = format!("memory/profile-receipts/{id}.json");
         let publish = |doc: &Profile| {
@@ -417,7 +540,9 @@ fn sync_with(
             Ok::<(), KnowledgeErrorCode>(())
         };
         let mut wrote_desired = false;
-        if doc.conflict.is_none()
+        if absorbed {
+            debug_assert_eq!(current.as_deref(), Some(desired.as_str()));
+        } else if doc.conflict.is_none()
             && !(current.is_none() && desired.is_empty())
             && actual != digest(&desired)
         {
@@ -668,5 +793,230 @@ mod tests {
         list();
         assert_eq!(fs::read(app.join(GLOBAL)).unwrap(), b"global\r\n");
         assert_eq!(fs::read(&local).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn profile_observation_append() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let team = app.join("projects/team");
+        let path = team.join(RULE);
+        fs::create_dir_all(team.join(".claude/rules")).unwrap();
+        fs::create_dir_all(app.join("profile")).unwrap();
+        fs::write(
+            app.join("projects.json"),
+            json!([{"agentId":"a","path":team}]).to_string(),
+        )
+        .unwrap();
+        let base = "## 偏好\n茶\n## 近期观察\n- old\n";
+        let suffix = "## 来源概况\n人工\n";
+        let original = format!("{base}{suffix}");
+        let line = "- (2026-12-31) 以后所有由机器人发送的群消息，末尾必须统一加上「Message from AgenTeam」。\n";
+        fs::write(&path, &original).unwrap();
+        fs::write(app.join(GLOBAL), "global\n").unwrap();
+        let store = KnowledgeStore::new(app.into());
+        let list = || store.review_profiles(Default::default()).unwrap()["profiles"].clone();
+        let first = list();
+        assert_eq!(list(), first);
+        for bad in [
+            original.replace('茶', "水"),
+            original.replace("old", "new"),
+            original.replace("- old\n", ""),
+            original.replace("- old\n", line),
+            format!("{base}## 偏好\n{line}{suffix}"),
+            format!("{original}{line}"),
+            String::new(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(list()[1]["conflict"].is_string());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::write(&path, &original).unwrap();
+        assert_eq!(list(), first);
+
+        let id = first[1]["identity"].as_str().unwrap();
+        let root = app.join("knowledge/memory");
+        let state = root.join(format!("profiles/{id}.json"));
+        let mut doc: Profile = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        doc.locks.insert("observations".into());
+        fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let next = format!("{base}{line}{suffix}");
+        fs::write(&path, &next).unwrap();
+        assert!(list()[1]["conflict"].is_string());
+        doc.locks.clear();
+        fs::write(&state, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let row = &list()[1];
+        assert!(row["conflict"].is_null(), "{row}");
+        assert_eq!(row["external"], Value::Null);
+        assert_eq!(row["body"], next);
+        assert_eq!(row["expected"], digest(&next));
+        assert_eq!(row["version"], 2);
+        assert_eq!(list()[1], *row);
+        for body in [&original, &next] {
+            assert!(root
+                .join(format!("profile-backups/{id}/{}.json", digest(body)))
+                .is_file());
+        }
+        let more = format!("{base}{line}- two\n- three\n{suffix}");
+        fs::write(&path, &more).unwrap();
+        assert_eq!(list()[1]["body"], more);
+        assert_eq!(fs::read_to_string(path).unwrap(), more);
+    }
+
+    #[test]
+    fn profile_observation_eof_and_global() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let team = app.join("projects/team");
+        fs::create_dir_all(team.join(".claude/rules")).unwrap();
+        fs::create_dir_all(app.join("profile")).unwrap();
+        fs::write(
+            app.join("projects.json"),
+            json!([{"agentId":"a","path":team}]).to_string(),
+        )
+        .unwrap();
+        let global = "## 近期观察\n- global\n";
+        let local = "## 近期观察\r\n- local";
+        fs::write(app.join(GLOBAL), global).unwrap();
+        fs::write(team.join(RULE), local).unwrap();
+        let store = KnowledgeStore::new(app.into());
+        let list = || store.review_profiles(Default::default()).unwrap()["profiles"].clone();
+        list();
+        fs::write(app.join(GLOBAL), format!("{global}- new\n")).unwrap();
+        assert!(list()[0]["conflict"].is_string());
+        let disk = fs::read_to_string(team.join(RULE)).unwrap();
+        assert_eq!(disk, "- local");
+        let next = format!("{local}\r\n- new\r\n- more");
+        fs::write(team.join(RULE), format!("{disk}\r\n- new\r\n- more")).unwrap();
+        let profiles = list();
+        assert!(profiles[1]["conflict"].is_null());
+        assert_eq!(profiles[1]["body"], next);
+        assert_eq!(
+            fs::read_to_string(team.join(RULE)).unwrap(),
+            "- local\r\n- new\r\n- more"
+        );
+        assert_eq!(list(), profiles);
+    }
+    #[test]
+    fn profile_sensitive_append_keeps_original_and_seals_backup() {
+        let _vault = crate::privacy::TestVaultGuard::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let team = app.join("projects/team");
+        let path = team.join(RULE);
+        fs::create_dir_all(team.join(".claude/rules")).unwrap();
+        fs::write(
+            app.join("projects.json"),
+            json!([{"agentId":"a","path":team}]).to_string(),
+        )
+        .unwrap();
+        let base = "## 近期观察\n- old\n";
+        fs::write(&path, base).unwrap();
+        let store = KnowledgeStore::new(app.into());
+        let list = || store.review_profiles(Default::default()).unwrap()["profiles"].clone();
+        let first = list();
+        let id = first[1]["identity"].as_str().unwrap();
+        let raw = format!("{base}- 联系 foo@bar.com 13800138000\n");
+        assert_ne!(project(&raw), raw);
+        fs::write(&path, &raw).unwrap();
+        let row = &list()[1];
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let sha = digest(&raw);
+        assert_eq!(row["conflict"], sha);
+        assert_eq!(row["body"], base);
+        assert_eq!(row["version"], first[1]["version"]);
+        assert_eq!(row["external"], project(&raw));
+        let key = format!("memory/profile-backups/{id}/{sha}.enc");
+        let encrypted = fs::read(app.join("knowledge").join(&key)).unwrap();
+        assert_eq!(
+            crate::privacy::vault_open(&key, &sha, &encrypted)
+                .unwrap()
+                .as_slice(),
+            raw.as_bytes()
+        );
+        assert_eq!(list()[1], *row);
+    }
+
+    #[test]
+    fn profile_middle_projected_append_preserves_hidden_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path();
+        let team = app.join("projects/team");
+        let path = team.join(RULE);
+        fs::create_dir_all(team.join(".claude/rules")).unwrap();
+        fs::create_dir_all(app.join("profile")).unwrap();
+        fs::write(
+            app.join("projects.json"),
+            json!([{"agentId":"a","path":team}]).to_string(),
+        )
+        .unwrap();
+        fs::write(app.join(GLOBAL), "## 近期观察\n- shared\n## 来源概况\n").unwrap();
+        let base = "## 偏好\n茶\n## 近期观察\n- old\n- shared\n## 来源概况\nsource\n";
+        fs::write(&path, base).unwrap();
+        let store = KnowledgeStore::new(app.into());
+        let list = || store.review_profiles(Default::default()).unwrap()["profiles"].clone();
+        let first = list();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert_eq!(disk, "## 偏好\n茶\n- old\nsource\n");
+        for bad in [
+            format!("{disk}- new\n"),
+            disk.replace("source", "- shared\nsource"),
+            disk.replace("茶", "水"),
+            disk.replace("- old\n", ""),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert_eq!(list()[1]["conflict"], digest(&bad));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        let raw = disk.replace("source", "- new\nsource");
+        fs::write(&path, &raw).unwrap();
+        assert!(resolve(&store, &first[1], "keep").is_err());
+        let next = list();
+        assert!(next[1]["conflict"].is_null());
+        assert_eq!(
+            next[1]["body"],
+            base.replace("## 来源概况", "- new\n## 来源概况")
+        );
+        assert_eq!(next[1]["expected"], digest(&raw));
+        assert_eq!(next[1]["version"], 2);
+        assert_eq!(list(), next);
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn profile_observation_boundaries() {
+        let base = "## 近期观察\n- old";
+        assert!(observation_append(base, &format!("{base}\nplain text")));
+        for extra in [
+            " edited",
+            "\n ",
+            "\n# Other",
+            "\n ## Other",
+            "\n### Other",
+            "\nsubject\n===",
+            "\n<!-- hidden -->",
+            "\n~~~\n## Other",
+            "\n- # Other",
+        ] {
+            assert!(
+                !observation_append(base, &format!("{base}{extra}")),
+                "{extra}"
+            );
+        }
+        for malformed in [
+            "## 偏好\n",
+            "## 近期观察\n## 近期观察\n",
+            "<!--\n## 近期观察\n-->\n",
+            "## 近期观察\n  ## 偏好\n",
+            "## 近期观察\nother\n===\n",
+        ] {
+            assert!(!observation_append(
+                malformed,
+                &format!("{malformed}- new\n")
+            ));
+        }
+        let template = "## 近期观察\n\n<!-- note -->\n\n## 来源概况\n";
+        let next = template.replace("## 来源概况", "- new\n## 来源概况");
+        assert!(observation_append(template, &next));
     }
 }

@@ -1,3 +1,5 @@
+import { stripComments } from './memoryProfileDiff';
+import { MemoryDiff } from './MemoryDiff';
 import { useTranslation } from 'react-i18next';
 import { useState } from 'react';
 import CustomSelect from '@/components/CustomSelect';
@@ -456,7 +458,7 @@ export function Review({
                 <input
                   className="cand-chk"
                   type="checkbox"
-                  aria-label={t('memory.ui.select') + ' ' + i.text}
+                  aria-label={t('memory.ui.select') + ' ' + stripComments(i.text)}
                   checked={selected.includes(i.id)}
                   onChange={(e) =>
                     select(e.target.checked ? [...selected, i.id] : selected.filter((id) => id !== i.id))
@@ -468,7 +470,7 @@ export function Review({
                   {'section' in i &&
                     typeof i.section === 'string' &&
                     t('memory.ui.' + sections[i.section]) + ' · '}
-                  {i.text}
+                  {stripComments(i.text)}
                 </p>
               </div>
             </div>
@@ -540,18 +542,7 @@ export function Review({
                   {t('memory.ui.compare')}
                 </button>
               </div>
-              {(currentText || nextText) && (
-                <div className="cand-inline-diff">
-                  <div className="cand-diff-box">
-                    <strong>{t('memory.ui.old')}</strong>
-                    <p className="clamp2">{currentText || '—'}</p>
-                  </div>
-                  <div className="cand-diff-box">
-                    <strong>{t('memory.ui.incoming')}</strong>
-                    <p className="clamp2">{nextText || '—'}</p>
-                  </div>
-                </div>
-              )}
+              <MemoryDiff compact current={currentText} incoming={nextText} />
             </article>
           );
         })}
@@ -604,16 +595,7 @@ export function Merge({ item, run }: { item: Profile | Row; run: Run }) {
   return (
     <div className="flex flex-col gap-3">
       <h2>{t('memory.ui.compare')}</h2>
-      <div className="diff-cols">
-        <div className="diff-pane">
-          <h4>{t('memory.ui.old')}</h4>
-          <p>{current}</p>
-        </div>
-        <div className="diff-pane">
-          <h4>{t('memory.ui.incoming')}</h4>
-          <p>{next}</p>
-        </div>
-      </div>
+      <MemoryDiff current={current} incoming={next} />
       <label className="flex flex-col gap-1 text-xs font-semibold text-[var(--ink-muted)]">
         {t('memory.ui.result')}
         <textarea className="inp" value={text} onChange={(e) => set(e.target.value)} />
