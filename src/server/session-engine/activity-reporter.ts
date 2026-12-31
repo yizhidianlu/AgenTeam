@@ -272,6 +272,12 @@ export async function flushPendingSessionActivityReports(): Promise<void> {
   if (reporter !== sampleActivity) throw new Error('Session activity changed');
 }
 
+export async function resyncSessionActivityReports(): Promise<void> {
+  if (!sampleActivity) throw new Error('Session activity unavailable');
+  refreshEpoch++;
+  await flushPendingSessionActivityReports();
+}
+
 function installActivityReporter(
   getEngine: () => SessionEngine,
   token: string,

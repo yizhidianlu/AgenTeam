@@ -871,6 +871,27 @@ impl SidecarManager {
         self.report_session_activity_with_origin(token, report, None)
     }
 
+    // Caller holds the same manager lock as resolve_session_process_source.
+    pub(crate) fn reach_owners(&self, session: &str) -> Option<(bool, bool, bool)> {
+        let s = self.sidecars.get(session)?;
+        if !s.dispatch_gate.is_accepting() {
+            return None;
+        }
+        let mut tab = false;
+        let mut bg = false;
+        let mut unattended = false;
+        for owner in &s.owners {
+            match owner {
+                SidecarOwner::Tab(_) | SidecarOwner::Companion(_) => tab = true,
+                SidecarOwner::BackgroundCompletion(_) => bg = true,
+                SidecarOwner::Task(_) | SidecarOwner::Goal(_) | SidecarOwner::Agent(_) => {
+                    unattended = true
+                }
+            }
+        }
+        Some((tab, bg, unattended))
+    }
+
     /// Record a host-reported Session activity transition along with the
     /// authoritative origin of the currently executing turn.
     #[cfg(test)]
@@ -896,6 +917,31 @@ impl SidecarManager {
         let is_active_turn =
             matches!(report, ActivityReport::Running | ActivityReport::WaitingForUser);
         let normalized_turn_id = turn_id.map(str::trim).filter(|id| !id.is_empty());
+        let update =
+            |id: &mut Option<String>,
+             origin: &mut Option<crate::session_activity::TurnOriginKind>,
+             pending: &mut HashMap<String, crate::session_activity::InboxAuthority>| {
+                if !is_active_turn {
+                    if let Some(ended) = normalized_turn_id {
+                        pending.remove(ended);
+                        if id.as_deref().is_some_and(|active| active != ended) {
+                            return false; // Acknowledge a late terminal without recording it.
+                        }
+                    }
+                }
+                let next = normalized_turn_id.filter(|_| is_active_turn);
+                if let Some(old) = id.as_deref().filter(|old| Some(*old) != next) {
+                    pending.remove(old);
+                }
+                *id = next.map(str::to_owned);
+                *origin = next.and(turn_origin);
+                if *origin != Some(crate::session_activity::TurnOriginKind::SessionInbox) {
+                    if let Some(active) = next {
+                        pending.remove(active);
+                    }
+                }
+                true
+            };
         let matches = |other: &uuid::Uuid| {
             crate::external_cli::constant_time_eq(other.as_bytes(), token.as_bytes())
         };
@@ -906,35 +952,13 @@ impl SidecarManager {
             let binding = &mut sidecar.activity_binding;
             if matches(&binding.token) {
                 if let Some(&generation) = self.sidecar_generations.get(id) {
-                    if is_active_turn {
-                        if let Some(new_id) = normalized_turn_id {
-                            if let Some(old_id) = binding.active_turn_id.as_deref() {
-                                if old_id != new_id {
-                                    let old_owned = old_id.to_owned();
-                                    binding.pending_delegations.remove(&old_owned);
-                                }
-                            }
-                            binding.active_turn_id = Some(new_id.to_owned());
-                        }
-                        if let Some(origin) = turn_origin {
-                            binding.active_turn_origin = Some(origin);
-                            if origin != crate::session_activity::TurnOriginKind::SessionInbox {
-                                if let Some(active_id) = binding.active_turn_id.as_deref() {
-                                    let active_owned = active_id.to_owned();
-                                    binding.pending_delegations.remove(&active_owned);
-                                }
-                            }
-                        }
-                    } else {
-                        if let Some(ended_id) = normalized_turn_id {
-                            binding.pending_delegations.remove(ended_id);
-                        }
-                        if let Some(active_id) = binding.active_turn_id.take() {
-                            binding.pending_delegations.remove(&active_id);
-                        }
-                        binding.active_turn_origin = None;
+                    if update(
+                        &mut binding.active_turn_id,
+                        &mut binding.active_turn_origin,
+                        &mut binding.pending_delegations,
+                    ) {
+                        self.session_activity.record(id, generation, report);
                     }
-                    self.session_activity.record(id, generation, report);
                     return true;
                 }
                 return false;
@@ -942,33 +966,12 @@ impl SidecarManager {
             if let Some(next) = binding.replacement.as_mut().filter(|next| matches(&next.token)) {
                 // Node can observe target activity after its mutation succeeds
                 // while Rust is still committing the product/channel binding.
-                if is_active_turn {
-                    if let Some(new_id) = normalized_turn_id {
-                        if let Some(old_id) = next.active_turn_id.as_deref() {
-                            if old_id != new_id {
-                                let old_owned = old_id.to_owned();
-                                next.pending_delegations.remove(&old_owned);
-                            }
-                        }
-                        next.active_turn_id = Some(new_id.to_owned());
-                    }
-                    if let Some(origin) = turn_origin {
-                        next.active_turn_origin = Some(origin);
-                        if origin != crate::session_activity::TurnOriginKind::SessionInbox {
-                            if let Some(active_id) = next.active_turn_id.as_deref() {
-                                let active_owned = active_id.to_owned();
-                                next.pending_delegations.remove(&active_owned);
-                            }
-                        }
-                    }
-                } else {
-                    if let Some(ended_id) = normalized_turn_id {
-                        next.pending_delegations.remove(ended_id);
-                    }
-                    if let Some(active_id) = next.active_turn_id.take() {
-                        next.pending_delegations.remove(&active_id);
-                    }
-                    next.active_turn_origin = None;
+                if !update(
+                    &mut next.active_turn_id,
+                    &mut next.active_turn_origin,
+                    &mut next.pending_delegations,
+                ) {
+                    return true;
                 }
                 if !matches!(
                     next.report,
@@ -3681,6 +3684,53 @@ mod completion_claim_tests {
     }
 
     #[test]
+    fn reach_binding_matrix() {
+        use crate::session_activity::{ActivityReport::*, TurnOriginKind::Desktop};
+        for replacement in [false, true] {
+            let mut m = SidecarManager::new();
+            m.insert_test_ready_frontend_sidecar("s", 32001, SidecarOwner::Tab("t".into()));
+            let g = m.generation_for("s").unwrap();
+            let token = if replacement {
+                m.reserve_activity_rebind("s", "target", g).unwrap().1
+            } else {
+                m.test_activity_token("s")
+            };
+            let snapshot = |m: &SidecarManager| {
+                let b = &m.sidecars["s"].activity_binding;
+                if let Some(n) = &b.replacement {
+                    (n.active_turn_id.clone(), n.active_turn_origin)
+                } else {
+                    (b.active_turn_id.clone(), b.active_turn_origin)
+                }
+            };
+            for end in [Complete, Stopped, Error, Idle] {
+                for (id, origin) in [
+                    ("one", Some(Desktop)),
+                    ("two", None),
+                    ("two", Some(Desktop)),
+                ] {
+                    assert!(m.report_session_activity_with_context(
+                        &token,
+                        Running,
+                        origin,
+                        Some(id)
+                    ));
+                    assert_eq!(snapshot(&m), (Some(id.into()), origin));
+                }
+                assert!(m.report_session_activity_with_context(&token, end, None, Some("one")));
+                assert_eq!(snapshot(&m), (Some("two".into()), Some(Desktop)));
+                assert!(m.report_session_activity_with_context(
+                    &token,
+                    Running,
+                    Some(Desktop),
+                    None
+                ));
+                assert_eq!(snapshot(&m), (None, None));
+            }
+        }
+    }
+
+    #[test]
     fn session_activity_tracks_and_clears_active_turn_origin() {
         use crate::session_activity::{ActivityReport, TurnOriginKind};
 
@@ -3709,10 +3759,11 @@ mod completion_claim_tests {
         assert_eq!(initial.active_turn_origin, None);
 
         // Desktop turn starts -> Desktop origin recorded.
-        assert!(manager.report_session_activity_with_origin(
+        assert!(manager.report_session_activity_with_context(
             &token,
             ActivityReport::Running,
             Some(TurnOriginKind::Desktop),
+            Some("turn"),
         ));
         assert_eq!(
             manager
@@ -3737,10 +3788,11 @@ mod completion_claim_tests {
         );
 
         // IM group turn starts -> ImGroup origin recorded.
-        assert!(manager.report_session_activity_with_origin(
+        assert!(manager.report_session_activity_with_context(
             &token,
             ActivityReport::Running,
             Some(TurnOriginKind::ImGroup),
+            Some("turn"),
         ));
         assert_eq!(
             manager

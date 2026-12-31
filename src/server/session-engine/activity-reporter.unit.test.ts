@@ -240,6 +240,9 @@ it('replays a rejected turn before admission and deduplicates only the acknowled
   await reporter.flushPendingSessionActivityReports();
   expect(management).toHaveBeenCalledTimes(2);
   expect(management.mock.calls[1][2]).toMatchObject({ turnOrigin: 'session_inbox', turnId: 'message' });
+  await reporter.resyncSessionActivityReports();
+  expect(management).toHaveBeenCalledTimes(3);
+  expect(management.mock.calls[2][2]).toMatchObject({ turnOrigin: 'session_inbox', turnId: 'message' });
 });
 
 it('only includes a live private matter grant on a private IM turn', async () => {

@@ -220,6 +220,102 @@ it.each(['builtin', 'claude-code', 'codex', 'antigravity'] as const)(
         ctx,
       );
       expect((await read.json()).result.content[0].text).toContain('external');
+      const resync = vi
+        .spyOn(activity, 'resyncSessionActivityReports')
+        .mockResolvedValue(undefined);
+      const invoke = async () =>
+        (await (await handleReachMcp(call(), ctx)).json()).result.content[0]
+          .text;
+      const denied = (code: string, retryable_activity_sync = false) =>
+        Response.json(
+          { code, retryable_activity_sync, message: 'unsafe-message' },
+          { status: 403 },
+        );
+      send.mockClear();
+      send.mockResolvedValueOnce(denied('turn_unconfirmed', true));
+      expect(await invoke()).toContain('external');
+      expect(send.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual([
+        'catalog',
+        'catalog',
+        'search',
+      ]);
+      const ids = () =>
+        send.mock.calls.map(([, init]) =>
+          new Headers(init.headers).get('x-reach-call-id'),
+        );
+      expect(new Set(ids()).size).toBe(1);
+      expect(ids()[0]).toBeTruthy();
+      for (const [code, message] of [
+        ['shared_unattended_owner', '共享'],
+        ['desktop_tab_unattended', '标签页'],
+        ['non_desktop_turn_origin', '后台'],
+        ['scope_mismatch', '变更'],
+        ['plugin_not_active', '变更'],
+      ]) {
+        send.mockClear();
+        send.mockResolvedValueOnce(denied(code));
+        expect(await invoke()).toContain(message);
+        expect(send).toHaveBeenCalledTimes(1);
+      }
+      const catalog = () => Response.json({ actions: ['search'] });
+      for (const status of [403, 503, 504, 0]) {
+        send.mockClear();
+        send.mockResolvedValueOnce(catalog());
+        if (status)
+          send.mockResolvedValueOnce(
+            Response.json({ code: 'hub_denied' }, { status }),
+          );
+        else send.mockRejectedValueOnce(new Error('response lost'));
+        expect(await invoke()).toContain(
+          status === 403 ? '管理员' : status === 503 ? '组织' : '待核',
+        );
+        expect(send).toHaveBeenCalledTimes(2);
+      }
+      send.mockClear();
+      send
+        .mockResolvedValueOnce(catalog())
+        .mockResolvedValueOnce(denied('turn_mismatch', true))
+        .mockResolvedValueOnce(catalog())
+        .mockResolvedValueOnce(denied('turn_mismatch', true));
+      expect(await invoke()).toContain('未确认');
+      expect(send).toHaveBeenCalledTimes(4);
+      send.mockClear();
+      expect(await Promise.all([invoke(), invoke()])).toEqual([
+        expect.stringContaining('external'),
+        expect.stringContaining('external'),
+      ]);
+      expect(new Set(ids()).size).toBe(2);
+      for (const [url, init] of send.mock.calls) {
+        if (url.endsWith('/search'))
+          expect(new Headers(init.headers).get('x-agenteam-turn-id')).toBe(
+            'desktop-turn',
+          );
+      }
+      expect(resync).toHaveBeenCalledTimes(2);
+      send.mockClear();
+      const delayed = vi
+        .spyOn(activity, 'flushPendingSessionActivityReports')
+        .mockRejectedValueOnce(new Error('unconfirmed'));
+      expect(await invoke()).toContain('external');
+      expect(resync).toHaveBeenCalledTimes(3);
+      expect(
+        send.mock.calls.filter(([url]) => url.endsWith('/search')),
+      ).toHaveLength(1);
+      delayed.mockRestore();
+      send.mockClear();
+      turn.mockReturnValueOnce('desktop-turn').mockReturnValueOnce('next-turn');
+      expect(await invoke()).toContain('未确认');
+      expect(send).not.toHaveBeenCalled();
+      send.mockResolvedValueOnce(denied('constructor', true));
+      expect(await invoke()).not.toContain('unsafe-message');
+      expect(resync).toHaveBeenCalledTimes(3);
+      send.mockResolvedValueOnce(denied('desktop_tab_unattended'));
+      expect(
+        (await (await handleReachMcp(req('tools/list', {}), ctx)).json()).result
+          .tools,
+      ).toEqual([]);
+      expect(ids().at(-1)).toMatch(/^list-/);
+      resync.mockRestore();
       turn.mockRestore();
       const count = send.mock.calls.length;
       writeFileSync(join(dir, 'hub', 'reach-' + key('*')), '');
@@ -501,6 +597,8 @@ it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately p
   const events: string[] = [];
   let ack!: () => void;
   const gate = new Promise<void>(resolve => { ack = resolve; });
+  let delayCatalog = false;
+  const callIds: string[] = [];
   const materializePath = '/api/session/materialize';
   let route!: (request: Request) => Promise<Response>;
   const http = createServer(async (req, res) => {
@@ -518,6 +616,13 @@ it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately p
     }
     events.push(action);
     if (action === 'activity') await gate;
+    else callIds.push(String(req.headers['x-reach-call-id']));
+    if (action === 'catalog' && delayCatalog) {
+      delayCatalog = false;
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 'turn_unconfirmed', retryable_activity_sync: true }));
+      return;
+    }
     const ok = await native(action, JSON.parse(body), req.headers);
     res.writeHead(ok ? 200 : 403, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok, actions: ['search'], status: 'success', replayed: false, data: { text: 'fixture' } }));
@@ -599,6 +704,13 @@ it.runIf(process.env.AGENTEAM_TEST_REACH_NATIVE)('cold catalog and immediately p
     ack();
     expect((await reply).result.isError).toBe(false);
     expect(events).toEqual(['catalog', 'activity', 'catalog', 'search']);
+    events.length = callIds.length = 0;
+    delayCatalog = true;
+    const retry = await rpc('tools/call', { name: 'reach_search', arguments: { query: 'example' } });
+    expect(retry.result.isError).toBe(false);
+    expect(events).toEqual(['catalog', 'activity', 'catalog', 'search']);
+    expect(callIds[0]).toMatch(/^[a-f0-9-]{36}$/);
+    expect(new Set(callIds).size).toBe(1);
     await releaseSessionTranscriptForBinding(result.sessionId);
     setPort(0);
   } finally {
