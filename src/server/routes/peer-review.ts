@@ -19,7 +19,7 @@ import {
 import type { getSessionMetadata } from '../SessionStore';
 import type { loadConfig, loadProjects } from '../utils/admin-config';
 
-import { prepareInput, loadInput, ownerWorkspace, releaseInput, ReviewInputError } from '../peer-review/attachments';
+import { prepareInput, loadInput, publishedOwnerWorkspace, releaseInput, ReviewInputError } from '../peer-review/attachments';
 import { appendReviewQuestion } from '../peer-review/session-sync';
 
 export interface PeerReviewRouteDeps {
@@ -109,7 +109,10 @@ export async function handlePeerReviewRoute(
   try {
     if (pathname === '/api/peer-review/prepare' && request.method === 'POST') {
       try {
-        return json(await prepareInput(await request.json(), deps.boundSession?.()));
+        const input = await request.json();
+        if (!deps.boundSession) throw new ReviewInputError();
+        await publishedOwnerWorkspace(input.callerSessionId, deps.boundSession);
+        return json(await prepareInput(input, deps.boundSession()));
       } catch { throw new ReviewInputError(); }
     }
     if (pathname === '/api/peer-review/start' && request.method === 'POST') {
@@ -138,7 +141,7 @@ export async function handlePeerReviewRoute(
         },
       );
       const callerWorkspacePath = deps.boundSession
-        ? ownerWorkspace(normalizedRequest.callerSessionId, deps.boundSession()) : undefined;
+        ? await publishedOwnerWorkspace(normalizedRequest.callerSessionId, deps.boundSession) : undefined;
       if (body.originalText !== undefined && !normalizedRequest.inputSnapshotId) {
         if (/(?:^|\s)@\S/.test(body.originalText)) throw new ReviewInputError();
         Object.assign(normalizedRequest, await prepareInput({ ...normalizedRequest, text: body.originalText,
@@ -241,7 +244,7 @@ export async function handlePeerReviewRoute(
         retryTarget: body.retryTarget,
         contextPacket: body.contextPacket ?? '',
         advisoryTeamWorkspacePath: body.advisoryTeamWorkspacePath,
-        callerWorkspacePath: deps.boundSession ? ownerWorkspace(stored.callerSessionId, deps.boundSession()) : undefined,
+        callerWorkspacePath: deps.boundSession ? await publishedOwnerWorkspace(stored.callerSessionId, deps.boundSession) : undefined,
         synthesizerSeat: body.synthesizerSeat,
       });
       return json({ ok: true, run });
@@ -253,10 +256,15 @@ export async function handlePeerReviewRoute(
       const body = (await request.json()) as Omit<SubmitPeerReviewDecisionRequest, 'runId'> & {
         runId?: string;
       };
+      if (body.runId?.trim() && body.runId.trim() !== runId) throw new ReviewInputError();
+      if (deps.boundSession) {
+        const stored = await deps.rustClient.getRun(runId);
+        await publishedOwnerWorkspace(stored.callerSessionId, deps.boundSession);
+      }
       const run = await deps.orchestrator.submitDecisionAndDispatch(
         {
           ...body,
-          runId: body.runId?.trim() || runId,
+          runId,
         },
         deps.decisionDispatcher,
       );

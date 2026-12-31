@@ -1,6 +1,7 @@
 import { normalizeSessionOrigin } from '../../shared/session-origin';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { normalizeOfficialToolIds } from '../../shared/official-tools';
+import { getActiveSessionTranscript, getPersistedSessionMetadata } from '../SessionStore';
 import { getSessionEngine } from '../session-engine';
 import type { ProviderEnv } from '../provider-types';
 import type { SessionEngineSnapshotMaterializePatch } from '../session-engine/types';
@@ -210,6 +211,21 @@ export async function handleSessionConfigRoute(
         preparedSessionId: payload.preparedSessionId,
         snapshotPatch: payload.snapshotPatch,
       });
+      // Other sidecars need disk-visible ownership, not just logical admission.
+      const committed = result.metadata;
+      if (result.success && (payload.phase ?? 'commit') === 'commit'
+          && committed && typeof committed === 'object'
+          && 'transcriptFormat' in committed && committed.transcriptFormat === 2) {
+        const id = result.sessionId;
+        if (!id) return jsonResponse({ success: false, error: 'Missing session identity' }, 503);
+        const materializationState = 'materializationState' in committed ? committed.materializationState : undefined;
+        const active = getActiveSessionTranscript(id);
+        const published = active && !await active.writer.flush() ? null : getPersistedSessionMetadata(id);
+        if (!published || published.materializationSourceSessionId
+            || published.materializationState !== materializationState) {
+          return jsonResponse({ success: false, error: 'Session publication unavailable' }, 503);
+        }
+      }
       return jsonResponse(
         result.metadata ? { ...result, metadata: redactSessionMetadata(result.metadata) } : result,
         result.success ? 200 : (result.status ?? 500),
