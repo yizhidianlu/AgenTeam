@@ -2100,6 +2100,64 @@ impl<'de, R: Runtime> tauri::ipc::CommandArg<'de, R> for SessionBirthRuntime {
     }
 }
 
+/// Cold tabs have no authority to reset until attached. Keep the same lease
+/// through startup, then let desktop handover recheck owners and activity.
+async fn attach_tab_for_reset<F>(
+    manager: &ManagedSidecarManager,
+    source: &str,
+    tab: &str,
+    matches_workspace: impl FnOnce() -> bool,
+    ensure: impl FnOnce(Arc<SessionLifecycleGuard>) -> F,
+) -> Result<EnsureSidecarResult, String>
+where
+    F: std::future::Future<Output = Result<EnsureSidecarResult, String>>,
+{
+    let lease = Arc::new(
+        try_acquire_session_lifecycle(&[source])
+            .await
+            .ok_or("retained_identity")?,
+    );
+    if !matches_workspace() {
+        return Err("The Tab no longer owns this Session".into());
+    }
+    {
+        let mut state = manager.lock().map_err(|error| error.to_string())?;
+        if let Some((owners, _)) = state.session_owners_and_workspace(source) {
+            if owners
+                .iter()
+                .any(|owner| matches!(owner, SidecarOwner::Tab(id) if id != tab))
+            {
+                return Err("The Tab no longer owns this Session".into());
+            }
+            if owners.is_empty()
+                || owners
+                    .iter()
+                    .any(|owner| !matches!(owner, SidecarOwner::Tab(_) | SidecarOwner::Agent(_)))
+                || state.has_session_recovery(source)
+            {
+                return Err("retained_identity".into());
+            }
+            // A live IM writer must never go through ensure's replacement
+            // path. Join only its ready generation without moving the binding.
+            let generation = state.generation_for(source).ok_or("retained_identity")?;
+            let port = state.get_session_port(source).ok_or("retained_identity")?;
+            if !state.add_session_owner_to_generation(
+                source,
+                generation,
+                SidecarOwner::Tab(tab.into()),
+            ) {
+                return Err("retained_identity".into());
+            }
+            return Ok(EnsureSidecarResult {
+                port,
+                generation,
+                is_new: false,
+            });
+        }
+    }
+    ensure(lease.clone()).await
+}
+
 /// Ensure a Session has a Sidecar running, adding the specified owner
 #[tauri::command]
 #[allow(non_snake_case)]
@@ -2131,6 +2189,26 @@ pub async fn cmd_ensure_session_sidecar(
                 && birthRuntime.as_deref() != Some("codex")))
     {
         return Err("Runtime birth selection requires a valid pending desktop Session".to_string());
+    }
+    if ownerType == "tab_reset" {
+        let manager = state.inner();
+        return attach_tab_for_reset(
+            manager,
+            &sessionId,
+            &ownerId,
+            || super::runtime_identity::session_metadata_matches_workspace(&sessionId, &workspacePath),
+            |lease| ensure_session_sidecar_with_runtime_identity_override_lifecycle_held(
+                lease,
+                app_handle,
+                manager.clone(),
+                sessionId.clone(),
+                PathBuf::from(&workspacePath),
+                SidecarOwner::Tab(ownerId.clone()),
+                None,
+                None,
+            ),
+        )
+        .await;
     }
     let owner = match ownerType.as_str() {
         "tab" => SidecarOwner::Tab(ownerId),
@@ -3478,6 +3556,124 @@ mod session_lifecycle_tests {
         assert!(!state.recovering_sidecars.contains_key("source"));
         assert!(state.acquire_session_dispatch("source").unwrap().is_some());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_cold_reset_acquires_tab_before_selecting_port() {
+        let sidecars = std::sync::Arc::new(std::sync::Mutex::new(SidecarManager::new()));
+        let source = "pending-tab";
+        assert!(super::desktop_session_reset_port(&sidecars, source, "tab", None, false).is_err());
+        super::attach_tab_for_reset(
+            &sidecars,
+            source,
+            "tab",
+            || true,
+            |_lease| async {
+                assert!(super::try_acquire_session_lifecycle(&[source])
+                    .await
+                    .is_none());
+                sidecars.lock().unwrap().insert_test_ready_frontend_sidecar(
+                    source,
+                    12345,
+                    SidecarOwner::Tab("tab".into()),
+                );
+                Ok(EnsureSidecarResult {
+                    port: 12345,
+                    is_new: true,
+                    generation: 1,
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("employees.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({"version":1,"employees":[{
+                "id":"desk","name":"desk","activeSessionId":source,"teamAgentId":"team",
+                "createdAt":"a","updatedAt":"a"
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let turn =
+            crate::employee_store::PublishedTurn::reserve_for_transition_test(dir.path().into());
+        assert_eq!(
+            super::desktop_session_reset_port(&sidecars, source, "tab", None, false).unwrap(),
+            Some(12345)
+        );
+        turn.commit("target").unwrap();
+        let roster: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!(roster["employees"][0]["activeSessionId"], "target");
+    }
+
+    #[tokio::test]
+    async fn desktop_cold_reset_never_revives_an_orphan() {
+        let sidecars = super::create_sidecar_manager();
+        let result = super::attach_tab_for_reset(
+            &sidecars,
+            "orphan",
+            "tab",
+            || false,
+            |_| async { panic!("missing or moved session must not spawn") },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), "The Tab no longer owns this Session");
+    }
+
+    #[tokio::test]
+    async fn desktop_cold_reset_rejects_foreign_and_background_owners_and_preserves_im() {
+        for owner in [
+            SidecarOwner::Tab("other".into()),
+            SidecarOwner::BackgroundCompletion("source".into()),
+            SidecarOwner::Task("task".into()),
+            SidecarOwner::Agent("peer".into()),
+        ] {
+            let sidecars = std::sync::Arc::new(std::sync::Mutex::new(SidecarManager::new()));
+            sidecars.lock().unwrap().insert_test_ready_frontend_sidecar(
+                "source",
+                12345,
+                owner.clone(),
+            );
+            let tab = SidecarOwner::Tab("tab".into());
+            let result = super::attach_tab_for_reset(
+                &sidecars,
+                "source",
+                "tab",
+                || true,
+                |_| async { panic!("must never replace an existing writer") },
+            )
+            .await;
+            if matches!(owner, SidecarOwner::Agent(_)) {
+                assert!(!result.unwrap().is_new);
+                for (key, retained, port) in [
+                    (Some("peer"), false, Some(12345)),
+                    (Some("wrong"), false, None),
+                    (Some("peer"), true, None),
+                    (None, false, None),
+                ] {
+                    assert_eq!(
+                        super::desktop_session_reset_port(
+                            &sidecars, "source", "tab", key, retained
+                        )
+                        .unwrap(),
+                        port
+                    );
+                }
+            } else {
+                assert!(result.is_err());
+                assert!(!sidecars
+                    .lock()
+                    .unwrap()
+                    .session_has_exact_owner("source", &tab));
+            }
+            assert!(sidecars
+                .lock()
+                .unwrap()
+                .session_has_exact_owner("source", &owner));
+        }
     }
 
     #[test]

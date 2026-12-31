@@ -223,6 +223,7 @@ function Probe({ onSubmitted }: { onSubmitted?: () => void }) {
         const failed = historyMessages.find(message => message.deliveryStatus === 'failed');
         if (failed) void sendMessage('hello', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, failed.id);
       }}>resend failed message</button>
+      <button type="button" onClick={() => void resetSession({ employeeId: 'desk' })}>employee turn</button>
       <button type="button" onClick={() => void resetSession()}>reset session</button>
       <button type="button" onClick={() => void stopResponse()}>stop response</button>
       <button type="button" onClick={() => {
@@ -839,6 +840,33 @@ describe('TabProvider session activity ownership', () => {
       expect(screen.getByTestId('question-replies')).toHaveTextContent('[]');
       expect(screen.getByTestId('retry-replies')).toHaveTextContent('"questionId":"q"');
     }
+  });
+
+  it('attaches a cold employee Tab before opening a new turn', async () => {
+    const ensure = vi.fn(async () => true);
+    const change = vi.fn(async () => true);
+    tauriHarness.newDesktopSession.mockResolvedValue({ newSessionId: 'next-session', createNewSidecar: false });
+    render(<TabProvider tabId="cold-tab" agentDir="/tmp/workspace" sessionId="cold-source"
+      coldReadOnly onEnsureSessionSidecar={ensure} onSessionIdChange={change}
+      claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'employee turn' }));
+    await waitFor(() => expect(change).toHaveBeenCalled());
+    expect(ensure).toHaveBeenCalledWith({ silentError: true, forReset: true });
+    expect(ensure.mock.invocationCallOrder[0]).toBeLessThan(tauriHarness.newDesktopSession.mock.invocationCallOrder[0]);
+    expect(tauriHarness.newDesktopSession).toHaveBeenCalledWith({
+      oldSessionId: 'cold-source', tabId: 'cold-tab', employeeId: 'desk',
+    });
+  });
+
+  it('stops before reset when another Tab owns the cold source', async () => {
+    const ensure = vi.fn().mockRejectedValue('The Tab no longer owns this Session');
+    render(<ToastProvider><TabProvider tabId="stale-tab" agentDir="/tmp/workspace" sessionId="cold-source"
+      coldReadOnly onEnsureSessionSidecar={ensure}
+      claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider></ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'reset session' }));
+    expect(await screen.findByText('当前标签页已失去会话控制权，请重新打开会话')).toBeInTheDocument();
+    expect(tauriHarness.newDesktopSession).not.toHaveBeenCalled();
+    expect(readActivity().sessionId).toBe('cold-source');
   });
 
   it('blocks new chat until the first Tab ownership handshake completes', async () => {
@@ -2052,12 +2080,13 @@ describe('TabProvider session activity ownership', () => {
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
       url.endsWith('/api/session-state') ? { sessionId: 'pending-reset-rejected', sessionState: 'idle', isBusy: false } : { success: false, error: 'reset rejected' }
     ), { status: 200 }));
-    render(<TabProvider tabId="reset-rejected" agentDir="/tmp/workspace" sessionId="pending-reset-rejected" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    render(<ToastProvider><TabProvider tabId="reset-rejected" agentDir="/tmp/workspace" sessionId="pending-reset-rejected" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider></ToastProvider>);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     emit('chat:message-replay', { replayKind: 'live-user-echo', sessionId: 'pending-reset-rejected', message: { id: 'retained-user', role: 'user', content: 'retain this', timestamp: new Date(0).toISOString() } });
     expect(readActivity().historyCount).toBe(1);
     fireEvent.click(screen.getByRole('button', { name: 'reset session' }));
-    await waitFor(() => expect(screen.getByTestId('agent-error')).toHaveTextContent('新任务创建失败'));
+    expect(await screen.findByText('无法开启新对话，请重试')).toBeInTheDocument();
+    expect(screen.getByTestId('agent-error')).not.toHaveTextContent('无法开启新对话');
     expect(readActivity().historyCount).toBe(1);
     expect(readActivity().sessionId).toBe('pending-reset-rejected');
   });
@@ -2096,10 +2125,11 @@ describe('TabProvider session activity ownership', () => {
   it('does not guess a new identity when the lifecycle command is rejected', async () => {
     tauriHarness.newDesktopSession.mockRejectedValue(new Error('response lost'));
     const onSessionIdChange = vi.fn().mockResolvedValue(true);
-    render(<TabProvider tabId="reset-lost" agentDir="/tmp/workspace" sessionId="pending-reset-lost" onSessionIdChange={onSessionIdChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    render(<ToastProvider><TabProvider tabId="reset-lost" agentDir="/tmp/workspace" sessionId="pending-reset-lost" onSessionIdChange={onSessionIdChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider></ToastProvider>);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'reset session' }));
-    await waitFor(() => expect(screen.getByTestId('agent-error')).toHaveTextContent('新任务创建失败'));
+    expect(await screen.findByText('无法开启新对话，请重试')).toBeInTheDocument();
+    expect(screen.getByTestId('agent-error')).not.toHaveTextContent('无法开启新对话');
     expect(readActivity().sessionId).toBe('pending-reset-lost');
     expect(onSessionIdChange).not.toHaveBeenCalled();
     expect(tauriHarness.proxyFetch).not.toHaveBeenCalled();

@@ -1091,7 +1091,7 @@ export interface EnsureSidecarResult {
 export async function ensureSessionSidecar(
     sessionId: string,
     workspacePath: string,
-    ownerType: 'tab' | 'companion',
+    ownerType: 'tab' | 'tab_reset' | 'companion',
     ownerId: string,
     birth?: { runtime: string; runtimeSource?: string },
 ): Promise<EnsureSidecarResult> {
