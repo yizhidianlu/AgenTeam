@@ -8582,25 +8582,65 @@ function clearMessageState(): void {
  *   - abortPersistentSession（只转移 pending，不清 queueState.messageQueue；
  *     队列的清除由 abort 的上游调用者决定）
  */
-function drainQueueWithCancellation(): boolean {
-  const clearedPreserved = clearAllBuiltinPreAdmissionRecovery();
+function drainQueueWithCancellation(failure?: {
+  reason: 'preparation_failed';
+  message: string;
+  rollbacks: Promise<void>[];
+}): boolean {
+  const code = failure?.reason ?? 'message_dropped_on_reset';
+  const error = failure?.message ?? 'Queue item was cancelled';
+  const stopped = failure?.message ?? 'Session reset before queue dispatch';
+  const notify = (queueId: string, item?: MessageQueueItem) => {
+    if (!failure || !item || item.yieldedToSdk || item.transientProviderRetry) {
+      broadcast('queue:cancelled', { queueId });
+      return;
+    }
+    const sid = sessionId;
+    const { desktopQuery, attachments, metadata } = item;
+    const clientRequestId = metadata?.clientRequestId;
+    const desktop = metadata?.source === 'desktop' && isDesktopDirectTurnSource({
+      origin: item.analyticsOrigin, turnOwner: item.turnOwner, isInbox: item.inputSource === 'inbox',
+      inboxMeta: item.inboxMeta, requestId: item.requestId, groupGoal: item.groupGoal,
+      analyticsSource: item.analyticsSource, metadataSource: metadata.source, channelDelivery: item.channelDelivery,
+    });
+    const publish = () => {
+      if (sid !== sessionId) return;
+      broadcast('queue:cancelled', {
+        sessionId: sid, queueId, reason: failure.reason, message: failure.message,
+        // SDK content blocks can contain internal reminders. Only expose the user-facing input.
+        ...(desktop ? { recoverableInput: {
+          text: desktopQuery?.visibleText ?? item.messageText,
+          ...(clientRequestId ? { clientRequestId } : {}),
+          ...(desktopQuery ? { desktopQuery } : {}),
+          ...(attachments ? { attachments } : {}),
+        } } : {}),
+      });
+    };
+    if (desktop && item.surfacedUserMessageId) {
+      failure.rollbacks.push(rollbackFailedBuiltinUserSurface(item.surfacedUserMessageId, clientRequestId).then(publish));
+    } else {
+      publish();
+    }
+  };
+  // Previously preserved pre-admission failures already belong to durable recovery.
+  const clearedPreserved = !failure && clearAllBuiltinPreAdmissionRecovery();
   const queuedMessages = getMessageQueue();
   const queuedTurnBoundary = getTurnBoundaryQueue();
   if (queuedMessages.length === 0 && queuedTurnBoundary.length === 0) return clearedPreserved;
-  console.log(`[agent] Draining ${queuedMessages.length + queuedTurnBoundary.length} queued transcriptState.messages (explicit cancel)`);
+  console.log(`[agent] Draining ${queuedMessages.length + queuedTurnBoundary.length} queued transcriptState.messages (${failure?.reason ?? 'explicit cancel'})`);
   // PRD 0.2.18 — items carrying inboxMeta.replyBack=true are inbox transcriptState.messages
   // queued but never yielded. Drop them without telling the caller and they
   // hang forever (cross-review CC HIGH #3). Push a session_aborted reply
   // before resolving (fire-and-forget; we don't block teardown).
   const drained = drainQueuedItems();
   for (const item of drained.messages) {
-    pushInboxAbortReplyForQueuedItem(item, 'message_dropped_on_reset');
+    pushInboxAbortReplyForQueuedItem(item, code, failure?.message);
     releaseTurnAdmissionTicket(item.id);
-    item.settleDispatchAcceptance?.({ accepted: false, error: 'Queue item was cancelled' });
-    void notifyQueuedTurnStopped(item, 'Session reset before queue dispatch');
+    item.settleDispatchAcceptance?.({ accepted: false, error });
+    void notifyQueuedTurnStopped(item, stopped);
     item.resolve();
     if (!item.deferVisibleAdmission) {
-      broadcast('queue:cancelled', { queueId: item.id });
+      notify(item.id, item);
     }
   }
   for (const item of drained.turnBoundary) {
@@ -8610,14 +8650,14 @@ function drainQueueWithCancellation(): boolean {
       cancelDetachedAdmissionTicket(item.admissionTicket);
       item.admissionTicket.settleDispatchAcceptance?.({
         accepted: false,
-        error: 'Queue item was cancelled',
+        error,
       });
-      void notifyQueuedTurnStopped(item.admissionTicket, 'Session reset before queue dispatch');
+      void notifyQueuedTurnStopped(item.admissionTicket, stopped);
     }
     if (item.sourceItem) {
-      pushInboxAbortReplyForQueuedItem(item.sourceItem, 'message_dropped_on_reset');
-      item.sourceItem.settleDispatchAcceptance?.({ accepted: false, error: 'Queue item was cancelled' });
-      void notifyQueuedTurnStopped(item.sourceItem, 'Session reset before queue dispatch');
+      pushInboxAbortReplyForQueuedItem(item.sourceItem, code, failure?.message);
+      item.sourceItem.settleDispatchAcceptance?.({ accepted: false, error });
+      void notifyQueuedTurnStopped(item.sourceItem, stopped);
       item.sourceItem.resolve();
     }
     if (item.queueId === getForceTurnBoundaryQueueId()) {
@@ -8625,7 +8665,7 @@ function drainQueueWithCancellation(): boolean {
     }
     releaseTurnAdmissionTicket(item.queueId);
     if (!invisibleAdmission) {
-      broadcast('queue:cancelled', { queueId: item.queueId });
+      notify(item.queueId, item.sourceItem);
     }
   }
   releaseTurnAdmissionTicket();
@@ -8637,7 +8677,7 @@ function drainQueueWithCancellation(): boolean {
  *  or replyBack=false. */
 function pushInboxAbortReplyForQueuedItem(
   item: { inboxMeta?: import('./inbox/types').InboxTurnMeta },
-  code: 'message_dropped_on_reset' | 'message_dropped_on_clear' | 'input_not_consumed',
+  code: 'message_dropped_on_reset' | 'message_dropped_on_clear' | 'input_not_consumed' | 'preparation_failed',
   reason?: string,
 ): void {
   const meta = item.inboxMeta;
@@ -10677,6 +10717,8 @@ export async function enqueueUserMessage(
     id: queueId,
     message: { role: 'user', content: contentBlocks },
     messageText: trimmed,
+    metadata,
+    desktopQuery: options?.desktopQuery,
     wasQueued: false,
     deliveryMode: queueResponseMode,
     resolve: () => {},  // No-op: no one is awaiting
@@ -11834,6 +11876,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   // transcriptState.liveSessionUuids 始终清除 — 新的 subprocess 尚未输出任何消息，
   // 直到 SDK stdout 事件重新填充后才能作为 resumeSessionAt 的权威来源。
   clearLiveSessionUuids();
+  let systemInitReceived = false;
+  let startupFailed = false;
+  let rejectedExplicitRewindBoundary = false;
   let preWarmStartedOk = false; // Tracks whether pre-warm received system_init
   let abortedByTimeout = false; // Distinguishes timeout abort from config-change abort
   let detectedAlreadyInUse = false; // stderr reported "Session ID already in use"
@@ -13460,7 +13505,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     //     After the first successful init, subsequent sessions complete in <1s.
     const STARTUP_TIMEOUT_INITIAL_MS = 60_000;
     const STARTUP_TIMEOUT_EXTENDED_MS = 600_000;
-    let systemInitReceived = false;
+
     let startupTimeoutExtended = false;
 
     const fireStartupTimeout = (timeoutMs: number) => {
@@ -15012,6 +15057,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       // Fall through to error handling so IM SSE stream closes properly
     }
 
+    // A rejected explicit rewind retains its exact history and native boundary.
+    rejectedExplicitRewindBoundary = !systemInitReceived && isRejectedReloadAnchor(errorMessage, rewindResumeAt);
+    startupFailed = !systemInitReceived && !lifecycleState.abortRequested;
     // Cross-platform SDK subprocess diagnostics. Deterministic executable
     // denials also carry the Rust circuit's next legal probe delay.
     let userFacingError =
@@ -15312,7 +15360,24 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         // preparation is exhausted, settle unsent input; a user/config action
         // can explicitly start a new recovery context.
         console.warn(`[agent] Safety net: ${messageQueueLength + turnBoundaryQueueLength} orphaned message(s), pre-warm unavailable → draining`);
-        drainQueueWithCancellation();
+        // Silent exits can exhaust preparation without entering catch.
+        // Startup timeout sets abortRequested too, but still counts as a failure.
+        const exhaustedBeforeInit = !systemInitReceived && lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES;
+        if (!rejectedExplicitRewindBoundary && (abortedByTimeout
+          || (!lifecycleState.abortRequested && (startupFailed || exhaustedBeforeInit)))) {
+          const rollbacks: Promise<void>[] = [];
+          drainQueueWithCancellation({
+            reason: 'preparation_failed',
+            message: '会话初始化失败，排队消息未发送。请检查配置后重试。',
+            rollbacks,
+          });
+          await Promise.all([
+            ...rollbacks,
+            persistQueuedWorkSnapshot(getBuiltinQueuedWorkSnapshot(), currentSessionActivityToken()),
+          ]);
+        } else {
+          drainQueueWithCancellation();
+        }
       } else if (hasOnlyTurnBoundaryQueue) {
         if (lifecycleState.preWarmTimer) {
           clearPreWarmTimer();
@@ -16205,6 +16270,7 @@ async function* messageGenerator(
 
     console.log(`[messageGenerator] Yielding message, wasQueued=${item.wasQueued}, queueId=${item.id}, requestId=${item.requestId ?? '-'} summary=${JSON.stringify(summarizeSensitiveSdkMessage({ type: 'user', message: yieldedMessage }))}`);
     if (rewindInputGate) rewoundTurnYielded = true;
+    item.yieldedToSdk = true;
     traceBuiltinInputProgress('sdk-yield', inputTrace);
     traceRuntimePhase('builtin', 'prompt_dispatched');
     yield {

@@ -6105,10 +6105,46 @@ export default function TabProvider({
         }
 
         case 'queue:cancelled': {
-          // A queued message was cancelled — remove from frontend queue
-          const payload = data as { queueId: string } | null;
+          const payload = data as {
+            queueId: string;
+            reason?: string;
+            message?: string;
+            recoverableInput?: Omit<DispatchFailedDraftSnapshot, 'id' | 'failedAt'>;
+          } | null;
           if (payload?.queueId) {
+            const settled = settledQueueIdsRef.current.has(payload.queueId);
             markQueueIdSettled(payload.queueId);
+            const input = payload.recoverableInput;
+            if (!settled && payload.reason === 'preparation_failed' && input) {
+              const local = queuedMessagesRef.current.find(q => q.queueId === payload.queueId ||
+                (input.clientRequestId && q.clientRequestId === input.clientRequestId));
+              const clientRequestId = input.clientRequestId ?? local?.clientRequestId;
+              // Fence a late /chat/send response from deleting the failed row.
+              if (clientRequestId) retractedClientRequestIdsRef.current.add(clientRequestId);
+              const matches = (row: Message) => row.id === payload.queueId ||
+                Boolean(clientRequestId && row.metadata?.clientRequestId === clientRequestId);
+              const pending = pendingDesktopMessagesRef.current.find(matches);
+              const attachments = pending?.attachments ?? input.attachments ?? local?.images?.map(image => ({
+                id: image.id, name: image.name, size: image.sizeBytes ?? 0, mimeType: image.mimeType ?? 'image/png',
+                previewUrl: image.preview, relativePath: image.relativePath, isImage: true,
+              }));
+              const desktopQuery = input.desktopQuery ?? pending?.desktopQuery ?? {
+                visibleText: input.text, agentMentions: local?.agentMentions, primaryContext: local?.primaryContext,
+              };
+              const asyncQuestionReply = input.asyncQuestionReply ?? pending?.asyncQuestionReply ?? local?.asyncQuestionReply;
+              const id = pending?.id ?? payload.queueId;
+              const failed: Message = {
+                id, role: 'user', content: input.text, timestamp: pending?.timestamp ?? new Date(),
+                metadata: { source: 'desktop', clientRequestId }, attachments, desktopQuery, asyncQuestionReply,
+                deliveryStatus: 'failed', deliveryUnconfirmed: false,
+              };
+              setPendingDesktopMessages(rows => [...rows.filter(row => !matches(row)), failed]);
+              setLastDispatchFailedDraft({
+                id, clientRequestId, text: input.text, attachments, desktopQuery, asyncQuestionReply, failedAt: Date.now(),
+              });
+              agentErrorRestoreTokenRef.current = liveRevisionFenceRef.current.restoreToken;
+              setOwnedAgentError(payload.message || '会话初始化失败，消息未发送，请重试。', id);
+            }
             console.log(
               `[TabProvider] queue:cancelled queueId=${payload.queueId}`,
             );

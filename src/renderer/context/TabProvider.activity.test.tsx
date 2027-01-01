@@ -4377,6 +4377,59 @@ describe('TabProvider question receipts and Task history ownership', () => {
     expect(get().queuedMessages).toEqual([]);
   });
 
+  it('keeps preparation_failed inputs individually retryable and deduplicates repeat events', async () => {
+    const sessionId = 'startup';
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.connected).toBe(true));
+    await act(async () => { await get().adoptMigratedSession(sessionId, { sidecarAlreadyMigrated: true }); });
+    emit('chat:init', { sessionId, sessionState: 'running', queuedMessages: [] });
+    for (const queueId of ['one', 'two', 'two']) {
+      emit('queue:added', { sessionId, queueId, messageText: queueId });
+      emit('queue:cancelled', { sessionId, queueId, reason: 'preparation_failed', message: '初始化失败',
+        recoverableInput: { text: queueId, clientRequestId: queueId, desktopQuery: { visibleText: queueId } } });
+    }
+    expect(get().queuedMessages).toHaveLength(0);
+    expect(get().messages.filter(row => row.deliveryStatus === 'failed').map(row => row.content)).toEqual(['one', 'two']);
+    expect(get().lastDispatchFailedDraft?.text).toBe('two');
+    expect(get().agentError).toBe('初始化失败');
+    expect(get().agentErrorUserMessageId).toBe('two');
+    act(() => get().deleteFailedMessage?.('one'));
+    expect(get().messages.filter(row => row.deliveryStatus === 'failed').map(row => row.content)).toEqual(['two']);
+  });
+
+  it('retains preparation_failed after a late queue acknowledgement and ignores ordinary cancellations', async () => {
+    const sessionId = 'late-startup';
+    let finish!: (response: Response) => void;
+    let clientRequestId = '';
+    tauriHarness.proxyFetch.mockImplementation((url: unknown, init?: RequestInit) => {
+      if (String(url).endsWith('/chat/send')) {
+        clientRequestId = JSON.parse(String(init?.body)).clientRequestId;
+        return new Promise<Response>(resolve => { finish = resolve; });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ success: true })));
+    });
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.connected).toBe(true));
+    await act(async () => { await get().adoptMigratedSession(sessionId, { sidecarAlreadyMigrated: true }); });
+    emit('chat:init', { sessionId, sessionState: 'running', queuedMessages: [] });
+    emit('queue:cancelled', { sessionId, queueId: 'explicit' });
+    expect(get().lastDispatchFailedDraft).toBeNull();
+    expect(get().agentError).toBeNull();
+    let sending!: Promise<boolean>;
+    act(() => { sending = get().sendMessage('unsent'); });
+    await waitFor(() => expect(clientRequestId).toBeTruthy());
+    emit('queue:cancelled', { sessionId, queueId: 'late', reason: 'preparation_failed',
+      recoverableInput: { clientRequestId, text: 'unsent' } });
+    await act(async () => {
+      finish(new Response(JSON.stringify({ success: true, queued: true, queueId: 'late' })));
+      await sending;
+    });
+    expect(get().queuedMessages).toHaveLength(0);
+    expect(get().messages.filter(row => row.metadata?.clientRequestId === clientRequestId)).toMatchObject([
+      { content: 'unsent', deliveryStatus: 'failed', deliveryUnconfirmed: false },
+    ]);
+  });
+
   it('does not resurrect a cancelled queue item when /chat/send resolves after queue:cancelled', async () => {
     const sessionId = 'session-queue-cancel-before-http';
     let resolveSend!: (response: Response) => void;
