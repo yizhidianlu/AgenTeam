@@ -152,7 +152,7 @@ function TeamBoardContent({
     list,
     expanded,
     sessionId,
-    active.map(row => row.employee.id),
+    active.map((row) => row.employee.id),
     ...rows.map(({ employee, session, status }) => [
       employee.id,
       isLeaderEmployee(employee),
@@ -229,12 +229,10 @@ function TeamBoardContent({
     const narrow = room && wide && !leader;
     const label = t(`${key}.status.${status}`, { count });
     const preview = publicText(session?.lastMessagePreview);
+    const tone = poses[status].tone;
+    const textTone = current ? (tone === 'ink-muted' ? 'ink-secondary' : 'ink') : tone;
     const stamp = (
-      <time
-        className={`text-xs tabular-nums ${current ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink-muted)]'}`}
-      >
-        {formatTime(time, now)}
-      </time>
+      <time className="text-xs tabular-nums text-[var(--ink-secondary)]">{formatTime(time, now)}</time>
     );
     const icon = model ? <ModelVendorIcon modelId={model} className="size-[18px] shrink-0" /> : null;
     const pixel = (
@@ -265,7 +263,7 @@ function TeamBoardContent({
         {room ? (
           <span className="relative block w-full overflow-hidden bg-[var(--px-wall)]">
             {pixel}
-            <span className="absolute left-2 top-2">{icon}</span>
+            {icon && <span className="absolute left-2 top-2 rounded bg-white/90">{icon}</span>}
             <span className="absolute right-1 top-1 rounded bg-[var(--px-wall)] px-0.5 leading-4">{stamp}</span>
           </span>
         ) : (
@@ -284,7 +282,16 @@ function TeamBoardContent({
             </span>
             {list && !compact && stamp}
           </span>
-          <span style={{ color: 'var(--' + poses[status].tone + ')' }}>{label}</span>
+          <span style={{ color: 'var(--' + textTone + ')' }}>
+            {current && tone !== 'ink-muted' && (
+              <span
+                aria-hidden
+                className="mr-1 inline-block size-1.5 rounded-full align-middle"
+                style={{ backgroundColor: 'var(--' + tone + ')' }}
+              />
+            )}
+            {label}
+          </span>
           {!compact && preview && (
             <span
               title={preview}
@@ -315,7 +322,7 @@ function TeamBoardContent({
               aria-pressed={list === next}
               aria-label={t(next ? `${key}.listView` : `${key}.deskView`)}
               onClick={() => selectView(next)}
-              className="rounded-md px-1.5 py-1 aria-pressed:bg-[var(--selected-bg)] aria-pressed:text-[var(--ink)]"
+              className="focus-visible:outline-2 focus-visible:outline-[var(--ink)] rounded-md px-1.5 py-1 aria-pressed:bg-[var(--selected-bg)] aria-pressed:text-[var(--ink)]"
             >
               {t(next ? `${key}.list` : `${key}.desks`)}
             </button>
@@ -330,7 +337,7 @@ function TeamBoardContent({
             data-testid="board-decision"
             disabled={!onOpenSession || target === sessionId}
             onClick={() => onOpenSession?.(target, member.name)}
-            className="block w-full mb-2 rounded-xl border border-[var(--line)] p-3 text-left text-sm text-[var(--ink)]"
+            className="focus-visible:outline-2 focus-visible:outline-[var(--ink)] block w-full mb-2 rounded-xl border border-[var(--line)] p-3 text-left text-sm text-[var(--ink)]"
           >
             <span className="flex items-start gap-2 font-medium [overflow-wrap:anywhere]">
               <span aria-hidden className="mt-1.5 size-[7px] shrink-0 rounded-full bg-[var(--error)]" />
@@ -349,7 +356,7 @@ function TeamBoardContent({
             className={
               list
                 ? ''
-                : `grid gap-px overflow-hidden rounded-t-xl bg-[var(--px-trim)] ${wide ? 'grid-cols-3' : 'grid-cols-2'}`
+                : `grid gap-px overflow-hidden rounded-xl border border-[var(--px-trim)] bg-[var(--px-trim)] ${wide ? 'grid-cols-3' : 'grid-cols-2'}`
             }
           >
             {active.map((row) => renderMember(row, false))}
@@ -366,7 +373,7 @@ function TeamBoardContent({
             type="button"
             aria-expanded={expanded}
             onClick={() => setExpanded((value) => !value)}
-            className="block w-full border-t border-[var(--line)] text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+            className="focus-visible:outline-2 focus-visible:outline-[var(--ink)] block w-full border-t border-[var(--line)] text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)]"
           >
             {!list && <TeamBoardPixel kind="tea" guests={history.slice(0, 12).map(personFor)} />}
             <span className="flex items-center justify-between py-3">

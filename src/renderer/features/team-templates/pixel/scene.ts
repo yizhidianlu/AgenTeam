@@ -184,7 +184,7 @@ export function leadSpriteFrame(frame: number): Pixel[] {
 }
 
 export function drawPixels(
-  ctx: CanvasRenderingContext2D,
+  ctx: Pick<CanvasRenderingContext2D, 'fillStyle' | 'fillRect'>,
   pixels: readonly Pixel[],
   ox: number,
   oy: number,
@@ -199,7 +199,7 @@ export function drawPixels(
 }
 
 export function drawSpeechBubble(
-  ctx: CanvasRenderingContext2D,
+  ctx: Pick<CanvasRenderingContext2D, 'fillStyle' | 'fillRect'>,
   x: number,
   y: number,
   p: ScenePalette,

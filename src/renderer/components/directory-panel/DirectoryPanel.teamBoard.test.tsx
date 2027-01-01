@@ -692,4 +692,77 @@ describe('pixel team board', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it.each([
+    ['working', '工作中', 'ink'],
+    ['error', '异常', 'ink'],
+    ['waiting_external', '等外部', 'ink-secondary'],
+  ] as const)('uses accessible selected %s text in rooms and lists', async (status, label, token) => {
+    setCapsules({ 'session-lead': { status, count: 0, matterId: null } });
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    try {
+      await open();
+      for (const view of ['工位视图', '列表视图']) {
+        fireEvent.click(screen.getByRole('button', { name: view }));
+        const selected = card('项目负责人');
+        expect(selected).toHaveAttribute('aria-current', 'true');
+        expect(within(selected).getByText(label).style.color).toBe('var(--' + token + ')');
+        expect(selected.querySelector('time')).toHaveClass('text-[var(--ink-secondary)]');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([1, 1.25, 1.5, 2])('keeps CSS scene geometry and sharp edges at DPR %s', async (ratio) => {
+    const rects: number[][] = [];
+    let scale = 1;
+    const colors = new Set<string>();
+    const context = {
+      setTransform: (value: number) => { scale = value; },
+      fillStyle: '',
+      fillRect(...args: number[]) {
+        colors.add(this.fillStyle);
+        rects.push(args.map(n => n * scale));
+      },
+      clearRect: vi.fn(),
+    };
+    const get = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal('devicePixelRatio', ratio);
+    let show = (_target: Element) => {};
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private cb: IntersectionObserverCallback) {}
+      observe() {
+        show = target => this.cb([{ target, isIntersecting: true } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+    });
+    try {
+      setActivity({ 'session-lead': 'running', 'session-worker': 'running' });
+      await open();
+      function paint(name: string, width: number) {
+        colors.clear();
+        rects.length = 0;
+        const canvas = card(name).querySelector('canvas')!;
+        Object.defineProperty(canvas, 'clientWidth', { value: width, configurable: true });
+        Object.defineProperty(canvas, 'clientHeight', { value: 76, configurable: true });
+        show(canvas);
+        expect(canvas.width).toBe(Math.round(width * ratio));
+        expect(rects.flat().every(Number.isInteger)).toBe(true);
+      }
+      paint('项目负责人', 334);
+      const edge = (n: number) => Math.round(n * ratio);
+      expect.soft(rects).toContainEqual([edge(36), edge(9), edge(125) - edge(36), edge(39) - edge(9)]);
+      expect.soft(rects.some(([, , w]) => w === 60 * ratio)).toBe(true);
+      for (const width of [131, 167]) {
+        paint('开发一号', width);
+        expect.soft(colors.has('#BD6949')).toBe(width > 132);
+      }
+    } finally {
+      get.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

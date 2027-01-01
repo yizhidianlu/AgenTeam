@@ -86,26 +86,30 @@ function draw(canvas: HTMLCanvasElement, scene: Scene, p: ReturnType<typeof pale
   const width = canvas.clientWidth,
     height = canvas.clientHeight;
   if (!width || !height) return;
-  const context = canvas.getContext('2d');
-  if (!context) return;
-  const ctx = context;
+  const target = canvas.getContext('2d');
+  if (!target) return;
+  const context = target;
   const ratio = window.devicePixelRatio || 1;
   const physicalW = Math.round(width * ratio),
     physicalH = Math.round(height * ratio);
   if (canvas.width !== physicalW) canvas.width = physicalW;
   if (canvas.height !== physicalH) canvas.height = physicalH;
-  const scale = Math.max(1, Math.floor(ratio));
-  const w = Math.ceil(physicalW / scale),
-    h = Math.ceil(physicalH / scale);
-  ctx.imageSmoothingEnabled = false;
-  ctx.setTransform(
-    scale,
-    0,
-    0,
-    scale,
-    Math.floor((physicalW - w * scale) / 2),
-    Math.floor((physicalH - h * scale) / 2),
-  );
+  // Layout stays in CSS pixels. Snap shared edges, never widths, so adjacent cells meet
+  // even at fractional Windows scaling. No intermediate bitmap or resampling.
+  const w = width,
+    h = height;
+  context.imageSmoothingEnabled = false;
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  const edge = (value: number) => Math.round(value * ratio);
+  const ctx = {
+    fillStyle: '',
+    fillRect(x: number, y: number, a: number, b: number) {
+      const left = edge(x),
+        top = edge(y);
+      context.fillStyle = this.fillStyle;
+      context.fillRect(left, top, edge(x + a) - left, edge(y + b) - top);
+    },
+  };
   const mid = Math.round(w / 2),
     top = Math.round((h - 76) / 2);
   function px(x: number, y: number, a: number, b: number, c: string) {
@@ -118,7 +122,7 @@ function draw(canvas: HTMLCanvasElement, scene: Scene, p: ReturnType<typeof pale
     px(0, wall, w, 3, p.wallTrim);
     for (let y = wall + 3; y < h; y += 12)
       for (let x = 0; x < w; x += 12) px(x, y, 12, 12, (x + y - wall - 3) % 24 ? p.floorA : p.floorB);
-  } else ctx.clearRect(0, 0, w, h);
+  } else context.clearRect(0, 0, physicalW, physicalH);
 
   function sprite(member: Person, x: number, y: number) {
     const pose = poses[member.status];
@@ -317,6 +321,7 @@ export function usePixelBoard(sceneKey: string) {
       typeof ResizeObserver === 'undefined'
         ? null
         : new ResizeObserver((entries) => {
+            if (disposed) return;
             for (const { target, contentRect } of entries) {
               if (target === panel) setWide(contentRect.width >= 400);
               else if (target instanceof HTMLCanvasElement && visible.has(target)) paint(target);
@@ -339,11 +344,24 @@ export function usePixelBoard(sceneKey: string) {
       attributes: true,
       attributeFilter: ['data-color-scheme', 'data-theme-id', 'class'],
     });
+    let resolution: MediaQueryList | undefined;
+    function watchResolution() {
+      resolution?.removeEventListener?.('change', onResolution);
+      resolution = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
+      resolution?.addEventListener?.('change', onResolution);
+    }
+    function onResolution() {
+      if (disposed) return;
+      watchResolution();
+      refresh();
+    }
+    watchResolution();
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('resize', refresh);
     media?.addEventListener?.('change', sync);
     return () => {
       disposed = true;
+      resolution?.removeEventListener?.('change', onResolution);
       observer?.disconnect();
       resize?.disconnect();
       theme.disconnect();
