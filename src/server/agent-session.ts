@@ -12332,6 +12332,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       }),
       readLayeredSoul(),
     ].filter(Boolean).join('\n\n');
+    const isRunningBackgroundAgent = (agentId?: string) => isBackgroundAgentToolRequest(agentId, {
+      has: taskId => hasQueryBackgroundTask(activeQuery, taskId),
+    });
+    const backgroundCuseDenial = '后台子代理不能执行需要逐次确认的桌面操作，请在前台会话中执行。';
     const commonQueryOptions = {
       ...(configState.currentProviderEnv?.endpointSource ? { abortController: bindingController } : {}),
       enableFileCheckpointing: true,
@@ -13025,7 +13029,17 @@ async function startStreamingSession(preWarm = false): Promise<void> {
               if (!shouldBlockToolInPlanMode(pre.tool_name, effectiveMode, pre.mcp_server?.name)) {
                 const detected = detectCuseInvocation(pre.tool_name, pre.tool_input);
                 if (detected?.requiresExplicitForegroundConfirm) {
-                  const generation = currentScenario.type === 'desktop' ? await readCuseGeneration() : null;
+                  pendingCuse.delete(pre.tool_use_id);
+                  const generation = currentScenario.type === 'desktop' && !isRunningBackgroundAgent(pre.agent_id)
+                    ? await readCuseGeneration() : null;
+                  // task_started can arrive while the host status request is in flight.
+                  if (isRunningBackgroundAgent(pre.agent_id)) {
+                    return { hookSpecificOutput: {
+                      hookEventName: 'PreToolUse' as const,
+                      permissionDecision: 'deny' as const,
+                      permissionDecisionReason: backgroundCuseDenial,
+                    } };
+                  }
                   const ask = generation !== null && !!pre.tool_use_id;
                   if (ask) pendingCuse.set(pre.tool_use_id, { preApprovalGeneration: generation, detected });
                   return { hookSpecificOutput: {
@@ -13112,7 +13126,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         // existing canUseTool card path stays authoritative and unchanged.
         PermissionRequest: [{
           hooks: [
-            async (input: HookInput): Promise<HookJSONOutput> => {
+            async (input: HookInput, toolUseId?: string): Promise<HookJSONOutput> => {
               const permInput = input as PermissionRequestHookInput;
               const agentId = permInput.agent_id;
               const toolName = permInput.tool_name;
@@ -13126,9 +13140,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
               // degrades to passthrough → the SDK's own auto-deny — i.e. it can only
               // fail toward *deny* (safe side), never toward a spurious allow, and at
               // most affects a background agent's very first tool call at startup.
-              const isBackgroundAgent = isBackgroundAgentToolRequest(agentId, {
-                has: taskId => hasQueryBackgroundTask(activeQuery, taskId),
-              });
+              const isBackgroundAgent = isRunningBackgroundAgent(agentId);
               // MCP-enablement recheck for background agents (cross-review #264): the
               // foreground canUseTool path denies tools whose MCP server the user has
               // since disabled (checkMcpToolPermission). The background allow path must
@@ -13136,6 +13148,13 @@ async function startStreamingSession(preWarm = false): Promise<void> {
               // let a background sub-agent reach a now-disabled MCP server. Only applies
               // to confirmed background agents; foreground keeps its own canUseTool check.
               if (isBackgroundAgent) {
+                if (detectCuseInvocation(toolName, permInput.tool_input)?.requiresExplicitForegroundConfirm) {
+                  if (toolUseId) pendingCuse.delete(toolUseId);
+                  return { hookSpecificOutput: {
+                    hookEventName: 'PermissionRequest' as const,
+                    decision: { behavior: 'deny' as const, message: backgroundCuseDenial },
+                  } };
+                }
                 // Connector policy (C3): background agents have no confirmation
                 // UI, so destructive connector tools are denied like headless.
                 const connector = await resolveConnectorToolDecision(toolName, permInput.mcp_server);

@@ -3082,6 +3082,53 @@ it.each(['busy-409', 'fifo-cancel', 'drained-group', 'manual-group'] as const)(
   }
 });
 
+it.each(['fullAgency', 'inherit'] as const)('blocks background cuse before %s grants at both SDK hooks', async mode => {
+  const options = await startSdkContractSession();
+  const { configState } = await import('../builtin-session/config');
+  const { recordQueryBackgroundTask } = await import('../builtin-session/lifecycle');
+  const queryIndex = state.query.mock.calls.findIndex(([call]) => call.options === options);
+  recordQueryBackgroundTask(state.query.mock.results[queryIndex]!.value, 'background-agent', {});
+  const previous = configState.currentBackgroundAgentPermissionMode;
+  const signal = new AbortController().signal;
+  const base = { session_id: agent.getSessionId(), transcript_path: '', cwd: '',
+    agent_id: 'background-agent', tool_name: 'Bash' };
+  const permission = (command: string) => options.hooks!.PermissionRequest![0].hooks[0]({
+    ...base, hook_event_name: 'PermissionRequest', tool_input: { command },
+  }, undefined, { signal });
+  try {
+    configState.currentBackgroundAgentPermissionMode = mode;
+    if (mode === 'inherit') {
+      configState.currentPermissionMode = 'custom';
+      const grant = options.canUseTool!('Bash', { command: 'node --version' }, {
+        signal, toolUseID: 'grant-bash', requestId: 'grant-bash',
+      });
+      const pending = () => agent.getPendingInteractiveRequests().find(row => row.type === 'permission:request');
+      await vi.waitFor(() => expect(pending()).toBeDefined());
+      expect(agent.handlePermissionResponse((pending()!.data as { requestId: string }).requestId, 'always_allow')).toBe(true);
+      await expect(grant).resolves.toMatchObject({ behavior: 'allow' });
+    }
+    await expect(permission('node --version')).resolves.toMatchObject({
+      hookSpecificOutput: { decision: { behavior: 'allow' } },
+    });
+    const host = vi.fn(async () => Response.json({ ok: true, emergencyStopped: false, generation: 1 }));
+    vi.stubEnv('AGENTEAM_MANAGEMENT_PORT', '43123');
+    vi.stubGlobal('fetch', host);
+    for (const command of ['cuse window focus', 'cuse window unknown']) {
+      const pre = await options.hooks!.PreToolUse![0].hooks[0]({
+        ...base, hook_event_name: 'PreToolUse', tool_use_id: 'bg-call', tool_input: { command },
+      }, undefined, { signal });
+      const result = await permission(command);
+      expect.soft(result).toMatchObject({ hookSpecificOutput: { decision: { behavior: 'deny' } } });
+      expect.soft(pre).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+    }
+    expect(host).not.toHaveBeenCalled();
+  } finally {
+    configState.currentBackgroundAgentPermissionMode = previous;
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 it('checks context MCP provenance in foreground, bypass hooks and background grants', async () => {
   const options = await startSdkContractSession();
   const { configState } = await import('../builtin-session/config');
