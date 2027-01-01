@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { provisionTeamFromTemplate } from '../team-templates/templateProvisioner';
 import { i18n } from '@/i18n';
 import { snapshotReviewTeam } from './reviewTeam';
-import { reviewRun, seat } from './peerReviewTestData';
+import { attempt, reviewRun, seat } from './peerReviewTestData';
 import { PeerReviewToggle } from './PeerReviewToggle';
 import { useReviewComposer } from './ReviewComposer';
 import { PeerReviewProgressBar } from './PeerReviewProgressBar';
@@ -415,4 +415,18 @@ it('ignores a late image error after replacement within the same session', async
   });
   render(result.current.panel);
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it.each(['failed', 'interrupted'] as const)('localizes peer review activity errors (%s)', status => {
+  const errorMessage = 'Peer review r1 exceeded inactivity_timeout';
+  const run = reviewRun({ phase: 'round1_running', seats: [
+    seat('one', 'One', { r1: attempt({ status, errorMessage, errorCode: 'inactivity_timeout' }) }),
+    seat('two', 'Two', { r1: attempt({ errorMessage: 'stale exception' }) }),
+  ], synthesis: attempt({ status, errorCode: 'seat_draft_unreadable' }) });
+  const { container } = render(<PeerReviewProgressBar run={run} onCancel={stop} />);
+  fireEvent.click(screen.getByText(/第 1 轮独立初审中/));
+  expect.soft(container.innerHTML).not.toContain('exceeded inactivity_timeout');
+  expect.soft(container.innerHTML).not.toContain('stale exception');
+  expect.soft(container.textContent).toContain('长时间无响应，已超时');
+  expect(container.textContent).toContain('未能读取席位评审稿件');
 });

@@ -1627,6 +1627,20 @@
       "save": "保存"
     },
     "progress": {
+      "errors": {
+        "inactivity_timeout": "长时间无响应，已超时",
+        "hard_timeout": "执行时间过长，已超时",
+        "seat_draft_unreadable": "未能读取席位评审稿件",
+        "seat_metadata_unpublished": "席位会话初始化未完成",
+        "PEER_REVIEW_READONLY_GUARDRAIL_REQUIRED": "未满足只读安全护栏，已中止",
+        "quota_exhausted": "模型额度已耗尽",
+        "safety_filter": "触发内容安全过滤",
+        "host_restarted": "应用重启，评审已中断",
+        "cancelled": "已取消",
+        "communication": "本地通信中断，派发未确认",
+        "seat_failed": "该席位执行失败",
+        "synthesis_failed": "汇总执行失败"
+      },
       "phases": {
         "pending": "准备中",
         "round1_running": "第 1 轮独立初审中",

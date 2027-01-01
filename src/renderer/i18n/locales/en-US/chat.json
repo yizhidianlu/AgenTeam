@@ -1627,6 +1627,20 @@
       "save": "Save"
     },
     "progress": {
+      "errors": {
+        "inactivity_timeout": "Timed out after a long period of inactivity",
+        "hard_timeout": "Execution time limit exceeded",
+        "seat_draft_unreadable": "Could not read the seat’s review draft",
+        "seat_metadata_unpublished": "Seat session did not finish initializing",
+        "PEER_REVIEW_READONLY_GUARDRAIL_REQUIRED": "Stopped because the read-only safeguard was missing",
+        "quota_exhausted": "Model quota exhausted",
+        "safety_filter": "Blocked by the content safety filter",
+        "host_restarted": "App restarted, interrupting the review",
+        "cancelled": "Cancelled",
+        "communication": "Local connection interrupted, dispatch unconfirmed",
+        "seat_failed": "This seat failed",
+        "synthesis_failed": "Synthesis failed"
+      },
       "phases": {
         "pending": "Preparing",
         "round1_running": "Round 1, independent review",
