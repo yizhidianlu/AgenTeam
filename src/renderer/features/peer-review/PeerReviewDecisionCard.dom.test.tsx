@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PeerReviewCardPayload, PeerReviewRun } from '../../../shared/types/peer-review';
 
+import { i18n } from '@/i18n';
 import { attempt, cardPayload, reviewRun, seat } from './peerReviewTestData';
 
 const mocks = vi.hoisted(() => ({
@@ -160,7 +161,7 @@ describe('PeerReviewDecisionCard', () => {
     );
     fireEvent.click(button('细节'));
     expect(screen.getByText('独立初审（未提供他席内容 · 已工具审计）')).toBeInTheDocument();
-    expect(screen.getByText('缺席：Gemini 顾问')).toBeInTheDocument();
+    expect(screen.getByText('缺席：Gemini 顾问 · 该席位执行失败')).toBeInTheDocument();
     expect(screen.getByText('GPT 顾问 疑似接触他席内容，独立性存疑')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('全票');
   });
@@ -429,5 +430,95 @@ describe('PeerReviewDecisionCard', () => {
     Object.defineProperty(panel.children[1], 'offsetTop', { value: 120 });
     fireEvent.click(screen.getAllByRole('button', { name: '理由' })[1]);
     await waitFor(() => expect(panel.scrollTop).toBe(108));
+  });
+
+  it.each([
+    ['cancelled', 'host_restarted', '应用重启，评审已中断'],
+    ['inactivity_timeout', undefined, '长时间无响应，已超时'],
+    ['inbox_deliver_http_503', undefined, '本地通信中断，派发未确认'],
+    ['communication', undefined, '本地通信中断，派发未确认'],
+    ['host_restarted', 'unknown_code', '该席位执行失败'],
+    [undefined, undefined, '该席位执行失败'],
+  ] as const)('localizes absent seat errors for %s / %s', (first, second, reason) => {
+    const diagnostic = 'Host restarted while peer-review seat was in flight';
+    const body = 'HTTP 503 private response';
+    show(
+      {
+        seats: [
+          ...reviewRun().seats,
+          seat('other', '第三席', {
+            r1: attempt({ status: 'failed', errorCode: first, errorMessage: diagnostic }),
+            r2: second
+              ? attempt({ status: 'failed', errorCode: second, errorMessage: body })
+              : undefined,
+          }),
+        ],
+      },
+      { absentSeats: ['other'], consensusTier: 'reduced_panel' },
+    );
+    const card = screen.getByTestId('peer-review-decision-card');
+    expect(card.textContent).not.toContain(diagnostic);
+    expect(card.textContent).not.toContain(body);
+    expect(card).toHaveTextContent('缺席：第三席 · ' + reason);
+  });
+
+  it.each([
+    ['zh-CN', '缺席 1 席 · 2 项待拍板', '缺席 1 席 · 1 项待拍板', '缺席 1 席', '该席位执行失败'],
+    [
+      'en-US',
+      'Absent · 1 · 2 to decide',
+      'Absent · 1 · 1 to decide',
+      'Absent · 1',
+      'This seat failed',
+    ],
+  ])(
+    'tracks remaining decisions independently for absent seats in %s',
+    async (locale, initial, partial, complete, reason) => {
+      await i18n.changeLanguage(locale);
+      try {
+        show(
+          {},
+          {
+            absentSeats: ['other'],
+            consensusTier: 'reduced_panel',
+            dimensions: ['D1', 'D2'].map((dimensionId) => ({
+              ...cardPayload().dimensions[0],
+              dimensionId,
+            })),
+          },
+        );
+        const status = screen.getByRole('status');
+        expect.soft(status.textContent).toBe(initial);
+        pick('1A 文件存储');
+        expect.soft(status.textContent).toBe(partial);
+        pick('2B');
+        expect.soft(status.textContent).toBe(complete);
+        expect(document.body).toHaveTextContent(reason);
+      } finally {
+        await act(async () => {
+          await i18n.changeLanguage('zh-CN');
+        });
+      }
+    },
+  );
+
+  it('uses structured extras when top-level values are invalid', () => {
+    show(
+      {},
+      {
+        headline: '   ',
+        risks: 'invalid' as unknown as PeerReviewCardPayload['risks'],
+        structuredData: { headline: '宿主结论', risks: [{ kind: 'risk', text: '宿主风险' }] },
+      },
+    );
+    expect.soft(screen.queryByText('宿主结论')).toBeInTheDocument();
+    fireEvent.click(button('细节'));
+    fireEvent.click(screen.getByRole('tab', { name: '风险' }));
+    expect(screen.getByRole('tabpanel')).toHaveTextContent('宿主风险');
+  });
+  it('keeps card actions from submitting an enclosing form', () => {
+    show();
+    fireEvent.click(button('细节'));
+    for (const action of document.querySelectorAll('button')) expect(action.type).toBe('button');
   });
 });

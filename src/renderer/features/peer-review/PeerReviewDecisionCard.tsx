@@ -32,6 +32,7 @@ import {
   peerReviewErrorMessage,
   submitPeerReviewDecision,
 } from './peerReviewClient';
+import { formatPeerReviewAttemptError } from './peerReviewErrorMessage';
 import { peerReviewRunStore, usePeerReviewRun } from './peerReviewRunStore';
 
 import './decisionCard.css';
@@ -230,7 +231,9 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
     : failed
       ? t('peerReview.card.inconclusive')
       : absent.length
-        ? t('peerReview.card.missing', { missing: absent.length, progress })
+        ? remaining > 0
+          ? t('peerReview.card.missingPending', { count: absent.length, remaining })
+          : t('peerReview.card.missing', { count: absent.length })
         : model.unanimousPanel
           ? t('peerReview.card.agreed', { count: voters.length })
           : progress;
@@ -316,12 +319,13 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
         {locked &&
           canCommand &&
           (run.decisionState.consumed ? (
-            <button className="q" onClick={startAmending}>
+            <button type="button" className="q" onClick={startAmending}>
               <EditIcon className="size-4" />
               {t('peerReview.card.edit')}
             </button>
           ) : (
             <button
+              type="button"
               className="q"
               disabled={busy}
               onClick={() => void submit('revoke_before_consumption')}
@@ -332,6 +336,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
           ))}
         {amending && (
           <button
+            type="button"
             className="q"
             disabled={busy}
             onClick={() => {
@@ -345,7 +350,12 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
           </button>
         )}
         {!!tabs.length && (
-          <button className="q" aria-expanded={details} onClick={() => toggle(details, setDetails)}>
+          <button
+            type="button"
+            className="q"
+            aria-expanded={details}
+            onClick={() => toggle(details, setDetails)}
+          >
             {t('peerReview.card.details')}
             <ChevronRightIcon className="chev size-4" />
           </button>
@@ -361,11 +371,15 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
           )}
           {absent.map((id) => {
             const seat = run?.seats.find((x) => x.spec.seatId === id);
-            const error = seat?.r2?.errorMessage || seat?.r1.errorMessage;
+            const attempt = seat?.r2?.errorCode ? seat.r2 : seat?.r1;
+            const reason = attempt
+              ? formatPeerReviewAttemptError(attempt, t, 'seat')
+              : t('peerReview.progress.errors.seat_failed');
             return (
               <span key={id}>
                 {t('peerReview.card.absent', { names: seatName(id) })}
-                {error && ' · ' + error}
+                {' · '}
+                {reason}
               </span>
             );
           })}
@@ -418,7 +432,11 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
                 </>
               );
               const why = reasons.includes(d) && (
-                <button className="q s text-xs ml-auto" onClick={() => showReasons(d.id)}>
+                <button
+                  type="button"
+                  className="q s text-xs ml-auto"
+                  onClick={() => showReasons(d.id)}
+                >
                   {t('peerReview.card.reasons')}
                 </button>
               );
@@ -502,6 +520,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
                   )}
                   {foldable ? (
                     <button
+                      type="button"
                       className="ib"
                       aria-label={t(
                         folded ? 'peerReview.card.expand' : 'peerReview.card.collapse',
@@ -532,6 +551,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
         <div className="ft rule">
           {!!recommendations.length && (
             <button
+              type="button"
               className="q ink adopt"
               disabled={busy}
               onClick={() => setPicks({ ...picks, ...Object.fromEntries(recommendations) })}
@@ -548,6 +568,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
             onChange={(e) => setNote(e.target.value)}
           />
           <button
+            type="button"
             className="p"
             disabled={busy || !complete}
             onClick={() => void submit(amending ? 'amend_after_consumption' : 'confirm')}
@@ -567,6 +588,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
           <div className="rail" role="tablist">
             {tabs.map((item) => (
               <button
+                type="button"
                 key={item.id}
                 role="tab"
                 aria-selected={active === item.id}
@@ -636,7 +658,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
             {active === 'originals' && (
               <div className="files">
                 {draftRefs.map((item) => (
-                  <button key={item.draftPath} onClick={() => setDraft(item)}>
+                  <button type="button" key={item.draftPath} onClick={() => setDraft(item)}>
                     <DocumentIcon className="size-4" />
                     {draftLabel(item)}
                   </button>

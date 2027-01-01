@@ -53,10 +53,10 @@ export function DecisionDraft({
     <dialog aria-label={title} ref={ref} className="sheet">
       <header>
         <span className="flex-1">{title}</span>
-        <button disabled={!valid} className="q" onClick={open}>
+        <button type="button" disabled={!valid} className="q" onClick={open}>
           {t('peerReview.card.openFile')}
         </button>
-        <button className="q" onClick={close}>
+        <button type="button" className="q" onClick={close}>
           {t('peerReview.card.close')}
         </button>
       </header>

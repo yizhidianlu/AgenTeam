@@ -160,7 +160,9 @@ export function buildDecisionCardModel(
     .trim()
     .split(/[。！？!?\n]|\.(?=\s|$)/u)[0]
     ?.trim();
-  const risks = list(payload.risks ?? data.risks).flatMap<PeerReviewRiskItem>((item) => {
+  const risks = list(
+    Array.isArray(payload.risks) ? payload.risks : data.risks,
+  ).flatMap<PeerReviewRiskItem>((item) => {
     const risk = (item ?? {}) as Record<string, unknown>;
     const description = text(risk.text);
     return description && (risk.kind === 'risk' || risk.kind === 'unverified')
@@ -169,7 +171,7 @@ export function buildDecisionCardModel(
   });
   return {
     source: payload.source ?? 'native',
-    headline: text(payload.headline ?? data.headline) ?? fallback,
+    headline: text(payload.headline) ?? text(data.headline) ?? fallback,
     risks,
     summaryMarkdown,
     consensus,
