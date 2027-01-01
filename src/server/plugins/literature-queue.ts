@@ -13,6 +13,7 @@
  * - Zero plaintext secrets in job files or SSE progress events.
  */
 
+import { getGlobalLiteratureBrowserManager, type LiteratureBrowserEngineManager } from './literature-browser';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -148,6 +149,7 @@ export class LiteratureJobQueueService {
   private readonly sqlite: LiteratureSqliteStore;
   private readonly ledger: LiteratureLedgerService;
   private readonly rateLimiter: GlobalLiteratureRateLimiter;
+  private readonly browserManager?: LiteratureBrowserEngineManager;
   private readonly executor?: LiteratureItemExecutor;
   private onBroadcast?: LiteratureJobBroadcast;
   private readonly jobs = new Map<string, LiteratureJobRecord>();
@@ -160,6 +162,7 @@ export class LiteratureJobQueueService {
     sqlite?: LiteratureSqliteStore;
     ledger?: LiteratureLedgerService;
     rateLimiter?: GlobalLiteratureRateLimiter;
+    browserManager?: LiteratureBrowserEngineManager;
     executor?: LiteratureItemExecutor;
     onBroadcast?: LiteratureJobBroadcast;
   }) {
@@ -171,6 +174,7 @@ export class LiteratureJobQueueService {
     this.ledger.attachSqliteStore(this.sqlite);
     this.rateLimiter = options?.rateLimiter ?? getGlobalLiteratureRateLimiter();
     this.executor = options?.executor;
+    this.browserManager = options?.browserManager;
     this.onBroadcast = options?.onBroadcast;
     this.reloadFromDisk();
   }
@@ -332,7 +336,7 @@ export class LiteratureJobQueueService {
    * Create a job and immediately split items into parallel lanes:
    * - Direct items -> `queued` (start immediately unless agent-selected > 3 unconfirmed)
    * - Ambiguous items (`candidates.length > 1`) -> `disambiguation_needed`
-   * - Known school-login items -> `login_needed`
+   * - Login hints still pass through the full download pipeline.
    */
   async createJob(input: CreateLiteratureJobInput): Promise<{
     job: LiteratureJobRecord;
@@ -354,9 +358,7 @@ export class LiteratureJobQueueService {
       const isAmbiguous = Array.isArray(raw.candidates) && raw.candidates.length > 1;
       const initialStatus = isAmbiguous
         ? 'disambiguation_needed'
-        : raw.requiresInstitutionLogin
-          ? 'login_needed'
-          : 'queued';
+        : 'queued';
 
       items.push({
         itemId,
@@ -375,12 +377,6 @@ export class LiteratureJobQueueService {
         ...(raw.includeSource ?? input.includeSource ? { includeSource: true } : {}),
         ...(raw.includeSupplements ?? input.includeSupplements ? { includeSupplements: true } : {}),
         status: initialStatus,
-        ...(initialStatus === 'login_needed'
-          ? {
-              failureCode: 'institution_login_needed',
-              failureMessage: getLiteratureFailureDisplay('institution_login_needed').message,
-            }
-          : {}),
         updatedAt: nowIso,
       });
     }
@@ -525,6 +521,8 @@ export class LiteratureJobQueueService {
 
     if (!job.requiresConfirmation && this.executor && job.items.some((it) => it.status === 'queued')) {
       await this.processJob(jobId);
+    } else if (job.status === 'completed') {
+      await this.browserManager?.closeBatch(jobId);
     }
     return {
       job: this.cloneJob(job),
@@ -592,6 +590,8 @@ export class LiteratureJobQueueService {
 
     if (!job.requiresConfirmation && this.executor && job.items.some((it) => it.status === 'queued')) {
       await this.processJob(jobId);
+    } else if (job.status === 'completed') {
+      await this.browserManager?.closeBatch(jobId);
     }
     return {
       job: this.cloneJob(job),
@@ -624,6 +624,7 @@ export class LiteratureJobQueueService {
     if (!job) return null;
     const nowIso = new Date().toISOString();
     job.status = 'cancelled';
+    void this.browserManager?.closeBatch(jobId);
     job.updatedAt = nowIso;
     for (const item of job.items) {
       if (
@@ -752,6 +753,7 @@ export class LiteratureJobQueueService {
       attemptedAt: nowIso,
     });
     this.emitUpdate(job);
+    if (job.status === 'completed') await this.browserManager?.closeBatch(jobId);
 
     return {
       claim,
@@ -857,13 +859,14 @@ export class LiteratureJobQueueService {
             if (outcome.candidates) {
               nextItem.candidates = outcome.candidates.map((c) => ({ ...c, authors: [...c.authors] }));
             }
+            Object.assign(nextItem, { loginUrl: outcome.loginUrl, challengeUrl: outcome.challengeUrl });
             nextItem.status = outcome.status;
             nextItem.localPdfPath = outcome.localPdfPath;
             nextItem.localMdPath = outcome.localMdPath;
             nextItem.quarantinePath = outcome.quarantinePath;
             nextItem.bibKey = outcome.bibKey;
             nextItem.verificationStatus = outcome.verificationStatus;
-            if (outcome.accessState) nextItem.accessState = outcome.accessState;
+            nextItem.accessState = outcome.accessState;
             if (outcome.reviewRequired !== undefined) nextItem.reviewRequired = outcome.reviewRequired;
             if (typeof outcome.supplementsCount === 'number') {
               nextItem.supplementsCount = outcome.supplementsCount;
@@ -909,6 +912,9 @@ export class LiteratureJobQueueService {
         }
         return this.cloneJob(job);
       } finally {
+        if (!job.items.some(item => item.status === 'login_needed')) {
+          await this.browserManager?.closeBatch(jobId);
+        }
         this.runningJobs.delete(jobId);
       }
     })();
@@ -948,6 +954,7 @@ export function getGlobalLiteratureJobQueue(options?: {
       ledger,
       rateLimiter,
       executor,
+      browserManager: getGlobalLiteratureBrowserManager(userDir),
       onBroadcast: options?.onBroadcast,
     });
   } else if (options?.onBroadcast) {

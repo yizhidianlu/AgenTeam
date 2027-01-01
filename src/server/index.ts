@@ -8785,6 +8785,7 @@ async function main() {
       // (Session Sidecars forward statelessly to Global Sidecar without touching local SQLite/config).
       if (pathname.startsWith('/api/plugins/literature')) {
         const literatureResponse = await handleLiteratureRoutes(request, url, {
+          openExternalImpl: async target => (await import('./plugins/literature-routes')).openLiteratureExternal(target),
           broadcast,
           isGlobalExecutor: hasSidecarCapability(sidecarComposition, 'global'),
         });

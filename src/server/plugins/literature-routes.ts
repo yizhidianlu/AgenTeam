@@ -90,6 +90,22 @@ const FORWARD_LOOP_HEADER = 'x-agenteam-literature-forwarded';
 const MAX_FORWARD_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB cap
 const FORWARD_TIMEOUT_MS = 30_000;
 
+export async function openLiteratureExternal(
+  url: string,
+  launch = async (file: string, args: string[]) => {
+    const { execFile } = await import('node:child_process');
+    await new Promise<void>((resolve, reject) => {
+      execFile(file, args, { shell: false, windowsHide: true }, error => error ? reject(error) : resolve());
+    });
+  },
+): Promise<void> {
+  if (process.platform === 'win32') {
+    await launch(join(process.env.SystemRoot || 'C:/Windows', 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]);
+  } else {
+    await launch(process.platform === 'darwin' ? '/usr/bin/open' : '/usr/bin/xdg-open', [url]);
+  }
+}
+
 export interface LiteratureRouteDeps {
   broadcast?: (event: string, data: unknown) => void;
   userDir?: string;
@@ -267,6 +283,7 @@ async function forwardToGlobalSidecar(
 }
 
 interface ScopedQueueCacheEntry {
+  browserManager?: LiteratureBrowserEngineManager;
   queue: LiteratureJobQueueService;
   ledger: LiteratureLedgerService;
   rateLimiter: GlobalLiteratureRateLimiter;
@@ -290,7 +307,7 @@ function resolveRouteJobQueue(
   }
 
   const hasScopedOverride = Boolean(
-    deps.userDir || deps.fetchImpl || deps.ledger || deps.rateLimiter,
+    deps.userDir || deps.fetchImpl || deps.ledger || deps.rateLimiter || deps.browserManager,
   );
   if (hasScopedOverride) {
     const cacheKey = deps.userDir ?? '__default_scoped__';
@@ -299,22 +316,25 @@ function resolveRouteJobQueue(
       !cached ||
       cached.ledger !== ledger ||
       cached.rateLimiter !== rateLimiter ||
+      cached.browserManager !== deps.browserManager ||
       cached.fetchImpl !== deps.fetchImpl
     ) {
       const executor = createProductionLiteratureItemExecutor({
         userDir: deps.userDir,
+        browserManager: deps.browserManager,
         ledger,
         rateLimiter,
         fetchImpl: deps.fetchImpl,
       });
       const queue = new LiteratureJobQueueService({
         userDir: deps.userDir,
+        browserManager: deps.browserManager,
         ledger,
         rateLimiter,
         executor,
         onBroadcast,
       });
-      cached = { queue, ledger, rateLimiter, fetchImpl: deps.fetchImpl };
+      cached = { queue, ledger, rateLimiter, fetchImpl: deps.fetchImpl, browserManager: deps.browserManager };
       scopedJobQueues.set(cacheKey, cached);
     } else {
       cached.queue.setOnBroadcast(onBroadcast);
@@ -787,6 +807,29 @@ export async function handleLiteratureRoutes(
     }
   }
 
+  if (pathname === '/api/plugins/literature/institution/confirm-login' && request.method === 'POST') {
+    try {
+      const body = await request.json() as { schoolId?: string; batchSessionId?: string };
+      const inst = readLiteratureConfigInternal(userDir, { secretVault: deps.secretVault }).config.institution;
+      const schoolId = resolveStableSchoolEntityId(inst?.schoolId || inst?.schoolName);
+      const persistence = inst?.sessionPersistence ?? 'shared';
+      const manager = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      if (resolveStableSchoolEntityId(body.schoolId) !== schoolId ||
+          !await manager.confirmLogin(schoolId, persistence, body.batchSessionId)) {
+        return json({ success: false, error: 'SESSION_NOT_READY' }, 409);
+      }
+      const queue = getJobQueue();
+      if (persistence === 'ephemeral') {
+        if (body.batchSessionId) await queue.resumeJob(body.batchSessionId, { includeLoginNeeded: true, includeRateLimited: false });
+      } else {
+        await queue.notifyInstitutionLoginReady();
+      }
+      return json({ success: true });
+    } catch (error) {
+      return json({ success: false, error: safeErrorMessage(error, userDir) }, 400);
+    }
+  }
+
   // POST /api/plugins/literature/institution/open-login — open visible persistent browser for school login (P2-7)
   if (
     pathname === '/api/plugins/literature/institution/open-login' &&
@@ -808,21 +851,25 @@ export async function handleLiteratureRoutes(
         internal.institution?.schoolName,
       );
       const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      const persistence = body.persistence ?? internal.institution?.sessionPersistence ?? 'shared';
+      const waiting = getJobQueue().listJobs().find(({ job }) =>
+        (!body.batchSessionId || job.jobId === body.batchSessionId) && job.items.some(item => item.status === 'login_needed'));
+      const batchSessionId = persistence === 'ephemeral' ? body.batchSessionId || waiting?.job.jobId : undefined;
+      const pending = waiting?.job.items.find(item => item.status === 'login_needed');
+      const loginUrl = body.loginUrl || pending?.landingUrl || (pending?.doi ? 'https://doi.org/' + pending.doi : undefined);
+      const validated = loginUrl ? await validateExternalBrowserUrlAsync(loginUrl) : undefined;
       const opened = await mgr.openVisibleContext({
         schoolId,
         preferredEngine: internal.preferredBrowserEngine,
-        persistence: body.persistence ?? internal.institution?.sessionPersistence ?? 'shared',
-        batchSessionId: body.batchSessionId,
+        persistence,
+        batchSessionId,
       });
-      if (body.loginUrl) {
-        const validated = await validateExternalBrowserUrlAsync(body.loginUrl);
-        const page = await opened.context.newPage();
-        await page.goto(validated.toString(), { waitUntil: 'domcontentloaded' });
-      }
+      await mgr.openLoginPage(opened, validated);
       return json({
         success: true,
         schoolId,
         engine: opened.engine,
+        batchSessionId,
         profileDir: opened.profileDir,
       });
     } catch (error) {

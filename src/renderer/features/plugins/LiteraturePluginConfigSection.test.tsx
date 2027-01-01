@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  confirm: vi.fn(),
   fetchLiteratureConfig: vi.fn(),
   saveLiteratureConfig: vi.fn(),
   fetchInstitutionSession: vi.fn(),
@@ -14,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   shellOpen: vi.fn(),
   tauri: false,
 }));
+
+vi.mock('@/api/apiFetch', () => ({ apiPostJson: mocks.confirm }));
 
 vi.mock('@/utils/browserMock', () => ({
   isTauriEnvironment: () => mocks.tauri,
@@ -295,9 +298,9 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     expect(screen.queryByRole('button', { name: '登录学校' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /高级/ }));
     const open = screen.getByTestId('literature-open-login-window-btn');
-    expect(open).toBeDisabled();
+    await waitFor(() => expect(open).toBeEnabled());
     fireEvent.click(open);
-    expect(mocks.openInstitutionLogin).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.openInstitutionLogin).toHaveBeenCalledWith(expect.objectContaining({ schoolId: '复旦大学' })));
     expect(mocks.toastError).not.toHaveBeenCalled();
 
     const loginUrl = 'https://webvpn.fudan.edu.cn';
@@ -324,7 +327,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     render(<LiteraturePluginConfigSection />);
     expect(await screen.findByText('已登录')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /高级/ }));
-    expect(screen.getByTestId('literature-open-login-window-btn')).toBeDisabled();
+    expect(screen.getByTestId('literature-open-login-window-btn')).toBeEnabled();
     fireEvent.click(screen.getByTestId('literature-clear-login-btn'));
     expect(await screen.findByText('认证代次 #3')).toBeInTheDocument();
     expect(screen.getByTestId('literature-school-status')).toHaveTextContent('已设置');
@@ -340,7 +343,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     expect(screen.queryByRole('button', { name: '登录学校' })).toBeNull();
   });
 
-  it('L1-14 refreshes the epoch after opening school login', async () => {
+  it('L1-14 checks the epoch only on explicit confirmation', async () => {
     mocks.tauri = true;
     mocks.fetchLiteratureConfig.mockResolvedValueOnce({
       success: true, config: { institution: { schoolId: 'pku', schoolName: '北京大学', webvpnUrl: 'https://webvpn.pku.edu.cn' } },
@@ -354,6 +357,11 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     fireEvent.click(await screen.findByRole('button', { name: /高级/ }));
     expect(await screen.findByText('认证代次 #2')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('literature-open-login-window-btn'));
+    await waitFor(() => expect(mocks.openInstitutionLogin).toHaveBeenCalled());
+    expect(screen.getByTestId('literature-school-status')).not.toHaveTextContent('已登录');
+    mocks.confirm.mockResolvedValueOnce({ success: true });
+    fireEvent.click(screen.getByTestId('literature-confirm-login-btn'));
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledWith('/api/plugins/literature/institution/confirm-login', expect.anything()));
     expect(await screen.findByText('认证代次 #3')).toBeInTheDocument();
     expect(screen.getByTestId('literature-school-status')).toHaveTextContent('已登录');
   });

@@ -3,16 +3,18 @@
  * (Advisory §3.5–§3.7, §3.10 Clean-Room Compliance):
  *
  * - Strictly follows `LITERATURE_FULLTEXT_PIPELINE_ORDER`:
- *   local_cache -> pmc_jats -> open_access -> publisher_tdm -> failure/login classification.
- * - Uses ONLY official open-access APIs (OpenAlex single-DOI lookup without key,
+ *   local_cache -> pmc_jats -> open_access -> publisher_tdm -> institution_access -> failure/login classification.
+ * - Uses official open-access APIs (OpenAlex single-DOI lookup without key,
  *   Crossref, Europe PMC, PubMed/arXiv, Unpaywall only with valid contact email)
  *   and host-side allowlisted TDM proxy (`executeLiteratureProxyRequest`).
- * - Never touches shadow libraries, CAPTCHA bypasses, or browser automation.
+ * - Uses isolated visible browser sessions and stops on challenges or login walls.
  * - Verifies every downloaded PDF via `verifyPdfContent` (tri-state):
  *   `mismatch` is quarantined under `papers/_quarantine/` and NEVER written to the ledger.
  * - Scrubs all configured API keys/tokens from error messages and diagnostics.
  */
 
+import { getGlobalLiteratureBrowserManager, type LiteratureBrowserEngineManager } from './literature-browser';
+import { resolveInstitutionAccessPlan } from './literature-institution';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -72,6 +74,8 @@ import {
 } from './literature-verifier';
 
 export interface LiteratureItemExecutionOutcome {
+  loginUrl?: string;
+  challengeUrl?: string;
   status: 'completed' | 'disambiguation_needed' | 'login_needed' | 'rate_limited' | 'failed';
   localPdfPath?: string;
   localMdPath?: string;
@@ -104,6 +108,7 @@ export type LiteratureItemExecutor = (
 ) => Promise<LiteratureItemExecutionOutcome>;
 
 export interface ProductionLiteratureExecutorOptions {
+  browserManager?: LiteratureBrowserEngineManager;
   userDir?: string;
   ledger?: LiteratureLedgerService;
   rateLimiter?: GlobalLiteratureRateLimiter;
@@ -1083,7 +1088,7 @@ export function createProductionLiteratureItemExecutor(
 
   return async (job: LiteratureJobRecord, item: LiteratureJobItem): Promise<LiteratureItemExecutionOutcome> => {
     await ensureLiteratureSecretsHydrated(userDir);
-    const { config, browserSessionReady } = readLiteratureConfigInternal(userDir);
+    const { config } = readLiteratureConfigInternal(userDir);
     const sqliteStore = config.institution?.sessionPersistence === 'ephemeral' ? undefined : options?.sqlite ?? (userDir ? getLiteratureSqliteStore(userDir) : undefined);
     const schoolEntityId = resolveStableSchoolEntityId(
       config.institution?.schoolId?.trim() || config.institution?.schoolName,
@@ -1673,6 +1678,93 @@ export function createProductionLiteratureItemExecutor(
       }
     }
 
+    // P2-1: Fine-grained (recordKey, entitlementScope, institutionIdentity, authEpoch)
+    // negative cache lookup before landing-page probe so already-known unsubscribed
+    // articles do not re-hit upstream within the same authEpoch (while other journals
+    // of the same publisher remain completely unaffected!).
+    const negRecordKey =
+      (meta.doi ? `doi:${meta.doi}` : '') ||
+      (meta.pmcid ? `pmc:${meta.pmcid}` : '') ||
+      (meta.pmid ? `pmid:${meta.pmid}` : '') ||
+      (meta.arxivId ? `arxiv:${meta.arxivId}` : '') ||
+      (meta.landingUrl ? `url:${meta.landingUrl}` : '');
+    const negScope = `${meta.publisher || 'unknown'}:${(meta.journal || meta.doi || 'default').toLowerCase()}`;
+    const hasInstitutionConfig = Boolean(
+      config.institution?.schoolName
+      || config.institution?.libraryUrl
+      || config.institution?.webvpnUrl
+      || config.institution?.portalUrl
+      || config.institution?.ezproxyPrefix
+      || config.institution?.openUrlResolver,
+    );
+
+    if (!localMdPath && !localPdfPath && sqliteStore && negRecordKey) {
+      const cachedNeg = sqliteStore.getNegativeCache({
+        recordKey: negRecordKey,
+        entitlementScope: negScope,
+        institutionIdentity: schoolEntityId,
+        authEpoch: currentAuthEpoch,
+      });
+      if (cachedNeg?.accessState === 'NOT_ENTITLED' || cachedNeg?.accessState === 'READ_ONLY') {
+        const disp = getLiteratureFailureDisplay('institution_not_subscribed');
+        return {
+          status: 'failed',
+          accessState: cachedNeg.accessState,
+          failureCode: disp.code,
+          failureMessage: scrub(cachedNeg.reason || disp.message),
+          ...pickMetadataFields(meta),
+        };
+      }
+    }
+
+    // Step 3.5. A custom transport must opt into browser I/O independently.
+    if (!localPdfPath && !localMdPath && (meta.doi || meta.landingUrl) && (!usesCustomFetch || options?.browserManager)) {
+      const plan = resolveInstitutionAccessPlan(meta, config);
+      const manager = options?.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
+      for (const candidate of plan.candidates) {
+        if (!candidate.requiresVisibleBrowser || candidate.channel === 'library_portal' || candidate.channel === 'webvpn_portal') continue;
+        const result = await manager.captureInstitutionPdf({
+          schoolId: schoolEntityId,
+          preferredEngine: config.preferredBrowserEngine,
+          persistence: config.institution?.sessionPersistence ?? 'shared',
+          batchSessionId: job.jobId,
+          stagingDir: job.papersDir,
+          expected: meta,
+          url: candidate.url,
+          requiresHumanClick: candidate.requiresHumanClick || !plan.adapter.capabilities.automatedDownload ||
+            (job.items.length > 1 && !plan.adapter.capabilities.bulkDownload),
+          timeoutMs: options?.timeoutMs,
+        }).catch(() => undefined);
+        if (!result || result.reason === 'navigation_failed') continue;
+        const { accessState, challengeUrl, loginUrl } = result;
+        if (result.buffer) {
+          const handled = handleDownloadedPdf(result.buffer, 200, 'application/pdf', {
+            tier: 'institution_access', name: plan.adapter.platformName,
+          });
+          if (handled.kind === 'mismatch') return handled.outcome;
+          if (handled.kind === 'accepted') break;
+        }
+        const metadata = { ...pickMetadataFields(meta), accessState };
+        if (accessState === 'AUTH_REQUIRED' || accessState === 'AUTH_EXPIRED' || accessState === 'CHALLENGE_REQUIRED') {
+          return { ...metadata, status: 'login_needed', failureCode: 'institution_login_needed', challengeUrl, loginUrl };
+        }
+        if (accessState === 'NOT_ENTITLED' || accessState === 'READ_ONLY') {
+          sqliteStore?.recordNegativeCache({
+            recordKey: negRecordKey, entitlementScope: negScope, institutionIdentity: schoolEntityId,
+            authEpoch: currentAuthEpoch, accessState,
+          });
+          return { ...metadata, status: 'failed', failureCode: 'institution_not_subscribed' };
+        }
+        if (accessState === 'RATE_LIMITED') {
+          return { ...metadata, status: 'rate_limited', failureCode: 'publisher_rate_limited' };
+        }
+        return {
+          ...metadata, status: 'failed', failureMessage: result.reason ?? 'verification_failed',
+          ...(result.reason === 'pdf_invalid' ? { failureCode: 'content_mismatch' as const } : {}),
+        };
+      }
+    }
+
     // Step 4: Optional supplements & arXiv e-print source archival, then persist to ledger
     if (localPdfPath || localMdPath) {
       const archivedSupplements: LiteratureSupplementRecord[] = [
@@ -1819,45 +1911,6 @@ export function createProductionLiteratureItemExecutor(
       };
     }
 
-    // P2-1: Fine-grained (recordKey, entitlementScope, institutionIdentity, authEpoch)
-    // negative cache lookup before landing-page probe so already-known unsubscribed
-    // articles do not re-hit upstream within the same authEpoch (while other journals
-    // of the same publisher remain completely unaffected!).
-    const negRecordKey =
-      (meta.doi ? `doi:${meta.doi}` : '') ||
-      (meta.pmcid ? `pmc:${meta.pmcid}` : '') ||
-      (meta.pmid ? `pmid:${meta.pmid}` : '') ||
-      (meta.arxivId ? `arxiv:${meta.arxivId}` : '') ||
-      (meta.landingUrl ? `url:${meta.landingUrl}` : '');
-    const negScope = `${meta.publisher || 'unknown'}:${(meta.journal || meta.doi || 'default').toLowerCase()}`;
-    const hasInstitutionConfig = Boolean(
-      config.institution?.schoolName
-      || config.institution?.libraryUrl
-      || config.institution?.webvpnUrl
-      || config.institution?.portalUrl
-      || config.institution?.ezproxyPrefix
-      || config.institution?.openUrlResolver,
-    );
-
-    if (sqliteStore && hasInstitutionConfig && negRecordKey) {
-      const cachedNeg = sqliteStore.getNegativeCache({
-        recordKey: negRecordKey,
-        entitlementScope: negScope,
-        institutionIdentity: schoolEntityId,
-        authEpoch: currentAuthEpoch,
-      });
-      if (cachedNeg?.accessState === 'NOT_ENTITLED' || cachedNeg?.accessState === 'READ_ONLY') {
-        const disp = getLiteratureFailureDisplay('institution_not_subscribed');
-        return {
-          status: 'failed',
-          accessState: cachedNeg.accessState,
-          failureCode: disp.code,
-          failureMessage: scrub(cachedNeg.reason || disp.message),
-          ...pickMetadataFields(meta),
-        };
-      }
-    }
-
     // Step 5: If no fulltext acquired yet and landingUrl exists, probe landingUrl once to distinguish paywall/login vs 429 vs offline
     if (meta.landingUrl && lastHttpStatus === undefined && !sawNetworkError) {
       try {
@@ -1896,7 +1949,7 @@ export function createProductionLiteratureItemExecutor(
       httpStatus: lastHttpStatus,
       responseText: lastResponseText,
       institutionConfigured: hasInstitutionConfig,
-      institutionLoggedIn: hasInstitutionConfig && browserSessionReady,
+      institutionLoggedIn: false,
     });
 
     // Bare HTTP failures cannot establish entitlement in an authenticated browser.
