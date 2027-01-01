@@ -10,7 +10,7 @@ import type {
   PeerReviewSeatSpec,
   PeerReviewSinkRequest,
 } from '../../shared/types/peer-review';
-import { PeerReviewOrchestrator, type SeatTurnRunner } from './orchestrator';
+import { PeerReviewOrchestrator, resolvePeerReviewDraftPath, type SeatTurnRunner } from './orchestrator';
 import { writeEmployees } from '../employees/employee-store';
 import {
   buildRound2AnonymousPrompt,
@@ -433,6 +433,97 @@ describe('PeerReviewOrchestrator full pipeline, anti-injection, timeouts & fence
     });
     expect(r2.anonymousLabels).toEqual(['方案甲', '方案乙']);
     expect(r2.prompt).toContain('<peer-draft-BND42 id="方案甲" trust="untrusted-data">');
+  });
+
+  it('rejects escaped and empty relative paths', () => {
+    expect(resolvePeerReviewDraftPath('../outside.md', scratchHome)).toBeNull();
+    expect(resolvePeerReviewDraftPath(' ', scratchHome)).toBeNull();
+  });
+
+  it('cancels a dispatch even before Rust registers its session', async () => {
+    const { client } = createInMemoryRustClient();
+    const abort = vi.fn();
+    const dispatched = Promise.withResolvers<string>();
+    client.updateSeatState = async id => client.getRun(id);
+    const orch = new PeerReviewOrchestrator(client, async input => {
+      await input.callbacks.onDispatched('unregistered');
+      dispatched.resolve(input.runId);
+      await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve()));
+      return { status: 'cancelled' };
+    }, abort);
+    const pending = orch.startAndExecuteRun({ request: { callerSessionId: 'caller', idempotencyKey: 'cancel',
+      roundMode: 'one_round', seats: [SEAT_A] }, contextPacket: 'question', advisoryTeamWorkspacePath: teamWs,
+      synthesizerSeat: SYNTH_SEAT, homeDir: scratchHome });
+    const result = await orch.cancelRun(await dispatched.promise);
+    await pending;
+    expect(result.inFlightRunSessionIds).toEqual([]);
+    expect(abort).toHaveBeenCalledWith('unregistered');
+  });
+
+  it.each(['full', 'blank', 'missing'])('reads relative artifacts across R2 and cold synthesis (%s)', async mode => {
+    const { client, sinkCalls } = createInMemoryRustClient();
+    const prompts: string[] = [];
+    const base = mkdtempSync(join(scratchHome, 'artifacts-'));
+    expect(base).not.toBe(process.cwd());
+    const original = client.getRun.bind(client);
+    client.getRun = async id => {
+      const run = await original(id);
+      for (const seat of run.seats) {
+        for (const round of ['r1', 'r2'] as const) {
+          const state = seat[round];
+          if (state?.status !== 'succeeded') continue;
+          const dir = join('peer-reviews', 'artifacts', id);
+          mkdirSync(join(base, dir), { recursive: true });
+          state.draftPath = join(dir, round + seat.spec.seatId + '.md');
+          if (mode !== 'missing') writeFileSync(join(base, state.draftPath),
+            mode === 'blank' ? '  ' : (round + seat.spec.seatId).repeat(300));
+        }
+      }
+      return run;
+    };
+    const advance = client.advanceRun.bind(client);
+    client.advanceRun = async (id, req) => {
+      await advance(id, req);
+      return client.getRun(id);
+    };
+    const runner: SeatTurnRunner = async input => {
+      if (input.target !== 'r1') prompts.push(input.prompt);
+      return { status: 'succeeded', rawContent: input.target === 'synthesis' ? 'report' : '' };
+    };
+    const opts = { contextPacket: 'question', advisoryTeamWorkspacePath: teamWs,
+      synthesizerSeat: SYNTH_SEAT, homeDir: scratchHome };
+    const make = () => new PeerReviewOrchestrator(client, runner, undefined, undefined, base);
+    const run = await make().startAndExecuteRun({ ...opts, request: {
+      callerSessionId: 'caller', idempotencyKey: 'disk', roundMode: 'two_round', seats: [SEAT_A, SEAT_B],
+    } });
+    if (mode !== 'full') {
+      expect(prompts).toHaveLength(0);
+      expect(run.phase).toBe('wait_for_user');
+      expect(sinkCalls.at(-1)?.req.errorCode).toBe('seat_draft_unreadable');
+      return;
+    }
+    for (const seat of [SEAT_A, SEAT_B]) expect(prompts[0]).toContain(('r1' + seat.seatId).repeat(300));
+    for (const seat of [SEAT_A, SEAT_B]) expect(prompts[2]).toContain(('r2' + seat.seatId).repeat(300));
+    prompts.length = 0;
+    await make().resumeRun({ ...opts, runId: run.runId, mode: 'continue_synthesis' });
+    for (const seat of [SEAT_A, SEAT_B]) expect(prompts[0]).toContain(('r2' + seat.seatId).repeat(300));
+  });
+
+  it.each(['hard_timeout', 'inactivity_timeout'])('aborts dispatched session on %s', async reason => {
+    const { client } = createInMemoryRustClient();
+    const abort = vi.fn();
+    const orch = new PeerReviewOrchestrator(client, async input => {
+      await input.callbacks.onDispatched('remote');
+      await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve()));
+      return { status: 'cancelled' };
+    }, abort);
+    const run = await orch.startAndExecuteRun({ request: { callerSessionId: 'caller', idempotencyKey: 'timeout',
+      roundMode: 'one_round', seats: [SEAT_A], policy: {
+        inactivityTimeoutMs: reason === 'hard_timeout' ? 5000 : 30,
+        round1HardTimeoutMs: reason === 'hard_timeout' ? 30 : 5000,
+      } }, contextPacket: 'question', advisoryTeamWorkspacePath: teamWs, synthesizerSeat: SYNTH_SEAT, homeDir: scratchHome });
+    expect(run.seats[0].r1.errorCode).toBe(reason);
+    expect(abort).toHaveBeenCalledWith('remote');
   });
 
   it('enforces inactivity timeout vs activity lease renewal and cascades cancel + fence rejection', async () => {

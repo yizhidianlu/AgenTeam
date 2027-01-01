@@ -160,6 +160,8 @@ export async function handlePeerReviewRoute(
           selectedSeatEmployeeIds: [...normalizedRequest.seats.map(s => s.employeeId), body.synthesizerSeat.employeeId],
         }, body.advisoryTeamWorkspacePath, deps);
       }
+      normalizedRequest.synthesizerEmployeeId = normalizedRequest.synthesizerEmployeeId?.trim()
+        || body.synthesizerSeat?.employeeId?.trim() || undefined;
       const created = await deps.rustClient.createOrGetRun(normalizedRequest).catch(async error => {
         if (snapshot) {
           // A transport error can hide a successful commit. Only collect after confirming absence.

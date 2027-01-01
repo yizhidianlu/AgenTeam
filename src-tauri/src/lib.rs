@@ -1223,6 +1223,7 @@ pub fn run() {
             matter::ipc::cmd_matter_snooze,
             matter::ipc::cmd_matter_create_watcher,
             peer_review::cmd_peer_review_get_run,
+            peer_review::cmd_peer_review_list_active_runs,
             peer_review::cmd_peer_review_list_session_runs,
             peer_review::cmd_peer_review_cancel_run,
             peer_review::cmd_peer_review_submit_decision,

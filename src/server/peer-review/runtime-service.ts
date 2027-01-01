@@ -14,6 +14,7 @@ import { getSessionEngine, stopActiveTurn } from '../session-engine/selector';
 import {
   activateSessionTranscript,
   getActiveSessionTranscript,
+  releaseSessionTranscriptForBinding,
   getSessionMetadata,
   saveSessionMetadata,
   updateSessionMetadata,
@@ -28,6 +29,7 @@ import { createMaterializedSessionMetadata } from '../utils/session-materializat
 import { formatPeerReviewImSummary } from './im-adapter';
 import {
   PeerReviewOrchestrator,
+  resolvePeerReviewDraftPath,
   type DecisionDispatchHandler,
   type SeatTurnExecutionResult,
   type SeatTurnRunner,
@@ -207,7 +209,7 @@ export interface PeerReviewSeatRunnerDeps extends InboxDeliverDeps {
 }
 
 function defaultProbeSessionActivityToken(sessionId: string, dataDir?: string): string | null {
-  const active = getActiveSessionTranscript(sessionId);
+  const active = getCurrentSidecarSessionId() === sessionId && getActiveSessionTranscript(sessionId);
   if (active) {
     return `live:${active.writer.status.liveRevision}`;
   }
@@ -215,6 +217,7 @@ function defaultProbeSessionActivityToken(sessionId: string, dataDir?: string): 
   const candidates = [
     join(baseDir, 'sessions-v2', `${sessionId}.jsonl`),
     join(baseDir, 'sessions', `${sessionId}.json`),
+    join(baseDir, 'sessions', `${sessionId}.jsonl`),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -315,9 +318,15 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
 
     // The target Sidecar authorizes against sessions.json, not this process's V2 projection.
     const transcript = getActiveSessionTranscript(runSessionId);
-    if (transcript && !await transcript.writer.flush()) {
+    const published = !transcript || await transcript.writer.flush();
+    if (runSessionId !== getCurrentSidecarSessionId()) {
+      await releaseSessionTranscriptForBinding(runSessionId);
+    }
+    if (!published) {
       return { status: 'failed', runSessionId, failedBeforeDispatch: true, errorCode: 'seat_metadata_unpublished' };
     }
+
+    if (input.signal.aborted) return { status: 'cancelled', runSessionId };
 
     // Remove any stale staging artifact for this (runId, target, attempt) before dispatch
     const stagingPath = captureOnly
@@ -428,9 +437,10 @@ export function createPeerReviewSeatRunner(deps: PeerReviewSeatRunnerDeps): Seat
 
             if (TERMINAL_ATTEMPT_STATUSES.has(attemptState.status)) {
               let rawContent: string | undefined;
-              if (attemptState.draftPath && existsSync(attemptState.draftPath)) {
+              const draftPath = resolvePeerReviewDraftPath(attemptState.draftPath, deps.dataDir);
+              if (draftPath && existsSync(draftPath)) {
                 try {
-                  rawContent = readFileSync(attemptState.draftPath, 'utf8');
+                  rawContent = readFileSync(draftPath, 'utf8');
                 } catch {
                   // Best-effort draft read for R2 / Synthesis context assembly
                 }
@@ -582,14 +592,17 @@ export function createPeerReviewDecisionDispatcher(
   };
 }
 
-async function abortPeerReviewSession(runSessionId: string): Promise<void> {
+async function abortPeerReviewSession(runSessionId: string, client: PeerReviewRustClient): Promise<void> {
   const currentSid = getCurrentSidecarSessionId();
   if (currentSid && currentSid === runSessionId) {
     await stopActiveTurn().catch(() => undefined);
+  } else {
+    await client.abortSession?.(runSessionId).catch(error => console.warn('[peer-review] abort failed', error));
   }
   await updateSessionMetadata(runSessionId, { peerReviewRunContext: undefined }).catch(
     () => undefined,
   );
+  if (currentSid !== runSessionId) await releaseSessionTranscriptForBinding(runSessionId).catch(() => undefined);
 }
 
 export function getPeerReviewRouteDeps(): PeerReviewRouteDeps {
@@ -602,7 +615,7 @@ export function getPeerReviewRouteDeps(): PeerReviewRouteDeps {
     const orchestrator = new PeerReviewOrchestrator(
       rustClient,
       seatRunner,
-      abortPeerReviewSession,
+      sid => abortPeerReviewSession(sid, rustClient),
       {
         onCardUpdated: async (run, opts) => {
           await persistPeerReviewCardToMainSession(run, {

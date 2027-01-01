@@ -42,6 +42,7 @@ pub fn broadcast_changed(run: &PeerReviewRun) {
             json!({
                 "runId": run.run_id,
                 "callerSessionId": run.caller_session_id,
+                "teamId": run.team_id,
                 "phase": run.phase,
                 "revision": run.revision,
                 "fence": run.fence,
@@ -58,6 +59,14 @@ fn format_ipc_error(err: PeerReviewError) -> String {
 pub(crate) async fn cmd_peer_review_get_run(run_id: String) -> Result<PeerReviewRun, String> {
     let store = global_store().map_err(format_ipc_error)?;
     store.get_run(&run_id).map_err(format_ipc_error)
+}
+
+#[tauri::command]
+pub(crate) async fn cmd_peer_review_list_active_runs() -> Result<Vec<PeerReviewRun>, String> {
+    global_store()
+        .map_err(format_ipc_error)?
+        .list_active_runs()
+        .map_err(format_ipc_error)
 }
 
 #[tauri::command]

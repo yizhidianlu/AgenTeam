@@ -50,6 +50,7 @@ fn create_request(
         input_snapshot_id: None,
         input_snapshot_digest: None,
         input_snapshot_summary: None,
+        synthesizer_employee_id: None,
         team_id: Some("advisory-team".to_owned()),
         round_mode: mode,
         policy: None,
@@ -59,6 +60,55 @@ fn create_request(
             .map(|(i, id)| sample_seat(id, &format!("emp-{i}")))
             .collect(),
     }
+}
+
+#[test]
+fn chair_survives_create_and_legacy_json() {
+    let temp = tempfile::tempdir().unwrap();
+    assert_isolated_temp_dir(temp.path());
+    let store = PeerReviewStore::open(temp.path()).unwrap();
+    let mut req = serde_json::to_value(create_request(
+        "caller",
+        "chair",
+        PeerReviewRoundMode::OneRound,
+        &["a"],
+    ))
+    .unwrap();
+    req["synthesizerEmployeeId"] = json!(" chair ");
+    let result = store
+        .create_or_get_run(serde_json::from_value(req).unwrap())
+        .unwrap();
+    let second = store
+        .create_or_get_run(create_request(
+            "caller",
+            "other",
+            PeerReviewRoundMode::OneRound,
+            &["a"],
+        ))
+        .unwrap();
+    let mut expected = [result.run.clone(), second.run.clone()];
+    expected.sort_by_key(|r| (std::cmp::Reverse(r.updated_at_ms), r.run_id.clone()));
+    let ids = || {
+        store
+            .list_active_runs()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), expected.map(|r| r.run_id));
+    store.cancel_run(&second.run.run_id, None).unwrap();
+    assert_eq!(ids(), vec![result.run.run_id.clone()]);
+    drop(store);
+    let reopened = PeerReviewStore::open(temp.path()).unwrap();
+    assert!(reopened.list_active_runs().unwrap().is_empty());
+    let mut value = serde_json::to_value(reopened.get_run(&result.run.run_id).unwrap()).unwrap();
+    assert_eq!(value["synthesizerEmployeeId"], "chair");
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("synthesizerEmployeeId");
+    serde_json::from_value::<PeerReviewRun>(value).unwrap();
 }
 
 // 1. Entry idempotency + random assembly_nonce / ballot_nonce generation.
@@ -1279,6 +1329,46 @@ async fn http_management_routes_enforce_internal_token_and_safe_run_id() {
     assert_eq!(body["ok"], true);
     assert_eq!(body["created"], true);
     let run_id = body["run"]["runId"].as_str().unwrap().to_owned();
+
+    fs::write(
+        temp.path().join("sessions.json"),
+        json!([
+            {"id":"seat-http","origin":{"surface":"peer_review"},"hidden":true},
+            {"id":"sess-http","origin":{"surface":"peer_review"},"hidden":true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let base = format!("http://127.0.0.1:{port}/api/internal/peer-review/sessions");
+    let denied = client
+        .post(format!("{base}/seat-http/abort"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 401);
+    for (id, status) in [
+        ("sess-http", 403),
+        ("ordinary", 403),
+        ("bad.id", 400),
+        ("seat-http", 200),
+    ] {
+        let response = client
+            .post(format!("{base}/{id}/abort"))
+            .header(crate::external_cli::INTERNAL_TOKEN_HEADER, token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let body: serde_json::Value = response.json().await.unwrap();
+        if status == 403 {
+            assert_eq!(body["code"], "not_peer_review_session");
+        } else if status == 400 {
+            assert_eq!(body["code"], "invalid_id");
+        } else {
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["aborted"], false);
+        }
+    }
 
     // GET existing run with valid token -> 200 OK.
     let fetched = client
