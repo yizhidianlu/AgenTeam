@@ -444,7 +444,7 @@
       "maxReached": "已达最大执行次数"
     },
     "statusBar": {
-      "draftTitle": "定时模式",
+      "draftTitle": "待发送定时任务",
       "goalDraftTitle": "目标模式",
       "stoppedTitle": "定时任务已停止",
       "loopExecutingTitle": "目标执行中",
@@ -459,7 +459,7 @@
       "goalTerminalSummary": "总耗时 {{duration}} · 总消耗 {{tokens}} tokens",
       "legacyLoopSchedule": "旧版循环",
       "goalEditTitle": "编辑目标",
-      "scheduleOnce": "{{time}} 执行一次",
+      "scheduleOnce": "{{time}} 单次",
       "scheduleEvery": "每 {{interval}} 执行一次",
       "roundExecuting": "第 {{count}} 轮执行中",
       "roundRunning": "第 {{count}} 轮",
@@ -477,7 +477,24 @@
       "pauseGoalFailed": "目标已暂停，但当前响应未确认停止，请再次点击停止。",
       "dismissStoppedTitle": "关闭并恢复任务内容到输入框",
       "dismissGoalTitle": "关闭目标状态",
-      "stopButton": "停止"
+      "stopButton": "停止",
+      "days_one": "{{count}}天",
+      "days_other": "{{count}}天",
+      "hours_one": "{{count}}小时",
+      "hours_other": "{{count}}小时",
+      "remaining": "{{days}}{{extra}}后",
+      "view": "查看",
+      "edit": "编辑任务",
+      "details": "查看详情",
+      "close": "关闭",
+      "rule": "触发规则",
+      "delivery": "结果推送",
+      "here": "当前对话",
+      "desktop": "桌面通知已开启",
+      "off": "桌面通知已关闭",
+      "im": "即时消息",
+      "active": "执行中",
+      "hint": "发送消息后自动启用"
     },
     "settingsModal": {
       "title": "自动化任务",

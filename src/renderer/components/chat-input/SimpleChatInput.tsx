@@ -191,7 +191,9 @@ function ComposerFrame({ header, hasStatusBar, children }: {
   );
 }
 
-const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputProps>(function SimpleChatInput({
+const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputProps & {
+  onCronOpen?: (editing: boolean, stopped: boolean) => void;
+}>(function SimpleChatInput({
   value: externalValue,
   onChange: _externalOnChange,
   onSend,
@@ -249,6 +251,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onGoalDraftSettings,
   onGoalDraftCancel,
   onCronStop,
+  onCronOpen,
   onCronDismissStopped,
   onGoalEdit,
   onGoalResume,
@@ -1982,6 +1985,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         {activeCronTask && (
           <CronTaskStatusBar
             mode={cronIsExecuting ? 'executing' : 'running'}
+            task={activeCronTask}
+            onOpen={editing => onCronOpen?.(editing, false)}
             intervalMinutes={activeCronTask.intervalMinutes}
             schedule={activeCronTask.schedule}
             executionCount={activeCronTask.executionCount}
@@ -1994,6 +1999,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         {visibleStoppedCronTask && (
           <CronTaskStatusBar
             mode="stopped"
+            task={visibleStoppedCronTask}
+            onOpen={editing => onCronOpen?.(editing, true)}
             intervalMinutes={visibleStoppedCronTask.intervalMinutes}
             schedule={visibleStoppedCronTask.schedule}
             executionCount={visibleStoppedCronTask.executionCount}

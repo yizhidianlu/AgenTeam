@@ -1,3 +1,4 @@
+import { i18n } from '@/i18n';
 import { cronLabel } from '@/features/task-center/automationDisplay';
 import type { TFunction } from 'i18next';
 
@@ -71,7 +72,10 @@ export function formatCronScheduleForStatusBar(
   if (schedule) {
     switch (schedule.kind) {
       case 'at':
-        return t('cron.statusBar.scheduleOnce', { time: new Date(schedule.at).toLocaleString(locale) });
+        return t('cron.statusBar.scheduleOnce', { time: new Date(schedule.at).toLocaleString(locale, {
+          year: new Date(schedule.at).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+          month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+        }) });
       case 'every':
         return t('cron.statusBar.scheduleEvery', { interval: formatCronIntervalLabel(schedule.minutes, t) });
       case 'cron':
@@ -94,6 +98,7 @@ export function formatCronCountdown(
   nextExecutionAt: string | null | undefined,
   now: number,
   t: TaskT,
+  compact = false,
 ): string | null {
   if (!nextExecutionAt) return null;
   const target = new Date(nextExecutionAt).getTime();
@@ -105,9 +110,13 @@ export function formatCronCountdown(
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
-  const time = hours > 0
-    ? `${hours}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`
-    : `${minutes}:${seconds.toString().padStart(2, '0')}`;
+  if (hours >= 24) {
+    const days = t('cron.statusBar.days', { count: Math.floor(hours / 24) });
+    const extra = !compact && hours % 24 ? t('cron.statusBar.hours', { count: hours % 24 }) : '';
+    return t('cron.statusBar.remaining', { days, extra });
+  }
+  const time = (hours ? [hours, minutes, seconds] : [minutes, seconds])
+    .map(value => String(value).padStart(2, '0')).join(':');
   return t('cron.nextExecution.nextCountdown', { time });
 }
 
@@ -154,4 +163,29 @@ export function formatApproxFutureDistance(dateTime: string, t: TaskT): string {
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return t('cron.interval.hour', { count: hrs });
   return t('cron.interval.day', { count: Math.floor(hrs / 24) });
+}
+
+function tidy(text: string) {
+  return text.replace(/\s{2,}/g, ' ').replace(/\s+([，。！？；：])/g, '$1').trim();
+}
+
+function cleanCronLines(text: string) {
+  return text
+    .replace(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi, ' ')
+    .replace(/(?<![\d*/,-])(?:[\d*/,-]+[ \t]+){4}[\d*/,-]+/g, ' ')
+    .replace(/(?:[a-z]:[\\/]|workspace[\\/]|\\\\|(?<![a-z0-9])\/)[^\s，。！？；：]+/gi, ' ')
+    .replace(/^(?:\s*(?:(?:请严格按以下步骤执行|系统指令)[:：]|(?:\d+\.|-)\s+))+/gm, '');
+}
+
+export function cleanCronGoal(text: string) {
+  return tidy(cleanCronLines(text));
+}
+
+export function resolveCronDisplayTitle(task: {name?: string; prompt?: string}, maxChars = 24) {
+  const name = cleanCronGoal(task.name ?? '');
+  if (name) return name;
+  const first = tidy(cleanCronLines(task.prompt ?? '').trim().split(/[。！？；\n]/)[0]);
+  const chars = Array.from(first);
+  if (chars.length > maxChars) return chars.slice(0, maxChars).join('').replace(/[，、：,\s]+$/, '') + '…';
+  return first || i18n.t('task:cron.untitledTask');
 }

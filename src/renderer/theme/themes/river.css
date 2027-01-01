@@ -69,6 +69,8 @@ html[data-theme-id='river'][data-color-scheme='light'] {
   --on-accent: #ffffff;
   --heartbeat: #9b0033;
   --heartbeat-bg: #f8e2e8;
+  --cron-bar-accent-ink: #9e3838;
+  --cron-bar-muted-ink: #574e4e;
   --heartbeat-border: rgb(155 0 51 / 0.24);
   --success: #1a7a5e;
   --success-bg: #e0f3ec;
@@ -241,6 +243,8 @@ html[data-theme-id='river'][data-color-scheme='dark'] {
   --on-accent: #0c111d;
   --heartbeat: #e07482;
   --heartbeat-bg: rgb(224 116 130 / 0.16);
+  --cron-bar-accent-ink: #f58e8e;
+  --cron-bar-muted-ink: #c2b6b6;
   --heartbeat-border: rgb(224 116 130 / 0.24);
   --success: #4bb3a1;
   --success-bg: rgb(75 179 161 / 0.16);
