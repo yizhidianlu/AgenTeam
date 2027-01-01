@@ -263,7 +263,12 @@ function TeamBoardContent({
         {room ? (
           <span className="relative block w-full overflow-hidden bg-[var(--px-wall)]">
             {pixel}
-            {icon && <span className="absolute left-2 top-2 rounded bg-white/90">{icon}</span>}
+            {icon && (
+              // Qwen's fixed deep blue needs a light surface even in dark mode.
+              <span className="absolute left-2 top-2 rounded bg-[var(--paper-elevated)] ring-1 ring-[var(--line)] dark:has-[[data-vendor=qwen]]:bg-[var(--ink)]">
+                {icon}
+              </span>
+            )}
             <span className="absolute right-1 top-1 rounded bg-[var(--px-wall)] px-0.5 leading-4">{stamp}</span>
           </span>
         ) : (

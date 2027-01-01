@@ -485,6 +485,20 @@ describe('pixel team board', () => {
     return screen.getByTestId('team-board');
   }
 
+  it.each(['openai', 'qwen'])('uses a theme-aware room badge for %s', async (vendor) => {
+    setActivity({ 'session-worker': 'running' });
+    mocks.sessions['session-worker'] = {
+      id: 'session-worker',
+      model: vendor === 'openai' ? 'gpt-6.3-astra' : 'qwen3',
+      lastActiveAt: new Date().toISOString(),
+    };
+    await open();
+    const badge = card('开发一号').querySelector(`[data-vendor="${vendor}"]`)?.parentElement;
+    expect(badge).toHaveClass('bg-[var(--paper-elevated)]');
+    expect(badge?.className).not.toContain('bg-white');
+    if (vendor === 'qwen') expect(badge).toHaveClass('dark:has-[[data-vendor=qwen]]:bg-[var(--ink)]');
+  });
+
   it('keeps the template alert by default and suppresses it on the board', () => {
     const badge = (pixels: ReturnType<typeof characterFrame>) => pixels.some((pixel) => pixel[4] === '#D86363');
     expect(badge(characterFrame('other', 'failed'))).toBe(true);
