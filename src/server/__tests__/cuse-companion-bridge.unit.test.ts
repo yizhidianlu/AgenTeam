@@ -15,6 +15,51 @@ afterEach(() => {
 });
 
 describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
+  it.each([
+    ['discover', 'discover', 'observing'],
+    ['bind hwnd:123', 'bind', 'observing'],
+    ['bind hwnd:123 --mode background', 'bind', 'observing'],
+    ['bind --mode=background hwnd:123', 'bind', 'observing'],
+    ['discover --unexpected', 'discover', 'acting'],
+    ['bind', 'bind', 'acting'],
+    ['bind hwnd:123 --mode foreground', 'bind', 'acting'],
+    ['bind hwnd:123 --mode=foreground', 'bind', 'acting'],
+    ['bind hwnd:123 --foreground', 'bind', 'acting'],
+    ['bind hwnd:123 --mode', 'bind', 'acting'],
+    ['bind hwnd:123 --mode surprise', 'bind', 'acting'],
+    ['bind hwnd:123 --mode background --mode foreground', 'bind', 'acting'],
+    ['bind hwnd:123 --unknown', 'bind', 'acting'],
+    ['bind hwnd:123 extra', 'bind', 'acting'],
+    ['bind --mode background', 'bind', 'acting'],
+    ['bind hwnd:123 --mode=$mode', 'bind', 'acting'],
+    ['discover --source windows --query Editor --titles --offset 0 --limit 25', 'discover', 'observing'],
+    ['bind --app Editor --lease-secs 100 --control Title --label test', 'bind', 'observing'],
+    ['bind hwnd:123 --image', 'bind', 'capture_start'],
+    ['bind --app Editor hwnd:123', 'bind', 'acting'],
+    ['discover --limit 101', 'discover', 'acting'],
+    ['discover --source bad', 'discover', 'acting'],
+    ['--mode foreground bind hwnd:123', 'bind', 'acting'],
+    ['bind hwnd:123 --mode=background --mode=background', 'bind', 'acting'],
+    ['bind hwnd:123 --full --control name', 'bind', 'acting'],
+    ['bind hwnd:123; cuse discover', 'discover', 'observing'],
+    ['discover; cuse bind hwnd:123 --mode foreground', 'bind', 'acting'],
+  ])('classifies %s by effect', (command, subcommand, prePhase) => {
+    expect(detectCuseInvocation('Shell', { command: 'cuse.exe ' + command })).toEqual({
+      subcommand, prePhase, isCapture: prePhase === 'capture_start',
+    });
+  });
+
+  it.each([
+    ['discover', { source: 'windows' }, 'observing'],
+    ['discover', { mode: 'foreground' }, 'acting'],
+    ['bind', { window: 'hwnd:123', mode: 'background' }, 'observing'],
+    ['bind', { app: 'Editor', image: true }, 'capture_start'],
+    ['bind', { window: 'hwnd:123', mode: 'foreground' }, 'acting'],
+    ['bind', { app: 'Editor', unknown: false }, 'acting'],
+  ] as const)('checks structured %s arguments', (sub, input, phase) => {
+    expect(detectCuseInvocation('mcp__cuse__' + sub, input)?.prePhase).toBe(phase);
+  });
+
   it('detects bundled cuse.exe observe, act, and screenshot commands without leaking arguments', () => {
     expect(
       detectCuseInvocation('Bash', {

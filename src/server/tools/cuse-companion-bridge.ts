@@ -164,7 +164,82 @@ interface Activity {
   priority: Priority;
 }
 
+function classifyDiscovery(sub: 'discover' | 'bind', args: string[]): Priority {
+  const bind = sub === 'bind';
+  const seen = new Set<string>();
+  let target = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (bind && !arg.startsWith('-')) {
+      if (target || !/^(?:(?:hwnd|cg):)?[a-f0-9]+$/i.test(arg)) return Priority.Foreground;
+      target = true;
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    const key = eq < 0 ? arg : arg.slice(0, eq);
+    if (seen.has(key)) return Priority.Foreground;
+    seen.add(key);
+    if (eq < 0 && (bind ? key === '--image' || key === '--full' : key === '--titles')) continue;
+    const value = eq < 0 ? args[++i] : arg.slice(eq + 1);
+    if (!value?.trim() || value.startsWith('-') || /[$%`]/.test(value)) return Priority.Foreground;
+    const number = /^\d+$/.test(value) ? Number(value) : NaN;
+    if (bind) {
+      if (key === '--app' && !target) target = true;
+      else if (key === '--control' || key === '--label') continue;
+      else if (key === '--mode' && value === 'background') continue;
+      else if (key === '--lease-secs' && number >= 10 && number <= 1800) continue;
+      else return Priority.Foreground;
+    } else {
+      if (key === '--query') continue;
+      if (key === '--source' && ['all', 'windows', 'apps', 'displays', 'providers'].includes(value)) continue;
+      if (key === '--offset' && Number.isSafeInteger(number)) continue;
+      if (key === '--limit' && number >= 1 && number <= 100) continue;
+      return Priority.Foreground;
+    }
+  }
+  if (bind && (!target || (seen.has('--full') && seen.has('--control')))) return Priority.Foreground;
+  if (seen.has('--image')) return Priority.Capture;
+  return bind ? Priority.BackgroundOpen : Priority.Observation;
+}
+
+// Use the same effect checks for MCP without passing values to the companion.
+function structuredDiscovery(sub: 'discover' | 'bind', input: unknown): Priority {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return Priority.Foreground;
+  const args: string[] = [];
+  for (const [key, value] of Object.entries(input)) {
+    if (sub === 'bind' && key === 'allow_restore' && value === false) continue;
+    if (sub === 'bind' ? key === 'image' || key === 'full' : key === 'titles') {
+      if (typeof value !== 'boolean') return Priority.Foreground;
+      if (value) args.push('--' + key);
+      continue;
+    }
+    if (sub === 'bind' ? key === 'lease_secs' : key === 'limit' || key === 'offset') {
+      if (!Number.isSafeInteger(value)) return Priority.Foreground;
+      args.push('--' + key.replace('_', '-'), String(value));
+      continue;
+    }
+    const nullable = sub === 'bind' ? ['window', 'app', 'control', 'label'] : ['query'];
+    if (nullable.includes(key) && value === null) continue;
+    if (typeof value !== 'string' || !(nullable.includes(key) || key === (sub === 'bind' ? 'mode' : 'source'))) {
+      return Priority.Foreground;
+    }
+    if (key === 'window') {
+      if (value.startsWith('-')) return Priority.Foreground;
+      args.push(value);
+    } else args.push('--' + key, value);
+  }
+  return classifyDiscovery(sub, args);
+}
+
 function classifyCuseSubcommand(sub: string, tokens: ShellToken[], start: number, argsStart = 0): Activity {
+  if (sub === 'discover' || sub === 'bind') {
+    const unexpectedPrefix = tokens.slice(argsStart, start - 1)
+      .some(({ value }) => value !== '--json' && value !== '--quiet');
+    return {
+      subcommand: sub,
+      priority: unexpectedPrefix ? Priority.Foreground : classifyDiscovery(sub, tokens.slice(start).map(t => t.value)),
+    };
+  }
   if (CAPTURE_SUBCOMMANDS.has(sub)) return { subcommand: sub, priority: Priority.Capture };
   if (sub === 'window' || sub === 'session') {
     const verb = nextWord(tokens, start)?.word ?? '';
@@ -867,6 +942,9 @@ export function detectCuseInvocation(
   const lowerTool = toolName.trim().toLowerCase();
   if (lowerTool.startsWith('mcp__cuse__') || lowerTool.startsWith('mcp__computer-use__')) {
     const sub = lowerTool.split('__').pop();
+    if (sub === 'bind' || sub === 'discover') {
+      return toInvocation({ subcommand: sub, priority: structuredDiscovery(sub, toolInput) });
+    }
     return toInvocation(classifyCuseSubcommand(sub ?? 'unknown', [], 0));
   }
 
@@ -896,7 +974,8 @@ export function detectCuseInvocation(
 function toInvocation(activity: Activity): DetectedCuseInvocation {
   const { subcommand, priority } = activity;
   const isCapture = priority === Priority.Capture;
-  const observing = priority === Priority.SessionRead || priority === Priority.Observation;
+  const observing = priority === Priority.SessionRead || priority === Priority.Observation ||
+      (subcommand === 'bind' && priority === Priority.BackgroundOpen);
   return {
     subcommand,
     isCapture,
