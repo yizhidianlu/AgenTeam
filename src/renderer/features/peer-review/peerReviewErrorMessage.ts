@@ -11,6 +11,7 @@ const knownCodes = new Set([
   'safety_filter',
   'host_restarted',
   'cancelled',
+  'communication',
 ]);
 
 export function formatPeerReviewAttemptError(

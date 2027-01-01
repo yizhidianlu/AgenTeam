@@ -109,7 +109,11 @@ export interface PeerReviewDraftRef {
   bytes: number;
 }
 
+export type PeerReviewRiskItem = { kind: 'risk' | 'unverified'; text: string };
+
 export interface PeerReviewCardPayload {
+  headline?: string | null;
+  risks?: PeerReviewRiskItem[] | null;
   source?: PeerReviewSource;
   runId: string;
   revision: number;
