@@ -12388,7 +12388,11 @@ description: >
               // Non-fatal; next Literature request will retry hydration.
             }
             try {
-              await initializeGlobalLiteratureQueueOnStartup({ onBroadcast: broadcast });
+              await initializeGlobalLiteratureQueueOnStartup({
+                global: true,
+                userDir: resolveAgenteamDataDir(),
+                onBroadcast: broadcast,
+              });
             } catch (err) {
               console.warn(
                 '[literature] startup queue reconciliation failed (non-fatal):',

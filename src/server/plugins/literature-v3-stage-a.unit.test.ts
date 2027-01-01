@@ -1076,7 +1076,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
       }
     });
 
-    it('P2-1: executor isolates NOT_ENTITLED negative cache per journal and invalidates on authEpoch bump', async () => {
+    it('bare 403 never suppresses a second probe even with cookies', async () => {
       const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p21-u-'));
       const workspaceDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-p21-w-'));
       try {
@@ -1169,7 +1169,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           items: [],
         };
 
-        // 1. Paper A hits 403 NOT_ENTITLED and records fine-grained negative cache
+        // 1. Paper A hits a bare HTTP 403
         const resA1 = await executor(baseJob, {
           itemId: 'a1',
           rawQuery: '10.1016/j.journal-a.2025.001',
@@ -1180,7 +1180,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         expect(resA1.failureCode).toBe('institution_not_subscribed');
         expect(paperAProbeCount).toBe(1);
 
-        // 2. Second request for Paper A in same authEpoch hits negative cache (no upstream probe!)
+        // 2. No browser evidence, so retry upstream
         const resA2 = await executor(baseJob, {
           itemId: 'a2',
           rawQuery: '10.1016/j.journal-a.2025.001',
@@ -1189,7 +1189,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           updatedAt: new Date().toISOString(),
         });
         expect(resA2.failureCode).toBe('institution_not_subscribed');
-        expect(paperAProbeCount).toBe(1);
+        expect(paperAProbeCount).toBe(2);
 
         // 3. Same publisher Elsevier, different Journal B succeeds cleanly!
         const resB = await executor(baseJob, {
@@ -1201,7 +1201,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         });
         expect(resB.status).toBe('completed');
 
-        // 4. Clearing institution session bumps authEpoch -> Paper A re-probes upstream!
+        // 4. Clearing the session still permits a probe
         const mgr = new LiteratureBrowserEngineManager({ userDir, sqlite });
         await mgr.clearInstitutionSession('fudan');
         const resA3 = await executor(baseJob, {
@@ -1212,7 +1212,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           updatedAt: new Date().toISOString(),
         });
         expect(resA3.status).not.toBe('completed');
-        expect(paperAProbeCount).toBe(2);
+        expect(paperAProbeCount).toBe(3);
       } finally {
         rmSync(userDir, { recursive: true, force: true });
         rmSync(workspaceDir, { recursive: true, force: true });

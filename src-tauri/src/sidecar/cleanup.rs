@@ -6,7 +6,7 @@ use super::*;
 pub(super) fn write_global_port_file(port: u16) {
     if let Some(data_dir) = crate::app_dirs::agenteam_data_dir() {
         let port_file = data_dir.join(PORT_FILE_NAME);
-        if let Err(e) = std::fs::write(&port_file, port.to_string()) {
+        if let Err(e) = publish_port(&port_file, port) {
             ulog_warn!("[sidecar] Failed to write port file {:?}: {}", port_file, e);
         } else {
             ulog_info!("[sidecar] Wrote CLI port file: {:?} = {}", port_file, port);
@@ -232,4 +232,27 @@ mod startup_inventory_tests {
         );
         assert!(!orphan.exists());
     }
+}
+
+fn publish_port(path: &std::path::Path, port: u16) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    write!(temp, "{port}")?;
+    // persist uses replacement semantics on Windows too. Keep the previous
+    // projection intact if the OS refuses the rename.
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[test]
+fn publish_port_replaces_without_truncating_existing_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PORT_FILE_NAME);
+    publish_port(&path, 41001).unwrap();
+    let previous = dir.path().join("previous");
+    std::fs::hard_link(&path, &previous).unwrap();
+    publish_port(&path, 41002).unwrap();
+    assert_eq!(std::fs::read_to_string(previous).unwrap(), "41001");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "41002");
 }

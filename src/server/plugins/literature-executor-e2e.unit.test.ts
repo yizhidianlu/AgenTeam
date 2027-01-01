@@ -445,8 +445,8 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
 
       // Case C: configured institution + active browser session
       writeLiteratureConfig({ institution: { schoolName: 'Test University' } }, userDirLoggedIn);
-      mkdirSync(join(userDirLoggedIn, 'plugins', 'literature', 'browser-profile'), { recursive: true });
-      writeFileSync(join(userDirLoggedIn, 'plugins', 'literature', 'browser-profile', 'cookies.db'), 'active');
+      mkdirSync(join(userDirLoggedIn, 'plugins', 'literature', 'profiles', 'test_university', 'system_chrome'), { recursive: true });
+      writeFileSync(join(userDirLoggedIn, 'plugins', 'literature', 'profiles', 'test_university', 'system_chrome', 'cookies.db'), 'active');
 
       const makeFetch = (): typeof fetch => vi.fn(async (input) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -694,7 +694,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
       expect(sPm.job.items[0].publisher).toBe('elsevier');
 
       // P2-1: default getGlobalLiteratureJobQueue injects a production executor and updates broadcast cleanly
-      const globalQ = getGlobalLiteratureJobQueue();
+      const globalQ = getGlobalLiteratureJobQueue({ userDir });
       expect(typeof (globalQ as unknown as { executor?: unknown }).executor).toBe('function');
     } finally {
       rmSync(userDir, { recursive: true, force: true });

@@ -11,7 +11,8 @@
  *   plaintext API secrets.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { managementApi } from '../utils/management-api-client';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   resolveLiteratureSourcesPlan,
@@ -46,6 +47,7 @@ import {
   saveLedgerEntriesToZotero,
 } from './literature-zotero';
 import {
+  resolveStableSchoolEntityId,
   collectLiteratureSecrets,
   ensureLiteratureSecretsHydrated,
   readLiteratureConfigAsync,
@@ -126,36 +128,38 @@ function safeErrorMessage(error: unknown, userDir?: string): string {
   }
 }
 
-function resolveGlobalSidecarBaseUrl(
+async function resolveGlobalSidecarBaseUrl(
   url: URL,
   deps: LiteratureRouteDeps,
-): string | null {
-  const explicit =
-    deps.globalSidecarUrl?.trim() ||
-    process.env.AGENTEAM_GLOBAL_SIDECAR_URL?.trim();
-  if (explicit) {
-    try {
-      const parsed = new URL(explicit);
-      if (parsed.port && parsed.port === url.port) return null;
-      return parsed.origin;
-    } catch {
-      return null;
-    }
+  failed?: string,
+): Promise<string | null> {
+  function candidate(raw?: string): string | null {
+    const match = /^http:\/\/(127\.0\.0\.1|localhost):(\d{1,5})\/?$/i.exec(raw?.trim() ?? '');
+    if (!match) return null;
+    const port = Number(match[2]);
+    if (!port || port > 65535 || port === Number(url.port || 80) ||
+        port === Number(process.env.AGENTEAM_PORT) ||
+        (failed && port === Number(new URL(failed).port || 80))) return null;
+    return 'http://' + match[1].toLowerCase() + ':' + port;
   }
 
-  const userDir = deps.userDir ?? getAgenTeamUserDir();
-  const portFile = join(userDir, 'sidecar.port');
-  if (!existsSync(portFile)) return null;
+  const explicit = candidate(deps.globalSidecarUrl);
+  if (explicit) return explicit;
   try {
-    const raw = readFileSync(portFile, 'utf8').trim();
-    if (!/^\d{1,5}$/.test(raw)) return null;
-    const portNum = Number(raw);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
-    if (url.port && String(portNum) === url.port) return null;
-    return `http://127.0.0.1:${portNum}`;
+    const port = readFileSync(join(deps.userDir ?? getAgenTeamUserDir(), 'sidecar.port'), 'utf8').trim();
+    const fromFile = candidate('http://127.0.0.1:' + port);
+    if (fromFile) return fromFile;
   } catch {
-    return null;
+    // The host may still be publishing the new port.
   }
+  const live = await managementApi('/api/internal/literature/global-sidecar', 'GET', undefined, { timeoutMs: 2000 });
+  const origin = live.ok && typeof live.origin === 'string' ? candidate(live.origin) : null;
+  return origin ?? candidate(process.env.AGENTEAM_GLOBAL_SIDECAR_URL);
+}
+
+function connectionRefused(error: unknown): boolean {
+  const failure = error as { code?: string; cause?: { code?: string } } | null;
+  return (failure?.cause?.code ?? failure?.code) === 'ECONNREFUSED';
 }
 
 async function forwardToGlobalSidecar(
@@ -174,7 +178,7 @@ async function forwardToGlobalSidecar(
     );
   }
 
-  const globalOrigin = resolveGlobalSidecarBaseUrl(url, deps);
+  const globalOrigin = await resolveGlobalSidecarBaseUrl(url, deps);
   if (!globalOrigin) {
     return json(
       {
@@ -186,7 +190,6 @@ async function forwardToGlobalSidecar(
     );
   }
 
-  const targetUrl = `${globalOrigin}${url.pathname}${url.search}`;
   const forwardHeaders = new Headers();
   for (const headerName of ['content-type', 'accept', 'origin']) {
     const val = request.headers.get(headerName);
@@ -226,17 +229,27 @@ async function forwardToGlobalSidecar(
       );
     }
 
-    const upstream = await fetchImpl(targetUrl, {
+    const send = (origin: string) => fetchImpl(origin + url.pathname + url.search, {
+      redirect: 'manual',
       method,
       headers: forwardHeaders,
       signal: AbortSignal.timeout(FORWARD_TIMEOUT_MS),
       ...(hasBody && bodyBuffer ? { body: bodyBuffer } : {}),
     });
+    let upstream: Response;
+    try {
+      upstream = await send(globalOrigin);
+    } catch (error) {
+      if (hasBody && !connectionRefused(error)) throw error;
+      const refreshed = await resolveGlobalSidecarBaseUrl(url, deps, globalOrigin);
+      if (!refreshed) throw error;
+      upstream = await send(refreshed);
+    }
     const respBytes = await upstream.arrayBuffer();
     const outHeaders = new Headers();
     const ct = upstream.headers.get('content-type');
     if (ct) outHeaders.set('Content-Type', ct);
-    return new Response(respBytes, {
+    return new Response([204, 205, 304].includes(upstream.status) ? null : respBytes, {
       status: upstream.status,
       headers: outHeaders,
     });
@@ -742,13 +755,13 @@ export async function handleLiteratureRoutes(
       const internal = readLiteratureConfigInternal(userDir, {
         secretVault: deps.secretVault,
       }).config;
-      const schoolId =
+      const schoolId = resolveStableSchoolEntityId(
         url.searchParams.get('schoolId')?.trim() ||
         internal.institution?.schoolId ||
-        internal.institution?.schoolName ||
-        'default';
+        internal.institution?.schoolName,
+      );
       const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
-      const status = mgr.getSessionStatus(schoolId, internal.preferredBrowserEngine);
+      const status = mgr.getSessionStatus(schoolId, internal.preferredBrowserEngine, internal.institution?.sessionPersistence);
       return json({ success: true, session: status });
     } catch (error) {
       return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
@@ -789,11 +802,11 @@ export async function handleLiteratureRoutes(
       const internal = readLiteratureConfigInternal(userDir, {
         secretVault: deps.secretVault,
       }).config;
-      const schoolId =
+      const schoolId = resolveStableSchoolEntityId(
         body.schoolId?.trim() ||
         internal.institution?.schoolId ||
-        internal.institution?.schoolName ||
-        'default';
+        internal.institution?.schoolName,
+      );
       const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
       const opened = await mgr.openVisibleContext({
         schoolId,

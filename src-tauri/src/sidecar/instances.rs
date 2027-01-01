@@ -190,7 +190,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     // old entry therefore remains the sole manager authority while request
     // drain and process creation happen outside the manager mutex. Explicit
     // stop closes/waits the same gate and cannot expose a singleton gap.
-    let (mut replacement, clear_global_port_projection) = {
+    let mut replacement = {
         let mut guard = manager.lock().map_err(|error| error.to_string())?;
         if is_global && !guard.global_sidecar_is_desired() {
             return Err(
@@ -231,21 +231,19 @@ fn start_tab_sidecar_admitted<R: Runtime>(
             let replacement = guard
                 .prepare_instance_replacement(tab_id)
                 .ok_or_else(|| "Sidecar replacement is already in progress".to_string())?;
-            (Some(replacement), is_global)
+            Some(replacement)
         } else {
             if expected_replacement.is_some() {
                 return Err("Global Sidecar restart target disappeared".to_string());
             }
-            (None, false)
+            None
         }
     };
 
     if let Some(replacement) = &replacement {
         replacement.wait_for_requests();
     }
-    if clear_global_port_projection {
-        remove_global_port_file();
-    }
+    // Keep the old projection until the healthy replacement publishes atomically.
 
     ulog_info!(
         "[sidecar] Starting for tab {} on port {}, agent_dir: {:?}",

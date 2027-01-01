@@ -40,7 +40,7 @@ describe('literature plugin config & connectivity', () => {
       });
 
       // A2: an empty browser-profile folder alone must NOT count as logged-in.
-      const profileDir = join(userDir, 'browser-profile');
+      const profileDir = join(userDir, 'plugins', 'literature', 'profiles', 'default', 'system_chrome');
       mkdirSync(profileDir, { recursive: true });
       expect(readLiteratureConfig(userDir).browserSessionReady).toBe(false);
 
@@ -203,7 +203,7 @@ describe('literature plugin config & connectivity', () => {
 
     const tmpUserDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-clear-'));
     try {
-      const profileDir = join(tmpUserDir, 'plugins', 'literature', 'browser-profile');
+      const profileDir = join(tmpUserDir, 'plugins', 'literature', 'profiles', 'default', 'system_chrome');
       mkdirSync(profileDir, { recursive: true });
       writeFileSync(join(profileDir, 'Cookies'), 'session-data', 'utf8');
 
