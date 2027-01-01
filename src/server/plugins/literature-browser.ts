@@ -13,7 +13,7 @@
  * - 2B profile isolation: never touches the user's default Chrome/Edge `User Data`
  *   and never exposes contexts/cookies/CDP to `browser-host` or `@playwright/mcp`.
  *   Shared profiles live at `<userDir>/plugins/literature/profiles/<schoolId>/<engine>/`,
- *   ephemeral batch profiles live at `<userDir>/plugins/literature/ephemeral-profiles/<batchId>/<engine>/`.
+ *   ephemeral batch profiles live at `<userDir>/plugins/literature/ephemeral-profiles/<batchId>/<schoolId>/<engine>/`.
  *   Enforces in-process mutex + `.agenteam-profile.lock` with dead-PID recovery.
  * - 3A 5-tier platform capability matrix (CNKI/Wanfang/VIP block automated & bulk
  *   download; visible human-click download capture only), 8-state access state
@@ -21,6 +21,7 @@
  *   file claim fallback.
  */
 
+import { resolveStableSchoolEntityId } from './literature-config';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -237,28 +238,18 @@ export function probeAvailableBrowserEngines(
 
 // ─── 2B: School Profile Isolation, Single-Instance Lock & Clear ───
 
-export function sanitizeSchoolEntityId(raw: string | undefined | null): string {
-  const cleaned = (raw ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 64);
-  return cleaned || 'default';
-}
-
 export function resolveInstitutionProfileDir(
   userDir: string,
   schoolId: string,
   engine: LiteratureBrowserEngineKind,
   options?: { persistence?: LiteratureSessionPersistenceMode; batchSessionId?: string },
 ): string {
-  const cleanSchool = sanitizeSchoolEntityId(schoolId);
+  const cleanSchool = resolveStableSchoolEntityId(schoolId);
   if (options?.persistence === 'ephemeral') {
-    const batchId = sanitizeSchoolEntityId(
+    const batchId = resolveStableSchoolEntityId(
       options.batchSessionId || `batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
     );
-    return path.join(path.resolve(userDir), 'plugins', 'literature', 'ephemeral-profiles', batchId, engine);
+    return path.join(path.resolve(userDir), 'plugins', 'literature', 'ephemeral-profiles', batchId, cleanSchool, engine);
   }
   return path.join(path.resolve(userDir), 'plugins', 'literature', 'profiles', cleanSchool, engine);
 }
@@ -803,8 +794,9 @@ export class LiteratureBrowserEngineManager {
   getSessionStatus(
     schoolId = 'default',
     preferredEngine?: LiteratureBrowserEnginePreference,
+    persistence: LiteratureSessionPersistenceMode = 'shared',
   ): LiteratureInstitutionSessionStatus {
-    const cleanSchool = sanitizeSchoolEntityId(schoolId);
+    const cleanSchool = resolveStableSchoolEntityId(schoolId);
     const probeSummary = probeAvailableBrowserEngines({
       ...this.probeOptions,
       preferredEngine,
@@ -813,7 +805,7 @@ export class LiteratureBrowserEngineManager {
 
     let activeEntry: ActiveContextEntry | undefined;
     for (const entry of this.activeContexts.values()) {
-      if (entry.schoolId === cleanSchool) {
+      if (entry.schoolId === cleanSchool && entry.persistence === persistence) {
         activeEntry = entry;
         break;
       }
@@ -826,7 +818,7 @@ export class LiteratureBrowserEngineManager {
     ];
     let readyProfileDir: string | undefined;
     let readyEngine: LiteratureBrowserEngineKind | undefined;
-    for (const eng of engines) {
+    for (const eng of persistence === 'shared' ? engines : []) {
       const dir = resolveInstitutionProfileDir(this.userDir, cleanSchool, eng, {
         persistence: 'shared',
       });
@@ -848,9 +840,9 @@ export class LiteratureBrowserEngineManager {
     return {
       schoolId: cleanSchool,
       authEpoch,
-      sessionReady: Boolean(readyProfileDir || activeEntry),
+      sessionReady: Boolean(readyProfileDir || (activeEntry && hasRealProfileSessionArtifacts(activeEntry.profileDir))),
       activeContextOpen: Boolean(activeEntry),
-      persistence: activeEntry?.persistence ?? 'shared',
+      persistence,
       ...(activeEntry?.engine ? { activeEngine: activeEntry.engine } : readyEngine ? { activeEngine: readyEngine } : {}),
       ...(activeEntry?.profileDir ? { profileDir: activeEntry.profileDir } : readyProfileDir ? { profileDir: readyProfileDir } : {}),
       availableEngines: probeSummary.probes,
@@ -869,7 +861,7 @@ export class LiteratureBrowserEngineManager {
     profileDir: string;
     close: () => Promise<void>;
   }> {
-    const schoolId = sanitizeSchoolEntityId(options.schoolId);
+    const schoolId = resolveStableSchoolEntityId(options.schoolId);
     const persistence = options.persistence ?? 'shared';
     const probe = probeAvailableBrowserEngines({
       ...this.probeOptions,
@@ -1060,7 +1052,7 @@ export class LiteratureBrowserEngineManager {
   }
 
   markSessionAuthenticated(schoolId: string, engine: LiteratureBrowserEngineKind): number {
-    const cleanSchool = sanitizeSchoolEntityId(schoolId);
+    const cleanSchool = resolveStableSchoolEntityId(schoolId);
     const dir = resolveInstitutionProfileDir(this.userDir, cleanSchool, engine, {
       persistence: 'shared',
     });
@@ -1102,7 +1094,7 @@ export class LiteratureBrowserEngineManager {
     clearedSchools: string[];
     authEpochs: Record<string, number>;
   }> {
-    const targetSchool = schoolId ? sanitizeSchoolEntityId(schoolId) : null;
+    const targetSchool = schoolId ? resolveStableSchoolEntityId(schoolId) : null;
     const toClose: string[] = [];
     for (const entry of this.activeContexts.values()) {
       if (!targetSchool || entry.schoolId === targetSchool) {

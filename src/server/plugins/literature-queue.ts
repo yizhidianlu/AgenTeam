@@ -929,18 +929,22 @@ export function getGlobalLiteratureJobQueue(options?: {
   executor?: LiteratureItemExecutor;
 }): LiteratureJobQueueService {
   if (!sharedJobQueue) {
+    const userDir = options?.userDir ?? getAgenTeamUserDir();
+    const sqlite = getLiteratureSqliteStore(userDir);
     const ledger = options?.ledger ?? getGlobalLiteratureLedger();
     const rateLimiter = options?.rateLimiter ?? getGlobalLiteratureRateLimiter();
     const executor =
       options?.executor ??
       createProductionLiteratureItemExecutor({
-        userDir: options?.userDir,
+        userDir,
+        sqlite,
         ledger,
         rateLimiter,
         fetchImpl: options?.fetchImpl,
       });
     sharedJobQueue = new LiteratureJobQueueService({
-      userDir: options?.userDir,
+      userDir,
+      sqlite,
       ledger,
       rateLimiter,
       executor,
@@ -959,6 +963,7 @@ export function getGlobalLiteratureJobQueue(options?: {
  * upserts so `papers/index.json`, `papers/library.bib`, and SQLite stay in sync.
  */
 export async function initializeGlobalLiteratureQueueOnStartup(options?: {
+  global?: boolean;
   onBroadcast?: LiteratureJobBroadcast;
   userDir?: string;
   ledger?: LiteratureLedgerService;
@@ -966,7 +971,7 @@ export async function initializeGlobalLiteratureQueueOnStartup(options?: {
   fetchImpl?: typeof fetch;
   executor?: LiteratureItemExecutor;
 }): Promise<LiteratureJobQueueService> {
-  const queue = options?.userDir
+  const queue = options?.userDir && !options.global
     ? new LiteratureJobQueueService({
         userDir: options.userDir,
         ledger: options.ledger,

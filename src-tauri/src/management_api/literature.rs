@@ -11,6 +11,43 @@ use std::collections::BTreeMap;
 
 use crate::literature_host::keychain;
 
+pub(super) async fn global_sidecar_handler() -> impl IntoResponse {
+    let port = super::get_sidecar_state().and_then(|state| {
+        let mut manager = state.lock().ok()?;
+        let instance = manager.get_instance_mut(crate::sidecar::GLOBAL_SIDECAR_ID)?;
+        (instance.is_global && instance.dispatch_gate.is_accepting() && instance.is_running())
+            .then_some(instance.port)
+    });
+    global_sidecar_response(port)
+}
+
+fn global_sidecar_response(port: Option<u16>) -> (StatusCode, Json<serde_json::Value>) {
+    match port {
+        Some(port) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true, "port": port, "origin": format!("http://127.0.0.1:{port}")
+            })),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "ok": false })),
+        ),
+    }
+}
+
+#[test]
+fn global_sidecar_reports_only_a_ready_loopback_origin() {
+    let (status, Json(body)) = global_sidecar_response(None);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["ok"], false);
+    assert!(body.get("origin").is_none());
+    let (status, Json(body)) = global_sidecar_response(Some(41002));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["port"], 41002);
+    assert_eq!(body["origin"], "http://127.0.0.1:41002");
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LiteratureSecretsUpdateRequest {

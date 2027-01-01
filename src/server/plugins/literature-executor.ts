@@ -45,6 +45,7 @@ import {
   collectLiteratureSecrets,
   ensureLiteratureSecretsHydrated,
   readLiteratureConfigInternal,
+  resolveStableSchoolEntityId,
 } from './literature-config';
 import {
   getGlobalLiteratureLedger,
@@ -1083,11 +1084,10 @@ export function createProductionLiteratureItemExecutor(
   return async (job: LiteratureJobRecord, item: LiteratureJobItem): Promise<LiteratureItemExecutionOutcome> => {
     await ensureLiteratureSecretsHydrated(userDir);
     const { config, browserSessionReady } = readLiteratureConfigInternal(userDir);
-    const sqliteStore = options?.sqlite ?? (userDir ? getLiteratureSqliteStore(userDir) : undefined);
-    const schoolEntityId =
-      config.institution?.schoolId?.trim() ||
-      config.institution?.schoolName?.trim() ||
-      'default';
+    const sqliteStore = config.institution?.sessionPersistence === 'ephemeral' ? undefined : options?.sqlite ?? (userDir ? getLiteratureSqliteStore(userDir) : undefined);
+    const schoolEntityId = resolveStableSchoolEntityId(
+      config.institution?.schoolId?.trim() || config.institution?.schoolName,
+    );
     const currentAuthEpoch = sqliteStore
       ? sqliteStore.getInstitutionAuthEpoch(schoolEntityId)
       : 1;
@@ -1899,25 +1899,7 @@ export function createProductionLiteratureItemExecutor(
       institutionLoggedIn: hasInstitutionConfig && browserSessionReady,
     });
 
-    if (
-      sqliteStore &&
-      hasInstitutionConfig &&
-      negRecordKey &&
-      classified.code === 'institution_not_subscribed'
-    ) {
-      const isReadOnlyHint = Boolean(
-        lastResponseText && /read[\s-]?only|online[\s-]+reading[\s-]+only|view[\s-]+online[\s-]+only/i.test(lastResponseText),
-      );
-      sqliteStore.recordNegativeCache({
-        recordKey: negRecordKey,
-        entitlementScope: negScope,
-        institutionIdentity: schoolEntityId,
-        authEpoch: currentAuthEpoch,
-        accessState: isReadOnlyHint ? 'READ_ONLY' : 'NOT_ENTITLED',
-        reason: classified.message,
-      });
-    }
-
+    // Bare HTTP failures cannot establish entitlement in an authenticated browser.
     if (classified.code === 'institution_login_needed') {
       return {
         status: 'login_needed',

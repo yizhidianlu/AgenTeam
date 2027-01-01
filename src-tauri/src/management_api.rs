@@ -1009,6 +1009,10 @@ fn build_management_router() -> Router {
         // ISS-042 Wave 2: Literature v2.0 internal keychain bridge (Sidecar -> Rust only,
         // guarded by `require_internal_cli_request` + `egress_restricted_response`).
         .route(
+            "/api/internal/literature/global-sidecar",
+            get(literature::global_sidecar_handler),
+        )
+        .route(
             "/api/internal/literature/secrets",
             get(literature::literature_internal_secrets_handler),
         )

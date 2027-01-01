@@ -2,7 +2,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -10,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   DEFAULT_LITERATURE_CONFIG,
   LITERATURE_CHANNELS,
@@ -272,44 +271,25 @@ function hasValidCookieOrMetaArtifact(dir: string): boolean {
   return false;
 }
 
-/**
- * Check whether an institutional browser profile directory contains real
- * authenticated session artifacts (non-empty cookie database or valid session
- * metadata), rejecting empty directories and lock-file-only false positives.
- */
-export function isInstitutionBrowserSessionReady(userDir = getAgenTeamUserDir()): boolean {
-  // 1. v3 per-school × per-engine profile tree
-  const profilesRoot = join(userDir, 'plugins', 'literature', 'profiles');
-  if (existsSync(profilesRoot)) {
-    try {
-      for (const school of readdirSync(profilesRoot)) {
-        const schoolDir = join(profilesRoot, school);
-        try {
-          if (!statSync(schoolDir).isDirectory()) continue;
-          for (const engine of readdirSync(schoolDir)) {
-            if (hasValidCookieOrMetaArtifact(join(schoolDir, engine))) {
-              return true;
-            }
-          }
-        } catch {
-          // ignore unreadable school dir
-        }
-      }
-    } catch {
-      // ignore unreadable profiles root
-    }
-  }
+export function resolveStableSchoolEntityId(rawSchoolIdOrName?: string): string {
+  const raw = rawSchoolIdOrName?.trim().toLowerCase();
+  if (!raw) return 'default';
+  const slug = raw.replace(/[^a-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  if (/^[ -~]+$/.test(raw) && slug && slug.length <= 64 && !slug.endsWith('.') &&
+      !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])([.]|$)/.test(slug)) return slug;
+  return 'school-' + createHash('sha256').update(raw).digest('hex').slice(0, 12);
+}
 
-  // 2. Legacy v2 / webview profile directories (strict cookie/meta check only)
-  const legacyCandidates = [
-    join(userDir, 'plugins', 'literature', 'institution-webview-profile'),
-    join(userDir, 'plugins', 'literature', 'browser-profile'),
-    join(userDir, 'browser-profile'),
-  ];
-  for (const dir of legacyCandidates) {
-    if (hasValidCookieOrMetaArtifact(dir)) return true;
-  }
-  return false;
+export function isInstitutionBrowserSessionReady(userDir = getAgenTeamUserDir(), schoolEntityId?: string): boolean {
+  const dir = join(userDir, 'plugins', 'literature', 'profiles', resolveStableSchoolEntityId(schoolEntityId));
+  return ['system_chrome', 'system_edge', 'managed_chromium'].some(engine =>
+    hasValidCookieOrMetaArtifact(join(dir, engine)));
+}
+
+function sharedSessionReady(userDir: string, config: LiteratureConfig): boolean {
+  const school = config.institution;
+  return school?.sessionPersistence !== 'ephemeral' &&
+    isInstitutionBrowserSessionReady(userDir, school?.schoolId?.trim() || school?.schoolName);
 }
 
 function stripSecretsFromConfigForDisk(config: LiteratureConfig): LiteratureConfig {
@@ -450,7 +430,7 @@ export function readLiteratureConfigInternal(
   return {
     config,
     configPath,
-    browserSessionReady: isInstitutionBrowserSessionReady(userDir),
+    browserSessionReady: sharedSessionReady(userDir, config),
   };
 }
 
@@ -708,7 +688,7 @@ export function writeLiteratureConfig(
     config: redacted.config,
     secrets: redacted.secrets,
     configPath,
-    browserSessionReady: isInstitutionBrowserSessionReady(userDir),
+    browserSessionReady: sharedSessionReady(userDir, merged),
   };
 }
 
