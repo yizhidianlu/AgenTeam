@@ -11878,6 +11878,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   clearLiveSessionUuids();
   let systemInitReceived = false;
   let startupFailed = false;
+  let rejectedExplicitRewindBoundary = false;
   let preWarmStartedOk = false; // Tracks whether pre-warm received system_init
   let abortedByTimeout = false; // Distinguishes timeout abort from config-change abort
   let detectedAlreadyInUse = false; // stderr reported "Session ID already in use"
@@ -15057,8 +15058,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     }
 
     // A rejected explicit rewind retains its exact history and native boundary.
-    startupFailed = !systemInitReceived && !lifecycleState.abortRequested
-      && !isRejectedReloadAnchor(errorMessage, rewindResumeAt);
+    rejectedExplicitRewindBoundary = !systemInitReceived && isRejectedReloadAnchor(errorMessage, rewindResumeAt);
+    startupFailed = !systemInitReceived && !lifecycleState.abortRequested;
     // Cross-platform SDK subprocess diagnostics. Deterministic executable
     // denials also carry the Rust circuit's next legal probe delay.
     let userFacingError =
@@ -15359,7 +15360,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         // preparation is exhausted, settle unsent input; a user/config action
         // can explicitly start a new recovery context.
         console.warn(`[agent] Safety net: ${messageQueueLength + turnBoundaryQueueLength} orphaned message(s), pre-warm unavailable → draining`);
-        if (startupFailed || abortedByTimeout || lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES) {
+        // Silent exits can exhaust preparation without entering catch.
+        // Startup timeout sets abortRequested too, but still counts as a failure.
+        const exhaustedBeforeInit = !systemInitReceived && lifecycleState.preWarmFailCount >= PRE_WARM_MAX_RETRIES;
+        if (!rejectedExplicitRewindBoundary && (abortedByTimeout
+          || (!lifecycleState.abortRequested && (startupFailed || exhaustedBeforeInit)))) {
           const rollbacks: Promise<void>[] = [];
           drainQueueWithCancellation({
             reason: 'preparation_failed',

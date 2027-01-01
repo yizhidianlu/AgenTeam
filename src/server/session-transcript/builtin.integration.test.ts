@@ -1087,7 +1087,7 @@ it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinar
   });
 });
 
-it('retains an exact rewind boundary across rejection and cold reopen', async () => {
+it.each([true, false])('retains an exact rewind boundary across rejection and cold reopen (preWarmDisabled=%s)', async preWarmDisabled => {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);
   const meta = await store.createSession(workspace, { runtime: 'builtin' });
@@ -1104,14 +1104,30 @@ it('retains an exact rewind boundary across rejection and cold reopen', async ()
   expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
   await agent.resetSession();
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
-  state.query.mockImplementation(() => { throw new Error('No message found with message.uuid of: tail-frame-1'); });
-  await agent.enqueueUserMessage('after reopen', [], undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
-  await vi.waitFor(() => expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('tail-frame-1'));
-  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+  const lifecycle = await import('../builtin-session/lifecycle');
+  lifecycle.setPreWarmDisabled(preWarmDisabled);
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  state.events.length = 0;
+  state.query.mockClear().mockImplementation(() => { throw new Error('No message found with message.uuid of: tail-frame-1'); });
+  const sent = await engine.sendDesktopMessage({
+    sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' },
+    text: 'after reopen', images: [], clientRequestId: 'reopen', desktopQuery: { visibleText: 'after reopen' },
+  });
+  expect(sent.queueId).toBeTruthy();
+  const cancellations = () => state.events.filter(([name]) => name === 'queue:cancelled').map(([, data]) => data);
+  await vi.waitFor(() => expect(cancellations()).toHaveLength(1), { timeout: 10000 });
+  expect(state.query).toHaveBeenCalledTimes(preWarmDisabled ? 1 : 4);
+  for (const [args] of state.query.mock.calls) {
+    expect(args.options).toMatchObject({ resume: meta.id, resumeSessionAt: 'tail-frame-1' });
+  }
+  expect(lifecycle.getPreWarmTimer()).toBeNull();
+  expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true);
+  expect.soft(cancellations()).toEqual([{ queueId: sent.queueId }]);
+  expect.soft(state.events.some(([name]) => name === 'chat:messages-retracted')).toBe(false);
+  const persisted = await store.loadSessionTranscript(meta.id);
+  expect.soft(persisted.messages.some(row => row.role === 'user' && row.content === 'after reopen')).toBe(true);
   expect(agent.getMessages().some(message => message.role === 'user' && message.content === 'after reopen')).toBe(true);
   expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBe('tail-frame-1');
-  expect(state.query.mock.calls.at(-1)?.[0].options.resume).toBe(meta.id);
 });
 
 it.each([
