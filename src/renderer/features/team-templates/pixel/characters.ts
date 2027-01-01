@@ -90,7 +90,7 @@ const BRAND_BODIES = {
 };
 
 /** Pure integer-cell drawing, shared by SVG portraits and the office canvas. */
-export function characterFrame(family: ModelFamily, action: PixelAction = "idle", frame = 0, muted = false): Pixel[] {
+export function characterFrame(family: ModelFamily, action: PixelAction = "idle", frame = 0, muted = false, includeAlertBadge = true): Pixel[] {
   const c = PALETTES[family] ?? PALETTES.other;
   const f = ((Math.floor(frame) % 4) + 4) % 4;
   const p = f % 2;
@@ -301,7 +301,7 @@ export function characterFrame(family: ModelFamily, action: PixelAction = "idle"
     map(["....g", "g..g.", ".gg.."], { g: "#37836C" }, 35, 33);
     if (action === "delivering") map(["..y..", "..y..", "yyyyy", "..y..", "..y.."], { y: "#FFD45C" }, 5, 9 - p);
   }
-  if (action === "failed") { rect(40, 5, 2, 6, "#D86363"); rect(40, 13, 2, 2, "#D86363"); }
+  if (includeAlertBadge && action === "failed") { rect(40, 5, 2, 6, "#D86363"); rect(40, 13, 2, 2, "#D86363"); }
   if (frozen) { rect(35, 5, 2, 7, c.shade); rect(40, 5, 2, 7, c.shade); }
   return result;
 }

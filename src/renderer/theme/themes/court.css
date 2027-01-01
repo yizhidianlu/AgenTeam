@@ -16,6 +16,10 @@ html[data-theme-id='court'] {
 }
 
 html[data-theme-id='court'][data-color-scheme='light'] {
+  --px-wall: #eef3f9;
+  --px-trim: #d5e1ed;
+  --px-floor-a: #f7faff;
+  --px-floor-b: #e9f0f8;
   --user-bubble-bg: #000000;
   --user-bubble-border: none;
   --user-bubble-shadow: none;
@@ -190,6 +194,10 @@ html[data-theme-id='court'][data-color-scheme='light'] {
 }
 
 html[data-theme-id='court'][data-color-scheme='dark'] {
+  --px-wall: #202c40;
+  --px-trim: #34435a;
+  --px-floor-a: #243147;
+  --px-floor-b: #1c283b;
   --user-bubble-bg: #f2f2f2;
   --user-bubble-border: none;
   --user-bubble-shadow: none;

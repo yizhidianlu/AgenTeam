@@ -577,6 +577,11 @@
         "team": "团队看板"
       },
       "teamBoard": {
+        "desks": "工位",
+        "list": "列表",
+        "deskView": "工位视图",
+        "listView": "列表视图",
+        "lounge": "茶水间",
         "active": "进行中",
         "locate": "定位回执",
         "decide": "前往确认",

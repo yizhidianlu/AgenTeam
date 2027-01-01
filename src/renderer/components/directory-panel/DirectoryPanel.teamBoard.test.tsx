@@ -2,6 +2,8 @@ import { createRef } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { characterFrame } from '@/features/team-templates/pixel/characters';
+import { TeamBoard } from './TeamBoard';
 import { i18n } from '@/i18n';
 import type { Capsule } from '@/api/employeeCapsules';
 import type { SessionActivity } from '@/hooks/useSessionActivity';
@@ -473,5 +475,308 @@ describe('TeamBoard', () => {
     const board = await openBoard({ onOpenSession: vi.fn() });
     expect(within(board).queryAllByTestId('board-decision')).toHaveLength(0);
     expect(board).toHaveTextContent('成员 6');
+  });
+});
+
+describe('pixel team board', () => {
+  async function open() {
+    await renderPanel();
+    fireEvent.click(tab('团队看板'));
+    return screen.getByTestId('team-board');
+  }
+
+  it.each(['openai', 'qwen'])('uses a theme-aware room badge for %s', async (vendor) => {
+    setActivity({ 'session-worker': 'running' });
+    mocks.sessions['session-worker'] = {
+      id: 'session-worker',
+      model: vendor === 'openai' ? 'gpt-6.3-astra' : 'qwen3',
+      lastActiveAt: new Date().toISOString(),
+    };
+    await open();
+    const badge = card('开发一号').querySelector(`[data-vendor="${vendor}"]`)?.parentElement;
+    expect(badge).toHaveClass('bg-[var(--paper-elevated)]');
+    expect(badge?.className).not.toContain('bg-white');
+    if (vendor === 'qwen') expect(badge).toHaveClass('dark:has-[[data-vendor=qwen]]:bg-[var(--ink)]');
+  });
+
+  it('keeps the template alert by default and suppresses it on the board', () => {
+    const badge = (pixels: ReturnType<typeof characterFrame>) => pixels.some((pixel) => pixel[4] === '#D86363');
+    expect(badge(characterFrame('other', 'failed'))).toBe(true);
+    expect(badge(characterFrame('other', 'failed', 0, false, false))).toBe(false);
+  });
+
+  it.each([
+    ['working', 'working', 'code', '工作中', 'success'],
+    ['needs_you', 'idle', 'alert', '等你确认', 'error'],
+    ['error', 'failed', 'cross', '异常', 'error'],
+    ['waiting_agents', 'idle', 'dots', '等 2 个子任务', 'ink-muted'],
+    ['waiting_external', 'waiting', 'question', '等外部', 'ink-muted'],
+    ['completed', 'delivering', 'check', '已完成', 'success'],
+    ['idle', 'idle', 'muted', '空闲', 'ink-muted'],
+  ] as const)('renders %s explicitly', async (status, action, signal, label, tone) => {
+    if (status === 'completed') {
+      setActivity({ 'session-worker': 'completed' });
+      mocks.sessions['session-worker'] = {
+        id: 'session-worker',
+        lastActiveAt: new Date(Date.now() - 1000).toISOString(),
+      };
+    } else if (status !== 'idle') setCapsules({ 'session-worker': { status, count: 2, matterId: null } });
+    mocks.employees = [
+      employee('worker', '开发一号', {
+        defaultTarget: { model: 'org:unknown' } as EmployeeRecord['defaultTarget'],
+      }),
+      TEAM[1],
+    ];
+    await open();
+    if (status === 'idle') fireEvent.click(screen.getByText(/茶水间/));
+    const member = card('开发一号');
+    expect(member).toHaveTextContent(label);
+    expect(member.querySelector('canvas')?.dataset).toMatchObject({
+      action,
+      signal,
+      family: 'other',
+      animated: String(status === 'working'),
+    });
+    expect(within(member).getByText(label).style.color).toBe('var(--' + tone + ')');
+  });
+
+  it('isolates persisted views by team', async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k),
+      setItem: (k: string, v: string) => storage.set(k, v),
+    });
+    try {
+      await open();
+      fireEvent.click(screen.getByRole('button', { name: '列表视图' }));
+      fireEvent.click(tab('工作区'));
+      fireEvent.click(tab('团队看板'));
+      expect(screen.getByRole('button', { name: '列表视图' })).toHaveAttribute('aria-pressed', 'true');
+      expect([...storage.keys()].some((k) => k.includes('team-1'))).toBe(true);
+      mocks.employees = [...TEAM, employee('peer', '另一成员', { teamAgentId: 'team-2' })];
+      const other = render(<TeamBoard agentDir="/workspace/Other" teamAgentIds={['team-2']} />);
+      expect(within(other.container).getByRole('button', { name: '工位视图' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('falls back to rooms on storage exceptions', async () => {
+    const fail = () => {
+      throw Error('denied');
+    };
+    vi.stubGlobal('localStorage', { getItem: fail, setItem: fail });
+    try {
+      await open();
+      fireEvent.click(screen.getByRole('button', { name: '列表视图' }));
+      expect(screen.getByRole('button', { name: '工位视图' })).toHaveAttribute('aria-pressed', 'true');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps idle leaders in the collapsed lounge and switches at 400px', async () => {
+    let resize = (_width: number) => {};
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private cb: ResizeObserverCallback) {}
+        observe(target: Element) {
+          if (target.getAttribute('data-testid') === 'team-board')
+            resize = (width) =>
+              this.cb(
+                [{ target, contentRect: { width } } as ResizeObserverEntry],
+                this as unknown as ResizeObserver,
+              );
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    try {
+      setActivity({ 'session-worker': 'running' });
+      const board = await open();
+      expect(screen.queryByText('项目负责人')).toBeNull();
+      act(() => resize(399));
+      expect(board.querySelectorAll('[data-vacant]')).toHaveLength(1);
+      act(() => resize(400));
+      expect(board.querySelectorAll('[data-vacant]')).toHaveLength(2);
+      fireEvent.click(screen.getByText(/茶水间/));
+      expect(card('项目负责人')).toHaveAttribute('data-member-status', 'idle');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not start the animation clock for a visible static board', async () => {
+    const interval = vi.spyOn(window, 'setInterval');
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private cb: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        this.cb([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+      unobserve() {}
+    });
+    try {
+      setActivity({ 'session-worker': 'error' });
+      await open();
+      expect(card('开发一号').querySelector('canvas')).toHaveAttribute('data-family', 'other');
+      expect(interval.mock.calls.some(([, delay]) => delay === 240)).toBe(false);
+    } finally {
+      interval.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([1.25, 1.5, 2])('ticks only visible work with integer transforms at DPR %s', async (ratio) => {
+    const ctx = { setTransform: vi.fn(), fillRect: vi.fn(), clearRect: vi.fn(), imageSmoothingEnabled: true };
+    const get = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    let intersect = (_visible: boolean) => {};
+    let reduce = () => {};
+    const media = {
+      matches: false,
+      addEventListener: (_event: string, cb: () => void) => {
+        reduce = cb;
+      },
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal('matchMedia', () => media);
+    vi.stubGlobal('devicePixelRatio', ratio);
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(private cb: IntersectionObserverCallback) {}
+        observe(target: Element) {
+          if (target instanceof HTMLCanvasElement && target.dataset.animated === 'true')
+            intersect = (isIntersecting) =>
+              this.cb(
+                [{ target, isIntersecting } as unknown as IntersectionObserverEntry],
+                this as unknown as IntersectionObserver,
+              );
+        }
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    try {
+      setActivity({ 'session-worker': 'running' });
+      await open();
+      vi.useFakeTimers();
+      const canvas = card('开发一号').querySelector('canvas')!;
+      expect(canvas).toBeInstanceOf(HTMLCanvasElement);
+      Object.defineProperty(canvas, 'clientWidth', { value: 140 });
+      Object.defineProperty(canvas, 'clientHeight', { value: 76 });
+      expect(ctx.fillRect).not.toHaveBeenCalled();
+      intersect(true);
+      expect(canvas.width).toBe(140 * ratio);
+      expect(canvas.height).toBe(76 * ratio);
+      expect(ctx.imageSmoothingEnabled).toBe(false);
+      expect(ctx.setTransform.mock.calls.at(-1)?.every(Number.isInteger)).toBe(true);
+      const ticks = () => {
+        ctx.fillRect.mockClear();
+        vi.advanceTimersByTime(240);
+        return ctx.fillRect.mock.calls.length > 0;
+      };
+      expect(ticks()).toBe(true);
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(ticks()).toBe(false);
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event('visibilitychange'));
+      media.matches = true;
+      reduce();
+      expect(ticks()).toBe(false);
+      media.matches = false;
+      reduce();
+      expect(ticks()).toBe(true);
+      intersect(false);
+      expect(ticks()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      get.mockRestore();
+      hidden.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ['working', '工作中', 'ink'],
+    ['error', '异常', 'ink'],
+    ['waiting_external', '等外部', 'ink-secondary'],
+  ] as const)('uses accessible selected %s text in rooms and lists', async (status, label, token) => {
+    setCapsules({ 'session-lead': { status, count: 0, matterId: null } });
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    try {
+      await open();
+      for (const view of ['工位视图', '列表视图']) {
+        fireEvent.click(screen.getByRole('button', { name: view }));
+        const selected = card('项目负责人');
+        expect(selected).toHaveAttribute('aria-current', 'true');
+        expect(within(selected).getByText(label).style.color).toBe('var(--' + token + ')');
+        expect(selected.querySelector('time')).toHaveClass('text-[var(--ink-secondary)]');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([1, 1.25, 1.5, 2])('keeps CSS scene geometry and sharp edges at DPR %s', async (ratio) => {
+    const rects: number[][] = [];
+    let scale = 1;
+    const colors = new Set<string>();
+    const context = {
+      setTransform: (value: number) => { scale = value; },
+      fillStyle: '',
+      fillRect(...args: number[]) {
+        colors.add(this.fillStyle);
+        rects.push(args.map(n => n * scale));
+      },
+      clearRect: vi.fn(),
+    };
+    const get = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal('devicePixelRatio', ratio);
+    let show = (_target: Element) => {};
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private cb: IntersectionObserverCallback) {}
+      observe() {
+        show = target => this.cb([{ target, isIntersecting: true } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+    });
+    try {
+      setActivity({ 'session-lead': 'running', 'session-worker': 'running' });
+      await open();
+      function paint(name: string, width: number) {
+        colors.clear();
+        rects.length = 0;
+        const canvas = card(name).querySelector('canvas')!;
+        Object.defineProperty(canvas, 'clientWidth', { value: width, configurable: true });
+        Object.defineProperty(canvas, 'clientHeight', { value: 76, configurable: true });
+        show(canvas);
+        expect(canvas.width).toBe(Math.round(width * ratio));
+        expect(rects.flat().every(Number.isInteger)).toBe(true);
+      }
+      paint('项目负责人', 334);
+      const edge = (n: number) => Math.round(n * ratio);
+      expect.soft(rects).toContainEqual([edge(36), edge(9), edge(125) - edge(36), edge(39) - edge(9)]);
+      expect.soft(rects.some(([, , w]) => w === 60 * ratio)).toBe(true);
+      for (const width of [131, 167]) {
+        paint('开发一号', width);
+        expect.soft(colors.has('#BD6949')).toBe(width > 132);
+      }
+    } finally {
+      get.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

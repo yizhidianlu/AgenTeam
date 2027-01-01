@@ -30,6 +30,10 @@ html[data-theme-id='agenteam-light'] {
 }
 
 html[data-theme-id='agenteam-light'][data-color-scheme='light'] {
+  --px-wall: #f1f1f0;
+  --px-trim: #dededc;
+  --px-floor-a: #f9f9f8;
+  --px-floor-b: #f0f0ee;
   --user-bubble-bg: #2b2b2d;
   --user-bubble-border: none;
   --user-bubble-shadow: 0 1px 2px rgb(25 25 25 / 0.12);
@@ -191,6 +195,10 @@ html[data-theme-id='agenteam-light'][data-color-scheme='light'] {
 }
 
 html[data-theme-id='agenteam-light'][data-color-scheme='dark'] {
+  --px-wall: #292929;
+  --px-trim: #383838;
+  --px-floor-a: #2c2c2c;
+  --px-floor-b: #262626;
   --user-bubble-bg: #e6e6e6;
   --user-bubble-border: none;
   --user-bubble-shadow: none;
