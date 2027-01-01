@@ -1,7 +1,7 @@
 /**
  * ISS-038 Wave 1B-2: Automatic bridge from `cuse` desktop-control tool calls
  * (both Builtin Bash/MCP hooks and external runtime tool events) to the Rust
- * Host desktop control companion coordinator (`/api/desktop-control/activity`).
+ * Host desktop control companion coordinator (`/api/desktop-control/`).
  *
  * Security & privacy invariants:
  * - Never sends raw command text, keystrokes, typed text, window titles, or
@@ -9,7 +9,7 @@
  * - Fails closed when the host reports `emergencyStopped: true` / `allowed: false`
  *   so same-turn follow-up `cuse` invocations stop immediately.
  * - Silently degrades in headless/test environments when no management API port
- *   is configured or reachable (never breaks normal CLI execution).
+ *   is configured. A configured but unreachable host blocks all detected calls.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -27,8 +27,13 @@ export type CuseCompanionPhase =
   | 'capture_end'
   | 'idle';
 
+export type CuseForegroundRiskKind = 'none' | 'explicit_foreground' | 'unverified_background';
+
 export interface DetectedCuseInvocation {
   subcommand: string;
+  foregroundRisk: CuseForegroundRiskKind;
+  requiresExplicitForegroundConfirm: boolean;
+  isLegacyBatch: boolean;
   isCapture: boolean;
   prePhase: CuseCompanionPhase;
 }
@@ -40,6 +45,8 @@ export interface CuseBridgeDeps {
   timeoutMs?: number;
   cwd?: string;
   allowedRoots?: string[];
+  preApprovalGeneration?: number;
+  onHeartbeatBlocked?: (reason: string) => void;
   heartbeatIntervalMs?: number;
 }
 
@@ -73,6 +80,8 @@ const OBSERVE_SUBCOMMANDS = new Set([
   'get',
   'status',
   'apps',
+  'displays',
+  'cursor',
   'elements',
   'query',
   'info',
@@ -160,85 +169,115 @@ enum Priority {
 }
 
 interface Activity {
+  foregroundRisk?: CuseForegroundRiskKind;
+  isLegacyBatch?: boolean;
   subcommand: string;
   priority: Priority;
 }
 
-function classifyDiscovery(sub: 'discover' | 'bind', args: string[]): Priority {
+function invalidDiscovery(subcommand: string): Activity {
+  return { subcommand, priority: Priority.Foreground, foregroundRisk: 'unverified_background' };
+}
+
+function classifyDiscovery(sub: 'discover' | 'bind', args: string[]): Activity {
   const bind = sub === 'bind';
   const seen = new Set<string>();
   let target = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (bind && !arg.startsWith('-')) {
-      if (target || !/^(?:(?:hwnd|cg):)?[a-f0-9]+$/i.test(arg)) return Priority.Foreground;
+      if (target || !/^(?:(?:hwnd|cg):)?[a-f0-9]+$/i.test(arg)) return invalidDiscovery(sub);
       target = true;
       continue;
     }
     const eq = arg.indexOf('=');
     const key = eq < 0 ? arg : arg.slice(0, eq);
-    if (seen.has(key)) return Priority.Foreground;
+    if (seen.has(key)) return invalidDiscovery(sub);
     seen.add(key);
     if (eq < 0 && (bind ? key === '--image' || key === '--full' : key === '--titles')) continue;
     const value = eq < 0 ? args[++i] : arg.slice(eq + 1);
-    if (!value?.trim() || value.startsWith('-') || /[$%`]/.test(value)) return Priority.Foreground;
+    if (!value?.trim() || value.startsWith('-') || /[$%`]/.test(value)) return invalidDiscovery(sub);
     const number = /^\d+$/.test(value) ? Number(value) : NaN;
     if (bind) {
       if (key === '--app' && !target) target = true;
       else if (key === '--control' || key === '--label') continue;
       else if (key === '--mode' && value === 'background') continue;
       else if (key === '--lease-secs' && number >= 10 && number <= 1800) continue;
-      else return Priority.Foreground;
+      else return invalidDiscovery(sub);
     } else {
       if (key === '--query') continue;
       if (key === '--source' && ['all', 'windows', 'apps', 'displays', 'providers'].includes(value)) continue;
       if (key === '--offset' && Number.isSafeInteger(number)) continue;
       if (key === '--limit' && number >= 1 && number <= 100) continue;
-      return Priority.Foreground;
+      return invalidDiscovery(sub);
     }
   }
-  if (bind && (!target || (seen.has('--full') && seen.has('--control')))) return Priority.Foreground;
-  if (seen.has('--image')) return Priority.Capture;
-  return bind ? Priority.BackgroundOpen : Priority.Observation;
+  if (bind && (!target || (seen.has('--full') && seen.has('--control')))) return invalidDiscovery(sub);
+  return {
+    subcommand: sub, foregroundRisk: 'none',
+    priority: seen.has('--image') ? Priority.Capture : bind ? Priority.BackgroundOpen : Priority.Observation,
+  };
 }
 
 // Use the same effect checks for MCP without passing values to the companion.
-function structuredDiscovery(sub: 'discover' | 'bind', input: unknown): Priority {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return Priority.Foreground;
+function structuredDiscovery(sub: 'discover' | 'bind', input: unknown): Activity {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return invalidDiscovery(sub);
   const args: string[] = [];
   for (const [key, value] of Object.entries(input)) {
     if (sub === 'bind' && key === 'allow_restore' && value === false) continue;
     if (sub === 'bind' ? key === 'image' || key === 'full' : key === 'titles') {
-      if (typeof value !== 'boolean') return Priority.Foreground;
+      if (typeof value !== 'boolean') return invalidDiscovery(sub);
       if (value) args.push('--' + key);
       continue;
     }
     if (sub === 'bind' ? key === 'lease_secs' : key === 'limit' || key === 'offset') {
-      if (!Number.isSafeInteger(value)) return Priority.Foreground;
+      if (!Number.isSafeInteger(value)) return invalidDiscovery(sub);
       args.push('--' + key.replace('_', '-'), String(value));
       continue;
     }
     const nullable = sub === 'bind' ? ['window', 'app', 'control', 'label'] : ['query'];
     if (nullable.includes(key) && value === null) continue;
     if (typeof value !== 'string' || !(nullable.includes(key) || key === (sub === 'bind' ? 'mode' : 'source'))) {
-      return Priority.Foreground;
+      return invalidDiscovery(sub);
     }
     if (key === 'window') {
-      if (value.startsWith('-')) return Priority.Foreground;
+      if (value.startsWith('-')) return invalidDiscovery(sub);
       args.push(value);
     } else args.push('--' + key, value);
   }
   return classifyDiscovery(sub, args);
 }
 
+export function cuseConfirmationReason(detected: DetectedCuseInvocation): string {
+  return (detected.foregroundRisk === 'explicit_foreground'
+    ? '该桌面控制命令属于前台/抢焦/批处理操作，可能切换窗口焦点或接管鼠标'
+    : '无法确认该桌面控制命令为纯后台安全调用') + '，需本次人工确认（禁止永久自动放行）。';
+}
+
 function classifyCuseSubcommand(sub: string, tokens: ShellToken[], start: number, argsStart = 0): Activity {
+  const phase = classifyPhase(sub, tokens, start, argsStart);
+  if (sub === 'discover' || sub === 'bind') return phase;
+  const verb = nextWord(tokens, start)?.word ?? '';
+  const args = tokens.slice(argsStart).map(t => t.value.toLowerCase());
+  const modes = args.flatMap((arg, i) => arg === '--mode' ? [args[i + 1]] :
+    arg.startsWith('--mode=') ? [arg.slice(7)] : []);
+  const isLegacyBatch = sub === 'batch';
+  const explicit = isLegacyBatch || ['focus', 'activate', 'launch', 'open', 'window-prepare'].includes(sub)
+    || (sub === 'window' && WINDOW_CONTROL.has(verb))
+    || (sub === 'session' && modes.includes('foreground'));
+  const unknown = sub === 'window' ? !WINDOW_READ.has(verb)
+    : sub === 'session' ? !(SESSION_READ.has(verb) || ['open', 'start'].includes(verb))
+       || args.includes('--foreground') || modes.length > 1 || modes.some(mode => mode !== 'background')
+    : phase.subcommand === 'unknown';
+  return { ...phase, isLegacyBatch, foregroundRisk: explicit ? 'explicit_foreground'
+    : unknown ? 'unverified_background' : 'none' };
+}
+
+function classifyPhase(sub: string, tokens: ShellToken[], start: number, argsStart = 0): Activity {
   if (sub === 'discover' || sub === 'bind') {
     const unexpectedPrefix = tokens.slice(argsStart, start - 1)
       .some(({ value }) => value !== '--json' && value !== '--quiet');
-    return {
-      subcommand: sub,
-      priority: unexpectedPrefix ? Priority.Foreground : classifyDiscovery(sub, tokens.slice(start).map(t => t.value)),
-    };
+    return unexpectedPrefix ? invalidDiscovery(sub) : classifyDiscovery(sub, tokens.slice(start).map(t => t.value));
   }
   if (CAPTURE_SUBCOMMANDS.has(sub)) return { subcommand: sub, priority: Priority.Capture };
   if (sub === 'window' || sub === 'session') {
@@ -590,7 +629,7 @@ function nextWord(tokens: ShellToken[], startIdx: number): { word: string; index
 
 function extractSubcommandAfterIndex(tokens: ShellToken[], startIdx: number): Activity | null {
   const first = nextWord(tokens, startIdx);
-  return first ? classifyCuseSubcommand(first.word, tokens, first.index + 1, startIdx) : null;
+  return first ? classifyCuseSubcommand(first.word, tokens, first.index + 1, startIdx) : classifyCuseSubcommand('unknown', tokens, startIdx, startIdx);
 }
 
 function extractSubcommandFromStartProcess(
@@ -731,15 +770,18 @@ function readScript(file: string, cwd: string, options: ScanOptions): string | n
 
 function classifyScript(source: string, args: string[]): Activity | null {
   const code = source.replace(/^\s*(?:#|\/\/).*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-  if (!/(?:\bcuse\.exe\b|(?:\bscripts[\\/]+|[\\/])cuse\b|\bcuse_client\b|\bmcp__cuse__)/i.test(code))
+  if (!/(?:\bcuse\b|(?:\bscripts[\\/]+|[\\/])cuse\b|\bcuse_client\b|\bmcp__cuse__)/i.test(code))
     return null;
   const actions = (code + ' ' + args.join(' ')).toLowerCase().replaceAll('_', '-');
+  const isLegacyBatch = /\bbatch\b/.test(actions);
+  const explicit = isLegacyBatch || /--mode["',\s=]+foreground\b|\b(focus|activate|launch|window-prepare|close|minimize|maximize|restore|resize|move)\b/.test(actions);
   const write = actions.match(
     /(?:^|["'\s.(-])(act|click|double-click|right-click|type(?:-text)?|set-value|invoke|select|toggle|expand|collapse|press|key|hotkey|scroll(?!-capture)|drag|move|batch|stroke|focus|activate|launch|window-prepare|close|minimize|maximize|restore|resize)(?=$|["'\s(,)])/,
   );
-  if (write || /--mode["',\s=]+foreground\b/.test(actions)) {
+  if (write || explicit) {
     const op = write?.[1] ?? 'act';
     return {
+      foregroundRisk: explicit ? 'explicit_foreground' : 'none', isLegacyBatch,
       priority: Priority.Action,
       subcommand: /^(click|type|key|press|drag|scroll|focus|hotkey|move|double-click|right-click)$/.test(op)
         ? op
@@ -752,7 +794,7 @@ function classifyScript(source: string, args: string[]): Activity | null {
   ) {
     return { priority: Priority.Capture, subcommand: 'screenshot' };
   }
-  return { priority: Priority.Observation, subcommand: 'observe' };
+  return { priority: Priority.Observation, subcommand: 'observe', foregroundRisk: /\b(observe|read-tree|list|info|status|doctor|schema|readme)\b/.test(actions) ? 'none' : 'unverified_background' };
 }
 
 function scriptActivity(words: string[], cwd: string, options: ScanOptions, depth: number): Activity | null {
@@ -771,7 +813,7 @@ function scriptActivity(words: string[], cwd: string, options: ScanOptions, dept
       const encoded = args[i];
       if (!encoded || encoded.length > 87384) return null;
       const buf = Buffer.from(encoded, 'base64');
-      if (buf.length > MAX_SCRIPT || depth >= 2) return null;
+      if (buf.length > MAX_SCRIPT || depth >= 6) return null;
       return extractSubcommandFromCommand(buf.toString('utf16le'), depth + 1, undefined, cwd, options);
     }
     if ((py && flag === '-c') || (js && ['-e', '--eval'].includes(flag))) {
@@ -850,7 +892,7 @@ function extractSubcommandFromSegment(
     return null;
   }
 
-  if (depth < 2) {
+  if (depth < 6) {
     // Nested `powershell -Command "..."` / `pwsh -c "..."` / `-comm "..."`
     // and unquoted multi-token `powershell -Command cuse.exe click 1 2`.
     if (isPowerShellBinaryToken(head.value)) {
@@ -906,6 +948,18 @@ function extractSubcommandFromSegment(
   return null;
 }
 
+function mergeActivity(best: Activity | null, next: Activity | null): Activity | null {
+  if (!next) return best;
+  if (!best) return next;
+  const risks = [best.foregroundRisk, next.foregroundRisk];
+  return {
+    ...(next.priority > best.priority ? next : best),
+    foregroundRisk: risks.includes('explicit_foreground') ? 'explicit_foreground'
+      : risks.includes('unverified_background') ? 'unverified_background' : 'none',
+    isLegacyBatch: !!(best.isLegacyBatch || next.isLegacyBatch),
+  };
+}
+
 function extractSubcommandFromCommand(
   command: string,
   depth: number,
@@ -915,17 +969,17 @@ function extractSubcommandFromCommand(
 ): Activity | null {
   const segments = splitShellCommandSegments(command);
   const cuseVars = inheritedCuseVars ? new Set(inheritedCuseVars) : new Set<string>();
-  const heredoc = command.match(
-    /(?:^|[;&|\n])\s*(?:python3?|py|node|bash|sh|zsh)\s+(?:-\s+)?<<\s*['"]?(\w+)['"]?\s*\r?\n([\s\S]*?)\r?\n\1\b/,
+  const heredocs = command.matchAll(
+    /(?:^|[;&|\n])\s*(?:python3?|py|node|bash|sh|zsh)\s+(?:-\s+)?<<\s*['"]?(\w+)['"]?\s*\r?\n([\s\S]*?)\r?\n\1\b/g,
   );
-  let best: Activity | null = heredoc ? classifyScript(heredoc[2], []) : null;
+  let best: Activity | null = null;
+  for (const match of heredocs) best = mergeActivity(best, classifyScript(match[2], []));
   for (const segment of segments) {
     if (/^(cd|set-location)$/i.test(segment[0]?.value) && segment[1]) cwd = resolve(cwd, segment[1].value);
     recordPowerShellCuseVarAssignment(segment, cuseVars);
+    if (segment[1]?.value === '=' && PS_VAR_NAME_RE.test(segment[0].value)) continue;
     const subcommand = extractSubcommandFromSegment(segment, cuseVars, depth, cwd, options);
-    if (subcommand && (!best || subcommand.priority > best.priority)) {
-      best = subcommand;
-    }
+    best = mergeActivity(best, subcommand);
   }
   return best;
 }
@@ -943,7 +997,18 @@ export function detectCuseInvocation(
   if (lowerTool.startsWith('mcp__cuse__') || lowerTool.startsWith('mcp__computer-use__')) {
     const sub = lowerTool.split('__').pop();
     if (sub === 'bind' || sub === 'discover') {
-      return toInvocation({ subcommand: sub, priority: structuredDiscovery(sub, toolInput) });
+      return toInvocation(structuredDiscovery(sub, toolInput));
+    }
+    if (sub === 'window' || sub === 'session') {
+      const obj = (toolInput ?? {}) as Record<string, unknown>;
+      const verbs = [obj.verb, obj.action, obj.command, obj.subcommand, obj.operation].filter(v => v !== undefined);
+      const verb = verbs.find(v => WINDOW_CONTROL.has(String(v).toLowerCase())) ?? verbs[0];
+      const values = [typeof verb === 'string' ? verb : '', ...(obj.mode === undefined ? [] : ['--mode', String(obj.mode)])];
+      const activity = classifyCuseSubcommand(sub, values.map(value => ({ value, quoted: false, quoteChar: null })), 0);
+      const malformed = verbs.length !== 1 || (obj.mode !== undefined && typeof obj.mode !== 'string')
+        || (obj.allow_restore !== undefined && obj.allow_restore !== false);
+      if (malformed && activity.foregroundRisk === 'none') activity.foregroundRisk = 'unverified_background';
+      return toInvocation(activity);
     }
     return toInvocation(classifyCuseSubcommand(sub ?? 'unknown', [], 0));
   }
@@ -973,11 +1038,15 @@ export function detectCuseInvocation(
 
 function toInvocation(activity: Activity): DetectedCuseInvocation {
   const { subcommand, priority } = activity;
+  const foregroundRisk = activity.foregroundRisk ?? 'none';
   const isCapture = priority === Priority.Capture;
   const observing = priority === Priority.SessionRead || priority === Priority.Observation ||
       (subcommand === 'bind' && priority === Priority.BackgroundOpen);
   return {
     subcommand,
+    foregroundRisk,
+    requiresExplicitForegroundConfirm: foregroundRisk !== 'none',
+    isLegacyBatch: !!activity.isLegacyBatch,
     isCapture,
     prePhase: isCapture ? 'capture_start' : observing ? 'observing' : 'acting',
   };
@@ -993,10 +1062,15 @@ export function resetCuseBridgeEmergencyStopCacheForTests(): void {
 type HostActivityPostResult =
   | { kind: 'headless' }
   | { kind: 'unreachable' }
-  | { kind: 'reply'; allowed: boolean; emergencyStopped: boolean };
+  | { kind: 'reply'; generation: number; allowed: boolean; emergencyStopped: boolean };
 
-async function postDesktopControlActivity(
-  payload: {
+export async function readCuseGeneration(deps?: CuseBridgeDeps): Promise<number | null> {
+  const reply = await requestDesktopControl(null, deps);
+  return reply.kind === 'reply' && !reply.emergencyStopped ? reply.generation : null;
+}
+
+async function requestDesktopControl(
+  payload: null | {
     leaseId?: string;
     leaseAction?: string;
     phase: CuseCompanionPhase;
@@ -1009,7 +1083,7 @@ async function postDesktopControlActivity(
   if (!port) return { kind: 'headless' };
 
   const fetchImpl = deps?.fetchFn ?? globalThis.fetch;
-  if (typeof fetchImpl !== 'function') return { kind: 'headless' };
+  if (typeof fetchImpl !== 'function') return { kind: 'unreachable' };
 
   const controller = new AbortController();
   const timeoutMs = deps?.timeoutMs ?? 2500;
@@ -1017,38 +1091,39 @@ async function postDesktopControlActivity(
   timer.unref?.();
 
   try {
-    const res = await fetchImpl(`http://127.0.0.1:${port}/api/desktop-control/activity`, {
-      method: 'POST',
+    const res = await fetchImpl(`http://127.0.0.1:${port}/api/desktop-control/${payload ? 'activity' : 'status'}`, {
+      method: payload ? 'POST' : 'GET',
       headers: {
         ...(deps?.headers ?? managementRequestHeaders()),
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(payload),
+      body: payload ? JSON.stringify(payload) : undefined,
       signal: controller.signal,
     });
     if (!res.ok) {
       console.warn(
-        `[cuse-companion-bridge] activity report rejected: phase=${payload.phase} status=${res.status}`,
+        `[cuse-companion-bridge] activity report rejected: phase=${payload?.phase} status=${res.status}`,
       );
       return { kind: 'unreachable' };
     }
-    const data = (await res.json().catch(() => null)) as {
-      allowed?: boolean;
-      emergencyStopped?: boolean;
-    } | null;
-    if (!data) return { kind: 'unreachable' };
-    const allowed = data.allowed !== false;
-    const emergencyStopped = data.emergencyStopped === true;
+    const data = await res.json();
+    if (!data || typeof data.generation !== 'number' || typeof data.emergencyStopped !== 'boolean'
+      || (payload ? data.ok === false || typeof data.allowed !== 'boolean' : data.ok !== true)) {
+      return { kind: 'unreachable' };
+    }
+    const allowed = payload ? data.allowed : true;
+    const emergencyStopped = data.emergencyStopped;
     lastKnownEmergencyStopped = emergencyStopped || !allowed;
     return {
       kind: 'reply',
+      generation: data.generation,
       allowed,
       emergencyStopped,
     };
   } catch (err) {
     // Zero-PII diagnostic warning (never logs raw command text, window titles, or secrets).
     const errName = err instanceof Error ? err.name : 'unknown';
-    console.warn(`[cuse-companion-bridge] activity report failed: phase=${payload.phase} err=${errName}`);
+    console.warn(`[cuse-companion-bridge] activity report failed: phase=${payload?.phase} err=${errName}`);
     return { kind: 'unreachable' };
   } finally {
     clearTimeout(timer);
@@ -1075,9 +1150,9 @@ export async function reportCusePreToolUse(
 
   // For screenshot/capture commands, first ensure companion is active/observing
   // or immediately hide for capture avoidance.
-  const hostResult = await postDesktopControlActivity(
+  const hostResult = await requestDesktopControl(
     {
-      ...(lease && !detected.isCapture ? { leaseId: lease.id, leaseAction: 'acquire' } : {}),
+      ...(lease && (!detected.isCapture || detected.requiresExplicitForegroundConfirm) ? { leaseId: lease.id, leaseAction: 'acquire' } : {}),
       phase: detected.prePhase,
       toolName,
       subcommand: detected.subcommand,
@@ -1087,21 +1162,27 @@ export async function reportCusePreToolUse(
 
   if (
     (hostResult.kind === 'reply' && (hostResult.emergencyStopped || !hostResult.allowed)) ||
-    (hostResult.kind === 'unreachable' && lastKnownEmergencyStopped)
+    hostResult.kind === 'unreachable' ||
+    (deps?.preApprovalGeneration !== undefined &&
+      (hostResult.kind !== 'reply' || hostResult.generation !== deps.preApprovalGeneration))
   ) {
+    // A successful acquire can still be stale after an emergency stop/resume.
+    if (lease && hostResult.kind === 'reply' && hostResult.allowed && !hostResult.emergencyStopped) {
+      await reportCusePostToolUse(toolName, undefined, deps, lease);
+    }
     return {
       detected: true,
       blocked: true,
       subcommand: detected.subcommand,
-      reason:
+      reason: !lastKnownEmergencyStopped ? '桌面控制连接不可用或授权已失效，请重新确认。' :
         '桌面控制已由用户触发急停（EmergencyStopped），已立即中止后续桌面操作。请等待用户确认恢复后再继续。',
     };
   }
 
-  if (lease && !lease.closed && !detected.isCapture && hostResult.kind !== 'headless') {
+  if (lease && !lease.closed && (!detected.isCapture || detected.requiresExplicitForegroundConfirm) && hostResult.kind !== 'headless') {
     clearInterval(lease.timer);
     lease.timer = setInterval(async () => {
-      const reply = await postDesktopControlActivity(
+      const reply = await requestDesktopControl(
         {
           phase: detected.prePhase,
           toolName,
@@ -1111,7 +1192,11 @@ export async function reportCusePreToolUse(
         },
         deps,
       );
-      if (reply.kind === 'reply' && (!reply.allowed || reply.emergencyStopped)) stopHeartbeat(lease);
+      if (!lease.closed && (reply.kind !== 'reply' || !reply.allowed || reply.emergencyStopped ||
+          reply.generation !== hostResult.generation)) {
+        stopHeartbeat(lease);
+        deps?.onHeartbeatBlocked?.('桌面控制心跳被拒绝或连接失效，已中止。');
+      }
     }, deps?.heartbeatIntervalMs ?? CUSE_INFLIGHT_HEARTBEAT_MS);
     lease.timer.unref?.();
   }
@@ -1138,7 +1223,7 @@ export async function reportCusePostToolUse(
   if (!detected) return;
 
   if (detected.isCapture) {
-    await postDesktopControlActivity(
+    await requestDesktopControl(
       {
         phase: 'capture_end',
         toolName,
@@ -1148,9 +1233,9 @@ export async function reportCusePostToolUse(
     );
   }
 
-  await postDesktopControlActivity(
+  await requestDesktopControl(
     {
-      ...(lease && !detected.isCapture ? { leaseId: lease.id, leaseAction: 'release' } : {}),
+      ...(lease && (!detected.isCapture || detected.requiresExplicitForegroundConfirm) ? { leaseId: lease.id, leaseAction: 'release' } : {}),
       phase: 'idle',
       toolName,
       subcommand: detected.subcommand,
@@ -1226,6 +1311,13 @@ export class ExternalCuseBridgeTracker {
     const detected = detectCuseInvocation(params.toolName, params.toolInput, params.deps);
     if (!detected) return false;
 
+    if (detected.requiresExplicitForegroundConfirm && params.deps?.preApprovalGeneration === undefined) {
+      await params.onDeny('该操作需要本次人工确认。');
+      return true;
+    }
+    if (params.toolUseId && params.deps?.preApprovalGeneration !== undefined) {
+      await this.handleToolResult(params.toolUseId);
+    }
     const existing = params.toolUseId ? this.activeTools.get(params.toolUseId) : undefined;
     const lease: ToolLease = existing?.lease ?? { id: randomUUID(), detected, deps: params.deps };
     const prePromise = existing
@@ -1255,6 +1347,10 @@ export class ExternalCuseBridgeTracker {
     }
 
     const decision = await prePromise;
+    if (lease.closed && !decision.blocked) {
+      await params.onDeny('桌面控制请求已结束。');
+      return true;
+    }
     if (decision.blocked) {
       stopHeartbeat(lease);
       if (params.toolUseId) {
@@ -1300,6 +1396,14 @@ export class ExternalCuseBridgeTracker {
     }
 
     this.pendingToolInputs.delete(params.toolUseId);
+    // External bypass mode only supplies asynchronous events. No pre-execution guarantee.
+    if (detected.requiresExplicitForegroundConfirm) {
+      return readCuseGeneration(params.deps).then(async generation => {
+        if (generation === null) await params.onBlocked(DEFAULT_EMERGENCY_STOP_REASON);
+        return { detected: true, blocked: generation === null, subcommand: detected.subcommand };
+      });
+    }
+    params.deps = { ...params.deps, onHeartbeatBlocked: params.deps?.onHeartbeatBlocked ?? params.onBlocked };
     const existing = this.activeTools.get(params.toolUseId);
     // Never reuse a potentially stale `allowed` decision from an earlier
     // `permission_request`: chain a fresh host check after the prior promise so
@@ -1411,6 +1515,11 @@ export class ExternalCuseBridgeTracker {
     }
   }
 
+  async releaseApprovalLease(toolUseId: string, owner: CuseBridgeDeps): Promise<void> {
+    // A later turn may already have reused the runtime's tool ID.
+    if (this.activeTools.get(toolUseId)?.lease.deps === owner) await this.handleToolResult(toolUseId);
+  }
+
   discardToolUse(toolUseId: string | undefined): void {
     if (!toolUseId) return;
     void this.handleToolResult(toolUseId);
@@ -1500,7 +1609,7 @@ export class BuiltinCuseHookCoordinator {
       return;
     }
 
-    if (lastKnownEmergencyStopped) {
+    if (lastKnownEmergencyStopped || detectCuseInvocation(toolName, toolInput, deps)?.requiresExplicitForegroundConfirm) {
       return;
     }
 

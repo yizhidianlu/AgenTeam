@@ -100,6 +100,7 @@ function renderTemplate(template: string, vars: Record<string, string>): string 
 // ===== Main entry =====
 
 export interface SystemPromptOptions {
+  cuseEnabled?: boolean;
   /**
    * Current runtime driving this session, used to render a runtime-accurate
    * identity line in L1. Defaults to 'builtin' (Claude Agent SDK) if omitted.
@@ -225,6 +226,7 @@ function buildProductSessionPrompt(scenario: InteractionScenario, options?: Syst
   // user-registered CLI tools section (PRD 0.2.36).
   if (options?.cliToolsEnabled) {
     const cliTools = buildCliToolsAppend(scenario, {
+      cuseEnabled: options.cuseEnabled,
       runtime: options.runtime,
       includeUserTools: options.userCliToolsEnabled === true,
       includeCapabilityCatalog: options.capabilityCatalogEnabled === true,

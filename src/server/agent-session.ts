@@ -1,3 +1,4 @@
+import { isCuseEffectivelyEnabledForSession } from './tools/cuse-admission';
 import { loadHostSystemSkill, withHostSkill } from './host-system-skill';
 import { hubErrorMessage } from '../shared/terminalReason';
 import { joinAssistantTextBlocks } from '../shared/silentReply';
@@ -7,7 +8,11 @@ import {
   peerReviewToolDenial,
   validateCallerWorkspacePath,
 } from './peer-review/guardrails';
-import { BuiltinCuseHookCoordinator } from './tools/cuse-companion-bridge';
+import { BuiltinCuseHookCoordinator, detectCuseInvocation, readCuseGeneration, cuseConfirmationReason } from './tools/cuse-companion-bridge';
+const pendingCuse = new Map<string, {
+  preApprovalGeneration: number;
+  detected: NonNullable<ReturnType<typeof detectCuseInvocation>>;
+}>();
 const builtinCuseHooks = new BuiltinCuseHookCoordinator();
 import { formatMediaBudgetUserError } from './runtimes/media-budget-guard';
 import { WORKSPACE_FILES_DIR, WORKSPACE_FILES_GITIGNORE_PATTERN } from '../shared/workspaceFilesDir';
@@ -5516,7 +5521,8 @@ async function checkToolPermission(
 
   const requestId = `perm_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
-  const inputPreview = typeof input === 'object' ? JSON.stringify(input).slice(0, 500) : String(input).slice(0, 500);
+  const risk = requiresExplicitApproval && detectCuseInvocation(toolName, input);
+  const inputPreview = risk && risk.requiresExplicitForegroundConfirm ? cuseConfirmationReason(risk) + '\n' + JSON.stringify(input).slice(0, 500) : typeof input === 'object' ? JSON.stringify(input).slice(0, 500) : String(input).slice(0, 500);
 
   // Wait for user response or abort. No wall-clock timeout — see the
   // pendingPermissions Map declaration for why.
@@ -10875,6 +10881,7 @@ async function clearBuiltinPreservedForQueue(
 
 export async function interruptCurrentResponse(reason: CancelReason = 'user'): Promise<boolean> {
   traceBuiltinInputProgress('stop-requested');
+  pendingCuse.clear();
   void builtinCuseHooks.windDownActiveTools();
   if (transientProviderRetryTimer) {
     clearTransientProviderRetryTimer(`interrupt:${reason}`);
@@ -12304,6 +12311,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
 
     const renderAppend = async (employeeId?: string) => [
       buildSystemPromptAppend(currentScenario, {
+        cuseEnabled: isCuseEffectivelyEnabledForSession(launchCapabilitySnapshot, unavailableBuiltinSkillNames, enabledSkillAllowlist),
         // agent-session.ts is the builtin Claude Agent SDK path by definition.
         runtime: 'builtin',
         // Universal CLI capability surface (cron / IM media). Was external-runtime
@@ -12539,6 +12547,28 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         const connector = await resolveConnectorToolDecision(toolName, options.mcpServer);
         if (connector?.decision.action === 'deny') {
           return { behavior: 'deny' as const, message: connector.decision.reason };
+        }
+        const detected = detectCuseInvocation(toolName, input);
+        const pending = pendingCuse.get(options.toolUseID);
+        if (pending || detected?.requiresExplicitForegroundConfirm) {
+          pendingCuse.delete(options.toolUseID);
+          const deny = { behavior: 'deny' as const, message: '桌面控制未获本次确认或授权已失效。' };
+          if (!pending || !detected?.requiresExplicitForegroundConfirm || currentScenario.type !== 'desktop'
+            || pending.detected.foregroundRisk !== detected.foregroundRisk
+            || shouldBlockToolInPlanMode(toolName, configState.currentPermissionMode, options.mcpServer?.name)) return deny;
+          const decision = await checkToolPermission(toolName, input, configState.currentPermissionMode,
+            options.signal, { suppressAlwaysAllowRule: true, defaultToNo: true }, options.mcpServer, !options.agentID);
+          if (decision !== 'allow' || options.signal.aborted) return deny;
+          const check = await builtinCuseHooks.handlePreToolUse(options.toolUseID, toolName, input, {
+            preApprovalGeneration: pending.preApprovalGeneration,
+            onHeartbeatBlocked: () => abortPersistentSession(),
+          });
+          if (!check.detected || check.blocked) return deny;
+          if (options.signal.aborted) {
+            await builtinCuseHooks.handlePostToolUseFailure(options.toolUseID, toolName, input);
+            return deny;
+          }
+          return { behavior: 'allow' as const, updatedInput: input as Record<string, unknown> };
         }
         if (connector?.decision.action === 'allow') {
           return { behavior: 'allow' as const, updatedInput: input as Record<string, unknown> };
@@ -12993,10 +13023,22 @@ async function startStreamingSession(preWarm = false): Promise<void> {
               // (see isPlanModeInEffect for the two desync windows this closes).
               const effectiveMode = isPlanModeInEffect(configState.currentPermissionMode, pre.permission_mode) ? 'plan' : configState.currentPermissionMode;
               if (!shouldBlockToolInPlanMode(pre.tool_name, effectiveMode, pre.mcp_server?.name)) {
+                const detected = detectCuseInvocation(pre.tool_name, pre.tool_input);
+                if (detected?.requiresExplicitForegroundConfirm) {
+                  const generation = currentScenario.type === 'desktop' ? await readCuseGeneration() : null;
+                  const ask = generation !== null && !!pre.tool_use_id;
+                  if (ask) pendingCuse.set(pre.tool_use_id, { preApprovalGeneration: generation, detected });
+                  return { hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: ask ? 'ask' as const : 'deny' as const,
+                    permissionDecisionReason: ask ? cuseConfirmationReason(detected) : '桌面控制不可用或无法人工确认。',
+                  } };
+                }
                 const cuseCheck = await builtinCuseHooks.handlePreToolUse(
                   pre.tool_use_id,
                   pre.tool_name,
                   pre.tool_input,
+                  { onHeartbeatBlocked: () => abortPersistentSession() },
                 );
                 if (cuseCheck.blocked) {
                   return {
@@ -13024,6 +13066,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           hooks: [
             async (input: HookInput, _toolUseId: string | undefined, options: { signal: AbortSignal }): Promise<HookJSONOutput> => {
               const postInput = input as PostToolUseHookInput;
+              pendingCuse.delete(postInput.tool_use_id);
               void builtinCuseHooks.handlePostToolUse(
                 postInput.tool_use_id,
                 postInput.tool_name,
@@ -13049,6 +13092,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           hooks: [
             async (input: HookInput): Promise<HookJSONOutput> => {
               const failInput = input as PostToolUseFailureHookInput;
+              pendingCuse.delete(failInput.tool_use_id);
               void builtinCuseHooks.handlePostToolUseFailure(
                 failInput.tool_use_id,
                 failInput.tool_name,

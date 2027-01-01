@@ -1,6 +1,30 @@
+import { isCuseEffectivelyEnabledForSession } from '../tools/cuse-admission';
 import { assertCoordinatorRuntimePermission, shouldEnforceReadOnlyGuardrail } from '../employees/coordinator-guardrails';
 import { PEER_REVIEW_AUTO_DENY_MESSAGE, validateCallerWorkspacePath } from '../peer-review/guardrails';
-import { detectCuseInvocation, ExternalCuseBridgeTracker } from '../tools/cuse-companion-bridge';
+import { detectCuseInvocation, ExternalCuseBridgeTracker, readCuseGeneration, cuseConfirmationReason } from '../tools/cuse-companion-bridge';
+
+type CuseApproval = {
+  forceSingleConfirmation: true;
+  process: RuntimeProcess;
+  turn: string | null;
+  requestId: string;
+  preApprovalGeneration: number;
+  toolUseId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  allowedOnceOptionIds: Set<string>;
+  allowedDenyOptionIds: Set<string>;
+};
+
+// Keep process references and unredacted inputs off the replay/SSE payload.
+const cuseApprovals = new WeakMap<object, CuseApproval>();
+const respondingCuse = new Set<string>();
+
+function currentCuseApproval(grant: CuseApproval, pending: object): boolean {
+  return getExternalActivePair()?.process === grant.process && !grant.process.exited
+    && getExternalExecutionTurnId() === grant.turn
+    && getExternalInteractiveRequest(grant.requestId) === pending;
+}
 
 const externalCuseBridge = new ExternalCuseBridgeTracker();
 import { loadHostSystemSkill, withHostSkill } from '../host-system-skill';
@@ -813,6 +837,7 @@ async function currentClaudeLaunchKey(
   const channel = await readChannelPromptOptions();
   let systemPromptAppend = buildSystemPromptAppend(scenario, {
     runtime: 'claude-code', cliToolsEnabled: true, ...channel,
+    cuseEnabled: skills.cuseEnabled,
     userCliToolsEnabled: isCliToolRegistryEnabled(), capabilityCatalogEnabled: true,
     enabledOfficialToolIds: getEffectiveOfficialToolIdsForSession(workspacePath, metadata),
     workspacePath: soulHomeDir, executionCwd, additionalReadWriteDirs: paths.additionalReadWriteDirs,
@@ -4216,6 +4241,7 @@ function isManagedCodexProductRuntime(): boolean {
 }
 
 type ExternalSkillAdmission = {
+  cuseEnabled: boolean;
   globalSkillInventory: GlobalSkillInventorySnapshot;
   capabilitySnapshot: EffectiveProjectCapabilitySnapshot;
   unavailableSkillNames: string[];
@@ -4252,6 +4278,7 @@ function buildCurrentExternalSkillAdmission(
   return {
     globalSkillInventory,
     capabilitySnapshot,
+    cuseEnabled: isCuseEffectivelyEnabledForSession(capabilitySnapshot, projection.unavailableSkillNames),
     unavailableSkillNames: projection.unavailableSkillNames,
     claudeProjectDir: projection.claudeProjectDir,
     revision,
@@ -5033,6 +5060,7 @@ async function _doStartExternalSession(options: {
     const latestMeta = getExternalSessionMetadata(options.sessionId);
     return {
       ...systemPromptOptions,
+      cuseEnabled: externalSkillAdmission.cuseEnabled,
       workspacePath: soulHomeDir,
       executionCwd,
       additionalReadWriteDirs,
@@ -5050,7 +5078,7 @@ async function _doStartExternalSession(options: {
   const antigravitySkillIndex =
     runtimeType === 'antigravity'
       ? externalSkillAdmission.globalSkillInventory.projectableEntries
-          .filter((entry) => !entry.disableModelInvocation)
+          .filter((entry) => !entry.disableModelInvocation && (entry.name !== 'cuse' || externalSkillAdmission.cuseEnabled))
           .map((entry) => ({
             name: entry.name,
             description: entry.description,
@@ -8160,7 +8188,50 @@ export async function respondExternalPermission(
   console.log(
     `[external-session] Permission response: ${decision} for requestId=${requestId}${suggestions?.length ? `, with ${suggestions.length} suggestion(s)` : ''}`,
   );
-  if (optionId === undefined) {
+  const grant = cuseApprovals.get(pending);
+  if (grant?.forceSingleConfirmation) {
+    if (respondingCuse.has(requestId) || !currentCuseApproval(grant, pending)
+      || grant.requestId !== requestId || (decision !== 'allow_once' && decision !== 'deny')) return false;
+    const options = decision === 'allow_once' ? grant.allowedOnceOptionIds : grant.allowedDenyOptionIds;
+    if (optionId !== undefined && (!options.has(optionId) || !active.runtime.respondPermissionOption)) return false;
+    respondingCuse.add(requestId);
+    try {
+      if (decision === 'allow_once') {
+        let allowed = false;
+        const deps = {
+          preApprovalGeneration: grant.preApprovalGeneration,
+          onHeartbeatBlocked: (message: string) => {
+            if (getExternalActivePair()?.process === grant.process && getExternalExecutionTurnId() === grant.turn)
+              interruptExternalTurnForDesktopEmergencyStop(grant.toolUseId, message);
+          },
+        };
+        await externalCuseBridge.gatePermissionRequest({
+          toolUseId: grant.toolUseId, toolName: grant.toolName, toolInput: grant.input, deps,
+          onAllow: () => { allowed = true; },
+          onDeny: () => { allowed = false; },
+        }).catch(() => { allowed = false; });
+        if (!currentCuseApproval(grant, pending)) {
+          await externalCuseBridge.releaseApprovalLease(grant.toolUseId, deps);
+          return false;
+        }
+        if (!allowed) {
+          decision = 'deny';
+          optionId = undefined;
+          reason = '桌面控制授权已失效，请重新确认。';
+        }
+      }
+      if (optionId !== undefined && active.runtime.respondPermissionOption) {
+        await active.runtime.respondPermissionOption(active.process, requestId, optionId);
+      } else {
+        await active.runtime.respondPermission(active.process, requestId, decision, reason);
+      }
+    } catch (error) {
+      if (currentCuseApproval(grant, pending)) externalCuseBridge.discardToolUse(grant.toolUseId);
+      throw error;
+    } finally {
+      respondingCuse.delete(requestId);
+    }
+  } else if (optionId === undefined) {
     await active.runtime.respondPermission(active.process, requestId, decision, reason, suggestions);
   } else {
     if (!active.runtime.respondPermissionOption) return false;
@@ -11999,13 +12070,14 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'permission_request': {
-      const dispatchExternalPermissionRequest = () => {
+      const originalEvent = event;
+      const dispatchExternalPermissionRequest = (grant?: CuseApproval, event = originalEvent) => {
         if (autoDenyNonInteractiveRequest(event)) {
           externalCuseBridge.discardToolUse(event.toolUseId);
           return;
         }
-        if (autoAllowCronPermissionRequest(event)) return;
-        if (autoAllowFullAgencyNativeCardRequest(event)) return;
+        if (!grant && autoAllowCronPermissionRequest(event)) return;
+        if (!grant && autoAllowFullAgencyNativeCardRequest(event)) return;
         const blocksRoot = event.affectsRootActivity ?? (event.review?.actor
           ? event.review.actor.origin === 'root'
           : !event.rootToolUseId || event.rootToolUseId === event.toolUseId);
@@ -12077,7 +12149,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
           blocksRoot,
           toolName: event.toolName,
           toolUseId: event.toolUseId,
-          input:
+          input: grant && detected ? cuseConfirmationReason(detected) + '\n' + JSON.stringify(event.input).slice(0, 500) :
             event.review || event.reviewRef || event.inputRef
               ? ''
               : event.permissionOptions
@@ -12102,6 +12174,11 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
           type: 'permission:request',
           data: requestPayload,
         });
+        if (grant) {
+          const pending = getExternalInteractiveRequest(event.requestId);
+          if (!pending) throw new Error('Missing desktop permission request');
+          cuseApprovals.set(pending, grant);
+        }
         broadcast('permission:request', requestPayload);
         fireExternalImCallback(
           'permission-request',
@@ -12125,42 +12202,53 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 
       // Fail-closed desktop control emergency-stop gate for External Runtime `cuse` calls:
       // must run BEFORE auto-allow fast paths and BEFORE broadcasting approval UI.
-      if (detectCuseInvocation(event.toolName, event.input)) {
-        void externalCuseBridge.gatePermissionRequest({
-          toolUseId: event.toolUseId,
-          toolName: event.toolName,
-          toolInput: event.input,
-          onDeny: (reason) => {
-            console.warn(
-              `[external-session] desktop control emergency stop denied cuse permission_request requestId=${event.requestId}: ${reason}`,
-            );
-            const active = getExternalActivePair();
-            if (active) {
-              void active.runtime
-                .respondPermission(
-                  active.process,
-                  event.requestId,
-                  'deny',
-                  reason,
-                )
-                .catch((err) =>
-                  console.error(
-                    `[external-session] desktop emergency-stop deny failed for requestId=${event.requestId}:`,
-                    err,
-                  ),
-                );
-            }
-          },
-          onAllow: dispatchExternalPermissionRequest,
-        })
-          .catch((err) => {
-            console.error(
-              `[external-session] externalCuseBridge.gatePermissionRequest failed for requestId=${event.requestId}:`,
-              err,
-            );
-            externalCuseBridge.discardToolUse(event.toolUseId);
-            dispatchExternalPermissionRequest();
+      const detected = detectCuseInvocation(event.toolName, event.input);
+      if (detected) {
+        const active = getExternalActivePair();
+        if (!active) break;
+        const turn = getExternalExecutionTurnId();
+        const current = () => getExternalActivePair()?.process === active.process &&
+          !active.process.exited && getExternalExecutionTurnId() === turn;
+        const deny = async (reason: string) => {
+          if (!current()) return;
+          externalCuseBridge.discardToolUse(event.toolUseId);
+          await active.runtime.respondPermission(active.process, event.requestId, 'deny', reason);
+        };
+        const gate = async () => {
+          if (!detected.requiresExplicitForegroundConfirm) {
+            const handled = await externalCuseBridge.gatePermissionRequest({
+              toolUseId: event.toolUseId, toolName: event.toolName, toolInput: event.input,
+              deps: { onHeartbeatBlocked: reason => { if (current()) interruptExternalTurnForDesktopEmergencyStop(event.toolUseId, reason); } },
+              onDeny: deny,
+              onAllow: () => { if (current()) dispatchExternalPermissionRequest(); },
+            });
+            if (!handled) await deny('无法核验桌面控制操作。');
+            return;
+          }
+          if (getExternalLifecycleScenario().type !== 'desktop' || !event.toolUseId || !turn) {
+            await deny('桌面控制必须由用户逐次确认。');
+            return;
+          }
+          const generation = await readCuseGeneration();
+          if (!current()) return;
+          if (generation === null) return deny('桌面控制已停止或不可用。');
+          const choices = event.permissionOptions ?? [];
+          const safe = choices.filter(o => o.optionId && choices.filter(p => p.optionId === o.optionId).length === 1 &&
+            (o.kind === 'allow_once' || o.kind === 'reject_once' || o.kind === 'reject_always'));
+          const grant: CuseApproval = {
+            forceSingleConfirmation: true, process: active.process, turn, requestId: event.requestId,
+            preApprovalGeneration: generation, toolName: event.toolName, toolUseId: event.toolUseId, input: event.input,
+            allowedOnceOptionIds: new Set(safe.filter(o => o.kind === 'allow_once').map(o => o.optionId)),
+            allowedDenyOptionIds: new Set(safe.filter(o => o.kind !== 'allow_once').map(o => o.optionId)),
+          };
+          dispatchExternalPermissionRequest(grant, {
+            ...event, interactionKind: 'permission', permissionOptions: safe.length ? safe : undefined,
+            suggestions: undefined, defaultToNo: true, suppressAlwaysAllowRule: true,
           });
+        };
+        void gate().catch(() => deny('桌面控制核验失败。')).catch(() => {
+          if (current()) interruptExternalTurnForDesktopEmergencyStop(event.toolUseId, '无法送达拒绝。');
+        });
         break;
       }
 
