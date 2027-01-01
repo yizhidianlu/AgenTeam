@@ -404,7 +404,7 @@ export function resolveInstitutionAccessPlan(
 
   // 5. Federation / Publisher official institutional login (never fabricated deep links)
   const fedEntry = inst?.federation ? LITERATURE_FEDERATION_REGISTRY[inst.federation] : undefined;
-  if (targetUrl && (fedEntry || requiresHumanClick)) {
+  if (targetUrl) {
     candidates.push({
       channel: requiresHumanClick ? 'visible_human_click_handoff' : 'federation_visible_login',
       url: targetUrl,
@@ -412,7 +412,7 @@ export function resolveInstitutionAccessPlan(
       requiresHumanClick,
       description: requiresHumanClick
         ? `${adapter.platformName} 需在可见浏览器中由用户手动点击下载，系统自动接管核验归档`
-        : fedEntry!.discoveryHint,
+        : fedEntry?.discoveryHint ?? adapter.platformName,
       ...(campusProxyUrl ? { campusProxyUrl } : {}),
     });
   }

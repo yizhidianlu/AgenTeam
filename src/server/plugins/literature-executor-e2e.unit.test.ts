@@ -1,3 +1,9 @@
+import dns from 'node:dns/promises';
+import { afterEach, beforeEach } from 'vitest';
+import { EventEmitter } from 'node:events';
+import * as browser from './literature-browser';
+import * as routes from './literature-routes';
+import { getLiteratureSqliteStore } from './literature-sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -430,7 +436,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
     }
   });
 
-  it('P1-1: distinguishes zero-config plain 403 paywall (no_legal_free_fulltext) vs configured/login-wall 403 (login_needed) vs logged-in 403 (institution_not_subscribed)', async () => {
+  it('P1-1: distinguishes zero-config plain 403 paywall (no_legal_free_fulltext) vs configured/login-wall 403 (login_needed) vs unverified 403 with cookies (login_needed)', async () => {
     const userDirZero = mkdtempSync(join(tmpdir(), 'agenteam-lit-p11-zero-'));
     const userDirInst = mkdtempSync(join(tmpdir(), 'agenteam-lit-p11-inst-'));
     const userDirLoggedIn = mkdtempSync(join(tmpdir(), 'agenteam-lit-p11-logged-'));
@@ -503,7 +509,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
       expect(sB.job.items[0].status).toBe('login_needed');
       expect(sB.job.items[0].failureCode).toBe('institution_login_needed');
 
-      // C. Configured institution + logged in + 403 -> failed (institution_not_subscribed)
+      // C. Configured institution + cookie artifacts + bare 403 still require browser verification
       const depsLogged: LiteratureRouteDeps = {
         userDir: userDirLoggedIn,
         ledger: new LiteratureLedgerService(),
@@ -517,9 +523,9 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
         items: [{ itemId: 'logged-403', rawQuery: '10.1000/sub.only.403', doi: '10.1000/sub.only.403' }],
       });
       const sC = await waitForJobSettled((cC.json.job as LiteratureJobRecord).jobId, depsLogged);
-      expect(sC.job.status).toBe('completed');
-      expect(sC.job.items[0].status).toBe('failed');
-      expect(sC.job.items[0].failureCode).toBe('institution_not_subscribed');
+      expect(sC.job.status).toBe('waiting_user');
+      expect(sC.job.items[0].status).toBe('login_needed');
+      expect(sC.job.items[0].failureCode).toBe('institution_login_needed');
     } finally {
       rmSync(userDirZero, { recursive: true, force: true });
       rmSync(userDirInst, { recursive: true, force: true });
@@ -700,5 +706,156 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
       rmSync(userDir, { recursive: true, force: true });
       rmSync(workspaceDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('W2 institutional capture', () => {
+  beforeEach(() => {
+    vi.spyOn(dns, 'lookup').mockResolvedValue([{ address: '8.8.8.8', family: 4 }] as never);
+  });
+  afterEach(() => { vi.restoreAllMocks(); });
+  const cleanup: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const dispose of cleanup.splice(0)) await dispose();
+  });
+  const doi = '10.1038/example';
+  const url = 'https://www.nature.com/articles/example';
+  function fixture(body = '', pdf?: Buffer) {
+    const userDir = mkdtempSync(join(tmpdir(), 'lit-campus-'));
+    const sqlite = getLiteratureSqliteStore(userDir);
+    const negative = vi.spyOn(sqlite, 'recordNegativeCache');
+    const events = new EventEmitter();
+    const cookies = vi.fn(async () => [{ name: 'session', value: 'valid', expires: -1 }]);
+    const page = Object.assign(events, {
+      url: () => url,
+      close: vi.fn(async () => {}),
+      locator: () => ({ innerText: async () => body, count: async () => 0 }),
+      title: async () => body,
+      goto: vi.fn(async () => {
+        if (pdf) events.emit('response', {
+          status: () => 200, headers: () => ({ 'content-type': 'application/pdf' }), body: async () => pdf,
+        });
+        return { status: () => 200 };
+      }),
+    });
+    let profile = '';
+    const manager = new browser.LiteratureBrowserEngineManager({
+      userDir, sqlite, probeOptions: { platform: 'win32', fileExists: () => true, env: { PROGRAMFILES: 'C:/Apps' } },
+      browserTypeLoader: async () => ({
+        chromium: { launchPersistentContext: async (dir: string) => {
+          profile = dir;
+          return { newPage: async () => page, pages: () => [page], cookies, close: vi.fn(), on: vi.fn() };
+        } },
+      }) as never,
+    });
+    const deps = { userDir, browserManager: manager, fetchImpl: async () => new Response('', { status: 404 }) };
+    const run = async () => {
+      const res = await callRoute('POST', '/api/plugins/literature/jobs', deps, {
+        kind: 'single', origin: 'user_specified', workspaceDir: userDir,
+        items: [{ rawQuery: doi, doi, landingUrl: url, requiresInstitutionLogin: true }],
+      });
+      const { job } = await waitForJobSettled((res.json.job as LiteratureJobRecord).jobId, deps);
+      return job.items[0];
+    };
+    cleanup.push(async () => {
+      await manager.shutdown();
+      rmSync(userDir, { recursive: true, force: true });
+    });
+    return { manager, page, userDir, negative, run, cookies, deps, profile: () => profile };
+  }
+
+  it.each(['shared', 'ephemeral'] as const)('archives a campus PDF with %s scope', async mode => {
+    const fx = fixture('', makeSyntheticPdf({ text: doi }));
+    if (mode === 'ephemeral') writeLiteratureConfig({ institution: { schoolName: 'Campus', sessionPersistence: mode } }, fx.userDir);
+    const item = await fx.run();
+    expect(item.status).toBe('completed');
+    expect(existsSync(item.localPdfPath!)).toBe(true);
+    expect(readFileSync(resolveLedgerIndexPath(resolvePapersDir(fx.userDir)), 'utf8')).toContain('institution_access');
+    expect(fx.profile()).toContain(mode === 'shared' ? 'profiles' : 'ephemeral-profiles');
+    await vi.waitFor(() => expect(existsSync(fx.profile())).toBe(mode === 'shared'));
+    expect(fx.page.close).toHaveBeenCalled();
+    expect(fx.manager.getSessionStatus('Campus').sessionReady).toBe(false);
+  });
+
+  it.each(['Cloudflare Turnstile', 'SSO login'])('stops at %s', async body => {
+    const fx = fixture(body);
+    expect(await fx.run()).toMatchObject({ status: 'login_needed', accessState: body.startsWith('Cloud') ? 'CHALLENGE_REQUIRED' : 'AUTH_REQUIRED' });
+    expect(fx.page.goto).toHaveBeenCalledTimes(1);
+    expect(fx.negative).not.toHaveBeenCalled();
+  });
+
+  it.each(['pdf_invalid', 'capture_timeout'])('reports %s and detaches listeners', async reason => {
+    const fx = fixture('', reason === 'pdf_invalid' ? Buffer.from('%PDF-1') : undefined);
+    for (let i = 0; i < 3; i++) {
+      const pending = fx.manager.capturePdfFromPage({ page: fx.page as never, stagingDir: fx.userDir, expected: { doi }, timeoutMs: 20 });
+      await fx.page.goto();
+      expect((await pending).reason).toBe(reason);
+      expect(fx.page.listenerCount('response') + fx.page.listenerCount('download')).toBe(0);
+    }
+  });
+
+  it('serializes navigation through verification for the same profile', async () => {
+    const fx = fixture('', makeSyntheticPdf({ text: doi }));
+    let busy = 0;
+    let peak = 0;
+    const goto = fx.page.goto.getMockImplementation()!;
+    fx.page.goto.mockImplementation(async () => {
+      peak = Math.max(peak, ++busy);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      busy--;
+      return goto();
+    });
+    await Promise.all([fx.run(), fx.run()]);
+    expect(peak).toBe(1);
+    expect(fx.page.goto).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not resume on a challenge, anonymous cookies or missing cookies', async () => {
+    const fx = fixture('Cloudflare');
+    const queue = new LiteratureJobQueueService({ userDir: fx.userDir });
+    const resume = vi.spyOn(queue, 'notifyInstitutionLoginReady');
+    const deps = { ...fx.deps, jobQueue: queue };
+    await fx.manager.openVisibleContext({});
+    const confirm = () => callRoute('POST', '/api/plugins/literature/institution/confirm-login', deps, {});
+    expect((await confirm()).status).toBe(409);
+    fx.page.locator = () => ({ innerText: async () => 'Welcome', count: async () => 0 });
+    expect((await confirm()).status).toBe(409);
+    fx.page.locator = () => ({ innerText: async () => 'Signed in as reader', count: async () => 0 });
+    fx.cookies.mockResolvedValueOnce([]);
+    expect((await confirm()).status).toBe(409);
+    expect(resume).not.toHaveBeenCalled();
+    expect((await confirm()).status).toBe(200);
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('only caches explicit denial for a verified session', async () => {
+    const fx = fixture('Signed in as reader. Your institution is not subscribed.');
+    expect(await fx.run()).toMatchObject({ status: 'failed', accessState: 'NOT_ENTITLED' });
+    expect(fx.negative).toHaveBeenCalledWith(expect.objectContaining({ accessState: 'NOT_ENTITLED', authEpoch: expect.any(Number) }));
+  });
+
+  it('captures an attachment even if navigation aborts and cleans up listeners', async () => {
+    const fx = fixture();
+    const pdf = makeSyntheticPdf({ text: doi });
+    const result = await fx.manager.capturePdfFromPage({
+      page: fx.page as never, stagingDir: fx.userDir, expected: { doi }, timeoutMs: 500,
+      navigate: async () => {
+        fx.page.emit('download', { saveAs: async (file: string) => writeFileSync(file, pdf) });
+        throw new Error('Download is starting');
+      },
+    });
+    expect(result.buffer).toEqual(pdf);
+    expect(fx.page.listenerCount('response') + fx.page.listenerCount('download')).toBe(0);
+  });
+
+  it('runs native opener only after public URL validation', async () => {
+    const launch = vi.fn(async () => {});
+    const deps = { userDir: fixture().userDir, openExternalImpl: (target: string) => routes.openLiteratureExternal(target, launch) };
+    for (const target of ['file:///tmp/a', 'https://127.0.0.1/a', url]) {
+      const res = await callRoute('POST', '/api/plugins/literature/institution/open-external', deps, { url: target });
+      if (target === url) expect(res.json).toEqual({ success: true, url, opened: true });
+      else expect(res.status).toBe(400);
+    }
+    expect(launch).toHaveBeenCalledTimes(1);
   });
 });

@@ -1038,7 +1038,11 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         // P2-7: POST /api/plugins/literature/institution/open-login production route wiring
         const userDir = mkdtempSync(join(tmpdir(), 'agenteam-lit-openlogin-'));
         try {
-          const fakeContext = { close: vi.fn(async () => undefined) };
+          const bringToFront = vi.fn(async () => undefined);
+          const fakeContext = {
+            close: vi.fn(async () => undefined),
+            newPage: vi.fn(async () => ({ bringToFront })),
+          };
           const mgr = new LiteratureBrowserEngineManager({
             userDir,
             probeOptions: {
@@ -1063,6 +1067,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
             browserManager: mgr,
           });
           expect(loginResp!.status).toBe(200);
+          expect(bringToFront).toHaveBeenCalledOnce();
           const loginBody = (await loginResp!.json()) as { success: boolean; schoolId: string; engine: string };
           expect(loginBody.success).toBe(true);
           expect(loginBody.schoolId).toBe('pku');
@@ -1177,7 +1182,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           status: 'downloading',
           updatedAt: new Date().toISOString(),
         });
-        expect(resA1.failureCode).toBe('institution_not_subscribed');
+        expect(resA1.failureCode).toBe('institution_login_needed');
         expect(paperAProbeCount).toBe(1);
 
         // 2. No browser evidence, so retry upstream
@@ -1188,7 +1193,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           status: 'downloading',
           updatedAt: new Date().toISOString(),
         });
-        expect(resA2.failureCode).toBe('institution_not_subscribed');
+        expect(resA2.failureCode).toBe('institution_login_needed');
         expect(paperAProbeCount).toBe(2);
 
         // 3. Same publisher Elsevier, different Journal B succeeds cleanly!

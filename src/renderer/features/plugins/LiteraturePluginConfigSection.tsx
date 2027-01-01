@@ -1,3 +1,4 @@
+import { apiPostJson } from '@/api/apiFetch';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -217,6 +218,8 @@ export function LiteraturePluginConfigSection() {
   );
   const [zoteroStatus, setZoteroStatus] = useState<LiteratureZoteroStatus | null>(null);
   const [zoteroChecking, setZoteroChecking] = useState(false);
+  const [pendingLogin, setPendingLogin] = useState<{ schoolId?: string; batchSessionId?: string }>();
+  const [confirming, setConfirming] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [resolvingAccess, setResolvingAccess] = useState(false);
   const [resolveProbeDraft, setResolveProbeDraft] = useState('');
@@ -436,17 +439,17 @@ export function LiteraturePluginConfigSection() {
 
   const handleOpenSchoolLogin = useCallback(async () => {
     setLoginError('');
-    if (!portalLoginUrl) return;
+    if (!portalLoginUrl && !schoolName) return;
 
     try {
       const resp = await openInstitutionLogin({
         schoolId: currentSchoolId,
         persistence: config.institution?.sessionPersistence ?? 'shared',
-        loginUrl: portalLoginUrl,
+        loginUrl: portalLoginUrl ?? undefined,
       });
       if (resp.success) {
         setSavedHint(t('loginWindowOpened'));
-        await refreshInstitutionSession(currentSchoolId);
+        setPendingLogin({ schoolId: currentSchoolId, batchSessionId: (resp as { batchSessionId?: string }).batchSessionId });
         return;
       }
       if (resp.code === 'BROWSER_KERNEL_UNAVAILABLE' || resp.status === 503) {
@@ -463,7 +466,24 @@ export function LiteraturePluginConfigSection() {
       setLoginError(msg);
       toast.error(msg);
     }
-  }, [config.institution, currentSchoolId, portalLoginUrl, refreshInstitutionSession, t, toast]);
+  }, [config.institution, currentSchoolId, portalLoginUrl, schoolName, t, toast]);
+
+  const handleConfirmLogin = async () => {
+    if (!pendingLogin || confirming) return;
+    setConfirming(true);
+    setLoginError('');
+    try {
+      const result = await apiPostJson<{ success: boolean }>('/api/plugins/literature/institution/confirm-login', pendingLogin);
+      if (!result.success) throw new Error('SESSION_NOT_READY');
+      await refreshInstitutionSession(currentSchoolId);
+      setPendingLogin(undefined);
+      setSavedHint(t('loginResumed'));
+    } catch {
+      setLoginError(t('loginNotReady'));
+    } finally {
+      setConfirming(false);
+    }
+  };
 
   const handleResolveAccessPlan = useCallback(async () => {
     setResolvingAccess(true);
@@ -632,6 +652,7 @@ export function LiteraturePluginConfigSection() {
 
   const handleClearLogin = useCallback(async () => {
     try {
+      setPendingLogin(undefined);
       await clearInstitutionSession(currentSchoolId);
     } catch {
       /* Continue with config-level session clear */
@@ -792,16 +813,28 @@ export function LiteraturePluginConfigSection() {
           </div>
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
           <span>{hasSchoolConfigured ? t('configuredHint') : t('unconfiguredHint')}</span>
           {saving ? (
             <span className="shrink-0 text-[var(--ink-muted)]">{t('saving')}</span>
           ) : savedHint ? (
-            <span className="shrink-0 text-[var(--success)]" data-testid="literature-saved-hint">
+            <span className="max-w-full text-[var(--success)]" data-testid="literature-saved-hint">
               {savedHint}
             </span>
           ) : null}
         </div>
+
+        {pendingLogin && pendingLogin.schoolId === currentSchoolId && (
+          <button
+            type="button"
+            data-testid="literature-confirm-login-btn"
+            disabled={saving || confirming}
+            onClick={() => void handleConfirmLogin()}
+            className="mt-2 min-h-7 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] disabled:opacity-50"
+          >
+            {t('confirmLogin')}
+          </button>
+        )}
 
         {loginError && (
           <div
@@ -1243,11 +1276,11 @@ export function LiteraturePluginConfigSection() {
                     {t('sessionSharedHint')}
                   </p>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     data-testid="literature-open-login-window-btn"
-                    disabled={saving || !portalLoginUrl}
+                    disabled={saving || confirming || (!portalLoginUrl && !schoolName)}
                     onClick={() => void handleOpenSchoolLogin()}
                     className="inline-flex h-7 items-center rounded-lg bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)] disabled:opacity-45"
                   >

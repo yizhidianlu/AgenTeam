@@ -460,12 +460,22 @@ export function getPlatformCapabilities(
   };
 }
 
+const AUTHENTICATED_RE =
+  /(?:signed in as|logged in as|sign out|log out|institutional access provided by|access provided by|机构已登录|已通过机构认证|退出登录|安全退出)/i;
+
+async function hasAuthenticatedPage(context: BrowserContext, page: Page, body: string): Promise<boolean> {
+  if (!AUTHENTICATED_RE.test(body)) return false;
+  const cookies = await context.cookies(page.url());
+  return cookies.some(cookie => cookie.value && (cookie.expires === -1 || cookie.expires > Date.now() / 1000));
+}
+
+const CHALLENGE_SELECTOR = 'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, .g-recaptcha, iframe[src*="captcha"]';
 const CHALLENGE_RE =
-  /(?:cloudflare|cf-turnstile|turnstile|just a moment|checking if the site connection is secure|verify you are human|g-recaptcha|hcaptcha|perimeterx|datadome|access denied by waf)/i;
+  /(?:cloudflare|cf-turnstile|turnstile|just a moment|checking if the site connection is secure|verify you are human|captcha|g-recaptcha|hcaptcha|perimeterx|datadome|access denied by waf)/i;
 const AUTH_EXPIRED_RE =
   /(?:session\s+(?:has\s+)?expired|login\s+expired|re-?authenticate|sign\s+in\s+again|会话已过期|登录已超时|请重新登录)/i;
 const AUTH_WALL_RE =
-  /(?:shibboleth|idp\/profile|saml2|openathens|carsi|cas\/login|ezproxy|webvpn|wayf|institutional\s+sign\s*in|unified\s+identity\s+authentication|统一身份认证|校园网登录|机构登录)/i;
+  /(?:\bsso\b|\/login\b|shibboleth|idp\/profile|saml2|openathens|carsi|cas\/login|wayf|institutional\s+sign\s*in|unified\s+identity\s+authentication|统一身份认证|校园网登录|机构登录)/i;
 const NOT_ENTITLED_RE =
   /(?:does\s+not\s+have\s+access|not\s+subscribed|purchase\s+(?:this\s+)?(?:article|pdf)|buy\s+this\s+article|rent\s+this\s+article|no\s+institutional\s+access|无权访问|未订阅|未购买)/i;
 const READ_ONLY_RE =
@@ -485,25 +495,21 @@ export function classifyBrowserPageAccessState(input: {
   }
 
   const combined = `${input.url}\n${input.bodyText ?? ''}`;
-  if (input.httpStatus === 429) {
-    return 'RATE_LIMITED';
-  }
-  if (CHALLENGE_RE.test(combined)) {
-    return 'CHALLENGE_REQUIRED';
-  }
+  if (CHALLENGE_RE.test(combined)) return 'CHALLENGE_REQUIRED';
+  if (input.httpStatus === 429) return 'RATE_LIMITED';
   if (input.hasActiveSession && AUTH_EXPIRED_RE.test(combined)) {
     return 'AUTH_EXPIRED';
   }
   if (AUTH_WALL_RE.test(combined) || input.httpStatus === 401) {
     return input.hasActiveSession ? 'AUTH_EXPIRED' : 'AUTH_REQUIRED';
   }
-  if (READ_ONLY_RE.test(combined)) {
+  if (input.hasActiveSession && READ_ONLY_RE.test(combined)) {
     return 'READ_ONLY';
   }
-  if (NOT_ENTITLED_RE.test(combined) || (input.hasActiveSession && input.httpStatus === 403)) {
+  if (input.hasActiveSession && NOT_ENTITLED_RE.test(combined)) {
     return 'NOT_ENTITLED';
   }
-  if (input.httpStatus === 403) {
+  if (input.httpStatus === 403 || READ_ONLY_RE.test(combined) || NOT_ENTITLED_RE.test(combined)) {
     return 'AUTH_REQUIRED';
   }
   return 'VERIFIED';
@@ -721,11 +727,21 @@ export function claimLocalDownloadedFile(options: {
 
 // ─── Dedicated Visible Persistent Browser Manager ───
 
+interface BrowserCapture {
+  accessState: LiteratureAccessState;
+  buffer?: Buffer;
+  pdfVerdict?: PdfVerificationResult;
+  reason?: string;
+  loginUrl?: string;
+  challengeUrl?: string;
+}
+
 interface ActiveContextEntry {
   schoolId: string;
   engine: LiteratureBrowserEngineKind;
   profileDir: string;
   persistence: LiteratureSessionPersistenceMode;
+  batchSessionId?: string;
   context: BrowserContext;
   releaseLock: () => void;
 }
@@ -904,10 +920,14 @@ export class LiteratureBrowserEngineManager {
           engine,
           profileDir,
           persistence,
+          batchSessionId: options.batchSessionId,
           context,
           releaseLock,
         };
         this.activeContexts.set(profileDir.toLowerCase(), entry);
+        context.on?.('close', () => {
+          if (this.activeContexts.get(profileDir.toLowerCase()) === entry) void this.closeProfileContext(profileDir);
+        });
         return {
           context,
           engine,
@@ -928,126 +948,166 @@ export class LiteratureBrowserEngineManager {
     });
   }
 
-  /**
-   * Capture a PDF from a visible page either via standard Playwright `download`
-   * event (waits for `download.saveAs` before allowing close) or an inline full
-   * PDF response (validating HTTP 200 or full HTTP 206 Content-Range).
-   */
+  async openLoginPage(opened: { profileDir: string; context: BrowserContext }, url?: URL): Promise<void> {
+    await this.withProfileMutex(opened.profileDir, async () => {
+      const page = await opened.context.newPage();
+      try {
+        if (url) await page.goto(url.href, { waitUntil: 'domcontentloaded' });
+        await page.bringToFront();
+      } catch (error) {
+        await page.close().catch(() => {});
+        throw error;
+      }
+    });
+  }
+
+  async confirmLogin(schoolId: string, persistence: LiteratureSessionPersistenceMode, batchSessionId?: string): Promise<boolean> {
+    for (const entry of this.activeContexts.values()) {
+      if (entry.schoolId !== schoolId || entry.persistence !== persistence ||
+          (persistence === 'ephemeral' && entry.batchSessionId !== batchSessionId)) continue;
+      return this.withProfileMutex(entry.profileDir, async () => {
+        for (const page of entry.context.pages().reverse()) {
+          if (!page.url().startsWith('https://')) continue;
+          if (await page.locator(CHALLENGE_SELECTOR).count()) return false;
+          const bodyText = await page.locator('body').innerText({ timeout: 3000 });
+          const state = classifyBrowserPageAccessState({ url: page.url(), bodyText });
+          if (state !== 'VERIFIED') return false;
+          if (!await hasAuthenticatedPage(entry.context, page, bodyText)) continue;
+          if (persistence === 'shared') this.markSessionAuthenticated(schoolId, entry.engine);
+          return true;
+        }
+        return false;
+      });
+    }
+    return false;
+  }
+
+  async closeBatch(batchSessionId: string): Promise<void> {
+    for (const entry of this.activeContexts.values()) {
+      if (entry.persistence === 'ephemeral' && entry.batchSessionId === batchSessionId) {
+        await this.withProfileMutex(entry.profileDir, () => this.closeProfileContext(entry.profileDir));
+      }
+    }
+  }
+
+  async captureInstitutionPdf(options: {
+    schoolId: string;
+    preferredEngine?: LiteratureBrowserEnginePreference;
+    persistence: LiteratureSessionPersistenceMode;
+    batchSessionId: string;
+    url: string;
+    stagingDir: string;
+    expected: ExpectedPaperIdentity;
+    requiresHumanClick: boolean;
+    timeoutMs?: number;
+  }) {
+    const target = await validateExternalBrowserUrlAsync(options.url);
+    const opened = await this.openVisibleContext(options);
+    return this.withProfileMutex(opened.profileDir, async () => {
+      const page = await opened.context.newPage();
+      try {
+        return await this.capturePdfFromPage({
+          ...options, page,
+          navigate: async (done) => {
+            const visit = async (url: string, extract: boolean): Promise<BrowserCapture | undefined> => {
+              const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: options.timeoutMs ?? 30_000 });
+              if (done() || response?.headers?.()['content-type']?.includes('application/pdf')) return;
+              const body = await page.locator('body').innerText({ timeout: 3000 });
+              const challenge = await page.locator(CHALLENGE_SELECTOR).count();
+              const text = (challenge ? 'captcha' : await page.title()) + '\n' + body;
+              const current = page.url();
+              const accessState = classifyBrowserPageAccessState({
+                url: current, httpStatus: response?.status(), bodyText: text,
+                hasActiveSession: await hasAuthenticatedPage(opened.context, page, body),
+              });
+              if (accessState !== 'VERIFIED') {
+                const safeUrl = validateExternalBrowserUrl(current);
+                safeUrl.search = '';
+                safeUrl.hash = '';
+                return {
+                  accessState,
+                  ...(accessState === 'CHALLENGE_REQUIRED' ? { challengeUrl: safeUrl.href } : { loginUrl: safeUrl.href }),
+                };
+              }
+              if (done() || !extract || options.requiresHumanClick) return;
+              const link = page.locator('meta[name="citation_pdf_url"], a[data-track-action="download pdf"], a[href*="/doi/pdf/"], a[href$=".pdf"], a[title="Download PDF"]');
+              if (!await link.count()) return;
+              const first = link.first();
+              const href = await first.getAttribute('content') || await first.getAttribute('href');
+              if (!href || done()) return;
+              const pdf = await validateExternalBrowserUrlAsync(new URL(href, current).href);
+              if (!done() && pdf.href !== current) return visit(pdf.href, false);
+            };
+            return visit(target.href, true);
+          },
+        });
+      } finally {
+        await page.close().catch(() => {});
+      }
+    });
+  }
+
   async capturePdfFromPage(options: {
     page: Page;
     stagingDir: string;
     expected: ExpectedPaperIdentity;
     timeoutMs?: number;
-  }): Promise<{
-    accessState: LiteratureAccessState;
-    buffer?: Buffer;
-    pdfVerdict?: PdfVerificationResult;
-    reason?: string;
-  }> {
-    const timeoutMs = options.timeoutMs ?? 60_000;
+    navigate?: (done: () => boolean) => Promise<BrowserCapture | undefined>;
+  }): Promise<BrowserCapture> {
     fs.mkdirSync(options.stagingDir, { recursive: true });
-
-    const capturePromise = new Promise<{
-      kind: 'download' | 'inline';
-      buffer: Buffer;
-      status?: number;
-      contentType?: string;
-      contentRange?: string;
-    }>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('CAPTURE_TIMEOUT'));
-        }
-      }, timeoutMs);
-
-      const finish = (
-        payload: {
-          kind: 'download' | 'inline';
-          buffer: Buffer;
-          status?: number;
-          contentType?: string;
-          contentRange?: string;
-        },
-      ) => {
+    let settled = false;
+    let finish!: (result: BrowserCapture) => void;
+    const result = new Promise<BrowserCapture>(resolve => {
+      finish = value => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        resolve(payload);
+        resolve(value);
       };
-
-      const onDownload = async (download: Download) => {
-        try {
-          const stagingFile = path.join(
-            options.stagingDir,
-            `.staging-${crypto.randomUUID().slice(0, 8)}.part`,
-          );
-          await download.saveAs(stagingFile);
-          const buf = fs.readFileSync(stagingFile);
-          try {
-            fs.unlinkSync(stagingFile);
-          } catch {
-            // ignore
-          }
-          finish({ kind: 'download', buffer: buf, status: 200, contentType: 'application/pdf' });
-        } catch (err) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            reject(err);
-          }
-        }
-      };
-
-      const onResponse = async (resp: PlaywrightResponse) => {
-        try {
-          const ct = (resp.headers()['content-type'] ?? '').toLowerCase();
-          if (!ct.includes('application/pdf')) return;
-          const status = resp.status();
-          const contentRange = resp.headers()['content-range'];
-          const buf = await resp.body();
-          finish({
-            kind: 'inline',
-            buffer: buf,
-            status,
-            contentType: ct,
-            contentRange,
-          });
-        } catch {
-          // ignore non-readable responses
-        }
-      };
-
+    });
+    const invalid = { accessState: 'NEEDS_REVIEW', reason: 'pdf_invalid' } as const;
+    const timeout = { accessState: 'NEEDS_REVIEW', reason: 'capture_timeout' } as const;
+    const timer = setTimeout(() => finish(timeout), options.timeoutMs ?? 60_000);
+    const verify = (buffer: Buffer, status: number, contentRange?: string) => {
+      if (settled) return;
+      const pdfVerdict = verifyPdfContent(buffer, options.expected, { status, contentType: 'application/pdf', contentRange });
+      if (!pdfVerdict.binaryValid || !pdfVerdict.archivable) finish({ ...invalid, pdfVerdict });
+      else finish({ accessState: pdfVerdict.accessState ?? 'VERIFIED', buffer, pdfVerdict });
+    };
+    const onDownload = async (download: Download) => {
+      const file = path.join(options.stagingDir, '.staging-' + crypto.randomUUID() + '.part');
+      try {
+        await download.saveAs(file);
+        if (!settled) verify(fs.readFileSync(file), 200);
+      } catch {
+        finish(invalid);
+      } finally {
+        await fs.promises.unlink(file).catch(() => {});
+      }
+    };
+    const onResponse = async (response: PlaywrightResponse) => {
+      const headers = response.headers();
+      if (!headers['content-type']?.toLowerCase().includes('application/pdf') ||
+          headers['content-disposition']?.toLowerCase().includes('attachment')) return;
+      try {
+        verify(await response.body(), response.status(), headers['content-range']);
+      } catch {
+        // Chromium can transfer ownership to a download event.
+      }
+    };
+    try {
       options.page.on('download', onDownload);
       options.page.on('response', onResponse);
-    });
-
-    try {
-      const captured = await capturePromise;
-      const verdict = verifyPdfContent(captured.buffer, options.expected, {
-        status: captured.status,
-        contentType: captured.contentType,
-        contentRange: captured.contentRange,
+      void options.navigate?.(() => settled).then(value => {
+        if (value) finish(value);
+      }).catch(error => {
+        if (/Download is starting|ERR_ABORTED/i.test(String(error))) return;
+        finish(/timeout/i.test(String(error)) ? timeout : { accessState: 'NEEDS_REVIEW', reason: 'navigation_failed' });
       });
-      if (!verdict.binaryValid || !verdict.archivable) {
-        return {
-          accessState: 'NOT_ENTITLED',
-          pdfVerdict: verdict,
-          reason: verdict.reason,
-        };
-      }
-      return {
-        accessState: verdict.accessState ?? 'VERIFIED',
-        buffer: captured.buffer,
-        pdfVerdict: verdict,
-        reason: verdict.reason,
-      };
-    } catch (error) {
-      return {
-        accessState: 'AUTH_REQUIRED',
-        reason: error instanceof Error ? error.message : String(error),
-      };
+      return await result;
+    } finally {
+      clearTimeout(timer);
+      options.page.off('download', onDownload);
+      options.page.off('response', onResponse);
     }
   }
 
@@ -1078,7 +1138,7 @@ export class LiteratureBrowserEngineManager {
       entry.releaseLock();
       if (entry.persistence === 'ephemeral') {
         try {
-          fs.rmSync(entry.profileDir, { recursive: true, force: true });
+          await fs.promises.rm(entry.profileDir, { recursive: true, force: true, maxRetries: 3 });
         } catch {
           // ignore cleanup failure
         }

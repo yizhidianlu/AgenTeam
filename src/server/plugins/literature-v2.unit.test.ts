@@ -568,6 +568,7 @@ describe('ISS-042 Wave 1: Literature v2.0 server foundation', () => {
           ledger,
           executor: async (job, item) => {
             executedDois.push(item.doi ?? item.rawQuery);
+            if (item.itemId === 'p3') return { status: 'login_needed' };
             const pdfPath = join(job.papersDir, `${item.itemId}.pdf`);
             mkdirSync(job.papersDir, { recursive: true });
             writeFileSync(pdfPath, makeSyntheticPdf({ text: item.doi || item.rawQuery }));
@@ -621,7 +622,7 @@ describe('ISS-042 Wave 1: Literature v2.0 server foundation', () => {
         expect(mid.counts.disambiguationNeeded).toBe(1);
         expect(mid.counts.loginNeeded).toBe(1);
         expect(mid.job.status).toBe('waiting_user');
-        expect(executedDois).toEqual(['10.1056/direct-1']);
+        expect(executedDois).toEqual(['10.1056/direct-1', '10.1016/school-1']);
 
         // User picks candidate c2 -> joins download lane immediately
         await queue1.resolveDisambiguation(created.job.jobId, 'p2', 'c2');
