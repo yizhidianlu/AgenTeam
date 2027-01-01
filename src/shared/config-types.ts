@@ -685,6 +685,8 @@ export type WorkspaceType = 'user' | 'system-preset';
 export type SystemPresetWorkspaceId = 'atmer';
 
 export interface Project {
+  /** Explicit opt-in for isolated, read-only advisory reviews. */
+  peerReviewReadOnlyAdapted?: boolean;
   /** Legacy persisted field retained optional for backward-compatible reading of older projects.json. */
   purpose?: string;
   id: string;

@@ -44,6 +44,9 @@ fn create_request(
     seat_ids: &[&str],
 ) -> CreatePeerReviewRunRequest {
     CreatePeerReviewRunRequest {
+        source: PeerReviewSource::Native,
+        trigger_user_message_id: None,
+        delegation_brief: None,
         run_id: None,
         caller_session_id: caller.to_owned(),
         idempotency_key: idem.to_owned(),
@@ -80,7 +83,7 @@ fn chair_survives_create_and_legacy_json() {
         .unwrap();
     let second = store
         .create_or_get_run(create_request(
-            "caller",
+            "caller-2",
             "other",
             PeerReviewRoundMode::OneRound,
             &["a"],
@@ -108,7 +111,9 @@ fn chair_survives_create_and_legacy_json() {
         .as_object_mut()
         .unwrap()
         .remove("synthesizerEmployeeId");
-    serde_json::from_value::<PeerReviewRun>(value).unwrap();
+    value.as_object_mut().unwrap().remove("source");
+    let legacy = serde_json::from_value::<PeerReviewRun>(value).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap()["source"], "native");
 }
 
 // 1. Entry idempotency + random assembly_nonce / ballot_nonce generation.
@@ -137,17 +142,42 @@ fn entry_idempotency_returns_existing_run_with_unique_nonces() {
         .iter()
         .map(|s| s.ballot_nonce.as_str())
         .collect();
-    assert_eq!(nonces.len(), 3, "each seat must receive a distinct ballot_nonce");
+    assert_eq!(
+        nonces.len(),
+        3,
+        "each seat must receive a distinct ballot_nonce"
+    );
 
-    let request = create_request("sess-main-1", "req-001", PeerReviewRoundMode::TwoRound, &["claude", "gpt", "gemini"]);
+    let request = create_request(
+        "sess-main-1",
+        "req-001",
+        PeerReviewRoundMode::TwoRound,
+        &["claude", "gpt", "gemini"],
+    );
     let mut changed = serde_json::to_value(&request).unwrap();
     changed["inputSnapshotDigest"] = serde_json::json!("a".repeat(64));
     changed["inputSnapshotId"] = serde_json::json!("b".repeat(64));
-    let conflict = store.create_or_get_run(serde_json::from_value(changed).unwrap()).unwrap_err();
+    let mut foreign = create_request(
+        "sess-main-1",
+        &first.run.idempotency_key,
+        PeerReviewRoundMode::OneRound,
+        &["claude", "gpt"],
+    );
+    foreign.source = PeerReviewSource::DelegatedTeam;
+    assert_eq!(
+        store.create_or_get_run(foreign).unwrap_err().code,
+        "input_snapshot_conflict"
+    );
+    let conflict = store
+        .create_or_get_run(serde_json::from_value(changed).unwrap())
+        .unwrap_err();
     assert_eq!(conflict.code, "input_snapshot_conflict");
     let legacy = serde_json::to_value(&first.run).unwrap();
     assert!(legacy.get("inputSnapshotId").is_none());
-    assert_eq!(serde_json::from_value::<PeerReviewRun>(legacy).unwrap(), first.run);
+    assert_eq!(
+        serde_json::from_value::<PeerReviewRun>(legacy).unwrap(),
+        first.run
+    );
     // Same (caller_session_id, idempotency_key) must be idempotent and return created=false.
     let replay = store
         .create_or_get_run(create_request(
@@ -161,6 +191,14 @@ fn entry_idempotency_returns_existing_run_with_unique_nonces() {
     assert_eq!(replay.run.run_id, first.run.run_id);
     assert_eq!(replay.run.assembly_nonce, first.run.assembly_nonce);
 
+    let conflict = store.create_or_get_run(create_request(
+        "sess-main-1",
+        "req-002",
+        PeerReviewRoundMode::OneRound,
+        &["claude", "gpt"],
+    ));
+    assert_eq!(conflict.unwrap_err().code, "active_peer_review_conflict");
+    store.cancel_run(&first.run.run_id, None).unwrap();
     // Different idempotency key creates a new run with a fresh assembly_nonce.
     let second = store
         .create_or_get_run(create_request(
@@ -356,19 +394,38 @@ fn one_round_two_round_and_under_two_seats_r2_guard() {
 //    (Unanimous vs ReducedPanel vs Tie clearing recommended_choice vs markdown_fallback).
 #[test]
 fn host_run_sink_persists_long_drafts_and_enforces_host_tally() {
+    verify_card_source("native", "delegated_team");
+    verify_card_source("delegated_team", "native");
+}
+
+fn verify_card_source(source: &str, forged: &str) {
     let temp = tempfile::tempdir().unwrap();
     assert_isolated_temp_dir(temp.path());
     let store = PeerReviewStore::open(temp.path()).unwrap();
 
+    let mut request = serde_json::to_value(create_request(
+        "sess-tally",
+        "idem-tally",
+        PeerReviewRoundMode::OneRound,
+        &["claude", "gpt", "gemini"],
+    ))
+    .unwrap();
+    request["source"] = json!(source);
+    if source == "delegated_team" {
+        request["delegationBrief"] = json!("brief");
+        request["triggerUserMessageId"] = json!("msg");
+    }
     let run = store
-        .create_or_get_run(create_request(
-            "sess-tally",
-            "idem-tally",
-            PeerReviewRoundMode::OneRound,
-            &["claude", "gpt", "gemini"],
-        ))
+        .create_or_get_run(serde_json::from_value(request).unwrap())
         .unwrap()
         .run;
+    if source == "delegated_team" {
+        assert_eq!(run.trigger_user_message_id.as_deref(), Some("msg"));
+        let path = temp
+            .path()
+            .join(run.delegation_brief_path.as_ref().unwrap());
+        assert_eq!(fs::read_to_string(path).unwrap(), "brief");
+    }
     let run = store
         .advance_run(
             &run.run_id,
@@ -426,11 +483,12 @@ fn host_run_sink_persists_long_drafts_and_enforces_host_tally() {
         .unwrap();
     assert!(s1.accepted);
     let claude_r1 = &s1.run.as_ref().unwrap().seats[0].r1;
-    assert_eq!(claude_r1.draft_sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(
+        claude_r1.draft_sha256.as_deref(),
+        Some(expected_sha.as_str())
+    );
     assert_eq!(claude_r1.draft_bytes, Some(long_draft.len() as u64));
-    let draft_full_path = temp
-        .path()
-        .join(claude_r1.draft_path.as_deref().unwrap());
+    let draft_full_path = temp.path().join(claude_r1.draft_path.as_deref().unwrap());
     assert_eq!(fs::read_to_string(draft_full_path).unwrap(), long_draft);
 
     // Seat 2 succeeds with ballots: dim 1 -> 1A (Agree), dim 2 -> 2B (Agree -> tie!).
@@ -526,7 +584,7 @@ fn host_run_sink_persists_long_drafts_and_enforces_host_tally() {
                 card_payload: Some(json!({
                     "consensusTier": "unanimous",
                     "participatingSeats": ["claude", "gpt", "gemini"],
-                    "title": "Architecture Review"
+                    "source": forged, "title": "Architecture Review"
                 })),
                 markdown_report: Some("# Synthesis Markdown".to_owned()),
                 markdown_fallback: false,
@@ -537,16 +595,26 @@ fn host_run_sink_persists_long_drafts_and_enforces_host_tally() {
     let final_run = syn.run.unwrap();
     assert_eq!(final_run.phase, PeerReviewPhase::WaitForUser);
     let card = final_run.card_payload.unwrap();
+    assert_eq!(card.structured_data.as_ref().unwrap()["source"], source);
+    assert_eq!(serde_json::to_value(&card).unwrap()["source"], source);
     assert_eq!(card.consensus_tier, PeerReviewConsensusTier::ReducedPanel);
     assert_eq!(card.absent_seats, vec!["gemini".to_owned()]);
     assert_eq!(
         card.structured_data.as_ref().unwrap()["consensusTier"],
         json!("reduced_panel")
     );
-    let dim1 = card.dimensions.iter().find(|d| d.dimension_id == "1").unwrap();
+    let dim1 = card
+        .dimensions
+        .iter()
+        .find(|d| d.dimension_id == "1")
+        .unwrap();
     assert!(!dim1.unanimous, "absent seat forbids unanimous dimension");
     assert_eq!(dim1.recommended_choice.as_deref(), Some("1A"));
-    let dim2 = card.dimensions.iter().find(|d| d.dimension_id == "2").unwrap();
+    let dim2 = card
+        .dimensions
+        .iter()
+        .find(|d| d.dimension_id == "2")
+        .unwrap();
     assert!(dim2.tied);
     assert_eq!(
         dim2.recommended_choice, None,
@@ -887,7 +955,10 @@ fn d3a_dispatched_seat_failure_requires_explicit_manual_retry() {
         )
         .unwrap();
     assert_eq!(retried.seats[0].r1.attempt, 2);
-    assert_eq!(retried.seats[0].r1.status, PeerReviewSeatAttemptStatus::Pending);
+    assert_eq!(
+        retried.seats[0].r1.status,
+        PeerReviewSeatAttemptStatus::Pending
+    );
     assert!(retried.seats[0].r1.draft_path.is_none());
     assert!(retried.seats[0].r1.draft_sha256.is_none());
     assert!(retried.seats[0].r1.draft_bytes.is_none());
@@ -1030,11 +1101,7 @@ fn startup_recovery_converges_in_flight_to_wait_for_user_with_zero_reruns() {
                 },
             )
             .unwrap();
-        let sha = s.run.unwrap().seats[0]
-            .r1
-            .draft_sha256
-            .clone()
-            .unwrap();
+        let sha = s.run.unwrap().seats[0].r1.draft_sha256.clone().unwrap();
         store
             .update_seat_state(
                 &r_inf.run_id,
@@ -1096,9 +1163,15 @@ fn startup_recovery_converges_in_flight_to_wait_for_user_with_zero_reruns() {
         .host_tally
         .as_ref()
         .expect("startup recovery must compute host_tally");
-    assert_eq!(rec_tally.consensus_tier, PeerReviewConsensusTier::SingleFallback);
+    assert_eq!(
+        rec_tally.consensus_tier,
+        PeerReviewConsensusTier::SingleFallback
+    );
     assert_eq!(rec_tally.participating_seats, vec!["claude".to_owned()]);
-    assert_eq!(rec_tally.absent_seats, vec!["gpt".to_owned(), "gemini".to_owned()]);
+    assert_eq!(
+        rec_tally.absent_seats,
+        vec!["gpt".to_owned(), "gemini".to_owned()]
+    );
     let rec_card = inf_after
         .card_payload
         .as_ref()
@@ -1409,8 +1482,12 @@ fn peer_review_session_visibility_and_v2_transcript_whitelist() {
             "surface": "peer_review"
         }
     });
-    assert!(crate::session_visibility::is_peer_review_session(&pr_session));
-    assert!(crate::session_visibility::is_hidden_or_ephemeral(&pr_session));
+    assert!(crate::session_visibility::is_peer_review_session(
+        &pr_session
+    ));
+    assert!(crate::session_visibility::is_hidden_or_ephemeral(
+        &pr_session
+    ));
     assert!(crate::employee_store::is_hidden_or_unmigratable_session(
         &pr_session
     ));
@@ -1656,7 +1733,10 @@ fn cancel_run_rejects_terminal_decided_and_failed_and_ack_outbox_requires_decide
     assert_eq!(cancel_err.code, "invalid_phase");
     let still_decided = store.get_run(&run.run_id).unwrap();
     assert_eq!(still_decided.phase, PeerReviewPhase::Decided);
-    assert_eq!(still_decided.outbox[0].status, PeerReviewOutboxStatus::Pending);
+    assert_eq!(
+        still_decided.outbox[0].status,
+        PeerReviewOutboxStatus::Pending
+    );
 
     // Revoking back to WaitForUser must block ack_outbox (non-Decided phase).
     let revoked = store

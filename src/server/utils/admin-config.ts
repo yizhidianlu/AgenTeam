@@ -261,6 +261,8 @@ export interface ChannelConfigSlim {
 
 /** Minimal Project shape */
 export interface ProjectSlim {
+  /** Explicit opt-in for isolated, read-only advisory reviews. */
+  peerReviewReadOnlyAdapted?: boolean;
   agentNetworkExposureRevision?: number;
   id: string;
   name: string;

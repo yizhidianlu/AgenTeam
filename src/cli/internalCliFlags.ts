@@ -4,6 +4,8 @@ import { KNOWLEDGE_COMMAND_FLAGS } from '../shared/knowledge/cli-contract';
 /** Additional internal command options. Shared options come from externalCliCapabilities.
  * Keep each entry with its request-body handler; arbitrary options are not forwarded. */
 export const INTERNAL_CLI_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  "peer-review/start": ["team", "teamId", "promptFile", "rounds", "idempotencyKey"],
+  "peer-review/status": ["runId", "id"],
   ...KNOWLEDGE_COMMAND_FLAGS,
   "dispatch/plan": ["input","inputFile"],
   "dispatch/enqueue": ["input","inputFile"],

@@ -131,3 +131,31 @@ it.each(['prepared', 'source', 'rollback', 'missing', 'hidden', 'seat', 'cross',
     expect(await result.json()).toMatchObject({ code: 'review_input' });
   }
 });
+
+it('persists only the delegated assistant card alongside the genuine V2 user turn', async () => {
+  expect((await materialize('commit')).status).toBe(200);
+  const { appendReviewQuestion } = await import('./session-sync');
+  const { persistPeerReviewCardToMainSession } = await import('./runtime-service');
+  const { writer } = getActiveSessionTranscript(id)!;
+  writer.observe({ kind: 'message-create', message: {
+    id: 'original', role: 'user', content: 'original question', timestamp: new Date().toISOString(),
+  } }, true);
+  expect(await writer.flush()).toBe(true);
+  const before = getPersistedSessionMetadata(id)?.turnSeq;
+  writeFileSync(join(workspace, 'notes.txt'), 'material');
+  const prepared = await review('prepare', { text: '@notes.txt' });
+  expect(prepared.status).toBe(200);
+  const snapshot = loadInput({ callerSessionId: id, idempotencyKey: 'key', ...await prepared.json() }, []);
+  const run = {
+    callerSessionId: id, runId: 'delegated', source: 'delegated_team', triggerUserMessageId: 'original',
+    inputSnapshotId: snapshot.inputSnapshotId, decisionState: { consumed: false },
+    cardPayload: { runId: 'delegated', summaryMarkdown: 'summary' },
+  } as unknown as import('../../shared/types/peer-review').PeerReviewRun;
+  await appendReviewQuestion(run, snapshot);
+  await persistPeerReviewCardToMainSession(run);
+  expect([...writer.projection.messages.values()].filter(m => m.role === 'user').map(m => m.id)).toEqual(['original']);
+  expect(writer.projection.messages.get('peer-review-card-delegated')).toMatchObject({
+    role: 'assistant', peerReviewCard: { source: 'delegated_team' },
+  });
+  expect(getPersistedSessionMetadata(id)?.turnSeq).toBe(before);
+}, 30000);

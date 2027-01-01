@@ -1,5 +1,6 @@
 import {
   buildPeerReviewSeatSpecs,
+  resolveEffectiveEmployeeTarget,
   type SessionTargetSource,
 } from '../../shared/employeeEffectiveTarget';
 import {
@@ -12,11 +13,14 @@ import type { RuntimeType } from '../../shared/types/runtime';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import { readEmployeesStoreStrict } from '../employees/employee-store';
 import { getSessionMetadata } from '../SessionStore';
-import { isEligibleAdvisoryProject } from '../../shared/advisoryTeamPolicy';
+import { isLeaderEmployee } from '../../shared/leaderEmployee';
+import { isEligibleAdvisoryProject, isModeratorSeat, resolveAdvisoryProjectAdaptationMode } from '../../shared/advisoryTeamPolicy';
 import { loadConfig, loadProjects, type ProjectSlim } from '../utils/admin-config';
 import { resolveEffectivePeerReviewPolicy } from './orchestrator';
 
 export type PeerReviewSeatValidationErrorCode =
+  | 'PEER_REVIEW_TEAM_NOT_FOUND'
+  | 'PEER_REVIEW_TEAM_NOT_ADAPTED'
   | 'PEER_REVIEW_NON_ADVISORY_TEAM'
   | typeof PEER_REVIEW_MIN_SEATS_REQUIRED
   | typeof PEER_REVIEW_INVALID_SEAT_SELECTION;
@@ -273,4 +277,42 @@ export function resolveValidatedPeerReviewStartRequest(
     seats: effectiveSeats,
     selectedSeatEmployeeIds: dedupedIds,
   };
+}
+
+export function resolveDelegatedPeerReviewTarget(teamId: string, deps: ResolvePeerReviewStartDeps = {}) {
+  const projects = (deps.loadProjectsImpl ?? loadProjects)();
+  const matches = projects.filter(p => p.id === teamId || p.agentId === teamId);
+  if (matches.length !== 1 || !matches[0].path) {
+    throw new PeerReviewStartValidationError('PEER_REVIEW_TEAM_NOT_FOUND', '无法唯一定位顾问团队，请保留纯文字委派。');
+  }
+  const project = matches[0];
+  const adaptationMode = resolveAdvisoryProjectAdaptationMode(project);
+  if (!adaptationMode) {
+    throw new PeerReviewStartValidationError('PEER_REVIEW_TEAM_NOT_ADAPTED', '团队未启用只读评审，请保留纯文字委派。');
+  }
+  const canonicalTeamId = project.agentId || project.id;
+  requireAdvisoryProject(canonicalTeamId, project.path, () => projects);
+  const team = resolveTeamContext(canonicalTeamId, project, deps.loadConfigImpl ?? loadConfig);
+  const staff = readEmployeesStoreStrict({ homeDir: deps.homeDir }).employees
+    .filter(emp => isActiveEmployee(emp as { status?: string }) && team.identitySet.has(emp.teamAgentId))
+    .map(emp => ({ ...emp, isCoordinator: isLeaderEmployee(emp) || isModeratorSeat(emp) }));
+  const activeSessionsById = new Map<string, SessionTargetSource>();
+  for (const emp of staff) {
+    if (!emp.activeSessionId) continue;
+    const meta = (deps.getSessionMetadataImpl ?? getSessionMetadata)(emp.activeSessionId);
+    if (meta) activeSessionsById.set(emp.activeSessionId, meta);
+  }
+  const input = { ...team, employees: staff, activeSessionsById };
+  const { seats } = buildPeerReviewSeatSpecs(input);
+  if (new Set(seats.map(s => s.employeeId)).size < 2) {
+    throw new PeerReviewStartValidationError(PEER_REVIEW_MIN_SEATS_REQUIRED, '有效参审席位不足 2 席，请保留纯文字委派。');
+  }
+  const chair = staff.find(isLeaderEmployee) ?? staff.find(isModeratorSeat);
+  const target = chair ? buildPeerReviewSeatSpecs({ ...input, selectedSeatEmployeeIds: [chair.id] }).seats[0] : seats[0];
+  const chairTarget = chair && resolveEffectiveEmployeeTarget(chair,
+    activeSessionsById.get(chair.activeSessionId ?? ''), team.teamDefaultRuntime);
+  const synthesizerSeat = { ...target, reasoningEffort: chairTarget?.reasoningEffort, seatId: 'synthesizer-' + canonicalTeamId,
+    displayName: chair?.name ?? '评审总装', votingEnabled: false };
+  return { project, canonicalTeamId, advisoryTeamWorkspacePath: project.path, adaptationMode,
+    seats, synthesizerSeat, policy: resolveEffectivePeerReviewPolicy() };
 }

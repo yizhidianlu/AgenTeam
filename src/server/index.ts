@@ -1518,6 +1518,14 @@ async function routeAdminApi(
     return await api.handleSpeechList(
       payload as Parameters<typeof api.handleSpeechList>[0],
     );
+  if (route === 'peer-review/start' || route === 'peer-review/status') {
+    const { handlePeerReviewCli } = await import('./peer-review/cli-handler');
+    const engine = getSessionEngine();
+    return handlePeerReviewCli(route, payload, {
+      ...getPeerReviewRouteDeps(), boundSession: getRuntimeSessionIdForRequest,
+      groupTurn: engine.getCurrentTurnOrigin?.() === 'im_group', turnId: engine.getExecutionTurnId(),
+    });
+  }
   if (route === 'pool/status' || route === 'dispatch/list' || route === 'dispatch/plan'
     || route === 'dispatch/enqueue' || route === 'dispatch/cancel') {
     return await api.handleDispatch(route, payload as Record<string, unknown>);
