@@ -31,6 +31,10 @@ html[data-theme-id='agenteam-warm'] {
 
 html[data-color-scheme='light'],
 html[data-theme-id='agenteam-warm'][data-color-scheme='light'] {
+  --px-wall: #f5f0e7;
+  --px-trim: #e2dacd;
+  --px-floor-a: #fbf9f4;
+  --px-floor-b: #f3eee5;
   --user-bubble-bg: #2a2521;
   --user-bubble-border: none;
   --user-bubble-shadow: 0 1px 2px rgb(25 25 25 / 0.14), 0 4px 12px rgb(25 25 25 / 0.08);
@@ -200,6 +204,10 @@ html[data-theme-id='agenteam-warm'][data-color-scheme='light'] {
 
 html[data-color-scheme='dark'],
 html[data-theme-id='agenteam-warm'][data-color-scheme='dark'] {
+  --px-wall: #292929;
+  --px-trim: #383838;
+  --px-floor-a: #2c2c2c;
+  --px-floor-b: #262626;
   --user-bubble-bg: #ede5db;
   --user-bubble-border: none;
   --user-bubble-shadow: none;

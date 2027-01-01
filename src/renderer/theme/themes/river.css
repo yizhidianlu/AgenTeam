@@ -16,6 +16,10 @@ html[data-theme-id='river'] {
 }
 
 html[data-theme-id='river'][data-color-scheme='light'] {
+  --px-wall: #edf4f2;
+  --px-trim: #d3e4df;
+  --px-floor-a: #f7fbfa;
+  --px-floor-b: #e6f0ed;
   --user-bubble-bg: #000000;
   --user-bubble-border: none;
   --user-bubble-shadow: none;
@@ -190,6 +194,10 @@ html[data-theme-id='river'][data-color-scheme='light'] {
 }
 
 html[data-theme-id='river'][data-color-scheme='dark'] {
+  --px-wall: #1b2e31;
+  --px-trim: #324649;
+  --px-floor-a: #203538;
+  --px-floor-b: #192b2d;
   --user-bubble-bg: #f2f2f2;
   --user-bubble-border: none;
   --user-bubble-shadow: none;

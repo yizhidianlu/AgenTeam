@@ -5,7 +5,7 @@ import { useEmployeeCapsules, type Capsule } from '@/api/employeeCapsules';
 import { matterList, subscribeMatterChanged } from '@/api/matterClient';
 import type { MatterRecord } from '../../../shared/types/matter';
 import { ModelVendorIcon } from '@/components/ModelVendorIcon';
-import { TeamIcon, UserIcon } from '@/components/icons';
+import { TeamIcon } from '@/components/icons';
 import { useEmployees } from '@/hooks/useEmployees';
 import { useSessionActivity, type SessionActivity } from '@/hooks/useSessionActivity';
 import { usePassiveWorkspaceSessions } from '@/hooks/useTaskCenterData';
@@ -15,15 +15,14 @@ import { formatTime } from '@/utils/taskCenterUtils';
 import { isLeaderEmployee } from '../../../shared/leaderEmployee';
 import { stripSystemWrapper } from '../../../shared/sessionTitle';
 
-type MemberStatus = Capsule['status'] | 'completed' | 'idle';
+import { TeamBoardPixel, poses, usePixelBoard } from './TeamBoardPixel';
+
+export type MemberStatus = Capsule['status'] | 'completed' | 'idle';
 
 const CLOCK_TICK_MS = 60_000;
 
 /** A question outranks a failure, a failure outranks progress, progress outranks waiting. */
-function resolveMemberStatus(
-  activity: SessionActivity | undefined,
-  capsule: Capsule | undefined,
-): MemberStatus {
+function resolveMemberStatus(activity: SessionActivity | undefined, capsule: Capsule | undefined): MemberStatus {
   if (activity === 'waiting_for_user' || capsule?.status === 'needs_you') return 'needs_you';
   if (activity === 'error' || capsule?.status === 'error') return 'error';
   if (activity === 'running' || capsule?.status === 'working') return 'working';
@@ -36,7 +35,12 @@ const key = 'workspaceFiles.directory.teamBoard';
 
 function publicText(raw = '') {
   const text = stripSystemWrapper(raw).trim();
-  if (/^(?:<|&lt;|\[\s*[{"]|\{\s*"|\$\s+|#!|(?:powershell|pwsh|cmd|bash|node|npm|git|cargo)\s)|agenteam-session-event|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-z]:[\\/]|(?:^|[\s\x60"'(（：])(?:~?\/(?=\S)|\\\\)|\x60\x60\x60/i.test(text)) return '';
+  if (
+    /^(?:<|&lt;|\[\s*[{"]|\{\s*"|\$\s+|#!|(?:powershell|pwsh|cmd|bash|node|npm|git|cargo)\s)|agenteam-session-event|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}|[a-z]:[\\/]|(?:^|[\s\x60"'(（：])(?:~?\/(?=\S)|\\\\)|\x60\x60\x60/i.test(
+      text,
+    )
+  )
+    return '';
   return text;
 }
 
@@ -66,7 +70,11 @@ function useBoardMatters(enabled: boolean) {
   return items;
 }
 
-export function TeamBoard({
+export function TeamBoard(props: React.ComponentProps<typeof TeamBoardContent>) {
+  return <TeamBoardContent key={props.teamAgentIds[0]} {...props} />;
+}
+
+function TeamBoardContent({
   agentDir,
   teamAgentIds,
   sessionId,
@@ -98,9 +106,62 @@ export function TeamBoard({
   }, [employees, teamAgentIds]);
 
   const { sessions } = usePassiveWorkspaceSessions([agentDir]);
-  const byId = useMemo(() => new Map(sessions.map(item => [item.id, item])), [sessions]);
+  const byId = useMemo(() => new Map(sessions.map((item) => [item.id, item])), [sessions]);
   const matters = useBoardMatters(members.length > 1);
+  const storageKey = 'teamBoard.view.' + teamAgentIds[0];
   const [expanded, setExpanded] = useState(false);
+  const [list, setList] = useState(() => {
+    try {
+      return localStorage.getItem(storageKey) === 'list';
+    } catch {
+      return false;
+    }
+  });
+  function selectView(next: boolean) {
+    try {
+      localStorage.setItem(storageKey, next ? 'list' : 'desks');
+      setList(next);
+    } catch {
+      setList(false);
+    }
+  }
+
+  const rows = members.map((employee) => {
+    const capsule = capsules[employee.activeSessionId];
+    const session = byId.get(employee.activeSessionId);
+    const time = session?.lastActiveAt || employee.updatedAt;
+    return {
+      employee,
+      session,
+      time,
+      age: now.getTime() - Date.parse(time),
+      count: capsule?.count ?? 0,
+      status: resolveMemberStatus(activity.get(employee.activeSessionId), capsule),
+    };
+  });
+  const recent = new Set(
+    rows
+      .filter((row) => row.status === 'completed' && row.age >= 0 && row.age <= RECENT_MS)
+      .sort((a, b) => a.age - b.age)
+      .slice(0, 3),
+  );
+  const history = rows.filter((row) => row.status === 'idle' || (row.status === 'completed' && !recent.has(row)));
+  const active = rows.filter((row) => !history.includes(row));
+  // Streaming previews can change many times per frame. Only scene changes reset observation.
+  const sceneKey = JSON.stringify([
+    list,
+    expanded,
+    sessionId,
+    active.map(row => row.employee.id),
+    ...rows.map(({ employee, session, status }) => [
+      employee.id,
+      isLeaderEmployee(employee),
+      status,
+      employee.activeSessionId,
+      session?.model || employee.defaultTarget?.model,
+    ]),
+  ]);
+  const { root, wide } = usePixelBoard(sceneKey);
 
   if (members.length <= 1) {
     return (
@@ -114,96 +175,210 @@ export function TeamBoard({
     );
   }
 
-  const rows = members.map((employee) => {
-    const capsule = capsules[employee.activeSessionId];
-    const session = byId.get(employee.activeSessionId);
-    const time = session?.lastActiveAt || employee.updatedAt;
-    return {
-      employee, session, time, age: now.getTime() - Date.parse(time),
-      count: capsule?.count ?? 0,
-      status: resolveMemberStatus(activity.get(employee.activeSessionId), capsule),
-    };
-  });
-  const recent = new Set(rows.filter(row => row.status === 'completed' && row.age >= 0 && row.age <= RECENT_MS)
-    .sort((a, b) => a.age - b.age).slice(0, 3));
-  const history = rows.filter(row => row.status === 'idle' || (row.status === 'completed' && !recent.has(row)));
-  const active = rows.filter(row => !history.includes(row));
-  const decisions = matters.flatMap(matter => {
-    if (!teamAgentIds.includes(matter.teamId) || matter.confidenceTier !== 'confirmed'
-      || matter.status !== 'needs_me' || (matter.snoozedUntilMs ?? 0) > now.getTime()) return [];
-    const decision = (matter.decisions ?? []).find(item =>
-      item.status === 'pending' && (item.expiresAtMs ?? Infinity) > now.getTime());
+  const decisions = matters.flatMap((matter) => {
+    if (
+      !teamAgentIds.includes(matter.teamId) ||
+      matter.confidenceTier !== 'confirmed' ||
+      matter.status !== 'needs_me' ||
+      (matter.snoozedUntilMs ?? 0) > now.getTime()
+    )
+      return [];
+    const decision = (matter.decisions ?? []).find(
+      (item) => item.status === 'pending' && (item.expiresAtMs ?? Infinity) > now.getTime(),
+    );
     if (!decision) return [];
     const source = decision.sourceSessionId || matter.sourceAnchor?.sessionId;
-    const member = members.find(person => person.activeSessionId === source)
-      ?? members.find(person => capsules[person.activeSessionId]?.matterId === matter.id
-        && capsules[person.activeSessionId]?.status === 'needs_you')
-      ?? members.find(person => person.id === matter.ownerEmployeeId);
+    const member =
+      members.find((person) => person.activeSessionId === source) ??
+      members.find(
+        (person) =>
+          capsules[person.activeSessionId]?.matterId === matter.id &&
+          capsules[person.activeSessionId]?.status === 'needs_you',
+      ) ??
+      members.find((person) => person.id === matter.ownerEmployeeId);
     if (!member) return [];
-    return [{ id: matter.id, member, target: source || member.activeSessionId,
-      prompt: publicText(decision.prompt) || publicText(matter.title) || t(`${key}.status.needs_you`) }];
+    return [
+      {
+        id: matter.id,
+        member,
+        target: source || member.activeSessionId,
+        prompt: publicText(decision.prompt) || publicText(matter.title) || t(`${key}.status.needs_you`),
+      },
+    ];
   });
-  const working = rows.filter(row => row.status === 'working').length;
-  const waiting = new Set(rows.filter(row => row.status === 'needs_you').map(row => row.employee.id));
+  const working = rows.filter((row) => row.status === 'working').length;
+  const waiting = new Set(rows.filter((row) => row.status === 'needs_you').map((row) => row.employee.id));
   for (const item of decisions) waiting.add(item.member.id);
 
-  function renderMember({ employee, session, time, status, count }: typeof rows[number], compact: boolean) {
-    const leader = isLeaderEmployee(employee);
-    const Icon = leader ? TeamIcon : UserIcon;
-    const current = employee.activeSessionId === sessionId;
-    const model = session?.model || employee.defaultTarget?.model;
+  const columns = wide ? 3 : 2;
+  const vacancies =
+    (columns - (active.filter((row) => !isLeaderEmployee(row.employee)).length % columns)) % columns;
+  function personFor({ employee, session, status }: (typeof rows)[number]) {
+    return {
+      leader: isLeaderEmployee(employee),
+      status,
+      model: session?.model || employee.defaultTarget?.model,
+      current: employee.activeSessionId === sessionId,
+    };
+  }
+  function renderMember(row: (typeof rows)[number], compact: boolean) {
+    const { employee, session, status, count, time } = row;
+    const person = personFor(row);
+    const { leader, current, model } = person;
+    const room = !compact && !list;
+    const narrow = room && wide && !leader;
     const label = t(`${key}.status.${status}`, { count });
     const preview = publicText(session?.lastMessagePreview);
+    const stamp = (
+      <time
+        className={`text-xs tabular-nums ${current ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink-muted)]'}`}
+      >
+        {formatTime(time, now)}
+      </time>
+    );
+    const icon = model ? <ModelVendorIcon modelId={model} className="size-[18px] shrink-0" /> : null;
+    const pixel = (
+      <TeamBoardPixel
+        person={person}
+        kind={compact ? 'guest' : room ? 'room' : 'list'}
+        board={room && leader ? active.map((item) => item.status) : undefined}
+        narrow={narrow}
+      />
+    );
+    const layout = compact
+      ? 'flex flex-col items-center rounded-lg p-1 text-center'
+      : room
+        ? 'flex flex-col bg-[var(--paper)] text-left'
+        : 'flex min-h-14 items-center gap-2 rounded-[10px] px-2 py-1 text-left';
     return (
-      <button type="button" key={employee.id} data-member-kind={leader ? 'leader' : 'member'}
-        data-member-status={status} aria-current={current || undefined}
-        onClick={() => { if (!current) onOpenSession?.(employee.activeSessionId, employee.name); }}
-        className={`block w-full border-t border-[var(--line)] text-left text-sm text-[var(--ink)] focus-visible:outline-offset-[-2px] ${compact ? 'py-2' : 'py-[13px]'} ${current ? 'cursor-default' : 'hover:bg-[var(--hover-bg)]'}`}>
-        <span className="flex items-center gap-[9px]">
-          {model ? <ModelVendorIcon modelId={model} className="size-[18px] shrink-0" /> : <Icon className="size-[18px] shrink-0" />}
-          <span className="min-w-0 flex-1 truncate font-semibold" title={employee.name}>{employee.name}</span>
-          <span className="shrink-0 text-xs tabular-nums text-[var(--ink-muted)]">{compact ? label : formatTime(time, now)}</span>
-        </span>
-        {!compact && (
-          <span className="ml-[27px] mt-[5px] flex items-start justify-between gap-2.5 text-[var(--ink-secondary)]">
-            <span className="min-w-0 [overflow-wrap:anywhere]">
-              <span className={status === 'working' && preview ? 'sr-only' : status === 'error' ? 'text-[var(--error)]' : ''}>{label}</span>
-              {preview && <span className={status === 'working' ? 'line-clamp-2' : 'mt-1 line-clamp-2'} title={preview}>{preview}</span>}
-            </span>
+      <button
+        type="button"
+        key={employee.id}
+        data-member-kind={leader ? 'leader' : 'member'}
+        data-member-status={status}
+        aria-current={current || undefined}
+        onClick={() => {
+          if (!current) onOpenSession?.(employee.activeSessionId, employee.name);
+        }}
+        className={`group min-w-0 text-[var(--ink)] focus-visible:z-10 focus-visible:outline-offset-[-2px] ${layout} ${room && leader ? 'col-span-full' : ''} ${!room ? (current ? 'bg-[var(--selected-bg)]' : 'hover:bg-[var(--hover-bg)]') : ''}`}
+      >
+        {room ? (
+          <span className="relative block w-full overflow-hidden bg-[var(--px-wall)]">
+            {pixel}
+            <span className="absolute left-2 top-2">{icon}</span>
+            <span className="absolute right-1 top-1 rounded bg-[var(--px-wall)] px-0.5 leading-4">{stamp}</span>
           </span>
+        ) : (
+          pixel
         )}
+        <span
+          className={`block min-w-0 flex-1 text-xs ${room ? `w-full pb-3 pt-2 ${narrow ? 'px-1.5' : 'px-2'} ${current ? 'bg-[var(--selected-bg)]' : 'group-hover:bg-[var(--hover-bg)]'}` : compact ? 'w-full' : ''}`}
+        >
+          <span className="flex items-center gap-1">
+            {list && !compact && icon}
+            <span
+              title={employee.name}
+              className={`min-w-0 flex-1 font-semibold ${compact ? 'line-clamp-2 [overflow-wrap:anywhere]' : narrow ? 'truncate text-[length:calc((var(--text-xs)+var(--text-sm))/2)]' : 'truncate text-sm'}`}
+            >
+              {employee.name}
+            </span>
+            {list && !compact && stamp}
+          </span>
+          <span style={{ color: 'var(--' + poses[status].tone + ')' }}>{label}</span>
+          {!compact && preview && (
+            <span
+              title={preview}
+              className="mt-0.5 line-clamp-2 text-[var(--ink-secondary)] [overflow-wrap:anywhere]"
+            >
+              {preview}
+            </span>
+          )}
+        </span>
       </button>
     );
   }
 
   return (
-    <div data-testid="team-board" className="flex h-full min-h-0 flex-col">
-      <div data-testid="team-board-summary" className="flex shrink-0 flex-wrap gap-x-4 gap-y-1 px-4 pb-2.5 pt-3 text-xs text-[var(--ink-secondary)]">
+    <div ref={root} data-testid="team-board" className="flex h-full min-h-0 flex-col">
+      <div
+        data-testid="team-board-summary"
+        className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 text-xs text-[var(--ink-secondary)]"
+      >
         <span>{t(`${key}.members`, { count: members.length })}</span>
         <span>{t(`${key}.working`, { count: working })}</span>
         <span>{t(`${key}.awaiting`, { count: waiting.size })}</span>
+        <div className="ml-auto flex rounded-lg bg-[var(--hover-bg)] p-0.5">
+          {[false, true].map((next) => (
+            <button
+              type="button"
+              key={String(next)}
+              aria-pressed={list === next}
+              aria-label={t(next ? `${key}.listView` : `${key}.deskView`)}
+              onClick={() => selectView(next)}
+              className="rounded-md px-1.5 py-1 aria-pressed:bg-[var(--selected-bg)] aria-pressed:text-[var(--ink)]"
+            >
+              {t(next ? `${key}.list` : `${key}.desks`)}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-[18px] pb-3">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3">
         {decisions.map(({ id, member, target, prompt }) => (
-          <button type="button" key={id} data-testid="board-decision" disabled={!onOpenSession || target === sessionId}
+          <button
+            type="button"
+            key={id}
+            data-testid="board-decision"
+            disabled={!onOpenSession || target === sessionId}
             onClick={() => onOpenSession?.(target, member.name)}
-            className="block w-full border-t border-[var(--line)] pb-3.5 pt-3 text-left text-sm text-[var(--ink)]">
+            className="block w-full mb-2 rounded-xl border border-[var(--line)] p-3 text-left text-sm text-[var(--ink)]"
+          >
             <span className="flex items-start gap-2 font-medium [overflow-wrap:anywhere]">
               <span aria-hidden className="mt-1.5 size-[7px] shrink-0 rounded-full bg-[var(--error)]" />
               {prompt}
             </span>
-            {onOpenSession && target !== sessionId && <span className="ml-[15px] mt-2.5 inline-flex h-8 items-center rounded-lg border border-[var(--line)] px-3 hover:bg-[var(--hover-bg)]">{t(`${key}.decide`)}</span>}
+            {onOpenSession && target !== sessionId && (
+              <span className="ml-[15px] mt-2.5 inline-flex h-8 items-center rounded-lg border border-[var(--line)] px-3 hover:bg-[var(--hover-bg)]">
+                {t(`${key}.decide`)}
+              </span>
+            )}
           </button>
         ))}
-        {active.length > 0 && <section aria-label={t(`${key}.active`)}>{active.map(row => renderMember(row, false))}</section>}
+        {active.length > 0 && (
+          <section
+            aria-label={t(`${key}.active`)}
+            className={
+              list
+                ? ''
+                : `grid gap-px overflow-hidden rounded-t-xl bg-[var(--px-trim)] ${wide ? 'grid-cols-3' : 'grid-cols-2'}`
+            }
+          >
+            {active.map((row) => renderMember(row, false))}
+            {!list &&
+              Array.from({ length: vacancies }, (_, index) => (
+                <span key={index} aria-hidden data-vacant className="bg-[var(--paper)]">
+                  <TeamBoardPixel kind="room" />
+                </span>
+              ))}
+          </section>
+        )}
         {history.length > 0 && (
-          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
-            className="flex w-full items-center justify-between border-t border-[var(--line)] py-3 text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)]">
-            {t(`${key}.history`, { count: history.length })}
-            <span aria-hidden>{expanded ? '−' : '+'}</span>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+            className="block w-full border-t border-[var(--line)] text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+          >
+            {!list && <TeamBoardPixel kind="tea" guests={history.slice(0, 12).map(personFor)} />}
+            <span className="flex items-center justify-between py-3">
+              <span>{t(`${key}.lounge`)}</span>
+              {t(`${key}.history`, { count: history.length })}
+              <span aria-hidden>{expanded ? '−' : '+'}</span>
+            </span>
           </button>
         )}
-        {expanded && history.map(row => renderMember(row, true))}
+        {expanded && (
+          <div className="grid grid-cols-3 gap-1 p-1">{history.map((row) => renderMember(row, true))}</div>
+        )}
       </div>
     </div>
   );

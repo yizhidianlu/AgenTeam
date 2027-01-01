@@ -577,6 +577,11 @@
         "team": "Team Board"
       },
       "teamBoard": {
+        "desks": "Desks",
+        "list": "List",
+        "deskView": "Desk view",
+        "listView": "List view",
+        "lounge": "Break room",
         "active": "In progress",
         "locate": "View reply",
         "decide": "Review decision",
