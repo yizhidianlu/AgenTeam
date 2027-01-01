@@ -105,7 +105,7 @@ describe('composer recovery', () => {
     const bar = container.querySelector('.composer-status-bar');
     const surface = container.querySelector('.composer-surface');
     expect(notice?.nextElementSibling).toBe(bar);
-    expect(bar).toHaveClass('rounded-t-lg', 'border-b-0');
+    expect(bar).toHaveClass('rounded-t-[var(--radius-composer)]', 'border-b-0');
     expect(bar?.nextElementSibling).toBe(surface);
     expect(surface).toHaveClass('rounded-t-none', 'border-t-0');
   });

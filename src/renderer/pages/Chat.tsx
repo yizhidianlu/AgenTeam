@@ -1803,6 +1803,7 @@ export default function Chat({
   const goalDraftConfigRef = useRef<SessionGoalDraftConfig | null>(null);
   goalDraftConfigRef.current = goalDraftConfig;
   const [cronCardTask, setCronCardTask] = useState<CronTask | null>(null);
+  const [cronInitialEditing, setCronInitialEditing] = useState(false);
   const [cronDetailTask, setCronDetailTask] = useState<CronTask | null>(null);
   const [goalEditOpen, setGoalEditOpen] = useState(false);
   const [goalEditDraft, setGoalEditDraft] = useState('');
@@ -8137,6 +8138,7 @@ export default function Chat({
                         taskLocale,
                       )}
                       onOpenDetail={(task) => {
+                        setCronInitialEditing(false);
                         setCronDetailTask(task);
                         setCronCardTask(null);
                       }}
@@ -8305,6 +8307,11 @@ export default function Chat({
               onCronCancel={handleCronDraftCancel}
               onGoalDraftSettings={handleGoalDraftSettings}
               onGoalDraftCancel={handleGoalDraftCancel}
+              onCronOpen={(editing, stopped) => {
+                setCronInitialEditing(editing);
+                setCronDetailTask(stopped ? stoppedCronTaskForInput : cronState.task);
+                setCronCardTask(null);
+              }}
               onCronStop={handleCronStop}
               onCronDismissStopped={handleCronDismissStopped}
               onGoalEdit={handleGoalEditOpen}
@@ -9179,6 +9186,8 @@ export default function Chat({
       {/* Cron task detail panel */}
       {cronDetailTask && (
         <CronTaskDetailPanel
+          key={cronDetailTask.id}
+          initialEditing={cronInitialEditing}
           task={cronDetailTask}
           onClose={() => setCronDetailTask(null)}
           onDelete={async (taskId) => {

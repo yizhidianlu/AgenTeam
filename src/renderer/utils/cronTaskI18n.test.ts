@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import type { CronTask } from '@/types/cronTask';
 import {
+  formatCronCountdown, resolveCronDisplayTitle, formatCronScheduleForStatusBar,
   formatCronIntervalLabel,
   formatCronNextExecution,
   formatCronResumeBlockReason,
@@ -60,4 +61,25 @@ describe('cronTaskI18n', () => {
       endConditions: { aiCanExit: false, maxExecutions: 5 },
     }), t)).toBe('Maximum run count reached');
   });
+});
+
+const t = i18n.getFixedT('zh-CN', 'task');
+it.each([[680478, '7天21小时后'], [86400,'1天后'], [3600,'下次 01:00:00'], [61,'下次 01:01'], [0,'等待触发']] as const)('formats %s seconds', (seconds, label) => {
+  expect(formatCronCountdown(new Date(seconds * 1000).toISOString(), 0, t)).toBe(label);
+});
+it('removes paths, UUID, cron and boilerplate without leaving spaces', () => {
+  expect(resolveCronDisplayTitle({prompt:'请严格按以下步骤执行：1. 对比 workspace/a 12345678-abcd-1234-1234-123456789abc 0 9 * * * 指定文档 。后文'})).toBe('对比 指定文档');
+});
+it('formats days in English', () => {
+  expect(formatCronCountdown(new Date(86400000).toISOString(), 0, i18n.getFixedT('en-US','task'))).toBe('In 1 day');
+});
+it('omits seconds for a one-shot schedule', () => {
+  expect(formatCronScheduleForStatusBar({kind:'at',at:'2035-01-08T17:00:00'}, 5, t, 'zh-CN')).toBe('2035年1月8日 17:00 单次');
+});
+
+it('keeps the first human line, truncates by character and falls back when empty', async () => {
+  await i18n.changeLanguage('zh-CN');
+  expect(resolveCronDisplayTitle({prompt:'系统指令：\n1. 汇总结果\n  2. 发布'})).toBe('汇总结果');
+  expect(resolveCronDisplayTitle({prompt:'汇总结果'}, 2)).toBe('汇总…');
+  expect(resolveCronDisplayTitle({prompt:'C:\\tmp\\file /tmp/foo */5 * * * *'})).toBe('未命名任务');
 });

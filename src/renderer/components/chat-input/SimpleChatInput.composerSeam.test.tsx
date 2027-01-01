@@ -123,8 +123,8 @@ describe('SimpleChatInput composer top seam', () => {
     const surface = getSurface(container);
     const statusBar = surface.previousElementSibling as HTMLElement | null;
     expect(statusBar).not.toBeNull();
-    expect(statusBar).toContainElement(getByText('定时任务运行中'));
-    expect(statusBar).toHaveClass('composer-status-bar', 'rounded-t-lg', 'border-b-0');
+    expect(statusBar).toContainElement(getByText('未命名任务'));
+    expect(statusBar).toHaveClass('composer-status-bar', 'rounded-t-[var(--radius-composer)]', 'border-b-0');
     expect(statusBar!.nextElementSibling).toBe(surface);
 
     expect(surface).toHaveClass('flow-root', 'rounded-t-none', 'border-t-0');
@@ -139,8 +139,8 @@ describe('SimpleChatInput composer top seam', () => {
 
     const surface = getSurface(container);
     const statusBar = surface.previousElementSibling as HTMLElement | null;
-    expect(statusBar).toHaveClass('composer-status-bar', 'rounded-t-lg', 'border-b-0');
-    expect(statusBar).toContainElement(getByText('定时任务运行中'));
+    expect(statusBar).toHaveClass('composer-status-bar', 'rounded-t-[var(--radius-composer)]', 'border-b-0');
+    expect(statusBar).toContainElement(getByText('未命名任务'));
     expect(statusBar!.nextElementSibling).toBe(surface);
 
     // No top border/padding barrier remains once attached, so the surface
@@ -166,7 +166,7 @@ describe('SimpleChatInput composer top seam', () => {
     expect(goalBar).not.toBeNull();
     expect(runningBar).not.toBeNull();
     expect(goalBar).toContainElement(getByText('目标模式'));
-    expect(runningBar).toContainElement(getByText('定时任务运行中'));
+    expect(runningBar).toContainElement(getByText('未命名任务'));
     expect(goalBar).toHaveClass(
       'composer-status-bar',
       'rounded-t-lg',
@@ -175,7 +175,7 @@ describe('SimpleChatInput composer top seam', () => {
     );
     expect(runningBar).toHaveClass(
       'composer-status-bar',
-      'rounded-t-lg',
+      'rounded-t-[var(--radius-composer)]',
       'not-first:rounded-t-none',
       'not-first:border-t-0',
     );

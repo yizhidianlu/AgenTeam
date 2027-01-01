@@ -57,6 +57,7 @@ import {
 } from '@/utils/cronTaskI18n';
 
 interface CronTaskDetailPanelProps {
+    initialEditing?: boolean;
     task: CronTask;
     botInfo?: { name: string; platform: string };
     onClose: () => void;
@@ -94,7 +95,7 @@ function Checkbox({ checked, onChange, label }: { checked: boolean; onChange: (v
     );
 }
 
-export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, onResume, onStop, onUpdated, onOpenSession }: CronTaskDetailPanelProps) {
+export default function CronTaskDetailPanel({ initialEditing = false, task, botInfo, onClose, onDelete, onResume, onStop, onUpdated, onOpenSession }: CronTaskDetailPanelProps) {
     const { t, i18n } = useTranslation('task');
     const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
     useCloseLayer(() => { onClose(); return true; }, 50);
@@ -134,7 +135,7 @@ export default function CronTaskDetailPanel({ task, botInfo, onClose, onDelete, 
         && !!sessionMeta?.configSnapshotAt;
 
     // Edit mode
-    const [isEditing, setIsEditing] = useState(false);
+    const [isEditing, setIsEditing] = useState(initialEditing && !isManagedTask);
     const [isSaving, setIsSaving] = useState(false);
     const [editName, setEditName] = useState(task.name || '');
     const [editPrompt, setEditPrompt] = useState(task.prompt);

@@ -1420,7 +1420,7 @@ describe('SimpleChatInput send paths', () => {
 
     expect(screen.getByText('Round 1 · Ship the architecture closure')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel goal' })).toBeInTheDocument();
-    expect(screen.getByText('Scheduled task running')).toBeInTheDocument();
+    expect(screen.getByText('Untitled task')).toBeInTheDocument();
   });
 
   it('keeps a Goal draft independent from an active scheduled task', async () => {
@@ -1441,7 +1441,7 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('Goal Mode')).toBeInTheDocument();
     expect(screen.getByTitle('Exit Goal Mode')).toBeInTheDocument();
     expect(screen.queryByText(/Run every 0 minutes/)).not.toBeInTheDocument();
-    expect(screen.getByText('Scheduled task running')).toBeInTheDocument();
+    expect(screen.getByText('Untitled task')).toBeInTheDocument();
   });
 
   it('projects a Launcher-staged Goal through Goal chrome instead of Cron schedule text', async () => {

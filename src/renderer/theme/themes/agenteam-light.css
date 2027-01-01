@@ -96,6 +96,8 @@ html[data-theme-id='agenteam-light'][data-color-scheme='light'] {
   --on-accent: #ffffff;
   --heartbeat: #c75050;
   --heartbeat-bg: #f7e2e2;
+  --cron-bar-accent-ink: #9e3838;
+  --cron-bar-muted-ink: #574e4e;
   --heartbeat-border: rgb(199 80 80 / 0.24);
   --success: #27784f;
   --success-bg: #e2f0e8;
@@ -255,6 +257,8 @@ html[data-theme-id='agenteam-light'][data-color-scheme='dark'] {
   --on-accent: #251a16;
   --heartbeat: #ed6a6a;
   --heartbeat-bg: rgb(237 106 106 / 0.16);
+  --cron-bar-accent-ink: #f58e8e;
+  --cron-bar-muted-ink: #c2b6b6;
   --heartbeat-border: rgb(237 106 106 / 0.24);
   --success: #5aac7c;
   --success-bg: rgb(90 172 124 / 0.16);
