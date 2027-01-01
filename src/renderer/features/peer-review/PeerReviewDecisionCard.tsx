@@ -13,7 +13,8 @@ import {
   CheckIcon,
   ChevronRightIcon,
   ShieldAlertIcon,
-  ShieldCheckIcon,
+  DocumentIcon,
+  EditIcon,
   TeamIcon,
   UndoIcon,
 } from '@/components/icons';
@@ -24,12 +25,7 @@ import { useFileAction } from '@/context/FileActionContext';
 import { useTabApiOptional, useTabCoreStateOptional } from '@/context/TabContext';
 import { getAgenteamDataDir } from '@/utils/appDataDir';
 
-import {
-  buildDecisionCardModel,
-  decodeSelection,
-  encodeSelection,
-  type DecisionDimension,
-} from './decisionCardModel';
+import { buildDecisionCardModel, decodeSelection, encodeSelection } from './decisionCardModel';
 import {
   createTabTransport,
   isPeerReviewConflict,
@@ -38,20 +34,8 @@ import {
 } from './peerReviewClient';
 import { peerReviewRunStore, usePeerReviewRun } from './peerReviewRunStore';
 
-const PRIMARY =
-  'inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-not-allowed disabled:opacity-50';
-const QUIET =
-  'inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:opacity-50';
-const DISCLOSURE =
-  'inline-flex items-center gap-1 rounded-md text-xs text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]';
-
-function Chevron({ open }: { open: boolean }) {
-  return (
-    <ChevronRightIcon
-      className={`size-3.5 shrink-0 transition-transform motion-reduce:transition-none ${open ? 'rotate-90' : ''}`}
-    />
-  );
-}
+import './decisionCard.css';
+import { DecisionDraft } from './decisionCardDraft';
 
 /**
  * Standalone host-tallied decision card. Selections are submitted to the
@@ -79,8 +63,12 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [amending, setAmending] = useState(false);
-  const [showConsensus, setShowConsensus] = useState(false);
-  const [showDrafts, setShowDrafts] = useState(false);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [draft, setDraft] = useState<PeerReviewDraftRef>();
+  const [details, setDetails] = useState(payload.markdownFallback);
+  const [tab, setTab] = useState(payload.markdownFallback ? 'originals' : '');
+  const pane = useRef<HTMLDivElement>(null);
+
   const pendingSubmission = useRef<{ key: string; id: string } | null>(null);
 
   useEffect(() => {
@@ -112,14 +100,14 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
   const seatNames = (ids: string[]) => ids.map(seatName).join(' + ');
   const seatIcon = (seatId: string) => {
     const spec = run?.seats.find((seat) => seat.spec.seatId === seatId)?.spec;
-    return spec?.modelId ? (
+    return (
       <ModelVendorIcon
         key={seatId}
-        modelId={spec.modelId}
-        modelName={spec.displayName}
-        className="size-3.5 shrink-0"
+        modelId={spec?.modelId ?? seatId}
+        modelName={spec?.displayName}
+        className="size-4 shrink-0"
       />
-    ) : null;
+    );
   };
 
   const suspects = (run?.seats ?? []).filter(
@@ -130,10 +118,6 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
     payload.consensusTier === 'reduced_panel' ||
     payload.consensusTier === 'single_fallback';
   const complete = model.dimensions.every((dimension) => picks[dimension.id]);
-  const allRecommended =
-    model.dimensions.length > 0 &&
-    model.dimensions.every((dimension) => dimension.options.some((option) => option.recommended));
-
   const submit = async (action: PeerReviewDecisionAction) => {
     if (busy || !workspacePath || !sessionId) return;
     setBusy(true);
@@ -141,6 +125,7 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
     const resetAfterConflict = () => {
       pendingSubmission.current = null;
       setPicks({});
+      setNote('');
       setAmending(false);
       setNotice(t('peerReview.card.conflict'));
     };
@@ -223,348 +208,455 @@ export function PeerReviewDecisionCard({ payload: initial }: { payload: PeerRevi
     }
   };
 
-  const draftsOpen = showDrafts || payload.markdownFallback;
-  const collapsedSummary = model.consensus.length > 0;
-  const summary = model.summaryMarkdown && (
-    <div className="text-sm">
-      <Markdown compact>{model.summaryMarkdown}</Markdown>
-    </div>
+  const { dimensions, risks, consensus } = model;
+  const {
+    participatingSeats: voters,
+    absentSeats: absent,
+    consensusTier: tier,
+    draftRefs,
+  } = payload;
+  const locked = decided && !amending;
+  const failed = tier === 'single_fallback' || tier === 'no_valid_seats';
+  const tight = dimensions.length >= 4;
+  const remaining = dimensions.filter((d) => !picks[d.id]).length;
+  const progress =
+    remaining > 0 && remaining === dimensions.length
+      ? t('peerReview.card.pending', { count: remaining })
+      : remaining
+        ? t('peerReview.card.remaining', { count: remaining })
+        : t('peerReview.card.ready');
+  const status = locked
+    ? t('peerReview.card.locked')
+    : failed
+      ? t('peerReview.card.inconclusive')
+      : absent.length
+        ? t('peerReview.card.missing', { missing: absent.length, progress })
+        : model.unanimousPanel
+          ? t('peerReview.card.agreed', { count: voters.length })
+          : progress;
+  const reasons = dimensions.filter((d) => d.options.some((o) => o.stances.length));
+  const tabs = [
+    {
+      id: 'reasons',
+      label: t('peerReview.card.reasons'),
+      count: reasons.length,
+    },
+    {
+      id: 'agreement',
+      label: reduced
+        ? t('peerReview.card.aligned', { count: voters.length })
+        : t('peerReview.card.agreement'),
+      count: failed ? 0 : consensus.length,
+    },
+    { id: 'risk', label: t('peerReview.card.risk'), count: risks.length },
+    {
+      id: 'summary',
+      label: t('peerReview.card.summary'),
+      count: model.summaryMarkdown ? 1 : 0,
+    },
+    {
+      id: 'originals',
+      label: t('peerReview.card.originals'),
+      count: draftRefs.length,
+    },
+  ].filter((item) => item.count);
+  const active = tabs.find((item) => item.id === tab)?.id ?? tabs[0]?.id;
+  const showReasons = (id: string) => {
+    if (!details) toggle(details, setDetails);
+    setTab('reasons');
+    requestAnimationFrame(() => {
+      const el = document.getElementById(fieldId + id);
+      if (el && pane.current) pane.current.scrollTop = el.offsetTop - 12;
+    });
+  };
+  const draftLabel = (item: PeerReviewDraftRef) =>
+    item.round === 'synthesis'
+      ? t('peerReview.card.draftRound.synthesis')
+      : seatName(item.seatId) +
+        ' · ' +
+        t(item.round === 'r1' ? 'peerReview.card.draftRound.r1' : 'peerReview.card.draftRound.r2');
+  const recommendations = dimensions.flatMap((d) => {
+    const option = d.options.find((o) => o.recommended);
+    return option ? [[d.id, option.id]] : [];
+  });
+  const title = t(
+    model.source === 'native' ? 'peerReview.card.native' : 'peerReview.card.delegated_team',
   );
-
   return (
     <section
-      aria-label={t('peerReview.name')}
+      className="decision-card my-2 text-sm text-[var(--ink)]"
+      aria-label={title}
       data-testid="peer-review-decision-card"
-      className="my-2 w-full min-w-0 overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] text-sm text-[var(--ink)]"
     >
-      <header className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-3">
-        <TeamIcon className="size-4 shrink-0 text-[var(--accent)]" />
-        <span className="font-medium">
-          {t('peerReview.card.done', {
-            seats: [
-              seatNames(payload.participatingSeats),
-              run ? t(`peerReview.roundsShort.${run.roundMode}`) : '',
-            ]
-              .filter(Boolean)
-              .join(' · '),
-          })}
+      <header className="hd">
+        <TeamIcon className="size-4 shrink-0" />
+        <h3>{title}</h3>
+        <span className="icons">
+          {[...voters, ...absent].map((id) => (
+            <span key={id} title={seatName(id)} className={absent.includes(id) ? 'out' : ''}>
+              {seatIcon(id)}
+            </span>
+          ))}
         </span>
-        {model.dimensions.length > 0 && (
-          <span className="text-xs text-[var(--ink-muted)]">
-            {t('peerReview.card.splitCount', { count: model.dimensions.length })}
-          </span>
-        )}
-        {payload.draftRefs.length > 0 && !payload.markdownFallback && (
+        <span
+          role="status"
+          className={
+            'st text-xs ' +
+            (locked || model.unanimousPanel ? 'ok' : failed || absent.length ? 'warn' : '')
+          }
+        >
+          {locked ? (
+            <CheckIcon className="size-3.5" />
+          ) : model.unanimousPanel ? (
+            <CheckCheckIcon className="size-3.5" />
+          ) : null}
+          {status}
+        </span>
+        <span className="sp flex-1" />
+        {locked &&
+          canCommand &&
+          (run.decisionState.consumed ? (
+            <button className="q" onClick={startAmending}>
+              <EditIcon className="size-4" />
+              {t('peerReview.card.edit')}
+            </button>
+          ) : (
+            <button
+              className="q"
+              disabled={busy}
+              onClick={() => void submit('revoke_before_consumption')}
+            >
+              <UndoIcon className="size-4" />
+              {t(busy ? 'peerReview.card.submitting' : 'peerReview.card.revoke')}
+            </button>
+          ))}
+        {amending && (
           <button
-            type="button"
-            aria-expanded={draftsOpen}
-            onClick={() => toggle(showDrafts, setShowDrafts)}
-            className={`${DISCLOSURE} ml-auto`}
+            className="q"
+            disabled={busy}
+            onClick={() => {
+              setAmending(false);
+              setNotice(null);
+              setPicks({});
+              setNote('');
+            }}
           >
-            {t(showDrafts ? 'peerReview.card.draftsHide' : 'peerReview.card.drafts')}
-            <Chevron open={showDrafts} />
+            {t('peerReview.card.cancelAmend')}
+          </button>
+        )}
+        {!!tabs.length && (
+          <button className="q" aria-expanded={details} onClick={() => toggle(details, setDetails)}>
+            {t('peerReview.card.details')}
+            <ChevronRightIcon className="chev size-4" />
           </button>
         )}
       </header>
-
-      {(reduced || suspects.length > 0) && (
-        <div className="flex flex-wrap gap-x-4 gap-y-1 px-4 pb-3 text-xs text-[var(--ink-muted)]">
-          {reduced && (
-            <span className="inline-flex items-center gap-1">
-              <ShieldCheckIcon className="size-3.5 shrink-0" />
-              <span>{t('peerReview.card.blind')}</span>
-            </span>
-          )}
-          {payload.absentSeats.length > 0 && (
-            <span>{t('peerReview.card.absent', { names: seatNames(payload.absentSeats) })}</span>
-          )}
-          {suspects.length > 0 && (
-            <span className="inline-flex items-center gap-1 text-[var(--warning)]">
-              <ShieldAlertIcon className="size-3.5 shrink-0" />
-              <span>
-                {t('peerReview.card.blindSuspect', {
-                  names: seatNames(suspects.map((seat) => seat.spec.seatId)),
-                })}
-              </span>
-            </span>
-          )}
-        </div>
-      )}
-
-      {draftsOpen && payload.draftRefs.length > 0 && (
-        <div className="flex flex-wrap gap-2 border-t border-[var(--line)] px-4 py-3">
-          {payload.draftRefs.map((draft) => (
-            <button
-              key={`${draft.round}-${draft.seatId}`}
-              type="button"
-              disabled={!fileAction}
-              onClick={() => void openDraft(draft)}
-              className="rounded-md border border-[var(--line)] px-2 py-1 text-xs text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:opacity-50"
-            >
-              {draft.round === 'synthesis'
-                ? t('peerReview.card.draftRound.synthesis')
-                : `${seatName(draft.seatId)} · ${t(`peerReview.card.draftRound.${draft.round}`)}`}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {collapsedSummary ? (
-        <div className="border-t border-[var(--line)] px-4 py-3">
-          <button
-            type="button"
-            aria-expanded={showConsensus}
-            onClick={() => toggle(showConsensus, setShowConsensus)}
-            className="flex w-full items-center gap-2 text-left"
-          >
-            <CheckCheckIcon className="size-4 shrink-0 text-[var(--success)]" />
+      {(!!absent.length || !!suspects.length || failed) && (
+        <div className="warnline text-xs flex-wrap">
+          <ShieldAlertIcon className="size-3.5" />
+          {failed && (
             <span>
-              {t(model.unanimousPanel ? 'peerReview.card.unanimous' : 'peerReview.card.consensus', {
-                count: model.consensus.length,
+              {t(tier === 'single_fallback' ? 'peerReview.card.single' : 'peerReview.card.none')}
+            </span>
+          )}
+          {absent.map((id) => {
+            const seat = run?.seats.find((x) => x.spec.seatId === id);
+            const error = seat?.r2?.errorMessage || seat?.r1.errorMessage;
+            return (
+              <span key={id}>
+                {t('peerReview.card.absent', { names: seatName(id) })}
+                {error && ' · ' + error}
+              </span>
+            );
+          })}
+          {!!suspects.length && (
+            <span>
+              {t('peerReview.card.blindSuspect', {
+                names: seatNames(suspects.map((x) => x.spec.seatId)),
               })}
             </span>
-            <Chevron open={showConsensus} />
-          </button>
-          {showConsensus && (
-            <div className="mt-3 space-y-3">
-              <ul className="list-disc space-y-1 pl-5">
-                {model.consensus.map((point, index) => (
-                  <li key={index}>{point}</li>
-                ))}
-              </ul>
-              {summary}
+          )}
+        </div>
+      )}
+      {model.headline && (
+        <div className="lead text-base">
+          <div className="line-clamp-2">{model.headline}</div>
+        </div>
+      )}
+      {locked ? (
+        <div className="done">
+          {Object.entries(run.decisionState.selections).map(([id, value]) => {
+            const d = dimensions.find((x) => x.id === id);
+            const option = d && decodeSelection(d, value);
+            return (
+              <div key={id}>
+                <span className="k">{d?.title ?? id}</span>
+                <span className="code text-xs">{option?.id}</span>
+                <span className="lb">{option?.label || value}</span>
+              </div>
+            );
+          })}
+          {run.decisionState.customNote && (
+            <div>
+              <span className="k">{t('peerReview.card.note')}</span>
+              <span className="n">{run.decisionState.customNote}</span>
             </div>
           )}
         </div>
       ) : (
-        summary && <div className="border-t border-[var(--line)] px-4 py-3">{summary}</div>
-      )}
-
-      {!(decided && !amending) &&
-        model.dimensions.map((dimension, index) => (
-          <DimensionCompare
-            key={dimension.id}
-            index={index}
-            dimension={dimension}
-            picked={picks[dimension.id]}
-            seatNames={seatNames}
-            seatIcon={seatIcon}
-          />
-        ))}
-
-      {decided && !amending && run && (
-        <div className="space-y-2 border-t border-[var(--line)] px-4 py-3">
-          <div className="flex items-center gap-2 font-medium">
-            <CheckIcon className="size-4 shrink-0 text-[var(--success)]" />
-            <span>{t('peerReview.card.locked')}</span>
+        !!dimensions.length && (
+          <div className={'rule dims' + (tight ? ' tight' : '')}>
+            {dimensions.map((d) => {
+              const selected = d.options.find((o) => o.id === picks[d.id]);
+              const main = selected ?? d.options.find((o) => o.recommended);
+              const foldable = tight && !!main && d.options.length > 1;
+              const folded = foldable && !(expanded[d.id] ?? (d.tied || !d.recommendedChoice));
+              const heading = (
+                <>
+                  <span>{d.title}</span>
+                  {d.tied && <span className="tag text-xs">{t('peerReview.card.tied')}</span>}
+                </>
+              );
+              const why = reasons.includes(d) && (
+                <button className="q s text-xs ml-auto" onClick={() => showReasons(d.id)}>
+                  {t('peerReview.card.reasons')}
+                </button>
+              );
+              const rows = (folded ? [main] : d.options).map((o) => (
+                <label className="row" key={o.id}>
+                  {editing && (
+                    <input
+                      type="radio"
+                      disabled={busy}
+                      name={fieldId + d.id}
+                      aria-label={(o.id + ' ' + o.label).trim()}
+                      checked={selected === o}
+                      onChange={() => setPicks({ ...picks, [d.id]: o.id })}
+                      onKeyDown={(event) => {
+                        if (
+                          !folded ||
+                          !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)
+                        )
+                          return;
+                        event.preventDefault();
+                        const delta = ['ArrowUp', 'ArrowLeft'].includes(event.key) ? -1 : 1;
+                        const next =
+                          d.options[
+                            (d.options.indexOf(o) + delta + d.options.length) % d.options.length
+                          ];
+                        const name = event.currentTarget.name;
+                        setExpanded({ ...expanded, [d.id]: true });
+                        setPicks({ ...picks, [d.id]: next.id });
+                        requestAnimationFrame(() =>
+                          document.getElementsByName(name)[d.options.indexOf(next)]?.focus(),
+                        );
+                      }}
+                    />
+                  )}
+                  <span className="dot" />
+                  {folded && <span className="ti">{d.title}</span>}
+                  <span className="code text-xs">{o.id}</span>
+                  <span className="lb">{o.label}</span>
+                  <span className="rec text-xs">
+                    {o.recommended ? t('peerReview.card.recommended') : null}
+                  </span>
+                  <span className="slots">
+                    {voters.map((id) => {
+                      const supports = o.stances.some((x) => x.seatId === id);
+                      return (
+                        <i key={id} title={supports ? seatName(id) : undefined}>
+                          {supports ? seatIcon(id) : null}
+                        </i>
+                      );
+                    })}
+                  </span>
+                </label>
+              ));
+              return (
+                <div
+                  key={d.id}
+                  role="radiogroup"
+                  aria-label={d.title}
+                  className={folded ? 'line' : tight ? 'open' : ''}
+                >
+                  {folded ? (
+                    rows
+                  ) : (
+                    <>
+                      {tight ? (
+                        <div className="ot">
+                          <span>{d.title}</span>
+                          <div>
+                            {d.tied && <span className="tag">{t('peerReview.card.tied')}</span>}
+                            {why}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="dh">
+                          {heading}
+                          {why}
+                        </div>
+                      )}
+                      <div className="rows">{rows}</div>
+                    </>
+                  )}
+                  {foldable ? (
+                    <button
+                      className="ib"
+                      aria-label={t(
+                        folded ? 'peerReview.card.expand' : 'peerReview.card.collapse',
+                        { title: d.title },
+                      )}
+                      aria-expanded={!folded}
+                      onClick={() =>
+                        toggle(!folded, (value) => setExpanded({ ...expanded, [d.id]: value }))
+                      }
+                    >
+                      <ChevronRightIcon className="chev size-4" />
+                    </button>
+                  ) : (
+                    tight && <span className="ib" />
+                  )}
+                </div>
+              );
+            })}
           </div>
-          {model.dimensions.map((dimension) => {
-            const value = run.decisionState.selections[dimension.id];
-            const option = decodeSelection(dimension, value);
-            return value ? (
-              <div key={dimension.id} className="flex flex-wrap gap-x-2">
-                <span className="text-[var(--ink-muted)]">{dimension.title}</span>
-                <span className="font-medium">
-                  {option ? `${option.id} ${option.label}`.trim() : value}
-                </span>
-              </div>
-            ) : null;
-          })}
-          {run.decisionState.customNote && (
-            <div className="flex flex-wrap gap-x-2">
-              <span className="text-[var(--ink-muted)]">{t('peerReview.card.lockedNote')}</span>
-              <span className="min-w-0 break-words">{run.decisionState.customNote}</span>
-            </div>
+        )
+      )}
+      {notice && (
+        <div role="alert" className="warnline text-xs">
+          {notice}
+        </div>
+      )}
+      {editing && (
+        <div className="ft rule">
+          {!!recommendations.length && (
+            <button
+              className="q ink adopt"
+              disabled={busy}
+              onClick={() => setPicks({ ...picks, ...Object.fromEntries(recommendations) })}
+            >
+              {t('peerReview.card.useRecommended')}
+            </button>
           )}
-          {canCommand &&
-            (run.decisionState.consumed ? (
-              <button type="button" disabled={busy} onClick={startAmending} className={QUIET}>
-                {t('peerReview.card.amend')}
-              </button>
-            ) : (
+          <input
+            className="note"
+            disabled={busy}
+            aria-label={t('peerReview.card.note')}
+            placeholder={t('peerReview.card.note')}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <button
+            className="p"
+            disabled={busy || !complete}
+            onClick={() => void submit(amending ? 'amend_after_consumption' : 'confirm')}
+          >
+            {t(
+              busy
+                ? 'peerReview.card.submitting'
+                : amending
+                  ? 'peerReview.card.amend'
+                  : 'peerReview.card.confirm',
+            )}
+          </button>
+        </div>
+      )}
+      {details && active && (
+        <div className="panel rule enter">
+          <div className="rail" role="tablist">
+            {tabs.map((item) => (
               <button
-                type="button"
-                disabled={busy}
-                onClick={() => void submit('revoke_before_consumption')}
-                className={QUIET}
+                key={item.id}
+                role="tab"
+                aria-selected={active === item.id}
+                onClick={() => setTab(item.id)}
               >
-                <UndoIcon className="size-3.5" />
-                {t(busy ? 'peerReview.card.submitting' : 'peerReview.card.revoke')}
+                {item.label}
+                {item.id !== 'summary' && (
+                  <small aria-hidden="true" className="text-xs">
+                    {item.count}
+                  </small>
+                )}
               </button>
             ))}
-        </div>
-      )}
-
-      {editing && (
-        <div className="space-y-3 border-t border-[var(--line)] px-4 py-3">
-          {model.dimensions.length > 0 && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-              {model.dimensions.map((dimension, index) => (
-                <fieldset
-                  key={dimension.id}
-                  disabled={busy}
-                  aria-label={dimension.title}
-                  className="flex min-w-0 items-center gap-1.5"
-                >
-                  <span aria-hidden="true" className="text-xs text-[var(--ink-muted)]">
-                    {t('peerReview.card.split', { index: index + 1 })}
-                  </span>
-                  {dimension.options.map((option) => (
-                    <label
-                      key={option.id}
-                      className="cursor-pointer rounded-md border border-[var(--line)] px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:border-[var(--line-strong)] has-checked:border-[var(--accent)] has-checked:bg-[var(--accent-warm-subtle)] has-checked:text-[var(--accent)] has-focus-visible:outline-2 has-focus-visible:outline-[var(--accent)]"
-                    >
-                      <input
-                        type="radio"
-                        name={`${fieldId}-${dimension.id}`}
-                        aria-label={`${option.id} ${option.label}`.trim()}
-                        checked={picks[dimension.id] === option.id}
-                        onChange={() => {
-                          setNotice(null);
-                          setPicks((value) => ({ ...value, [dimension.id]: option.id }));
-                        }}
-                        className="sr-only"
-                      />
-                      {option.id}
-                    </label>
-                  ))}
-                </fieldset>
+          </div>
+          <div className="pane" key={active} role="tabpanel" ref={pane} tabIndex={0}>
+            {active === 'reasons' &&
+              reasons.map((d) => (
+                <div className="why" key={d.id} id={fieldId + d.id}>
+                  <h4>{d.title}</h4>
+                  {voters.map((id) => {
+                    const option = d.options.find((o) => o.stances.some((x) => x.seatId === id));
+                    const stance = option?.stances.find((x) => x.seatId === id);
+                    return (
+                      option && (
+                        <div key={id} className="sv">
+                          {seatIcon(id)}
+                          <span className="who">
+                            {seatName(id)}
+                            <span className="text-xs">{option.id}</span>
+                          </span>
+                          <p>{stance?.rationale || option.label || option.id}</p>
+                        </div>
+                      )
+                    );
+                  })}
+                </div>
               ))}
-              {allRecommended && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  className={DISCLOSURE}
-                  onClick={() =>
-                    setPicks(
-                      Object.fromEntries(
-                        model.dimensions.map((dimension) => [
-                          dimension.id,
-                          dimension.options.find((option) => option.recommended)?.id ?? '',
-                        ]),
-                      ),
-                    )
-                  }
-                >
-                  {t('peerReview.card.useRecommended')}
-                </button>
-              )}
-            </div>
-          )}
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              value={note}
-              disabled={busy}
-              aria-label={t('peerReview.card.note')}
-              placeholder={t('peerReview.card.note')}
-              onChange={(event) => setNote(event.target.value)}
-              className="h-8 min-w-40 flex-1 rounded-lg border border-[var(--line)] bg-transparent px-2.5 text-sm outline-none transition-colors placeholder:text-[var(--ink-subtle)] focus:border-[var(--accent)]"
-            />
-            {amending && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setAmending(false)}
-                className={QUIET}
-              >
-                {t('peerReview.card.cancelAmend')}
-              </button>
+            {active === 'agreement' && (
+              <ul className="ls">
+                {consensus.map((point, i) => (
+                  <li key={i}>
+                    <CheckIcon className="size-4" />
+                    {point}
+                  </li>
+                ))}
+              </ul>
             )}
-            <button
-              type="button"
-              disabled={busy || !complete}
-              onClick={() => void submit(amending ? 'amend_after_consumption' : 'confirm')}
-              className={PRIMARY}
-            >
-              {t(
-                busy
-                  ? 'peerReview.card.submitting'
-                  : amending
-                    ? 'peerReview.card.amend'
-                    : 'peerReview.card.confirm',
-              )}
-            </button>
+            {active === 'risk' && (
+              <ul className="ls rk">
+                {risks.map((risk, i) => (
+                  <li key={i}>
+                    <span className={risk.kind === 'risk' ? 'bad' : ''}>
+                      {t(
+                        risk.kind === 'risk'
+                          ? 'peerReview.card.risk'
+                          : 'peerReview.card.unverified',
+                      )}
+                    </span>
+                    {risk.text}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {active === 'summary' && model.summaryMarkdown && (
+              <Markdown compact>{model.summaryMarkdown}</Markdown>
+            )}
+            {active === 'originals' && (
+              <div className="files">
+                {draftRefs.map((item) => (
+                  <button key={item.draftPath} onClick={() => setDraft(item)}>
+                    <DocumentIcon className="size-4" />
+                    {draftLabel(item)}
+                  </button>
+                ))}
+              </div>
+            )}
+            {reduced && (
+              <p className="text-xs text-[var(--ink-muted)] mt-3">{t('peerReview.card.blind')}</p>
+            )}
           </div>
         </div>
       )}
-
-      {notice && (
-        <p role="alert" className="border-t border-[var(--line)] px-4 py-2 text-xs text-[var(--error)]">
-          {notice}
-        </p>
+      {draft && (
+        <DecisionDraft
+          draft={draft}
+          title={draftLabel(draft)}
+          close={() => setDraft(undefined)}
+          open={() => void openDraft(draft)}
+        />
       )}
     </section>
-  );
-}
-
-function DimensionCompare({
-  index,
-  dimension,
-  picked,
-  seatNames,
-  seatIcon,
-}: {
-  index: number;
-  dimension: DecisionDimension;
-  picked?: string;
-  seatNames: (ids: string[]) => string;
-  seatIcon: (seatId: string) => React.ReactNode;
-}) {
-  const { t } = useTranslation('chat');
-  return (
-    <div className="border-t border-[var(--line)] px-4 py-3">
-      <div className="mb-2 flex items-center gap-2 font-medium">
-        <span aria-hidden="true">{index + 1}.</span>
-        <span className="min-w-0 break-words">{dimension.title}</span>
-        {dimension.tied && (
-          <span className="shrink-0 rounded-md bg-[var(--paper-inset)] px-1.5 py-0.5 text-xs font-normal text-[var(--ink-muted)]">
-            {t('peerReview.card.tied')}
-          </span>
-        )}
-      </div>
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-2">
-        {dimension.options.map((option) => (
-          <div
-            key={option.id}
-            className={`min-w-0 rounded-xl border px-3 py-2.5 transition-colors ${
-              picked === option.id
-                ? 'border-[var(--accent)] bg-[var(--accent-warm-subtle)]'
-                : 'border-[var(--line)]'
-            }`}
-          >
-            <div className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
-              {option.stances.map((stance) => seatIcon(stance.seatId))}
-              <span className="min-w-0 truncate">
-                {option.stances.length > 0
-                  ? t('peerReview.card.stance', {
-                      names: seatNames(option.stances.map((stance) => stance.seatId)),
-                    })
-                  : t('peerReview.card.noStance')}
-              </span>
-              {option.recommended && (
-                <span className="ml-auto shrink-0 text-[var(--accent)]">
-                  {t('peerReview.card.recommended')}
-                </span>
-              )}
-            </div>
-            <div className="mt-1 break-words font-medium">
-              {`${option.id} ${option.label}`.trim()}
-            </div>
-            {option.stances.map(
-              (stance) =>
-                stance.rationale && (
-                  <p
-                    key={stance.seatId}
-                    className="mt-1 break-words text-xs text-[var(--ink-muted)]"
-                  >
-                    {stance.rationale}
-                  </p>
-                ),
-            )}
-          </div>
-        ))}
-      </div>
-    </div>
   );
 }

@@ -2,6 +2,8 @@ import type {
   PeerReviewCardPayload,
   PeerReviewDimensionTally,
   PeerReviewRun,
+  PeerReviewRiskItem,
+  PeerReviewSource,
 } from '../../../shared/types/peer-review';
 
 export interface DecisionStance {
@@ -21,9 +23,14 @@ export interface DecisionDimension {
   title: string;
   options: DecisionOption[];
   tied: boolean;
+  number: string;
+  recommendedChoice?: string;
 }
 
 export interface DecisionCardModel {
+  source: PeerReviewSource;
+  headline?: string;
+  risks: PeerReviewRiskItem[];
   summaryMarkdown?: string;
   consensus: string[];
   dimensions: DecisionDimension[];
@@ -41,7 +48,11 @@ function list(value: unknown): unknown[] {
 
 /** Seats vote `A` while the synthesizer labels options `1A`; both mean one option. */
 function sameChoice(a: string, b: string): boolean {
-  const bare = (value: string) => value.trim().toUpperCase().replace(/^D?\d+(?=[A-Z]+$)/, '');
+  const bare = (value: string) =>
+    value
+      .trim()
+      .toUpperCase()
+      .replace(/^D?\d+(?=[A-Z]+$)/, '');
   return a.trim().toUpperCase() === b.trim().toUpperCase() || bare(a) === bare(b);
 }
 
@@ -81,26 +92,40 @@ export function buildDecisionCardModel(
     }
     const recommended =
       canRecommend && tally && !tally.tied ? (tally.recommendedChoice ?? undefined) : undefined;
+    // Match the host's last valid ballot per voting seat and dimension.
+    const votes = (run?.seats ?? []).flatMap((seat) => {
+      if (!payload.participatingSeats.includes(seat.spec.seatId)) return [];
+      const latest = seat.ballots
+        .filter(
+          (ballot) =>
+            ballot.seatId === seat.spec.seatId &&
+            ballot.dimensionId.trim().toUpperCase() === id.toUpperCase() &&
+            ballot.choice.trim(),
+        )
+        .at(-1);
+      return latest && latest.stance !== 'abstain' ? [latest] : [];
+    });
     const dimension: DecisionDimension = {
       id,
+      number: dimensionNumber(id, index),
+      recommendedChoice: recommended,
       title: title ?? id,
       tied: tally?.tied === true,
       options: options.map((option) => ({
         ...option,
         recommended: recommended !== undefined && sameChoice(option.id, recommended),
-        stances: (run?.seats ?? []).flatMap((seat) =>
-          seat.ballots
-            .filter(
-              (ballot) =>
-                ballot.stance !== 'abstain' &&
-                ballot.dimensionId.toUpperCase() === id.toUpperCase() &&
-                sameChoice(ballot.choice, option.id),
-            )
-            .map((ballot) => ({ seatId: ballot.seatId, rationale: text(ballot.rationale) })),
-        ),
+        stances: votes
+          .filter((ballot) => sameChoice(ballot.choice, option.id))
+          .map((ballot) => ({ seatId: ballot.seatId, rationale: text(ballot.rationale) })),
       })),
     };
-    if (tally?.unanimous && !tally.tied && payload.participatingSeats.length >= 2) {
+    if (
+      canRecommend &&
+      !payload.absentSeats.length &&
+      tally?.unanimous &&
+      !tally.tied &&
+      payload.participatingSeats.length >= 2
+    ) {
       const agreed = dimension.options.find((option) => option.recommended);
       consensus.push(agreed?.label ? `${dimension.title}：${agreed.label}` : dimension.title);
     } else if (dimension.options.length > 0) {
@@ -127,8 +152,26 @@ export function buildDecisionCardModel(
     build(tally.dimensionId, undefined, [], tally, index);
   });
 
+  const summaryMarkdown = text(payload.summaryMarkdown) ?? text(data.summaryMarkdown);
+  const fallback = summaryMarkdown
+    ?.replace(/^\s*(?:#+|>|[-+*]\s|\d+\.\s)\s*/gm, '')
+    .replace(/!?\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/[*~\x60]|_{2}/g, '')
+    .trim()
+    .split(/[。！？!?\n]|\.(?=\s|$)/u)[0]
+    ?.trim();
+  const risks = list(payload.risks ?? data.risks).flatMap<PeerReviewRiskItem>((item) => {
+    const risk = (item ?? {}) as Record<string, unknown>;
+    const description = text(risk.text);
+    return description && (risk.kind === 'risk' || risk.kind === 'unverified')
+      ? [{ kind: risk.kind, text: description }]
+      : [];
+  });
   return {
-    summaryMarkdown: text(payload.summaryMarkdown) ?? text(data.summaryMarkdown),
+    source: payload.source ?? 'native',
+    headline: text(payload.headline ?? data.headline) ?? fallback,
+    risks,
+    summaryMarkdown,
     consensus,
     dimensions,
     unanimousPanel: payload.consensusTier === 'unanimous' && payload.absentSeats.length === 0,
