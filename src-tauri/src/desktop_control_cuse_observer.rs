@@ -19,12 +19,81 @@ fn is_cuse(path: &Path) -> bool {
         })
 }
 
+fn discovery_phase<'a>(bind: bool, mut args: impl Iterator<Item = &'a str>) -> Phase {
+    let mut seen = std::collections::HashSet::new();
+    let mut target = false;
+    while let Some(arg) = args.next() {
+        if bind && !arg.starts_with('-') {
+            let id = arg
+                .strip_prefix("hwnd:")
+                .or_else(|| arg.strip_prefix("cg:"))
+                .unwrap_or(arg);
+            if target || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Phase::Acting;
+            }
+            target = true;
+            continue;
+        }
+        let (key, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        if !seen.insert(key) {
+            return Phase::Acting;
+        }
+        if matches!(
+            (bind, key),
+            (true, "--image" | "--full") | (false, "--titles")
+        ) && inline.is_none()
+        {
+            continue;
+        }
+        let Some(value) = inline.or_else(|| args.next()) else {
+            return Phase::Acting;
+        };
+        if value.trim().is_empty() || value.starts_with('-') {
+            return Phase::Acting;
+        }
+        let valid = match (bind, key) {
+            (true, "--app") if !target => {
+                target = true;
+                true
+            }
+            (true, "--control" | "--label") | (false, "--query") => true,
+            (true, "--mode") => value == "background",
+            (true, "--lease-secs") => matches!(value.parse::<u64>(), Ok(10..=1800)),
+            (false, "--source") => {
+                matches!(value, "all" | "windows" | "apps" | "displays" | "providers")
+            }
+            (false, "--offset") => value.parse::<u64>().is_ok(),
+            (false, "--limit") => matches!(value.parse::<u64>(), Ok(1..=100)),
+            _ => false,
+        };
+        if !valid {
+            return Phase::Acting;
+        }
+    }
+    if bind && (!target || (seen.contains("--full") && seen.contains("--control"))) {
+        Phase::Acting
+    } else if seen.contains("--image") {
+        Phase::CaptureStart
+    } else {
+        Phase::Observing
+    }
+}
+
 fn classify(args: &[OsString]) -> Option<Phase> {
+    let raw = args;
     let mut args = args.iter().filter_map(|a| a.to_str()).peekable();
     while matches!(args.peek(), Some(&"--json" | &"--quiet")) {
         args.next();
     }
     Some(match args.next()? {
+        sub @ ("discover" | "bind") => {
+            if raw.iter().any(|a| a.to_str().is_none()) {
+                return Some(Phase::Acting);
+            }
+            discovery_phase(sub == "bind", args)
+        }
         "capture" | "scroll-capture" | "screenshot" => Phase::CaptureStart,
         "act" | "click" | "double-click" | "right-click" | "type" | "key" | "press" | "hotkey"
         | "set-value" | "scroll" | "move" | "drag" | "batch" | "stroke" | "focus" | "open" => {
@@ -52,6 +121,9 @@ fn classify(args: &[OsString]) -> Option<Phase> {
             }
             _ => return None,
         },
+        flag if flag.starts_with('-') && args.any(|a| matches!(a, "bind" | "discover")) => {
+            Phase::Acting
+        }
         _ => return None,
     })
 }
@@ -526,6 +598,43 @@ mod tests {
         assert!(!is_cuse(Path::new("excuse.exe")));
         assert!(!is_cuse(Path::new("AgenTeam.exe")));
         for (cmd, expected) in [
+            ("discover", Some(Phase::Observing)),
+            ("bind hwnd:123", Some(Phase::Observing)),
+            ("bind hwnd:123 --mode background", Some(Phase::Observing)),
+            ("bind --mode=background hwnd:123", Some(Phase::Observing)),
+            ("discover --unexpected", Some(Phase::Acting)),
+            ("bind", Some(Phase::Acting)),
+            ("bind hwnd:123 --mode foreground", Some(Phase::Acting)),
+            ("bind hwnd:123 --mode=foreground", Some(Phase::Acting)),
+            ("bind hwnd:123 --foreground", Some(Phase::Acting)),
+            ("bind hwnd:123 --mode", Some(Phase::Acting)),
+            ("bind hwnd:123 --mode surprise", Some(Phase::Acting)),
+            (
+                "bind hwnd:123 --mode background --mode foreground",
+                Some(Phase::Acting),
+            ),
+            ("bind hwnd:123 --unknown", Some(Phase::Acting)),
+            ("bind hwnd:123 extra", Some(Phase::Acting)),
+            ("bind --mode background", Some(Phase::Acting)),
+            ("bind hwnd:123 --mode=$mode", Some(Phase::Acting)),
+            (
+                "discover --source windows --query Editor --titles --offset 0 --limit 25",
+                Some(Phase::Observing),
+            ),
+            (
+                "bind --app Editor --lease-secs 100 --control Title --label test",
+                Some(Phase::Observing),
+            ),
+            ("bind hwnd:123 --image", Some(Phase::CaptureStart)),
+            ("bind --app Editor hwnd:123", Some(Phase::Acting)),
+            ("discover --limit 101", Some(Phase::Acting)),
+            ("discover --source bad", Some(Phase::Acting)),
+            ("--mode foreground bind hwnd:123", Some(Phase::Acting)),
+            (
+                "bind hwnd:123 --mode=background --mode=background",
+                Some(Phase::Acting),
+            ),
+            ("bind hwnd:123 --full --control name", Some(Phase::Acting)),
             ("__host", None),
             ("__worker", None),
             ("mcp", None),
