@@ -1,3 +1,4 @@
+import { trackInboxDelivery } from '../inbox/delivery-tracker';
 import type {
   CreatePeerReviewRunRequest,
   PeerReviewSeatSpec,
@@ -58,7 +59,7 @@ function mapError(err: unknown): Response {
     const status =
       err.code === 'run_not_found'
         ? 404
-        : err.code === 'revision_conflict' ||
+        : err.code === 'active_peer_review_conflict' || err.code === 'revision_conflict' ||
             err.code === 'input_snapshot_conflict' ||
             err.code === 'stale_fence' ||
             err.code === 'decision_already_consumed' ||
@@ -127,6 +128,7 @@ export async function handlePeerReviewRoute(
       if (!body?.request?.callerSessionId || !body?.request?.idempotencyKey || !body?.advisoryTeamWorkspacePath) {
         return json({ ok: false, error: 'Missing required peer-review start fields.' }, 400);
       }
+      body.request = { ...body.request, source: 'native', delegationBrief: undefined, triggerUserMessageId: undefined };
       if (body.originalText !== undefined || body.request.inputSnapshotId) {
         body.request.selectedSeatEmployeeIds ??= body.request.seats.map(s => s.employeeId);
       }
@@ -172,7 +174,7 @@ export async function handlePeerReviewRoute(
         }
         throw error;
       });
-      if (snapshot) {
+      if (snapshot && created.run.source !== 'delegated_team') {
         try {
           await appendReviewQuestion(created.run, snapshot);
         } catch (error) {
@@ -182,14 +184,14 @@ export async function handlePeerReviewRoute(
       }
       if (created.created) {
         // Drive asynchronously in background so closing the frontend Tab never aborts the run.
-        void deps.orchestrator
+        void trackInboxDelivery(() => deps.orchestrator
           .executeCreatedRun(created.run, {
             request: normalizedRequest,
             contextPacket: body.contextPacket ?? '',
             advisoryTeamWorkspacePath: body.advisoryTeamWorkspacePath,
             callerWorkspacePath,
             synthesizerSeat: body.synthesizerSeat,
-          })
+          }))
           .catch((err) => {
             console.error('[peer-review] background run execution failed:', err);
           });

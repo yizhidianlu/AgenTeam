@@ -420,6 +420,7 @@ Commands:
   anydoc    Convert one local document to Markdown (including offline OCR)
   speech    Transcribe one Workspace audio attachment through AgenTeam Hub
   pool      Inspect scheduler health with pool status
+  peer-review Start or inspect host-managed advisory team peer reviews
   dispatch  plan/enqueue --input-file jobs.json | list | cancel <id>
   matter    Track matters in the current trusted session
   mail      Search and read connected mailboxes; save reply drafts (never sends)
@@ -928,6 +929,10 @@ export function adminHttpErrorResult(
         'agenteam goal --help',
       );
     }
+    if (route.startsWith('peer-review/')) {
+      return sessionRequiredHttpError('PEER_REVIEW_SESSION_REQUIRED', 'Peer review requires a Session Sidecar.',
+        'Run from an active chat session.', 'agenteam peer-review --help');
+    }
     if (route.startsWith('dispatch/')) {
       return sessionRequiredHttpError(
         'DISPATCH_SESSION_REQUIRED',
@@ -1123,6 +1128,13 @@ export function printResult(
       output = { ...result, data };
     }
     printJson(output);
+    return;
+  }
+  if (group === 'peer-review' && result.success) {
+    const data = result.data as Record<string, unknown>;
+    const runs = Array.isArray(data.runs) ? data.runs : [data];
+    if (!runs.length) console.log('No peer reviews in this session.');
+    for (const run of runs) console.log(run.runId, run.phase, run.source, run.teamId);
     return;
   }
 
@@ -4016,6 +4028,7 @@ export const PUBLISHED_ADMIN_ROUTES = new Set([
   ...Object.keys(KNOWLEDGE_COMMAND_FLAGS),
   'anydoc/convert', 'anydoc/status', 'anydoc/cancel', 'anydoc/list',
   'speech/transcribe', 'speech/status', 'speech/cancel', 'speech/list',
+  'peer-review/start', 'peer-review/status',
   'pool/status', 'dispatch/plan', 'dispatch/enqueue', 'dispatch/list', 'dispatch/cancel',
   ...MATTER_COMMANDS.map(command => 'matter/' + command),
   'mail/accounts', 'mail/search', 'mail/read', 'mail/attachment', 'mail/draft-reply',
@@ -4049,7 +4062,7 @@ export const PUBLISHED_ADMIN_ROUTES = new Set([
 ]);
 
 const PUBLISHED_COMMAND_GROUPS = new Set([
-  'pool', 'dispatch', 'matter', 'anydoc', 'speech', 'mail', 'memory', 'kb', 'mcp', 'tool', 'capability', 'vision', 'model', 'agent', 'team', 'employee', 'hub', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
+  'peer-review', 'pool', 'dispatch', 'matter', 'anydoc', 'speech', 'mail', 'memory', 'kb', 'mcp', 'tool', 'capability', 'vision', 'model', 'agent', 'team', 'employee', 'hub', 'runtime', 'diagnose', 'cron', 'goal', 'im', 'widget',
   'plugin', 'im-driver', 'cc-plugin', 'skill', 'config', 'task', 'thought', 'record', 'session',
   'status', 'reload', 'version',
 ]);
@@ -5246,6 +5259,36 @@ export function buildRequestBody(
   }
   if (group === 'speech') {
     return buildSpeechRequestBody(action, rest, flags);
+  }
+  if (group === 'peer-review') {
+    const invalid = (error: string, code = 'ARGUMENT_INVALID'): never => exitAgentCliError(flags, {
+      code, error, suggestedCommand: 'agenteam peer-review --help',
+    });
+    if (action === 'status') {
+      const ids = [rest[0], flags.runId, flags.id].filter(v => v !== undefined);
+      if (rest.length > 1 || ids.some(v => typeof v !== 'string' || !v.trim())
+        || new Set(ids.map(v => String(v).trim())).size > 1) return invalid('Expected one run ID.');
+      return ids.length ? { runId: String(ids[0]).trim() } : {};
+    }
+    if (action !== 'start' || rest.length) return invalid('Expected start without positional arguments.');
+    const team = flags.team ?? flags.teamId;
+    if (typeof team !== 'string' || !team.trim()) return invalid('Provide --team.', 'PEER_REVIEW_TEAM_REQUIRED');
+    if (typeof flags.promptFile !== 'string' || !flags.promptFile.trim()) {
+      return invalid('Provide --prompt-file.', 'PEER_REVIEW_PROMPT_INVALID');
+    }
+    const promptText = readTextFileFlag(flags.promptFile, 'prompt-file', 2, flags);
+    if (!promptText.trim() || promptText.length > 64000) {
+      return invalid('Brief must contain 1–64000 characters.', 'PEER_REVIEW_PROMPT_INVALID');
+    }
+    const { rounds = '2', idempotencyKey } = flags;
+    if (typeof rounds !== 'string' || !['1', '2', 'one_round', 'two_round'].includes(rounds)) {
+      return invalid('Expected --rounds 1 or 2.');
+    }
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !/^[\w.:-]{1,160}$/.test(idempotencyKey))) {
+      return invalid('Invalid --idempotency-key.');
+    }
+    const roundMode = rounds === '1' || rounds === 'one_round' ? 'one_round' : 'two_round';
+    return { teamId: team.trim(), promptText, roundMode, ...(idempotencyKey ? { idempotencyKey } : {}) };
   }
   if (group === 'dispatch' || group === 'pool') {
     if (action === 'cancel') return { id: rest[0] ?? flags.id };

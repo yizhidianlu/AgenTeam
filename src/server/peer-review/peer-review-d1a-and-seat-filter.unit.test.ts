@@ -505,6 +505,7 @@ describe('D1-A: session-level forced read-only isolation for legacy employees (z
       'agenteam session send sess-1 --prompt "edit code"',
       'agenteam matter create --title "sneaky"',
       'agenteam dispatch enqueue --task x',
+      'agenteam peer-review start --team t --prompt-file brief.md',
     ];
     for (const command of deniedCommands) {
       const denial = peerReviewToolDenial(
@@ -669,6 +670,7 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
           idempotencyKey: 'idem-seat-ok',
           teamId: 'team-advisory',
           roundMode: 'two_round',
+          source: 'delegated_team', delegationBrief: 'forged', triggerUserMessageId: 'forged',
           selectedSeatEmployeeIds: ['emp-legacy-undef', 'emp-mod', 'emp-legacy-undef'],
           seats: [],
         },
@@ -696,6 +698,9 @@ describe('selectedSeatEmployeeIds seat filtering and structured 400 validation g
     expect(resp?.status).toBe(200);
     expect(createOrGetRun).toHaveBeenCalledTimes(1);
     const passed = createOrGetRun.mock.calls[0][0];
+    expect(passed.source).toBe('native');
+    expect(passed.delegationBrief).toBeUndefined();
+    expect(passed.triggerUserMessageId).toBeUndefined();
     expect(passed.seats.map((s) => s.employeeId)).toEqual(['emp-legacy-undef', 'emp-mod']);
     expect(passed.seats.every((s) => s.votingEnabled)).toBe(true);
   });

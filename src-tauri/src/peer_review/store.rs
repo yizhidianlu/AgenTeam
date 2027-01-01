@@ -215,7 +215,12 @@ impl PeerReviewStore {
         match (&req.input_snapshot_id, &req.input_snapshot_digest) {
             (None, None) if req.input_snapshot_summary.is_none() => {}
             (Some(id), Some(digest)) if valid_hash(id) && valid_hash(digest) => {}
-            _ => return Err(PeerReviewError::bad_request("invalid_snapshot", "Invalid input snapshot")),
+            _ => {
+                return Err(PeerReviewError::bad_request(
+                    "invalid_snapshot",
+                    "Invalid input snapshot",
+                ))
+            }
         }
         if idempotency_key.is_empty() {
             return Err(PeerReviewError::bad_request(
@@ -248,15 +253,26 @@ impl PeerReviewStore {
         }
 
         let mut guard = self.lock()?;
+        let brief = req
+            .delegation_brief
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let delegation_brief_digest =
+            brief.map(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
         let idem_key = (caller_session_id.to_owned(), idempotency_key.to_owned());
         if let Some(existing_id) = guard.idempotency_index.get(&idem_key).cloned() {
             if let Some(existing) = guard.runs.get(&existing_id) {
-                if existing.input_snapshot_digest != req.input_snapshot_digest
+                if existing.source != req.source
+                    || existing.delegation_brief_digest != delegation_brief_digest
+                    || (req.source == PeerReviewSource::DelegatedTeam
+                        && (existing.team_id != req.team_id
+                            || existing.round_mode != req.round_mode))
+                    || existing.input_snapshot_digest != req.input_snapshot_digest
                     || existing.input_snapshot_id != req.input_snapshot_id
                 {
                     return Err(PeerReviewError::bad_request(
                         "input_snapshot_conflict",
-                        "Idempotency key belongs to a different review input",
+                        "Idempotency key belongs to a different review input or source",
                     ));
                 }
                 return Ok(CreatePeerReviewRunResult {
@@ -264,6 +280,20 @@ impl PeerReviewStore {
                     run: existing.clone(),
                 });
             }
+        }
+
+        if let Some(active) = guard
+            .runs
+            .values()
+            .find(|r| r.caller_session_id == caller_session_id && r.phase.is_in_flight())
+        {
+            return Err(PeerReviewError::bad_request(
+                "active_peer_review_conflict",
+                format!(
+                    "Caller session {caller_session_id} already has an active peer-review run: {}",
+                    active.run_id
+                ),
+            ));
         }
 
         let run_id = match req.run_id {
@@ -293,7 +323,28 @@ impl PeerReviewStore {
             })
             .collect();
 
+        let delegation_brief_path = if let Some(text) = brief {
+            let path = guard
+                .artifacts_dir
+                .join(&run_id)
+                .join("delegation-brief.md");
+            write_atomic_bytes(&path, text.as_bytes())?;
+            Some(format!(
+                "{PEER_REVIEWS_DIR}/{ARTIFACTS_SUBDIR}/{run_id}/delegation-brief.md"
+            ))
+        } else {
+            None
+        };
         let run = PeerReviewRun {
+            source: req.source,
+            delegation_brief_path,
+            delegation_brief_digest,
+            trigger_user_message_id: req
+                .trigger_user_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             schema_version: PEER_REVIEW_SCHEMA_VERSION,
             run_id: run_id.clone(),
             caller_session_id: caller_session_id.to_owned(),
@@ -449,10 +500,7 @@ impl PeerReviewStore {
         if req.attempt != slot.attempt {
             return Err(PeerReviewError::bad_request(
                 "attempt_mismatch",
-                format!(
-                    "Expected attempt {}, got {}",
-                    slot.attempt, req.attempt
-                ),
+                format!("Expected attempt {}, got {}", slot.attempt, req.attempt),
             ));
         }
 
@@ -467,7 +515,10 @@ impl PeerReviewStore {
                 (PeerReviewSeatAttemptStatus::Pending, PeerReviewSeatAttemptStatus::Dispatched)
                 | (PeerReviewSeatAttemptStatus::Pending, PeerReviewSeatAttemptStatus::Running)
                 | (PeerReviewSeatAttemptStatus::Dispatched, PeerReviewSeatAttemptStatus::Running)
-                | (PeerReviewSeatAttemptStatus::Dispatched, PeerReviewSeatAttemptStatus::Dispatched)
+                | (
+                    PeerReviewSeatAttemptStatus::Dispatched,
+                    PeerReviewSeatAttemptStatus::Dispatched,
+                )
                 | (PeerReviewSeatAttemptStatus::Running, PeerReviewSeatAttemptStatus::Running) => {
                     slot.status = next_status;
                     if slot.started_at_ms.is_none() {
@@ -650,6 +701,7 @@ impl PeerReviewStore {
                 let draft_refs = collect_draft_refs(&run);
                 let next_rev = run.revision + 1;
                 run.card_payload = Some(PeerReviewCardPayload {
+                    source: run.source,
                     run_id: run.run_id.clone(),
                     revision: next_rev,
                     consensus_tier: tally.consensus_tier,
@@ -829,8 +881,10 @@ impl PeerReviewStore {
             }
         }
 
-        if matches!(req.target, PeerReviewSinkTarget::R1 | PeerReviewSinkTarget::R2)
-            && !req.ballots.is_empty()
+        if matches!(
+            req.target,
+            PeerReviewSinkTarget::R1 | PeerReviewSinkTarget::R2
+        ) && !req.ballots.is_empty()
         {
             if let Some(seat_id) = req.seat_id.as_deref() {
                 if let Some(seat) = run.seats.iter_mut().find(|s| s.spec.seat_id == seat_id) {
@@ -866,6 +920,7 @@ impl PeerReviewStore {
             // unconditionally with authoritative host-computed values.
             let structured_data = req.card_payload.filter(Value::is_object).map(|mut val| {
                 if let Some(obj) = val.as_object_mut() {
+                    obj.insert("source".to_owned(), json!(run.source));
                     obj.insert("consensusTier".to_owned(), json!(tally.consensus_tier));
                     obj.insert(
                         "participatingSeats".to_owned(),
@@ -881,6 +936,7 @@ impl PeerReviewStore {
             let summary_markdown = req.markdown_report.or(req.raw_content);
 
             run.card_payload = Some(PeerReviewCardPayload {
+                source: run.source,
                 run_id: run.run_id.clone(),
                 revision: next_revision,
                 consensus_tier: tally.consensus_tier,
@@ -934,7 +990,10 @@ impl PeerReviewStore {
         let mut in_flight_sessions = BTreeSet::new();
         let ts = now_ms();
 
-        if matches!(run.phase, PeerReviewPhase::Decided | PeerReviewPhase::Failed) {
+        if matches!(
+            run.phase,
+            PeerReviewPhase::Decided | PeerReviewPhase::Failed
+        ) {
             return Err(PeerReviewError::bad_request(
                 "invalid_phase",
                 "Terminal run cannot be cancelled",
@@ -1004,11 +1063,10 @@ impl PeerReviewStore {
         }
 
         let mut guard = self.lock()?;
-        let mut run = guard
-            .runs
-            .get(&req.run_id)
-            .cloned()
-            .ok_or_else(|| PeerReviewError::not_found(format!("Run not found: {}", req.run_id)))?;
+        let mut run =
+            guard.runs.get(&req.run_id).cloned().ok_or_else(|| {
+                PeerReviewError::not_found(format!("Run not found: {}", req.run_id))
+            })?;
 
         // Idempotency takes precedence over CAS revision check so network/UI replays
         // of an already-applied submission return cleanly.
@@ -1228,7 +1286,8 @@ fn recover_in_flight_run(run: &mut PeerReviewRun, now_ms: i64) -> bool {
         if seat.r1.status.is_non_terminal() {
             seat.r1.status = PeerReviewSeatAttemptStatus::Interrupted;
             seat.r1.error_code = Some("host_restarted".to_owned());
-            seat.r1.error_message = Some("Host restarted while peer-review seat was in flight".to_owned());
+            seat.r1.error_message =
+                Some("Host restarted while peer-review seat was in flight".to_owned());
             seat.r1.completed_at_ms = Some(now_ms);
         }
         if let Some(r2) = &mut seat.r2 {
@@ -1259,6 +1318,7 @@ fn recover_in_flight_run(run: &mut PeerReviewRun, now_ms: i64) -> bool {
         if run.card_payload.is_none() {
             let draft_refs = collect_draft_refs(run);
             run.card_payload = Some(PeerReviewCardPayload {
+                source: run.source,
                 run_id: run.run_id.clone(),
                 revision: run.revision,
                 consensus_tier: tally.consensus_tier,

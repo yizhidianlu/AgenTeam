@@ -1,3 +1,4 @@
+export type PeerReviewSource = 'native' | 'delegated_team';
 export type PeerReviewPhase =
   | 'pending'
   | 'round1_running'
@@ -109,6 +110,7 @@ export interface PeerReviewDraftRef {
 }
 
 export interface PeerReviewCardPayload {
+  source?: PeerReviewSource;
   runId: string;
   revision: number;
   consensusTier: PeerReviewConsensusTier;
@@ -168,6 +170,10 @@ export interface ReviewInputRef {
 }
 
 export interface PeerReviewRun extends ReviewInputRef {
+  source?: PeerReviewSource;
+  triggerUserMessageId?: string | null;
+  delegationBriefDigest?: string | null;
+  delegationBriefPath?: string | null;
   schemaVersion: number;
   runId: string;
   callerSessionId: string;
@@ -198,6 +204,9 @@ export const PEER_REVIEW_MIN_SEATS_REQUIRED = 'PEER_REVIEW_MIN_SEATS_REQUIRED';
 export const PEER_REVIEW_INVALID_SEAT_SELECTION = 'PEER_REVIEW_INVALID_SEAT_SELECTION';
 
 export interface CreatePeerReviewRunRequest extends ReviewInputRef {
+  source?: PeerReviewSource;
+  triggerUserMessageId?: string | null;
+  delegationBrief?: string | null;
   runId?: string;
   callerSessionId: string;
   idempotencyKey: string;

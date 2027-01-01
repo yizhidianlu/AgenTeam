@@ -10,6 +10,7 @@ import {
 } from './im-adapter';
 import {
   acknowledgePeerReviewReminderAfterTurn,
+  appendReviewQuestion,
   appendPeerReviewCardMessage,
   prepareUserTurnWithPeerReviewReminder,
   shouldSuppressPeerReviewTrigger,
@@ -104,8 +105,25 @@ function makeWaitForUserRun(runId = 'run-20261225-a1b2c3'): PeerReviewRun {
 }
 
 describe('Main-session reminder sync (D6-A) & IM adapter (#48b Matrix 5 & 6)', () => {
+  it('never observes a delegated brief as user input', async () => {
+    const observe = vi.fn();
+    vi.doMock('../SessionStore', () => ({
+      activateSessionTranscript: vi.fn(), getActiveSessionTranscript: () => ({ writer: { projection: { messages: new Map() }, observe, flush: vi.fn() } }),
+    }));
+    vi.doMock('../sse', () => ({ broadcast: vi.fn() }));
+    try {
+      await appendReviewQuestion({ ...makeWaitForUserRun(), source: 'delegated_team' },
+        { text: '@file', items: [] } as unknown as Parameters<typeof appendReviewQuestion>[1]);
+      expect(observe).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../SessionStore');
+      vi.doUnmock('../sse');
+    }
+  });
+
   it('writes synthetic card without incrementing turnSeq (D6-A), injects <=2048B reminder once, advances cursor, and suppresses re-trigger on decision turn', async () => {
     const run = makeWaitForUserRun();
+    run.source = 'delegated_team';
     let persistedMeta: {
       turnSeq: number;
       peerReviewCursorMessageId?: string;
@@ -127,6 +145,7 @@ describe('Main-session reminder sync (D6-A) & IM adapter (#48b Matrix 5 & 6)', (
     });
 
     expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({ role: 'assistant', details: { peerReviewCard: { source: 'delegated_team' } } });
     expect(persistedMeta.turnSeq).toBe(7); // D6-A: turnSeq strictly unchanged
     expect(persistedMeta.pendingPeerReviewReminderRunId).toBe(run.runId);
 

@@ -47,16 +47,17 @@ export async function appendPeerReviewCardMessage(params: {
   rearmPendingReminder?: boolean;
 }): Promise<PeerReviewSyntheticCardMessage | null> {
   if (!params.run.cardPayload) return null;
+  const source = params.run.cardPayload.source ?? params.run.source ?? 'native';
   const summary =
     params.run.cardPayload.summaryMarkdown?.trim() ||
-    `多模型评审（${params.run.runId}）已完成，共识等级：${params.run.cardPayload.consensusTier}。`;
+    `${source === 'delegated_team' ? '顾问团队评审' : '多模型评审'}（${params.run.runId}）已完成，共识等级：${params.run.cardPayload.consensusTier}。`;
   const msg: PeerReviewSyntheticCardMessage = {
     id: buildPeerReviewCardMessageId(params.run.runId),
     role: 'assistant',
     content: summary,
     timestamp: new Date().toISOString(),
     details: {
-      peerReviewCard: params.run.cardPayload,
+      peerReviewCard: { ...params.run.cardPayload, source },
     },
   };
   await params.observeMessage(msg);
@@ -177,6 +178,7 @@ export function shouldSuppressPeerReviewTrigger(params: {
 }
 
 export async function appendReviewQuestion(run: PeerReviewRun, snapshot: ReturnType<typeof import('./attachments').loadInput>) {
+  if (run.source === 'delegated_team') return;
   const { activateSessionTranscript, getActiveSessionTranscript } = await import('../SessionStore');
   const { broadcast } = await import('../sse');
   const sessionId = run.callerSessionId;

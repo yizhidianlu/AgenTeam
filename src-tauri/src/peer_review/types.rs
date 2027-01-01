@@ -277,6 +277,8 @@ pub struct PeerReviewDraftRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerReviewCardPayload {
+    #[serde(default)]
+    pub source: PeerReviewSource,
     pub run_id: String,
     pub revision: u64,
     pub consensus_tier: PeerReviewConsensusTier,
@@ -369,6 +371,14 @@ pub struct PeerReviewDecisionOutboxEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerReviewRun {
+    #[serde(default)]
+    pub source: PeerReviewSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_brief_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_brief_digest: Option<String>,
     pub schema_version: u32,
     pub run_id: String,
     pub caller_session_id: String,
@@ -425,6 +435,12 @@ pub struct PeerReviewInputSnapshotSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePeerReviewRunRequest {
+    #[serde(default)]
+    pub source: PeerReviewSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_brief: Option<String>,
     #[serde(default)]
     pub run_id: Option<String>,
     pub caller_session_id: String,
@@ -619,4 +635,12 @@ impl std::fmt::Display for PeerReviewError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerReviewSource {
+    #[default]
+    Native,
+    DelegatedTeam,
 }

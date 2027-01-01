@@ -3035,6 +3035,9 @@ OPTIONS
 };
 
 const HELP_TEXTS: Record<string, string> = {
+  'peer-review': 'agenteam peer-review start --team <id> --prompt-file <path> [--rounds 1|2] [--idempotency-key <key>] [--json]\nagenteam peer-review status [runId] [--json]',
+  'peer-review/start': 'agenteam peer-review start --team <id> --prompt-file <path> [--rounds 1|2] [--idempotency-key <key>] [--json] — Returns immediately. The host selects read-only seats.',
+  'peer-review/status': 'agenteam peer-review status [runId] [--run-id <id>] [--json] — Current session only.',
   ...KNOWLEDGE_CLI_HELP,
   ...LEAF_HELP,
   anydoc: `agenteam anydoc — Convert one local document to Markdown with offline OCR

@@ -4,10 +4,17 @@ import type { RuntimeType } from './types/runtime';
 
 export const ADVISORY_TEAM_TEMPLATE_ID = 'advisory-team';
 
-export function isEligibleAdvisoryProject(
-  project: Pick<Project, 'templateId' | 'internal' | 'hidden' | 'automationTaskAgent' | 'archivedAt'>,
-): boolean {
-  return isProjectActiveForUser(project) && project.templateId === ADVISORY_TEAM_TEMPLATE_ID;
+type AdvisoryProject = Pick<Project, 'templateId' | 'peerReviewReadOnlyAdapted' | 'internal' | 'hidden' | 'automationTaskAgent' | 'archivedAt'>;
+export type AdvisoryProjectAdaptationMode = 'advisory_template' | 'legacy_readonly_adapted';
+
+export function resolveAdvisoryProjectAdaptationMode(project: AdvisoryProject): AdvisoryProjectAdaptationMode | null {
+  if (!isProjectActiveForUser(project)) return null;
+  if (project.templateId === ADVISORY_TEAM_TEMPLATE_ID) return 'advisory_template';
+  return project.peerReviewReadOnlyAdapted === true ? 'legacy_readonly_adapted' : null;
+}
+
+export function isEligibleAdvisoryProject(project: AdvisoryProject): boolean {
+  return resolveAdvisoryProjectAdaptationMode(project) !== null;
 }
 
 export const ADVISORY_TEAM_COORDINATOR_GUARDRAILS: Readonly<CoordinatorGuardrails> = Object.freeze({
