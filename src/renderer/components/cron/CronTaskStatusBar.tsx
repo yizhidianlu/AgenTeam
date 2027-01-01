@@ -111,7 +111,7 @@ export default function CronTaskStatusBar({
   return (
     <div
       ref={root}
-      className={`composer-status-bar @container relative flex h-9 items-center gap-1 rounded-t-[var(--radius-composer)] border border-b-0 px-2 text-xs not-first:rounded-t-none not-first:border-t-0 ${
+      className={`composer-status-bar [--radius-composer:var(--radius-popover)] @container relative flex h-9 items-center gap-1 rounded-t-[var(--radius-composer)] border border-b-0 px-2 text-xs not-first:rounded-t-none not-first:border-t-0 ${
         stopped
           ? 'border-[var(--line)] bg-[var(--paper-inset)] text-[var(--ink-muted)]'
           : 'border-[var(--heartbeat-border)] bg-[var(--heartbeat-bg)] text-[var(--cron-bar-accent-ink)]'
