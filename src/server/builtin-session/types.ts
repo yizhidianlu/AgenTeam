@@ -135,6 +135,8 @@ export type BuiltinRestartReason =
 export type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 
 export type MessageQueueItem = {
+  /** Follows copies retained by native reload recovery. Never offer these for desktop resend. */
+  yieldedToSdk?: boolean;
   /** Requestless group continuation. Never borrow a later IM sender's grants. */
   groupGoal?: boolean;
   channelSnapshot?: import('../session-core/channel-context').ChannelTurnSnapshot | null;

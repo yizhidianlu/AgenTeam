@@ -288,6 +288,7 @@ function Harness({
   sessionId = "session-selection",
   agentDir = "/workspace",
   agentError = null,
+  lastDispatchFailedDraft,
   sessionState,
   isLoading,
   queuedMessages,
@@ -302,6 +303,7 @@ function Harness({
   sessionId?: string;
   agentDir?: string;
   agentError?: string | null;
+  lastDispatchFailedDraft?: TabContextValue["lastDispatchFailedDraft"];
   sessionState?: TabContextValue["sessionState"];
   isLoading?: boolean;
   queuedMessages?: TabContextValue["queuedMessages"];
@@ -323,6 +325,7 @@ function Harness({
           sessionRuntime: runtime,
           sessionRuntimeSource: source,
           agentError,
+          lastDispatchFailedDraft,
           sessionMeta,
           setSessionMeta,
           ...(sessionState !== undefined ? { sessionState } : {}),
@@ -405,6 +408,24 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  it.each(['', 'new draft in progress'])('restores preparation_failed without replacing "%s" on resend', async draft => {
+    mocks.realPicker = true;
+    const view = render(<Harness metadata={ownedMetadata()} />);
+    const input = await screen.findByRole('textbox') as HTMLTextAreaElement;
+    if (draft) fireEvent.change(input, { target: { value: draft } });
+    const failed = { id: 'failed-input', text: 'original unsent text', failedAt: Date.now() };
+    view.rerender(<Harness metadata={ownedMetadata()} lastDispatchFailedDraft={failed}
+      agentError="初始化失败" messages={[{ id: failed.id, role: 'user', content: failed.text,
+        timestamp: new Date(), deliveryStatus: 'failed', deliveryUnconfirmed: false }]} />);
+    await waitFor(() => expect(input.value).toBe(draft || failed.text));
+    expect(mocks.send).not.toHaveBeenCalled();
+    const banner = document.querySelector<HTMLElement>('[data-chat-agent-error-banner]')!;
+    fireEvent.click(within(banner).getByRole('button', { name: /重新发送|Resend/i }));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.send.mock.calls[0][0]).toBe(failed.text);
+    await waitFor(() => expect(input.value).toBe(draft));
+  });
+
   it("isolates pending fast mode when the same tab switches sessions", async () => {
     const view = render(<Harness sessionId="pending-tab-first" />);
     await act(async () => {
