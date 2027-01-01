@@ -1,4 +1,6 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { getActiveSessionTranscript, releaseSessionTranscriptForBinding } from '../SessionStore';
+import { resolveAgenteamDataDir } from '../utils/data-root';
+import { existsSync, appendFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +31,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
@@ -332,7 +335,7 @@ describe('PR #602 review fixes A-M regression suite', () => {
       roundMode: 'one_round',
       policy: {
         ...DEFAULT_PEER_REVIEW_POLICY,
-        inactivityTimeoutMs: 50,
+        inactivityTimeoutMs: 500,
         round1HardTimeoutMs: 5_000,
       },
       seats: [
@@ -352,12 +355,22 @@ describe('PR #602 review fixes A-M regression suite', () => {
       ],
     });
 
+    const dataDir = makeTempDir('review-remote-');
+    vi.stubEnv('AGENTEAM_DATA_DIR', dataDir);
+    expect(resolveAgenteamDataDir()).toBe(dataDir);
+    const relativeDraft = join('peer-reviews', 'artifacts', run.runId, 'r1-a.md');
+    mkdirSync(join(dataDir, 'peer-reviews', 'artifacts', run.runId), { recursive: true });
+    writeFileSync(join(dataDir, relativeDraft), 'remote draft');
+    let remote = '';
+    let released = false;
     let pollCount = 0;
     const fakeRustClient: PeerReviewRustClient = {
       createOrGetRun: vi.fn(),
       getRun: vi.fn(async () => {
         pollCount += 1;
+        if (remote) appendFileSync(join(dataDir, 'sessions-v2', remote + '.jsonl'), ' ');
         if (pollCount >= 6) {
+          run.seats[0].r1.draftPath = relativeDraft;
           run.seats[0].r1.status = 'succeeded';
         }
         return structuredClone(run);
@@ -390,20 +403,23 @@ describe('PR #602 review fixes A-M regression suite', () => {
       ackOutbox: vi.fn(),
     };
 
-    let probeCounter = 0;
     const runner = createPeerReviewSeatRunner({
       rustClient: fakeRustClient,
       managementPort: '19996',
-      pollIntervalMs: 15,
+      pollIntervalMs: 150,
+      dataDir,
       headers: () => ({ 'Content-Type': 'application/json' }),
-      saveMetadata: async () => undefined,
+
       updateMetadata: async () => null,
       getMetadata: () => null,
-      probeSessionActivityToken: () => `rev-${++probeCounter}`,
-      fetchImpl: (async () =>
-        new Response(JSON.stringify({ ok: true, outcome: { status: 'delivered' } }), {
+
+      fetchImpl: (async (_url, init) => {
+        remote = JSON.parse(String(init?.body)).message.toSessionId;
+        released = !getActiveSessionTranscript(remote) && !existsSync(join(dataDir, 'sessions-v2', remote + '.write.lock'));
+        return new Response(JSON.stringify({ ok: true, outcome: { status: 'delivered' } }), {
           status: 200,
-        })) as typeof import('../utils/cancellation').cancellableFetch,
+        });
+      }) as typeof import('../utils/cancellation').cancellableFetch,
     });
 
     const orchestrator = new PeerReviewOrchestrator(fakeRustClient, runner);
@@ -420,7 +436,13 @@ describe('PR #602 review fixes A-M regression suite', () => {
       homeDir,
     });
 
-    // Survived > 75ms (6 ticks * 15ms > 50ms inactivityTimeoutMs) without timing out
+    if (remote) await releaseSessionTranscriptForBinding(remote);
+    vi.unstubAllEnvs();
+    expect(remote).toBeTruthy();
+    expect.soft(released).toBe(true);
+    expect(fakeRustClient.updateSeatState).toHaveBeenCalledWith(run.runId, expect.objectContaining({ status: 'running' }));
+    expect(run.seats[0].r1.progressVersion).toBeGreaterThan(0);
+    // Four 150 ms intervals exceed the 500 ms lease even after metadata publication.
     expect(run.seats[0].r1.status).toBe('succeeded');
     expect(run.seats[0].r1.errorCode).toBeUndefined();
 
@@ -478,7 +500,7 @@ describe('PR #602 review fixes A-M regression suite', () => {
     expect(interruptedRes.alreadySunk).toBe(true);
   });
 
-  it('Defect C: /api/peer-review/start merges DEFAULT_PEER_REVIEW_POLICY (inactivityTimeoutMs=180_000) before calling Rust', async () => {
+  it('Defect C: /api/peer-review/start merges DEFAULT_PEER_REVIEW_POLICY (inactivityTimeoutMs=300_000) before calling Rust', async () => {
     const createOrGetRun = vi.fn(async (req) => ({
       ok: true,
       created: false,
@@ -510,7 +532,8 @@ describe('PR #602 review fixes A-M regression suite', () => {
     expect(resp?.status).toBe(200);
     expect(createOrGetRun).toHaveBeenCalledTimes(1);
     const passedReq = createOrGetRun.mock.calls[0][0];
-    expect(passedReq.policy.inactivityTimeoutMs).toBe(180_000);
+    expect(passedReq.synthesizerEmployeeId).toBe('emp-mod');
+    expect(passedReq.policy.inactivityTimeoutMs).toBe(300_000);
     expect(passedReq.policy.round1HardTimeoutMs).toBe(1_800_000);
     expect(passedReq.policy.synthesisHardTimeoutMs).toBe(900_000);
     expect(passedReq.policy.waitingUserActionPolicy).toBe('auto_deny_continue');

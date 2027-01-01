@@ -241,8 +241,57 @@ fn ack_outbox_impl(
     }
 }
 
+async fn abort_session_impl(store: &PeerReviewStore, id: String) -> (StatusCode, Json<Value>) {
+    match store.is_peer_review_seat_session(&id) {
+        Err(err) => return error_response(err),
+        Ok(false) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false, "code": "not_peer_review_session",
+                    "error": "Target session is not an isolated peer-review seat session"
+                })),
+            )
+        }
+        Ok(true) => {}
+    }
+    let mut aborted = false;
+    if let Some(sidecars) = super::get_sidecar_state() {
+        let port = sidecars.lock().ok().and_then(|mut manager| {
+            aborted = manager.has_session_sidecar(&id);
+            manager.get_session_port(&id)
+        });
+        if let Some(port) = port {
+            let _ = crate::local_http::json_client(std::time::Duration::from_secs(2))
+                .post(format!("http://127.0.0.1:{port}/chat/stop"))
+                .send()
+                .await;
+        }
+        let target = id.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::sidecar::session_lifecycle::retire_session_writer_best_effort(sidecars, &target);
+        })
+        .await;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "sessionId": id, "aborted": aborted})),
+    )
+}
+
+async fn abort_session_handler(Path(id): Path<String>) -> impl IntoResponse {
+    match global_store() {
+        Ok(store) => abort_session_impl(store, id).await,
+        Err(err) => error_response(err),
+    }
+}
+
 pub(super) fn routes() -> Router {
     Router::new()
+        .route(
+            "/api/internal/peer-review/sessions/{session_id}/abort",
+            post(abort_session_handler),
+        )
         .route(
             "/api/internal/peer-review/runs",
             post(create_run_handler).layer(DefaultBodyLimit::max(256 * 1024)),
@@ -381,6 +430,13 @@ pub(crate) async fn spawn_test_peer_review_router(
     use axum::{extract::State, middleware};
     use std::sync::Arc;
 
+    async fn abort_with_state(
+        State(store): State<std::sync::Arc<PeerReviewStore>>,
+        Path(id): Path<String>,
+    ) -> impl IntoResponse {
+        abort_session_impl(&store, id).await
+    }
+
     async fn create_with_state(
         State(store): State<Arc<PeerReviewStore>>,
         Json(req): Json<CreatePeerReviewRunRequest>,
@@ -427,6 +483,10 @@ pub(crate) async fn spawn_test_peer_review_router(
         .route(
             "/api/internal/peer-review/runs/{run_id}/decide",
             post(decide_with_state).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/internal/peer-review/sessions/{session_id}/abort",
+            post(abort_with_state),
         )
         .with_state(store)
         .layer(middleware::from_fn(super::require_internal_cli_request));

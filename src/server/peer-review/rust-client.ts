@@ -44,6 +44,7 @@ export interface PeerReviewRustClient {
   updateSeatState(runId: string, req: UpdateSeatStatePayload): Promise<PeerReviewRun>;
   advanceRun(runId: string, req: AdvanceRunPayload): Promise<PeerReviewRun>;
   ingestSink(runId: string, req: PeerReviewSinkRequest): Promise<PeerReviewSinkResponse>;
+  abortSession?(sessionId: string): Promise<void>;
   cancelRun(runId: string, reason?: string): Promise<CancelPeerReviewRunResponse>;
   submitDecision(runId: string, req: SubmitPeerReviewDecisionRequest): Promise<PeerReviewRun>;
   ackOutbox(runId: string, req: OutboxAckPayload): Promise<PeerReviewRun>;
@@ -137,6 +138,10 @@ export function createManagementPeerReviewClient(
         { timeoutMs: PEER_REVIEW_SINK_TIMEOUT_MS },
       );
       return assertOk<PeerReviewSinkResponse & Record<string, unknown>>(res);
+    },
+
+    async abortSession(sessionId) {
+      assertOk(await callApi(`/api/internal/peer-review/sessions/${encodeURIComponent(sessionId)}/abort`, 'POST', {}));
     },
 
     async cancelRun(runId, reason) {

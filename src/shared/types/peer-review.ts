@@ -173,6 +173,7 @@ export interface PeerReviewRun extends ReviewInputRef {
   callerSessionId: string;
   idempotencyKey: string;
   teamId?: string | null;
+  synthesizerEmployeeId?: string | null;
   roundMode: PeerReviewRoundMode;
   phase: PeerReviewPhase;
   interruptedFrom?: PeerReviewPhase | null;
@@ -201,6 +202,7 @@ export interface CreatePeerReviewRunRequest extends ReviewInputRef {
   callerSessionId: string;
   idempotencyKey: string;
   teamId?: string;
+  synthesizerEmployeeId?: string | null;
   roundMode: PeerReviewRoundMode;
   policy?: Partial<PeerReviewPolicyConfig>;
   seats: PeerReviewSeatSpec[];

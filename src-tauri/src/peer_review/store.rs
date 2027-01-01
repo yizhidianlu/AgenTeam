@@ -302,6 +302,12 @@ impl PeerReviewStore {
             input_snapshot_digest: req.input_snapshot_digest,
             input_snapshot_summary: req.input_snapshot_summary,
             team_id: req.team_id,
+            synthesizer_employee_id: req
+                .synthesizer_employee_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             round_mode: req.round_mode,
             phase: PeerReviewPhase::Pending,
             interrupted_from: None,
@@ -364,6 +370,56 @@ impl PeerReviewStore {
             .collect();
         runs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
         Ok(runs)
+    }
+
+    pub fn list_active_runs(&self) -> Result<Vec<PeerReviewRun>, PeerReviewError> {
+        let mut runs: Vec<_> = self
+            .lock()?
+            .runs
+            .values()
+            .filter(|r| r.phase.is_in_flight())
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then(a.run_id.cmp(&b.run_id))
+        });
+        Ok(runs)
+    }
+
+    pub fn is_peer_review_seat_session(&self, id: &str) -> Result<bool, PeerReviewError> {
+        validate_safe_id(id, "sessionId")?;
+        let guard = self.lock()?;
+        if guard.runs.values().any(|run| run.caller_session_id == id) {
+            return Ok(false);
+        }
+        if guard.runs.values().any(|run| {
+            run.synthesis.run_session_id.as_deref() == Some(id)
+                || run.seats.iter().any(|seat| {
+                    seat.r1.run_session_id.as_deref() == Some(id)
+                        || seat.r2.as_ref().and_then(|r| r.run_session_id.as_deref()) == Some(id)
+                })
+        }) {
+            return Ok(true);
+        }
+        // Dispatch can precede the first seat-state update.
+        let path = guard
+            .runs_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("sessions.json"));
+        drop(guard);
+        Ok(path
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["id"] == id
+                        && row["hidden"] == true
+                        && crate::session_visibility::is_peer_review_session(row)
+                })
+            }))
     }
 
     pub fn update_seat_state(

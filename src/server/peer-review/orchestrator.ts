@@ -1,3 +1,5 @@
+import { isAbsolute, relative, resolve } from 'node:path';
+import { resolveAgenteamDataDir } from '../utils/data-root';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import type {
@@ -30,7 +32,7 @@ import {
 } from './tool-audit';
 
 export const DEFAULT_PEER_REVIEW_POLICY: Readonly<PeerReviewPolicyConfig> = Object.freeze({
-  inactivityTimeoutMs: 180_000,
+  inactivityTimeoutMs: 300_000,
   round1HardTimeoutMs: 1_800_000, // 30 min
   round2HardTimeoutMs: 1_800_000, // 30 min
   synthesisHardTimeoutMs: 900_000, // 15 min
@@ -160,6 +162,15 @@ function classifyFailureErrorCode(err: unknown): { code: string; message: string
   return { code: 'runtime_error', message };
 }
 
+export function resolvePeerReviewDraftPath(path?: string | null, dataDir?: string): string | null {
+  if (!path?.trim()) return null;
+  if (isAbsolute(path)) return resolve(path);
+  const base = resolve(dataDir || resolveAgenteamDataDir());
+  const file = resolve(base, path);
+  const rel = relative(base, file);
+  return !rel || rel.startsWith('..') || isAbsolute(rel) ? null : file;
+}
+
 /**
  * Node-side orchestrator for ISS-041 multi-model peer review.
  * Rust `PeerReviewStore` is the single-writer authority; this orchestrator
@@ -170,11 +181,14 @@ export class PeerReviewOrchestrator {
   private readonly activeAbortControllers = new Map<string, Set<AbortController>>();
   private readonly draftContents = new Map<string, Map<string, string>>();
 
+  private readonly inFlightRunSessions = new Map<string, Set<string>>();
+
   constructor(
     private readonly rustClient: PeerReviewRustClient,
     private readonly seatRunner: SeatTurnRunner,
     private readonly abortSession?: SessionAborter,
     private readonly lifecycleHooks?: PeerReviewLifecycleHooks,
+    private readonly dataDir?: string,
   ) {}
 
   private registerAbortController(runId: string, controller: AbortController): () => void {
@@ -240,6 +254,7 @@ export class PeerReviewOrchestrator {
 
     const createdRes = await this.rustClient.createOrGetRun({
       ...input.request,
+      synthesizerEmployeeId: input.request.synthesizerEmployeeId?.trim() || input.synthesizerSeat?.employeeId?.trim() || undefined,
       policy: mergedPolicy,
     });
     if (!createdRes.created) {
@@ -284,6 +299,9 @@ export class PeerReviewOrchestrator {
       await this.lifecycleHooks?.onWaitForUser?.(run);
       return run;
     }
+
+    const unreadable = r1SucceededSeats.find(s => !this.readSeatDraft(run, s.spec.seatId, 'r1').trim());
+    if (unreadable) return this.failUnreadableDraft(run, unreadable.spec.seatId);
 
     // --- Round 2: Shuffled Anonymous Cross-Critique (when two_round) ---
     if (run.roundMode === 'two_round') {
@@ -407,17 +425,36 @@ export class PeerReviewOrchestrator {
 
   private readSeatDraft(run: PeerReviewRun, seatId: string, round: 'r1' | 'r2'): string {
     const cached = this.getDraft(run.runId, `${round}:${seatId}`);
-    if (cached) return cached;
+    if (cached?.trim()) return cached;
     const seat = run.seats.find((s) => s.spec.seatId === seatId);
-    const draftPath = round === 'r2' ? seat?.r2?.draftPath : seat?.r1.draftPath;
+    const draftPath = resolvePeerReviewDraftPath(round === 'r2' ? seat?.r2?.draftPath : seat?.r1.draftPath, this.dataDir);
     if (draftPath && existsSync(draftPath)) {
       try {
-        return readFileSync(draftPath, 'utf8');
+        const text = readFileSync(draftPath, 'utf8');
+        if (text.trim()) this.rememberDraft(run.runId, `${round}:${seatId}`, text);
+        return text;
       } catch {
         return '';
       }
     }
     return '';
+  }
+
+  private async failUnreadableDraft(run: PeerReviewRun, seatId?: string): Promise<PeerReviewRun> {
+    const errorMessage = seatId ? `Unreadable draft for succeeded seat ${seatId}` : 'No readable drafts';
+    console.error('[peer-review]', errorMessage);
+    if (run.phase !== 'synthesizing') {
+      run = await this.rustClient.advanceRun(run.runId, { fence: run.fence, targetPhase: 'synthesizing' });
+    }
+    const receipt = await this.rustClient.ingestSink(run.runId, {
+      target: 'synthesis', attempt: run.synthesis.attempt, fence: run.fence,
+      terminalStatus: 'failed', errorCode: 'seat_draft_unreadable', errorMessage,
+    });
+    // Failed sinks record the attempt only. Close the phase without generating a report.
+    if (receipt.accepted && receipt.run?.phase === 'synthesizing') {
+      await this.rustClient.advanceRun(run.runId, { fence: run.fence, targetPhase: 'wait_for_user' });
+    }
+    return this.finishSynthesis(run.runId);
   }
 
   private async executeSynthesis(
@@ -429,7 +466,7 @@ export class PeerReviewOrchestrator {
       .filter((s) => s.r2?.status === 'succeeded' || s.r1.status === 'succeeded')
       .map((s) => {
         const round: 'r1' | 'r2' = s.r2?.status === 'succeeded' ? 'r2' : 'r1';
-        const content = this.getDraft(run.runId, `${round}:${s.spec.seatId}`) ?? '';
+        const content = this.readSeatDraft(run, s.spec.seatId, round);
         return {
           seatId: s.spec.seatId,
           displayName: s.spec.displayName,
@@ -438,6 +475,8 @@ export class PeerReviewOrchestrator {
         };
       });
 
+    const empty = seatDrafts.find(draft => !draft.content.trim());
+    if (empty || !seatDrafts.length) return this.failUnreadableDraft(run, empty?.seatId);
     const prompt = buildSynthesisPrompt({
       contextPacket: input.contextPacket,
       assemblyNonce: run.assemblyNonce,
@@ -566,7 +605,11 @@ export class PeerReviewOrchestrator {
       });
     }
 
-    const finalRun = await this.readRun(run.runId);
+    return this.finishSynthesis(run.runId);
+  }
+
+  private async finishSynthesis(runId: string): Promise<PeerReviewRun> {
+    const finalRun = await this.readRun(runId);
     if (finalRun.cardPayload) {
       await this.lifecycleHooks?.onCardUpdated?.(finalRun);
     }
@@ -738,17 +781,26 @@ export class PeerReviewOrchestrator {
     let timeoutReason: 'inactivity_timeout' | 'hard_timeout' | null = null;
     let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 
+    let activeId = params.reuseRunSessionId ?? params.preallocatedRunSessionId ?? randomUUID();
+    const sessions = this.inFlightRunSessions.get(params.runId) ?? new Set<string>();
+    this.inFlightRunSessions.set(params.runId, sessions);
+    sessions.add(activeId);
+    const expire = (reason: 'hard_timeout' | 'inactivity_timeout') => {
+      if (controller.signal.aborted) return;
+      timeoutReason = reason;
+      controller.abort();
+      const sid = activeId;
+      void Promise.resolve().then(() => this.abortSession?.(sid)).catch(() => undefined);
+    };
     const resetInactivityTimer = () => {
       if (inactivityTimer) clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(() => {
-        timeoutReason = 'inactivity_timeout';
-        controller.abort();
+        expire('inactivity_timeout');
       }, params.inactivityTimeoutMs);
     };
 
     const hardTimer = setTimeout(() => {
-      timeoutReason = 'hard_timeout';
-      controller.abort();
+      expire('hard_timeout');
     }, params.hardTimeoutMs);
 
     resetInactivityTimer();
@@ -768,11 +820,18 @@ export class PeerReviewOrchestrator {
         callerWorkspacePath: params.callerWorkspacePath,
         otherSeatSessionIds: params.otherSeatSessionIds,
         homeDir: params.homeDir,
-        preallocatedRunSessionId: params.preallocatedRunSessionId,
+        preallocatedRunSessionId: activeId,
         captureOnly: params.captureOnly,
         reuseRunSessionId: params.reuseRunSessionId,
         callbacks: {
           onDispatched: async (runSessionId) => {
+            sessions.delete(activeId);
+            activeId = runSessionId;
+            sessions.add(runSessionId);
+            if (controller.signal.aborted) {
+              await this.abortSession?.(runSessionId);
+              throw new Error('Review dispatch aborted');
+            }
             dispatched = true;
             resetInactivityTimer();
             if (!params.skipDispatchedStateUpdate) {
@@ -850,6 +909,8 @@ export class PeerReviewOrchestrator {
     } finally {
       if (inactivityTimer) clearTimeout(inactivityTimer);
       clearTimeout(hardTimer);
+      sessions.delete(activeId);
+      if (!sessions.size) this.inFlightRunSessions.delete(params.runId);
       unregister();
     }
   }
@@ -859,6 +920,7 @@ export class PeerReviewOrchestrator {
    * controllers, and cascades session-level abort to every `inFlightRunSessionId`.
    */
   async cancelRun(runId: string, reason?: string): Promise<CancelPeerReviewRunResponse> {
+    const local = [...(this.inFlightRunSessions.get(runId) ?? [])];
     const controllers = this.activeAbortControllers.get(runId);
     if (controllers) {
       for (const ctrl of controllers) {
@@ -869,7 +931,7 @@ export class PeerReviewOrchestrator {
     if (res.run) this.releaseTerminalInput(res.run);
     if (this.abortSession) {
       await Promise.all(
-        res.inFlightRunSessionIds.map(async (sid) => {
+        [...new Set([...local, ...res.inFlightRunSessionIds])].map(async (sid) => {
           try {
             await this.abortSession!(sid);
           } catch {
@@ -981,7 +1043,10 @@ export class PeerReviewOrchestrator {
         getOtherSeatSessionIds: () => siblingIds,
       });
     } else if (target === 'r2') {
+      const missing = run.seats.find(s => s.r1.status === 'succeeded' && !this.readSeatDraft(run, s.spec.seatId, 'r1').trim());
+      if (missing) return this.failUnreadableDraft(run, missing.spec.seatId);
       const ownDraft = this.readSeatDraft(run, refreshedSeat.spec.seatId, 'r1');
+      if (!ownDraft.trim()) return this.failUnreadableDraft(run, refreshedSeat.spec.seatId);
       const peerDrafts = run.seats
         .filter((s) => s.spec.seatId !== refreshedSeat.spec.seatId && s.r1.status === 'succeeded')
         .map((s) => this.readSeatDraft(run, s.spec.seatId, 'r1'));

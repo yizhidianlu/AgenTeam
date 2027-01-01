@@ -381,6 +381,8 @@ pub struct PeerReviewRun {
     pub input_snapshot_summary: Option<PeerReviewInputSnapshotSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer_employee_id: Option<String>,
     pub round_mode: PeerReviewRoundMode,
     pub phase: PeerReviewPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,6 +437,8 @@ pub struct CreatePeerReviewRunRequest {
     pub input_snapshot_summary: Option<PeerReviewInputSnapshotSummary>,
     #[serde(default)]
     pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer_employee_id: Option<String>,
     pub round_mode: PeerReviewRoundMode,
     #[serde(default)]
     pub policy: Option<PeerReviewPolicyConfig>,
