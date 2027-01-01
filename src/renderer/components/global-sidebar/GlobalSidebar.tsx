@@ -1,3 +1,4 @@
+import { usePeerReviewSidebarActivity } from '@/features/peer-review/usePeerReviewSidebarActivity';
 import { invoke } from '@tauri-apps/api/core';
 import { isManagedTeamWorkspacePath, resolveManagedProjectsRoot } from '@/utils/managedWorkspace';
 import { isSessionOwnerBlocker } from '@/utils/sessionOwnerBlocker';
@@ -2658,7 +2659,7 @@ function WorkspaceTree({
   showAutomationSessions,
   sessionView,
   archivedExpanded,
-  activity,
+  activity: sessionActivity,
   onMatter,
   sessionNotificationBadgeCounts,
   onToggleWorkspace,
@@ -2689,6 +2690,7 @@ function WorkspaceTree({
 }: WorkspaceTreeProps) {
   const { t, i18n } = useTranslation('app');
   const { t: tLauncher } = useTranslation('launcher');
+  const review = usePeerReviewSidebarActivity();
   const chatExpandedSet = useMemo(() => new Set(chatExpandedWorkspaceKeys), [chatExpandedWorkspaceKeys]);
   const meetingExpandedSet = useMemo(() => new Set(meetingExpandedWorkspaceKeys), [meetingExpandedWorkspaceKeys]);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
@@ -2736,6 +2738,18 @@ function WorkspaceTree({
       archivedEmployeeSessionIds: collectArchivedEmployeeSessionIds(liveEmployees),
     };
   }, [employees, ownershipContext]);
+
+  // Keep active reviewers visible in the live list without mutating the session store.
+  const activity = useMemo(() => {
+    if (!review.employeeIds.size) return sessionActivity;
+    const merged = new Map(sessionActivity);
+    for (const [sessionId, employee] of employeesByActiveSessionId) {
+      if (!merged.has(sessionId) && review.employeeIds.has(employee.id)) {
+        merged.set(sessionId, 'running');
+      }
+    }
+    return merged;
+  }, [sessionActivity, employeesByActiveSessionId, review.employeeIds]);
 
   const sessionsByWorkspace = useMemo(() => {
     const map = new Map<string, SessionMetadata[]>();
@@ -2868,6 +2882,7 @@ function WorkspaceTree({
           || Boolean(workspaceSessionState?.error)
           || memberAll.length > 0;
         const teamAgentId = project.agentId ?? project.id;
+        const reviewing = review.teamIds.has(teamAgentId) || review.teamIds.has(project.id);
         const renderSessionRow = (session: SessionMetadata, isLeader = false) => {
           const boundEmployee = employeesByActiveSessionId.get(session.id);
           const canToggleTeamLeader = Boolean(teamAgentId)
@@ -2951,7 +2966,7 @@ function WorkspaceTree({
                 project={project}
                 expanded={faceExpandedSet.has(key)}
                 active={isActiveWorkspaceContext && !activeSessionId}
-                isGenerating={teamActivity?.running ?? false}
+                isGenerating={teamActivity?.running || reviewing}
                 waitingCount={teamActivity?.waiting ?? 0}
                 hasCompleted={teamActivity?.completed ?? false}
                 recentlyCreated={recentlyCreatedWorkspaceKey === key}
@@ -2970,7 +2985,7 @@ function WorkspaceTree({
                 project={project}
                 expanded={faceExpandedSet.has(key)}
                 active={isActiveWorkspaceContext}
-                isGenerating={teamActivity?.running ?? false}
+                isGenerating={teamActivity?.running || reviewing}
                 waitingCount={teamActivity?.waiting ?? 0}
                 hasCompleted={teamActivity?.completed ?? false}
                 memberCount={sessions.length}

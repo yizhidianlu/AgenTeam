@@ -16,7 +16,18 @@ import {
 } from '@/components/icons';
 import { ModelVendorIcon } from '@/components/ModelVendorIcon';
 
+import { formatPeerReviewAttemptError } from './peerReviewErrorMessage';
 import { isPeerReviewExecuting } from './peerReviewRunStore';
+
+function AttemptError({ attempt, kind }: {
+  attempt: PeerReviewSeatAttemptState;
+  kind: 'seat' | 'synthesis';
+}) {
+  const { t } = useTranslation('chat');
+  if (attempt.status !== 'failed' && attempt.status !== 'interrupted') return null;
+  const reason = formatPeerReviewAttemptError(attempt, t, kind);
+  return <span className="max-w-60 truncate text-[var(--error)]" title={reason}>{reason}</span>;
+}
 
 export interface PeerReviewProgressBarProps {
   run: PeerReviewRun;
@@ -165,15 +176,11 @@ export function PeerReviewProgressBar({
                     {t(`peerReview.card.draftRound.${round}`)}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="text-[var(--ink-muted)]">
                     {t(`peerReview.progress.status.${attempt.status}`)}
                   </span>
-                  {attempt.errorMessage && (
-                    <span className="max-w-60 truncate text-[var(--error)]">
-                      {attempt.errorMessage}
-                    </span>
-                  )}
+                  <AttemptError attempt={attempt} kind="seat" />
                   {interrupted &&
                     onResume &&
                     failedSeats.some((item) => item.spec.seatId === seat.spec.seatId) && (
@@ -198,7 +205,10 @@ export function PeerReviewProgressBar({
 
           <div className="flex items-center justify-between gap-2 text-[var(--ink-muted)]">
             <span>{t('peerReview.progress.synthesis')}</span>
-            <span>{t(`peerReview.progress.status.${run.synthesis.status}`)}</span>
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+              <span>{t(`peerReview.progress.status.${run.synthesis.status}`)}</span>
+              <AttemptError attempt={run.synthesis} kind="synthesis" />
+            </div>
           </div>
         </div>
       )}

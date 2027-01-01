@@ -4,6 +4,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import type { ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __resetEmployeeStoreForTest, deleteEmployee, refreshEmployees } from '@/config/services/employeeService';
+import { reviewRun, seat, attempt } from '@/features/peer-review/peerReviewTestData';
+import { listenWithCleanup } from '@/utils/tauriListen';
 import type { SessionActivity } from '@/hooks/useSessionActivity';
 import {
   __resetShowAutomationSessionsForTest,
@@ -268,6 +270,70 @@ function expandAllTeamCards() {
 }
 
 describe('GlobalSidebar rail flyout', () => {
+  it.each(['active', 'offline', 'browser'])('projects peer review activity (%s)', async mode => {
+    mocks.forcedRail = false;
+    mocks.isTauri = mode !== 'browser';
+    const now = '2026-07-21T11:59:00.000Z';
+    const agentDir = '/work/review';
+    mocks.projects.push({ id: 'project', agentId: 'team-1', name: 'Review', path: agentDir });
+    const employees = ['Advisor', 'Host', 'Done', 'Waiting', 'Busy'].map(name => ({
+      id: name, teamAgentId: 'team-1', name, activeSessionId: 'desk-' + name,
+      archivedSessionIds: [], createdAt: now, updatedAt: now,
+    }));
+    for (const emp of employees) mocks.taskData.sessions.push({
+      id: emp.activeSessionId, title: emp.name, agentDir, createdAt: now, lastActiveAt: now,
+    });
+    mocks.activity = new Map([['desk-Done', 'completed'], ['desk-Waiting', 'waiting_for_user'], ['desk-Busy', 'running']]);
+    const running = attempt({ status: 'running' });
+    let runs = [reviewRun({ phase: 'round1_running', seats: ['Advisor', 'Done', 'Waiting'].map(
+      id => seat(id, id, { r1: running }),
+    ) }), reviewRun({ runId: 'second', phase: 'synthesizing', synthesis: running, synthesizerEmployeeId: 'Host' })];
+    const cmd = 'cmd_peer_review_list_active_runs';
+    mocks.invoke.mockImplementation(async key => {
+      if (key === 'cmd_list_employees') return employees;
+      if (key !== cmd) return;
+      if (mode === 'offline') throw new Error('offline');
+      return runs;
+    });
+    const view = renderSidebar({ activeTab: { id: 'chat', view: 'chat', sessionId: 'desk-Advisor', agentDir } as never });
+    const flush = () => act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    await flush();
+    expandAllTeamCards();
+    await flush();
+    const status = (name: string) => screen.getByText(name).closest('[data-session-activity]')?.getAttribute('data-session-activity');
+    if (mode !== 'active') {
+      expect(status('Advisor')).toBe('idle');
+      expect(mocks.invoke.mock.calls.some(([key]) => key === cmd)).toBe(mode === 'offline');
+      return;
+    }
+    expect.soft(status('Advisor')).toBe('running');
+    expect.soft(status('Host')).toBe('running');
+    expect(status('Done')).toBe('completed');
+    expect(status('Waiting')).toBe('waiting_for_user');
+    runs = [reviewRun({ phase: 'wait_for_user' })];
+    const registration = vi.mocked(listenWithCleanup).mock.calls.find(([event]) => event === 'peer-review:changed');
+    expect(registration).toBeDefined();
+    registration?.[1]({ payload: {} });
+    await flush();
+    expect(status('Advisor')).toBe('idle');
+    expect(status('Host')).toBe('idle');
+    expect(status('Busy')).toBe('running');
+    expect(status('Done')).toBe('completed');
+    view.unmount();
+    expect(registration?.[2].aborted).toBe(true);
+  });
+
+  it('projects peer review activity onto a collapsed team', async () => {
+    mocks.isTauri = true;
+    mocks.projects.push({ id: 'team-1', name: 'Review', path: '/work/review' });
+    mocks.invoke.mockImplementation(async key => key === 'cmd_peer_review_list_active_runs'
+      ? [reviewRun({ phase: 'pending' })] : undefined);
+    mocks.forcedRail = false;
+    renderSidebar({ tabs: [meetingTab], activeTab: meetingTab });
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(document.querySelector('[data-team-card-status="running"]')).toBeInTheDocument();
+  });
+
   beforeEach(async () => {
     vi.useFakeTimers({ now: new Date('2026-07-21T12:00:00.000Z') });
     vi.clearAllMocks();
