@@ -162,12 +162,19 @@ export function buildCliToolsAppend(
   scenario: InteractionScenario,
   options?: {
     runtime?: import('../shared/types/runtime').RuntimeType;
+    cuseEnabled?: boolean;
     includeUserTools?: boolean;
     includeCapabilityCatalog?: boolean;
     enabledOfficialToolIds?: readonly OfficialToolId[];
   },
 ): string {
   const parts: string[] = [];
+
+  if (options?.cuseEnabled === true) parts.push(`<agenteam-desktop-control>
+优先 API/CLI → officecli/anydoc → 独立浏览器/Playwright → cuse 后台 UIA。禁止全局设置 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS。写入结果不明时先核实，禁止换通道重做。
+默认 observe --no-image --compact 或 read-tree，用 --scope 限定范围，v2 act 短步执行并复核。禁止手拼 --baseline 或把前台 v1 batch 当后台。前台操作逐次确认。
+遇 capture_suspended 立即停止重试。家庭版受限、自绘控件不支持、敏感输入、失焦或用户接管时暂停交人。
+</agenteam-desktop-control>`);
 
   // Task automation — universal
   parts.push(SECTION_TASK_AUTOMATION);

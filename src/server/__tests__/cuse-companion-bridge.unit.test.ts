@@ -5,6 +5,7 @@ import {
   BuiltinCuseHookCoordinator,
   detectCuseInvocation,
   ExternalCuseBridgeTracker,
+  readCuseGeneration,
   reportCusePostToolUse,
   reportCusePreToolUse,
   resetCuseBridgeEmergencyStopCacheForTests,
@@ -44,7 +45,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     ['bind hwnd:123; cuse discover', 'discover', 'observing'],
     ['discover; cuse bind hwnd:123 --mode foreground', 'bind', 'acting'],
   ])('classifies %s by effect', (command, subcommand, prePhase) => {
-    expect(detectCuseInvocation('Shell', { command: 'cuse.exe ' + command })).toEqual({
+    expect(detectCuseInvocation('Shell', { command: 'cuse.exe ' + command })).toMatchObject({
       subcommand, prePhase, isCapture: prePhase === 'capture_start',
     });
   });
@@ -65,21 +66,21 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       detectCuseInvocation('Bash', {
         command: '"C:\\Users\\alice\\.agenteam\\skills\\cuse\\bin\\cuse.exe" windows --json',
       }),
-    ).toEqual({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: 'cuse.exe click --x 320 --y 480',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: 'cuse.exe screenshot --out C:\\temp\\screen.png',
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
-    expect(detectCuseInvocation('mcp__cuse__type', { text: 'secret-password' })).toEqual({
+    expect(detectCuseInvocation('mcp__cuse__type', { text: 'secret-password' })).toMatchObject({
       subcommand: 'type',
       isCapture: false,
       prePhase: 'acting',
@@ -100,25 +101,25 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     // Global flags before subcommand + PowerShell `&` call operator (P1-3)
     expect(
       detectCuseInvocation('Bash', { command: 'cuse.exe --json screenshot' }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: 'cuse --format json --timeout 5000 screenshot --out C:\\temp\\a.png',
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: '& "C:\\Users\\alice\\.agenteam\\skills\\cuse\\bin\\cuse.exe" click 10 20',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: 'cd /tmp && cuse.exe --json windows',
       }),
-    ).toEqual({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
   });
 
   it('detects Windows PowerShell / pwsh tools, variable calls, cuse_client.py, nested powershell -Command, and v2 subcommands (P0-3)', () => {
@@ -127,13 +128,13 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       detectCuseInvocation('PowerShell', {
         CommandLine: '"C:\\Users\\alice\\.agenteam\\skills\\cuse\\scripts\\cuse.exe" observe --session s.json',
       }),
-    ).toEqual({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('pwsh', {
         command: 'cuse.exe act --session s.json --file plan.json',
       }),
-    ).toEqual({ subcommand: 'act', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'act', isCapture: false, prePhase: 'acting' });
 
     // 2. PowerShell variable assignment followed by `& $var <subcommand>`
     expect(
@@ -141,45 +142,45 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
         CommandLine:
           '$cuse = "C:\\Users\\alice\\.agenteam\\skills\\cuse\\scripts\\cuse.exe"; & $cuse read-tree --session s.json',
       }),
-    ).toEqual({ subcommand: 'read-tree', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'read-tree', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: "$exe = 'cuse.exe'; & $exe session open hwnd:123 --mode foreground",
       }),
-    ).toEqual({ subcommand: 'session', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'session', isCapture: false, prePhase: 'acting' });
 
     // 3. Python cuse_client.py wrapper
     expect(
       detectCuseInvocation('PowerShell', {
         command: 'python "C:\\Users\\alice\\tools\\cuse_client.py" observe --window hwnd:1',
       }),
-    ).toEqual({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('Bash', {
         command: 'python3 ./cuse_client.py act --plan plan.json',
       }),
-    ).toEqual({ subcommand: 'act', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'act', isCapture: false, prePhase: 'acting' });
 
     // 4. Nested powershell -Command / -c invocation
     expect(
       detectCuseInvocation('Bash', {
         command: 'powershell -NoProfile -Command "& \'C:\\tools\\cuse.exe\' action-status --id 1"',
       }),
-    ).toEqual({ subcommand: 'action-status', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'action-status', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         command: 'pwsh -c "cuse.exe capture-status --id 2"',
       }),
-    ).toEqual({ subcommand: 'capture-status', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'capture-status', isCapture: false, prePhase: 'observing' });
 
     // 5. Additional observe subcommands (doctor, schema, readme)
     for (const sub of ['observe', 'read-tree', 'action-status', 'capture-status', 'doctor', 'schema', 'readme']) {
       expect(
         detectCuseInvocation('PowerShell', { command: `cuse.exe ${sub}` }),
-      ).toEqual({ subcommand: sub, isCapture: false, prePhase: 'observing' });
+      ).toMatchObject({ subcommand: sub, isCapture: false, prePhase: 'observing' });
     }
 
     // 6. Zero false positives on non-cuse variables or string literals
@@ -236,7 +237,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
         body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
       });
       return new Response(
-        JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+        JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
         { status: 200 },
       );
     });
@@ -255,7 +256,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     // Host reports emergencyStopped -> MUST fail closed (`blocked: true`).
     const fetchStopped = vi.fn(async () =>
       new Response(
-        JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+        JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
         { status: 200 },
       ),
     );
@@ -312,7 +313,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     ],
     ["$x='cuse.exe'; & $x observe; $x='other.exe'; & $x act", 'observe', 'observing'],
   ])('reports only the highest priority safe activity for %s', (command, subcommand, prePhase) => {
-    expect(detectCuseInvocation('PowerShell', { command })).toEqual({
+    expect(detectCuseInvocation('PowerShell', { command })).toMatchObject({
       subcommand,
       prePhase,
       isCapture: prePhase === 'capture_start',
@@ -324,7 +325,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     const fetchCapture = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { phase: string };
       phases.push(body.phase);
-      return new Response(JSON.stringify({ ok: true, allowed: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }), { status: 200 });
     });
 
     await reportCusePostToolUse(
@@ -334,7 +335,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     );
     expect(phases).toEqual(['capture_end', 'idle']);
 
-    // Headless / unreachable host degrades silently without throwing or blocking.
+    // A configured but unreachable host must block.
     const fetchErr = vi.fn(async () => {
       throw new Error('ECONNREFUSED');
     });
@@ -343,14 +344,14 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       { command: 'cuse.exe windows' },
       { managementPort: '43123', fetchFn: fetchErr as unknown as typeof fetch, headers: {} },
     );
-    expect(degraded).toEqual({ detected: true, blocked: false, subcommand: 'windows' });
+    expect(degraded).toMatchObject({ detected: true, blocked: true, subcommand: 'windows' });
   });
 
   it('denies external permission_request fail-closed when host is emergency-stopped (P1-2)', async () => {
     const tracker = new ExternalCuseBridgeTracker();
     const fetchStopped = vi.fn(async () =>
       new Response(
-        JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+        JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
         { status: 200 },
       ),
     );
@@ -376,7 +377,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     const tracker = new ExternalCuseBridgeTracker();
     const fetchStopped = vi.fn(async () =>
       new Response(
-        JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+        JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
         { status: 200 },
       ),
     );
@@ -410,7 +411,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       }
       receivedPhases.push(body.phase);
       return new Response(
-        JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+        JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
         { status: 200 },
       );
     });
@@ -448,7 +449,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { phase: string };
       phases.push(body.phase);
       return new Response(
-        JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+        JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
         { status: 200 },
       );
     });
@@ -478,7 +479,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     // 2. Emergency-stopped path: tool_use_stop must trigger onBlocked turn interrupt
     const fetchStopped = vi.fn(async () =>
       new Response(
-        JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+        JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
         { status: 200 },
       ),
     );
@@ -511,7 +512,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
     let emergencyStopped = false;
     const fetchDynamic = vi.fn(async () =>
       new Response(
-        JSON.stringify({ ok: true, allowed: !emergencyStopped, emergencyStopped }),
+        JSON.stringify({ ok: true, generation: 1, allowed: !emergencyStopped, emergencyStopped }),
         { status: 200 },
       ),
     );
@@ -575,69 +576,69 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       detectCuseInvocation('PowerShell', {
         CommandLine: '$cuse="C:\\tools\\cuse.exe"; & $cuse click 10 20',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     // $env:CUSE and ${cuse} forms
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: '$env:CUSE = "cuse.exe"; & $env:CUSE observe --window hwnd:1',
       }),
-    ).toEqual({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: '${cuse} = "C:\\tools\\cuse.exe"; & ${cuse} screenshot',
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     // Outer PowerShell variable propagated into nested powershell -Command / -comm
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: '$cuse = "cuse.exe"; powershell -Command "& $cuse click 1 2"',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'powershell -NoProfile -comm "cuse.exe windows --json"',
       }),
-    ).toEqual({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'windows', isCapture: false, prePhase: 'observing' });
 
     // PowerShell backtick line continuation
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'cuse.exe --json `\r\n  click 10 20',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     // cmd /c, cmd.exe /c, bash -c, sh -c, Start-Process wrappers
     expect(
       detectCuseInvocation('Bash', { command: 'cmd /c cuse.exe click 10 20' }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', { command: 'cmd.exe /c "cuse.exe --json screenshot"' }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     expect(
       detectCuseInvocation('Bash', { command: 'bash -c "cuse.exe click 5 6"' }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('Bash', { command: "sh -c 'cuse.exe observe --session s.json'" }),
-    ).toEqual({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
+    ).toMatchObject({ subcommand: 'observe', isCapture: false, prePhase: 'observing' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -FilePath "C:\\tools\\cuse.exe" -ArgumentList "click 10 20"',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process cuse.exe -ArgumentList "--json screenshot"',
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     // Zero false positives on echo/git commit inside wrappers
     expect(
@@ -657,19 +658,19 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       detectCuseInvocation('PowerShell', {
         CommandLine: '$cuse="C:\\tools\\cuse.exe"; & "$cuse" click 10 20',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: '$cuse="cuse.exe"; Start-Process -FilePath "$cuse" -ArgumentList "click 10 20"',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: '$env:CUSE="cuse.exe"; $cuse="$env:CUSE"; & $cuse click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     // P1-1 false-positive guard: single-quoted literal or ordinary argument must NOT trigger
     expect(
@@ -688,63 +689,63 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       detectCuseInvocation('PowerShell', {
         CommandLine: "Start-Process -FilePath cuse.exe -ArgumentList 'click','10','20'",
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: "Start-Process -FilePath cuse.exe -ArgumentList @('click','--json')",
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -Wait cuse.exe -ArgumentList click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: "Start-Process -NoNewWindow -Wait cuse.exe -ArgumentList @('--json', 'screenshot')",
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     // P1-3: Unquoted multi-token powershell/pwsh -Command
     expect(
       detectCuseInvocation('Bash', {
         command: 'powershell -Command cuse.exe click 1 2',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'pwsh -Command cuse.exe screenshot',
       }),
-    ).toEqual({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
+    ).toMatchObject({ subcommand: 'screenshot', isCapture: true, prePhase: 'capture_start' });
 
     // R3 P1-1: Start-Process -Verbose / colon-valued switches (-Confirm:$false, -Wait:$false)
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -Verbose cuse.exe -ArgumentList click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -Confirm:$false cuse.exe -ArgumentList click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -Wait:$false cuse.exe -ArgumentList click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
 
     expect(
       detectCuseInvocation('PowerShell', {
         CommandLine: 'Start-Process -FilePath:cuse.exe -ArgumentList:click',
       }),
-    ).toEqual({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
+    ).toMatchObject({ subcommand: 'click', isCapture: false, prePhase: 'acting' });
   });
 
   it('keeps emergency stop fail-closed across subsequent 5xx/timeouts until host explicitly reports resumed (P1-3)', async () => {
@@ -753,7 +754,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       // 1. Host explicitly reports emergencyStopped=true
       const fetchStopped = vi.fn(async () =>
         new Response(
-          JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+          JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
           { status: 200 },
         ),
       );
@@ -788,7 +789,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       // 3. Host explicitly reports resumed (allowed: true, emergencyStopped: false) -> clears latch
       const fetchResumed = vi.fn(async () =>
         new Response(
-          JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+          JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
           { status: 200 },
         ),
       );
@@ -820,7 +821,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { phase: string };
       phases.push(body.phase);
       return new Response(
-        JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+        JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
         { status: 200 },
       );
     });
@@ -832,7 +833,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       { command: 'cuse.exe windows --json' },
       depsOk,
     );
-    expect(preObs).toEqual({ detected: true, blocked: false, subcommand: 'windows' });
+    expect(preObs).toMatchObject({ detected: true, blocked: false, subcommand: 'windows' });
     await coordinator.handlePostToolUseFailure(
       'tu-fail-1',
       'Bash',
@@ -869,7 +870,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { phase: string };
       stoppedPhases.push(body.phase);
       return new Response(
-        JSON.stringify({ ok: true, allowed: false, emergencyStopped: true }),
+        JSON.stringify({ ok: true, generation: 1, allowed: false, emergencyStopped: true }),
         { status: 200 },
       );
     });
@@ -915,7 +916,7 @@ describe('cuse-companion-bridge (ISS-038 Wave 1B-2)', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { phase: string };
       phases.push(body.phase);
       return new Response(
-        JSON.stringify({ ok: true, allowed: true, emergencyStopped: false }),
+        JSON.stringify({ ok: true, generation: 1, allowed: true, emergencyStopped: false }),
         { status: 200 },
       );
     });
@@ -993,7 +994,7 @@ describe('nested Cuse', () => {
       headers: {},
       fetchFn: (async (_url, init) => {
         bodies.push(String(init?.body));
-        return Response.json({ ok: true, allowed: true });
+        return Response.json({ ok: true, generation: 1, allowed: true, emergencyStopped: false });
       }) as typeof fetch,
     };
     const b = new BuiltinCuseHookCoordinator();
@@ -1034,7 +1035,7 @@ describe('nested scripts and cancellation', () => {
       "node --input-type=module --eval=\"spawn('cuse.exe',['click','SECRET'])\"",
       "python -X utf8 -c \"run(['scripts/cuse','click','SECRET'])\"",
     ]) {
-      expect(detectCuseInvocation('Bash', { command })).toEqual({
+      expect(detectCuseInvocation('Bash', { command })).toMatchObject({
         prePhase: 'acting',
         subcommand: 'click',
         isCapture: false,
@@ -1046,14 +1047,16 @@ describe('nested scripts and cancellation', () => {
     vi.useFakeTimers();
     try {
       const actions: string[] = [];
+      const onHeartbeatBlocked = vi.fn();
       const deps = {
+        onHeartbeatBlocked,
         managementPort: '43123',
         headers: {},
         heartbeatIntervalMs: 50,
         fetchFn: (async (_url, init) => {
           const { leaseAction } = JSON.parse(String(init?.body));
           actions.push(leaseAction);
-          return Response.json({ allowed: how !== 'stop' || leaseAction !== 'heartbeat' });
+          return Response.json({ generation: 1, emergencyStopped: false, allowed: how !== 'stop' || leaseAction !== 'heartbeat' });
         }) as typeof fetch,
       };
       const e = new ExternalCuseBridgeTracker();
@@ -1065,6 +1068,7 @@ describe('nested scripts and cancellation', () => {
         onBlocked: vi.fn(),
       });
       await vi.advanceTimersByTimeAsync(55);
+      expect(onHeartbeatBlocked).toHaveBeenCalledTimes(how === 'stop' ? 1 : 0);
       if (how === 'discard') e.discardToolUse('t');
       else if (how === 'clear') e.clear();
       else if (how === 'windDown') await e.windDownAndClear();
@@ -1077,4 +1081,101 @@ describe('nested scripts and cancellation', () => {
       vi.useRealTimers();
     }
   });
+});
+
+describe('desktop risk independent of companion phase', () => {
+  it.each([
+    ['window focus && cuse act && cuse screenshot', 'explicit_foreground'],
+    ['session open --mode foreground', 'explicit_foreground'],
+    ['batch && cuse screenshot', 'explicit_foreground'],
+    ['window close', 'explicit_foreground'],
+    ['open', 'explicit_foreground'], ['launch', 'explicit_foreground'],
+    ['focus', 'explicit_foreground'], ['activate', 'explicit_foreground'],
+    ['window mystery', 'unverified_background'], ['bind', 'unverified_background'],
+    ['session open --mode strange', 'unverified_background'],
+    ['observe --no-image --compact', 'none'], ['act', 'none'],
+    ['read-tree', 'none'], ['session open', 'none'], ['bind hwnd:123', 'none'],
+  ])('%s', (command, foregroundRisk) => {
+    expect(detectCuseInvocation('Shell', { command: 'cuse ' + command })).toMatchObject({
+      foregroundRisk, requiresExplicitForegroundConfirm: foregroundRisk !== 'none',
+      isLegacyBatch: command.startsWith('batch'),
+    });
+  });
+  it('checks structured verbs', () => {
+    expect(detectCuseInvocation('mcp__computer-use__window', { action: 'focus' }))
+      .toMatchObject({ foregroundRisk: 'explicit_foreground' });
+    expect(detectCuseInvocation('mcp__cuse__session', { verb: 'open', mode: 'background' }))
+      .toMatchObject({ foregroundRisk: 'none' });
+  });
+});
+
+it.each([true, false])('does not acquire before approval, start first=%s', async startFirst => {
+  const methods: string[] = [];
+  const tracker = new ExternalCuseBridgeTracker();
+  const params = {
+    toolName: 'Bash', toolInput: { command: 'cuse window focus' }, toolUseId: 'fg',
+    deps: { managementPort: '1', headers: {}, fetchFn: (async (_, init) => {
+      methods.push((init?.method ?? '') + ' ' + new URL(String(_)).pathname);
+      return Response.json({ ok: true, generation: 1, emergencyStopped: false });
+    }) as typeof fetch },
+    onBlocked: vi.fn(),
+  };
+  const start = () => tracker.handleToolUseStart(params);
+  if (startFirst) await start();
+  expect(await readCuseGeneration(params.deps)).toBe(1);
+  if (!startFirst) await start();
+  expect(methods).toEqual(['GET /api/desktop-control/status', 'GET /api/desktop-control/status']);
+  expect(tracker.activeToolCount).toBe(0);
+});
+
+it.each([{}, { ok: false }, { allowed: true }, { ok: true, generation: 1 }])('rejects malformed host %j', async data => {
+  const deps = { managementPort: '1', headers: {}, fetchFn: async () => Response.json(data) };
+  expect(await readCuseGeneration(deps)).toBeNull();
+  for (const command of ['cuse observe', 'cuse bind hwnd:123', 'python -c "print(\'cuse\')"']) {
+    expect((await reportCusePreToolUse('Bash', { command }, deps)).blocked).toBe(true);
+  }
+});
+
+it('invalidates a grant across stop/resume', async () => {
+  const deps = { managementPort: '1', headers: {}, preApprovalGeneration: 1,
+    fetchFn: async () => Response.json({ allowed: true, generation: 2, emergencyStopped: false }) };
+  expect((await reportCusePreToolUse('Bash', { command: 'cuse batch' }, deps)).blocked).toBe(true);
+});
+
+it.each([
+  'powershell -Command "cuse batch; cuse screenshot"',
+  'bash -c "cuse batch && cuse act"',
+  'cmd /c "cuse batch && cuse observe"',
+  'Start-Process cuse.exe -ArgumentList "batch"',
+  'pwsh -EncodedCommand ' + Buffer.from('cuse batch; cuse screenshot', 'utf16le').toString('base64'),
+  'python -c "run([\'cuse\',\'act\']); run([\'cuse\',\'batch\'])"',
+  "python - <<'PY'\nrun(['cuse', 'batch'])\nPY",
+])('aggregates nested batch in %s', command => {
+  expect(detectCuseInvocation('Bash', { command })).toMatchObject({
+    foregroundRisk: 'explicit_foreground', isLegacyBatch: true,
+  });
+});
+
+it.each(['cursor', 'displays', 'session stop', 'session close', 'session start --mode background'])(
+  'admits known background %s', command => {
+    expect(detectCuseInvocation('Bash', { command: 'cuse ' + command })?.foregroundRisk).toBe('none');
+  },
+);
+
+it('does not infer safety for MCP session restore or a malformed mode', () => {
+  for (const extra of [{ allow_restore: true }, { mode: ['background'] }, { mode: null }]) {
+    expect(detectCuseInvocation('mcp__cuse__session', { action: 'open', ...extra })?.foregroundRisk)
+      .toBe('unverified_background');
+  }
+});
+
+it('blocks every configured host with missing fetch', async () => {
+  vi.stubGlobal('fetch', undefined);
+  try {
+    const deps = { managementPort: '43123' };
+    expect(await readCuseGeneration(deps)).toBeNull();
+    expect((await reportCusePreToolUse('Bash', { command: 'cuse observe' }, deps)).blocked).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

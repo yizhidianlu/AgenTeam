@@ -8122,6 +8122,62 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each(['allow_once', 'deny', 'stale', 'turn-ended'] as const)('cuse single confirmation %s', async decision => {
+    const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'codex' });
+    await harness.engine.sendDesktopMessage(desktopRequest('cuse-session', join(harness.home, 'workspace'), 'cuse'));
+    await waitFor(() => harness.runtime.sentMessages.length === 1, 'desktop turn');
+    const deliver = vi.fn(async () => undefined);
+    Object.assign(harness.runtime, { respondPermissionOption: deliver });
+    const fallback = vi.spyOn(harness.runtime, 'respondPermission').mockResolvedValue(undefined);
+    const methods: string[] = [];
+    vi.stubEnv('AGENTEAM_MANAGEMENT_PORT', '43123');
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      methods.push(init.method ?? '');
+      if (decision === 'turn-ended' && methods.length === 2) {
+        const { resetExternalTurnLifecycleState } = await import('./external-session/turn-lifecycle');
+        resetExternalTurnLifecycleState();
+      }
+      return Response.json({ ok: true, emergencyStopped: false, allowed: true,
+        generation: decision === 'stale' && init.method === 'POST' ? 2 : 1 });
+    });
+    try {
+      const id = 'cuse-req';
+      harness.runtime.emitForTest({ kind: 'permission_request', requestId: id, toolUseId: 'fg', toolName: 'Bash',
+        input: { command: 'cuse window focus' }, suggestions: ['rule'], permissionOptions: [
+          { optionId: 'once', kind: 'allow_once', name: 'Once' },
+          { optionId: 'always', kind: 'allow_always', name: 'Always' },
+          { optionId: 'no', kind: 'reject_once', name: 'No' },
+        ] });
+      await waitFor(() => harness.engine.getStreamReplaySnapshot().pendingInteractiveRequests.length === 1, 'cuse card');
+      expect(methods).toEqual(['GET']);
+      const card = harness.engine.getStreamReplaySnapshot().pendingInteractiveRequests[0];
+      expect(card.data).toMatchObject({ defaultToNo: true, suppressAlwaysAllowRule: true,
+        permissionOptions: [{ optionId: 'once' }, { optionId: 'no' }] });
+      const { respondExternalPermission: respond } = await import('./external-session');
+      expect(await respond(id, 'always_allow')).toBe(false);
+      expect(await respond(id, 'allow_once', undefined, 'always')).toBe(false);
+      expect(await respond(id, 'allow_once', undefined, 'no')).toBe(false);
+      expect(await respond(id, 'deny', undefined, 'once')).toBe(false);
+      const send = () => decision === 'deny' ? respond(id, 'deny', undefined, 'no')
+        : respond(id, 'allow_once', undefined, 'once');
+      const results = await Promise.all([send(), send()]);
+      if (decision === 'turn-ended') {
+        expect(results).toEqual([false, false]);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(fallback).not.toHaveBeenCalled();
+        expect(methods).toEqual(['GET', 'POST', 'POST']);
+        return;
+      }
+      expect(results).toEqual([true, false]);
+      expect(deliver).toHaveBeenCalledTimes(decision === 'stale' ? 0 : 1);
+      if (decision === 'stale') expect(fallback.mock.calls[0][2]).toBe('deny');
+      expect(methods.slice(0, 2)).toEqual(decision === 'deny' ? ['GET'] : ['GET', 'POST']);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('preserves permission pending state when runtime delivery fails', async () => {
     const harness = await createHarness([
       {
@@ -10876,6 +10932,34 @@ describe('Antigravity slash command & skill execution (#140)', () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'SKILL.md'), content, 'utf8');
   }
+
+  it.each((['antigravity', 'codex', 'claude-code'] as const).flatMap(runtimeType =>
+    [true, false].map(disabled => ({ runtimeType, disabled })),
+  ))('cuse admission on actual $runtimeType launch disabled=$disabled', async ({ runtimeType, disabled }) => {
+      const harness = await createHarness([{ kind: 'success', text: 'ok' }], { runtimeType });
+      const workspacePath = join(harness.home, 'workspace');
+      mkdirSync(workspacePath, { recursive: true });
+      writeGlobalSkill(harness.home, 'cuse', '---\nname: cuse\ndescription: Desktop test marker\n---\n');
+      writeFileSync(join(harness.home, '.agenteam', 'config.json'), JSON.stringify({
+        agents: [{ id: 'agent-test', path: workspacePath, capabilitySelection: {
+          version: 1, disabled: { skills: disabled ? ['global:skill:cuse'] : [], commands: [] },
+        } }],
+      }));
+      writeFileSync(join(harness.home, '.agenteam', 'projects.json'), JSON.stringify([
+        { id: 'project-test', path: workspacePath, agentId: 'agent-test' },
+      ]));
+      const start = vi.spyOn(harness.runtime, 'startSession');
+      const receipt = await harness.engine.sendDesktopMessage({
+        ...desktopRequest('cuse-test-' + disabled, workspacePath, 'probe'),
+        model: runtimeType === 'antigravity' ? 'gemini-4-neon' : runtimeType === 'claude-code' ? 'sonnet' : 'gpt-5-codex',
+        permissionMode: getMaxPermissionForRuntime(runtimeType),
+      });
+      await expect(receipt.dispatchAcceptance).resolves.toMatchObject({ accepted: true });
+      await harness.engine.waitIdle(2000, 10);
+      const prompt = start.mock.calls[0]?.[0].systemPromptAppend;
+      expect(prompt?.includes('<agenteam-desktop-control>')).toBe(!disabled);
+      if (runtimeType === 'antigravity') expect(prompt?.includes('Desktop test marker')).toBe(!disabled);
+  });
 
   it('expands project/global custom commands with $ARGUMENTS and trailing Arguments fallback', async () => {
     const harness = await createHarness(
