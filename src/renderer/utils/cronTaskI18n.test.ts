@@ -71,7 +71,11 @@ it('removes paths, UUID, cron and boilerplate without leaving spaces', () => {
   expect(resolveCronDisplayTitle({prompt:'请严格按以下步骤执行：1. 对比 workspace/a 12345678-abcd-1234-1234-123456789abc 0 9 * * * 指定文档 。后文'})).toBe('对比 指定文档');
 });
 it('formats days in English', () => {
-  expect(formatCronCountdown(new Date(86400000).toISOString(), 0, i18n.getFixedT('en-US','task'))).toBe('In 1 day');
+  const en = i18n.getFixedT('en-US', 'task');
+  const countdown = (hours: number) => formatCronCountdown(new Date(hours * 3600000).toISOString(), 0, en);
+  expect(countdown(24)).toBe('In 1 day');
+  expect(countdown(25)).toBe('In 1 day 1 hour');
+  expect(countdown(189)).toBe('In 7 days 21 hours');
 });
 it('omits seconds for a one-shot schedule', () => {
   expect(formatCronScheduleForStatusBar({kind:'at',at:'2035-01-08T17:00:00'}, 5, t, 'zh-CN')).toBe('2035年1月8日 17:00 单次');
