@@ -54,6 +54,7 @@ mod model_catalog_cache;
 pub mod local_http;
 pub mod local_inference;
 pub mod logger;
+mod lock_watchdog;
 #[cfg(target_os = "macos")]
 mod macos_arrow_filter;
 #[cfg(target_os = "macos")]
@@ -1268,6 +1269,7 @@ pub fn run() {
             wake_lock::cmd_set_force_wake_lock,
         ]))
         .setup(move |app| {
+            lock_watchdog::start(app.handle());
             device_link::commands::install(app);
             egress_shell::monitor(app.handle().clone(), restriction_access, boot_restriction);
             // Initialize logging before acquire_lock() and cleanup_stale_sidecars()

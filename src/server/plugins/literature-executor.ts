@@ -13,8 +13,8 @@
  * - Scrubs all configured API keys/tokens from error messages and diagnostics.
  */
 
-import { getGlobalLiteratureBrowserManager, type LiteratureBrowserEngineManager } from './literature-browser';
-import { resolveInstitutionAccessPlan } from './literature-institution';
+import { type LiteratureBrowserEngineManager } from './literature-browser';
+
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -1482,32 +1482,35 @@ export function createProductionLiteratureItemExecutor(
       );
     }
 
-    if (oaUrls.length === 0 && meta.doi && sourcesPlan.unpaywallEnabled && isValidLiteratureContactEmail(config.email)) {
-      try {
-        const upwResp = await safeExternalFetch(
-          `https://api.unpaywall.org/v2/${encodeURIComponent(meta.doi)}?email=${encodeURIComponent(config.email!.trim())}`,
-          { 'User-Agent': userAgent, Accept: 'application/json' },
-        );
-        if (upwResp.ok) {
-          const data = (await upwResp.json()) as {
-            best_oa_location?: { url_for_pdf?: string | null };
-            oa_locations?: Array<{ url_for_pdf?: string | null }>;
-          };
-          pushOaUrl(data.best_oa_location?.url_for_pdf, 'Unpaywall OA');
-          for (const loc of data.oa_locations ?? []) {
-            pushOaUrl(loc.url_for_pdf, 'Unpaywall OA');
+    let queriedFallback = false;
+    for (let index = 0; !localPdfPath; index++) {
+      if (index === oaUrls.length && !queriedFallback && meta.doi && sourcesPlan.unpaywallEnabled && isValidLiteratureContactEmail(config.email)) {
+        try {
+          queriedFallback = true;
+          const upwResp = await safeExternalFetch(
+            `https://api.unpaywall.org/v2/${encodeURIComponent(meta.doi)}?email=${encodeURIComponent(config.email!.trim())}`,
+            { 'User-Agent': userAgent, Accept: 'application/json' },
+          );
+          if (upwResp.ok) {
+            const data = (await upwResp.json()) as {
+              best_oa_location?: { url_for_pdf?: string | null };
+              oa_locations?: Array<{ url_for_pdf?: string | null }>;
+            };
+            pushOaUrl(data.best_oa_location?.url_for_pdf, 'Unpaywall OA');
+            for (const loc of data.oa_locations ?? []) {
+              pushOaUrl(loc.url_for_pdf, 'Unpaywall OA');
+            }
+          }
+        } catch (err) {
+          if (isNetworkLikeError(err)) {
+            sawNetworkError = true;
+            lastNetworkError = err;
           }
         }
-      } catch (err) {
-        if (isNetworkLikeError(err)) {
-          sawNetworkError = true;
-          lastNetworkError = err;
-        }
       }
-    }
 
-    for (const candidate of oaUrls) {
-      if (localPdfPath) break;
+      const candidate = oaUrls[index];
+      if (!candidate) break;
       try {
         const resp = await safeExternalFetch(candidate.url, {
           'User-Agent': userAgent,
@@ -1527,10 +1530,15 @@ export function createProductionLiteratureItemExecutor(
             ...pickMetadataFields(meta),
           };
         }
-        if (resp.status === 401 || resp.status === 403) {
+        if (resp.status === 401 || resp.status === 403 || resp.status === 503 ||
+            resp.headers.get('content-type')?.includes('text/html')) {
           lastHttpStatus = resp.status;
           const errBuf = await readResponseBytesLimited(resp, MAX_PROBE_BYTES);
           lastResponseText = (errBuf ? errBuf.toString('utf8') : '').slice(0, 2000);
+          if (/cloudflare|turnstile|cf-chl-|captcha/i.test(lastResponseText)) return {
+            ...pickMetadataFields(meta), status:'login_needed', failureCode:'challenge_required',
+            accessState:'CHALLENGE_REQUIRED', challengeUrl:candidate.url,
+          };
           continue;
         }
         if (!resp.ok) {
@@ -1717,54 +1725,7 @@ export function createProductionLiteratureItemExecutor(
       }
     }
 
-    // Step 3.5. A custom transport must opt into browser I/O independently.
-    if (!localPdfPath && !localMdPath && (meta.doi || meta.landingUrl) && (!usesCustomFetch || options?.browserManager)) {
-      const plan = resolveInstitutionAccessPlan(meta, config);
-      const manager = options?.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
-      for (const candidate of plan.candidates) {
-        if (!candidate.requiresVisibleBrowser || candidate.channel === 'library_portal' || candidate.channel === 'webvpn_portal') continue;
-        const result = await manager.captureInstitutionPdf({
-          schoolId: schoolEntityId,
-          preferredEngine: config.preferredBrowserEngine,
-          persistence: config.institution?.sessionPersistence ?? 'shared',
-          batchSessionId: job.jobId,
-          stagingDir: job.papersDir,
-          expected: meta,
-          url: candidate.url,
-          requiresHumanClick: candidate.requiresHumanClick || !plan.adapter.capabilities.automatedDownload ||
-            (job.items.length > 1 && !plan.adapter.capabilities.bulkDownload),
-          timeoutMs: options?.timeoutMs,
-        }).catch(() => undefined);
-        if (!result || result.reason === 'navigation_failed') continue;
-        const { accessState, challengeUrl, loginUrl } = result;
-        if (result.buffer) {
-          const handled = handleDownloadedPdf(result.buffer, 200, 'application/pdf', {
-            tier: 'institution_access', name: plan.adapter.platformName,
-          });
-          if (handled.kind === 'mismatch') return handled.outcome;
-          if (handled.kind === 'accepted') break;
-        }
-        const metadata = { ...pickMetadataFields(meta), accessState };
-        if (accessState === 'AUTH_REQUIRED' || accessState === 'AUTH_EXPIRED' || accessState === 'CHALLENGE_REQUIRED') {
-          return { ...metadata, status: 'login_needed', failureCode: 'institution_login_needed', challengeUrl, loginUrl };
-        }
-        if (accessState === 'NOT_ENTITLED' || accessState === 'READ_ONLY') {
-          sqliteStore?.recordNegativeCache({
-            recordKey: negRecordKey, entitlementScope: negScope, institutionIdentity: schoolEntityId,
-            authEpoch: currentAuthEpoch, accessState,
-          });
-          return { ...metadata, status: 'failed', failureCode: 'institution_not_subscribed' };
-        }
-        if (accessState === 'RATE_LIMITED') {
-          return { ...metadata, status: 'rate_limited', failureCode: 'publisher_rate_limited' };
-        }
-        return {
-          ...metadata, status: 'failed', failureMessage: result.reason ?? 'verification_failed',
-          ...(result.reason === 'pdf_invalid' ? { failureCode: 'content_mismatch' as const } : {}),
-        };
-      }
-    }
-
+    // Institution credentials never authorize unattended downloads.
     // Step 4: Optional supplements & arXiv e-print source archival, then persist to ledger
     if (localPdfPath || localMdPath) {
       const archivedSupplements: LiteratureSupplementRecord[] = [
@@ -1952,15 +1913,13 @@ export function createProductionLiteratureItemExecutor(
       institutionLoggedIn: false,
     });
 
-    // Bare HTTP failures cannot establish entitlement in an authenticated browser.
-    if (classified.code === 'institution_login_needed') {
-      return {
-        status: 'login_needed',
-        failureCode: classified.code,
-        failureMessage: scrub(classified.message),
-        ...pickMetadataFields(meta),
-      };
-    }
+    const manual = (failureCode: 'challenge_required' | 'link_unavailable' | 'institution_manual_required' | 'capture_timeout') =>
+      ({...pickMetadataFields(meta),status:'login_needed' as const,failureCode});
+    if (/cloudflare|turnstile|cf-chl-|captcha/i.test(lastResponseText ?? ''))
+      return {...manual('challenge_required'), accessState:'CHALLENGE_REQUIRED' as const, challengeUrl:meta.landingUrl};
+    if (lastHttpStatus === 404 || lastHttpStatus === 410) return manual('link_unavailable');
+    if (lastHttpStatus === 408 || lastHttpStatus === 504) return manual('capture_timeout');
+    if (!sawNetworkError && (hasInstitutionConfig || classified.code === 'institution_login_needed')) return manual('institution_manual_required');
 
     return {
       status: 'failed',

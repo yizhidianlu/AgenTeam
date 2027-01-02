@@ -380,6 +380,12 @@ it('routes disambiguation and excludes other workspaces', async () => {
     expect(api.resolveLiteratureDisambiguation).toHaveBeenCalledWith('j', 'a', 'none'),
   );
 });
+it('shows a CLI subdirectory job and excludes a different root', async () => {
+  jobs({sessionId:undefined, workspaceRoot:props.workspace, workspaceDir:props.workspace+'/sub'},
+    {jobId:'other',sessionId:undefined, workspaceRoot:'D:/private'});
+  render(<LiteratureHost {...props}><LiteratureCards /></LiteratureHost>);
+  expect(await screen.findAllByTestId('literature-batch-card')).toHaveLength(1);
+});
 it('shows only a jump for a waiting job from another session', async () => {
   jobs({ sessionId: 'another' });
   render(

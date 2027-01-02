@@ -3661,6 +3661,132 @@ describe('TabProvider question receipts and Task history ownership', () => {
     const view = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
     return { get: () => value!, ...view };
   }
+  async function orderHarness(existing = true) {
+    const sessionId = 'order-test';
+    const requests: { id: string; resolve: (value: Response) => void; reject: (reason: Error) => void }[] = [];
+    tauriHarness.proxyFetch.mockImplementation((url: unknown, init?: RequestInit) => {
+      if (!String(url).endsWith('/chat/send')) return Promise.resolve(new Response('{"success":true}'));
+      const id = JSON.parse(String(init?.body)).clientRequestId;
+      return new Promise<Response>((resolve, reject) => requests.push({ id, resolve, reject }));
+    });
+    const { get } = capture();
+    await waitFor(() => expect(sseHarness.state.connected).toBe(true));
+    await act(async () => { await get().adoptMigratedSession(sessionId, { sidecarAlreadyMigrated: true }); });
+    emit('chat:init', { sessionId, transcriptFormat: 2, sessionState: 'idle', queuedMessages: [] });
+    function echo(id: string, clientRequestId?: string, role = 'user') {
+      emit('chat:transcript-operation', { sessionId, operation: { kind: 'message-create', message: {
+        id, role, content: id, timestamp: new Date(0).toISOString(), metadata: { source: 'desktop', clientRequestId },
+      } } });
+    }
+    if (existing) echo('H');
+    async function start(text: string) {
+      const index = requests.length;
+      let sending!: Promise<boolean>;
+      act(() => { sending = get().sendMessage(text); });
+      await waitFor(() => expect(requests.length).toBe(index + 1));
+      const req = requests[index];
+      return {
+        echo: () => echo(text, req.id),
+        cancel: (withId: boolean) => emit('queue:cancelled', { sessionId, queueId: 'q-' + text,
+          reason: 'preparation_failed', recoverableInput: { text, clientRequestId: withId ? req.id : undefined } }),
+        finish: (state: 'ok' | 'queue' | 'reject' | 'network') => act(async () => {
+          if (state === 'network') req.reject(new Error('offline'));
+          else req.resolve(new Response(JSON.stringify({ success: state !== 'reject',
+            queued: state === 'queue', queueId: 'q-' + text })));
+          await sending;
+        }),
+      };
+    }
+    return { get, start, echo, contents: () => get().messages.map(row => row.content) };
+  }
+
+  it.each([false, true])('send order preserves two failures before success with history=%s', async existing => {
+    const { start, contents, echo, get } = await orderHarness(existing);
+    await (await start('A')).finish('reject');
+    await (await start('B')).finish('network');
+    const c = await start('C');
+    c.echo();
+    await c.finish('ok');
+    const expected = [...(existing ? ['H'] : []), 'A', 'B', 'C'];
+    emit('chat:init', { sessionId: 'order-test', transcriptFormat: 2, sessionState: 'running' });
+    expect.soft(contents()).toEqual(expected);
+    echo('reply', undefined, 'assistant');
+    emit('chat:message-stopped', {});
+    expect(contents()).toEqual([...expected, 'reply']);
+    const failed = get().messages.find(row => row.content === 'B')!;
+    act(() => get().deleteFailedMessage?.(failed.id));
+    expect(contents()).toEqual([...expected.filter(id => id !== 'B'), 'reply']);
+  });
+
+  it('fix2 keeps a queue-only cancellation through unrelated untagged history updates', async () => {
+    const { start, get, echo, contents } = await orderHarness();
+    const a = await start('A');
+    a.cancel(false);
+    expect(get().messages.find(row => row.id === 'q-A')?.deliveryStatus).toBe('failed');
+    echo('other');
+    await a.finish('queue');
+    expect(contents()).toEqual(['H', 'A', 'other']);
+    expect(get().messages[1]).toMatchObject({ id: 'q-A', deliveryStatus: 'failed', localSendOrder: 1 });
+    act(() => get().deleteFailedMessage?.('q-A'));
+    expect(contents()).toEqual(['H', 'other']);
+  });
+
+  it.each(['client', 'queue', 'early'])('send order restores delayed queue failure via %s', async kind => {
+    const { start, contents, get } = await orderHarness();
+    const a = await start('A');
+    const sent = get().messages.at(-1)!.timestamp;
+    if (kind !== 'early') await a.finish('queue');
+    const c = await start('C');
+    c.echo();
+    await c.finish('ok');
+    a.cancel(kind === 'client');
+    if (kind === 'early') await a.finish('queue');
+    expect(contents()).toEqual(['H', 'A', 'C']);
+    expect(get().messages[1]).toMatchObject({ deliveryStatus: 'failed', timestamp: sent,
+      localSendOrder: 1, localAnchorAfterMessageId: 'H' });
+  });
+
+  it.each(['reverse', 'adopt', 'retract'])('send order handles %s completion', async mode => {
+    const { start, contents, get } = await orderHarness();
+    const a = await start('A');
+    const b = await start('B');
+    if (mode !== 'reverse') a.echo();
+    await b.finish('reject');
+    await a.finish(mode === 'reverse' ? 'network' : 'ok');
+    const c = await start('C');
+    c.echo();
+    await c.finish('ok');
+    if (mode === 'retract') emit('chat:messages-retracted', { messageIds: ['A'], cause: 'dispatch_failed' });
+    expect(contents()).toEqual(['H', 'A', 'B', 'C']);
+    expect(get().messages[1].deliveryStatus).toBe(mode === 'adopt' ? undefined : 'failed');
+  });
+
+  it('send order keeps a retracted page head after visible prepends', async () => {
+    const sessionId = 'page-order';
+    let tab!: ReturnType<typeof useTabState>;
+    function PagingProbe() {
+      const value = useTabState();
+      useEffect(() => { tab = value; }, [value]);
+      return <Probe />;
+    }
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => {
+      const older = url.includes('&before=');
+      return new Response(JSON.stringify({ success: true, session: { id: sessionId, transcriptFormat: 2,
+        runtime: 'builtin', title: 'History', agentDir: '/tmp/workspace', snapshotRevision: 10,
+        messages: (older ? ['old'] : ['A', 'C']).map(id => ({ id, role: 'user', content: id,
+          metadata: { source: 'desktop', clientRequestId: id }, timestamp: new Date(0).toISOString() })),
+        hasMoreBefore: !older } }));
+    });
+    render(<TabProvider tabId="page-order" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><PagingProbe /></TabProvider>);
+    await waitFor(() => expect(tab.hasMoreBefore).toBe(true));
+    const first = tab.firstItemIndex;
+    emit('chat:messages-retracted', { messageIds: ['A'], cause: 'dispatch_failed' });
+    await act(() => tab.loadOlderMessages());
+    expect(tab.firstItemIndex).toBe(first - 1);
+    expect(tab.messages.map(row => row.id)).toEqual(['old', 'A', 'C']);
+    expect(tab.messages[1].deliveryStatus).toBe('failed');
+  });
+
   it('keeps separate notification history rows for resumed task runs', async () => {
     const { get } = capture();
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());

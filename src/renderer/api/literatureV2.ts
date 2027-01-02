@@ -45,8 +45,8 @@ export async function fetchLiteratureLedger(
   return apiGetJson<LiteratureLedgerResponse>(`/api/plugins/literature/ledger?${qs.toString()}`);
 }
 
-export async function fetchLiteratureJobs(): Promise<LiteratureJobsListResponse> {
-  return apiGetJson<LiteratureJobsListResponse>('/api/plugins/literature/jobs');
+export async function fetchLiteratureJobs(workspace: string): Promise<LiteratureJobsListResponse> {
+  return apiGetJson<LiteratureJobsListResponse>('/api/plugins/literature/jobs?workspace=' + encodeURIComponent(workspace));
 }
 
 export async function createLiteratureJob(input: {

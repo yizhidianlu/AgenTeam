@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use std::path::Path;
 
 use super::*;
@@ -220,7 +221,7 @@ pub fn stop_all_sidecars(manager: &ManagedSidecarManager, reason: &str) -> Resul
     // Close ordinary request admission first, but keep exact generations in
     // manager authority while the Global Host checkpoints Browser identity.
     let preparation = manager
-        .lock()
+        .lock_at(site!("stop_all_sidecars"))
         .map_err(|error| {
             let error = error.to_string();
             ulog_error!(
@@ -237,7 +238,7 @@ pub fn stop_all_sidecars(manager: &ManagedSidecarManager, reason: &str) -> Resul
     // Only after the callback has settled do we revoke generation authority
     // and drop the retained process trees (the Windows hard-containment path).
     let retirement = manager
-        .lock()
+        .lock_at(site!("stop_all_sidecars"))
         .map_err(|error| error.to_string())?
         .stop_all();
     retirement.finish();
@@ -358,7 +359,7 @@ pub fn restore_global_sidecar_desired(
         }
     }
     let mut guard = manager
-        .lock()
+        .lock_at(site!("restore_global_sidecar_desired"))
         .map_err(|_| "sidecar manager lock poisoned".to_string())?;
     guard.request_global_sidecar_running(source);
     Ok(())

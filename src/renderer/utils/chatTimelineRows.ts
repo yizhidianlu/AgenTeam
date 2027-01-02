@@ -16,6 +16,7 @@ import {
 export function projectOptimisticUserMessages(
   history: readonly Message[],
   pending: readonly Message[],
+  localSendOrderByClientId?: ReadonlyMap<string, number>,
 ): Message[] {
   if (pending.length === 0) return history as Message[];
   const adopted = new Set<string>();
@@ -41,7 +42,57 @@ export function projectOptimisticUserMessages(
       ? { ...message, content: preview.content }
       : message;
   });
-  return [...rows, ...pending.filter(message => !adopted.has(message.metadata?.clientRequestId ?? ''))];
+  const slots = new Map<number, Message[]>();
+  const tail: Message[] = [];
+  const positions = new Map(rows.map((row, index) => [row.id, index]));
+  const finite = (n?: number) => n != null && Number.isFinite(n) ? n : Infinity;
+  for (const message of pending) {
+    if (adopted.has(message.metadata?.clientRequestId ?? '')) continue;
+    if (message.deliveryStatus !== 'failed') {
+      tail.push(message);
+      continue;
+    }
+    const after = positions.get(message.localAnchorAfterMessageId ?? '');
+    const before = positions.get(message.localAnchorBeforeMessageId ?? '');
+    let slot = rows.length;
+    if (after != null) slot = after + 1;
+    else if (before != null) slot = before;
+    else if (message.localAnchorAtConversationStart) slot = 0;
+    else {
+      const sent = finite(message.timestamp.getTime());
+      const later = rows.findIndex(row => Number.isFinite(row.timestamp.getTime()) && row.timestamp.getTime() > sent);
+      if (later >= 0) slot = later;
+    }
+
+    // An echo can arrive after another send captured the same predecessor.
+    const order = message.localSendOrder;
+    if (order != null && Number.isFinite(order)) {
+      let lower = 0;
+      let upper = rows.length;
+      rows.forEach((row, index) => {
+        const clientId = row.metadata?.clientRequestId;
+        const other = row.localSendOrder ?? (clientId ? localSendOrderByClientId?.get(clientId) : undefined);
+        if (other == null || !Number.isFinite(other)) return;
+        if (other < order) lower = index + 1;
+        if (other > order) upper = Math.min(upper, index);
+      });
+      slot = lower <= upper ? Math.min(Math.max(slot, lower), upper) : lower;
+    }
+    const group = slots.get(slot) ?? [];
+    group.push(message);
+    slots.set(slot, group);
+  }
+  if (!slots.size) return [...rows, ...tail];
+  const projected: Message[] = [];
+  for (let i = 0; i <= rows.length; i++) {
+    // Stable sort preserves pending order when both keys tie.
+    const group = slots.get(i);
+    if (group) projected.push(...group.sort((a, b) =>
+      finite(a.localSendOrder) - finite(b.localSendOrder) ||
+      finite(a.timestamp.getTime()) - finite(b.timestamp.getTime())));
+    if (i < rows.length) projected.push(rows[i]);
+  }
+  return projected.concat(tail);
 }
 
 type AssistantBlocks = Exclude<Message['content'], string>;

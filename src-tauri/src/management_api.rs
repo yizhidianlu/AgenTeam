@@ -2,6 +2,7 @@
 // Provides HTTP endpoints on localhost for cron task management
 // Only accessible from 127.0.0.1 (Bun Sidecar processes)
 
+use crate::lock_watchdog::{site, ManagerLock};
 use axum::{
     extract::Request,
     extract::{DefaultBodyLimit, Query},
@@ -320,7 +321,7 @@ async fn session_activity_handler(
     let (Some(token), Some(manager)) = (token, get_sidecar_state()) else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok": false})));
     };
-    let resolved = manager.lock().ok().and_then(|mut manager| {
+    let resolved = manager.lock_at(site!("session_activity_handler")).ok().and_then(|mut manager| {
         let session_id = manager.session_for_activity_token(&token)?;
         if let Some(version) = request.monotonic_version {
             let generation = manager.generation_for(&session_id)?;
@@ -456,7 +457,7 @@ async fn session_queued_work_handler(
         return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"ok": false})));
     };
     let workspace = get_sidecar_state()
-        .and_then(|manager| manager.lock().ok())
+        .and_then(|manager| manager.lock_at(site!("session_queued_work_handler")).ok())
         .and_then(|manager| manager.session_owners_and_workspace(&session_id))
         .map(|(_, ws)| ws.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -498,7 +499,7 @@ async fn session_runtime_process_handler(
     let Ok(pgid) = i32::try_from(request.pid) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false})));
     };
-    if let Ok(mut guard) = manager.lock() {
+    if let Ok(mut guard) = manager.lock_at(site!("session_runtime_process_handler")) {
         match request.action.as_str() {
             "register" => {
                 // Serialize with egress retirement under the manager lock:
@@ -567,7 +568,7 @@ fn usage_reporter_session(headers: &HeaderMap) -> Option<String> {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| uuid::Uuid::parse_str(value).ok())?;
     get_sidecar_state()?
-        .lock()
+        .lock_at(site!("usage_reporter_session"))
         .ok()?
         .session_for_activity_token(&token)
 }
@@ -1215,7 +1216,7 @@ async fn session_text_page_handler(
         }));
     };
     if matches!(request.projection, SessionReadProjection::Activity) {
-        let state = manager.lock().unwrap();
+        let state = manager.lock_at(site!("session_text_page_handler")).unwrap();
         if state
             .get_session_sidecar(&request.session_id)
             .is_some_and(|sidecar| sidecar.state == crate::sidecar::SidecarState::Starting)
@@ -1228,7 +1229,7 @@ async fn session_text_page_handler(
         // raced a generation replacement; retrying the captured URL would
         // only pin the stale owner for longer.
         let dispatch = match manager
-            .lock()
+            .lock_at(site!("session_text_page_handler"))
             .unwrap()
             .acquire_session_dispatch(&request.session_id)
         {
@@ -1523,7 +1524,7 @@ pub(crate) fn validate_current_sidecar_request(
         }));
     };
     let is_current = sidecars
-        .lock()
+        .lock_at(site!("validate_current_sidecar_request"))
         .map(|manager| manager.is_live_process(sidecar_id, generation))
         .map_err(|error| {
             serde_json::json!({
@@ -1684,7 +1685,7 @@ fn valid_mcp_request_id(value: &str) -> bool {
 
 fn sidecar_is_live(sidecar_id: &str, generation: u64) -> bool {
     get_sidecar_state()
-        .and_then(|sidecars| sidecars.lock().ok())
+        .and_then(|sidecars| sidecars.lock_at(site!("sidecar_is_live")).ok())
         .is_some_and(|manager| manager.is_live_process(sidecar_id, generation))
 }
 
@@ -2213,7 +2214,7 @@ async fn browser_session_adopt_handler(
             "error": "Sidecar manager is not initialized",
         }));
     };
-    let current_session_id = sidecars.lock().ok().and_then(|manager| {
+    let current_session_id = sidecars.lock_at(site!("browser_session_adopt_handler")).ok().and_then(|manager| {
         manager.validate_browser_product_session_projection(
             sidecar_id,
             source_generation,
@@ -2264,7 +2265,7 @@ async fn browser_capability_acquire_handler(
         }));
     };
     let resolved = sidecars
-        .lock()
+        .lock_at(site!("browser_capability_acquire_handler"))
         .map_err(|error| error.to_string())
         .ok()
         .and_then(|mut manager| {
@@ -2332,7 +2333,7 @@ fn verify_global_browser_capability(
         host_generation,
         |source_sidecar_id, source_generation| {
             sidecars
-                .lock()
+                .lock_at(site!("verify_global_browser_capability"))
                 .ok()
                 .and_then(|manager| {
                     manager.resolve_browser_capability_source(source_sidecar_id, source_generation)
@@ -5832,7 +5833,7 @@ async fn task_turn_authorize_handler(
             "error": "Sidecar manager is not initialized",
         }));
     };
-    let generation_is_current = match sidecars.lock() {
+    let generation_is_current = match sidecars.lock_at(site!("task_turn_authorize_handler")) {
         Ok(manager) => manager.is_live(session_id, generation),
         Err(error) => {
             return Json(serde_json::json!({
@@ -5904,7 +5905,7 @@ async fn task_turn_admitted_handler(
         );
     };
     let live = sidecars
-        .lock()
+        .lock_at(site!("task_turn_admitted_handler"))
         .map(|manager| manager.is_live(&req.session_id, generation))
         .unwrap_or(false);
     if !live {
@@ -5996,7 +5997,7 @@ async fn task_comment_handler(
         }));
     };
     let live = sidecars
-        .lock()
+        .lock_at(site!("task_comment_handler"))
         .map(|manager| manager.is_live(&req.session_id, generation))
         .unwrap_or(false);
     if !live {
@@ -7278,7 +7279,7 @@ async fn inbox_deliver_handler(
         .and_then(|sidecar_id| {
             let generation = request_sidecar_generation(&headers).ok()?;
             manager
-                .lock()
+                .lock_at(site!("inbox_deliver_handler"))
                 .ok()?
                 .resolve_session_process_source(sidecar_id, generation)
         });
@@ -7487,7 +7488,7 @@ async fn session_sync_config_handler(
         }));
     };
     let dispatch = match manager
-        .lock()
+        .lock_at(site!("session_sync_config_handler"))
         .unwrap()
         .acquire_session_dispatch(&request.session_id)
     {
@@ -7567,7 +7568,7 @@ async fn session_watch_handler(
     let caller = headers.get("x-agenteam-watch-sidecar").and_then(|v| v.to_str().ok())
         .and_then(|id| {
             let generation = request_sidecar_generation(&headers).ok()?;
-            let source = manager.lock().ok()?.resolve_session_process_source(id, generation)?;
+            let source = manager.lock_at(site!("session_watch_handler")).ok()?.resolve_session_process_source(id, generation)?;
             (source.product_session_id == watcher).then_some((generation, source.active_turn_id?))
         });
     if let Some((generation, turn)) = &caller {
@@ -7627,7 +7628,7 @@ fn resolve_speech_caller(
         }));
     };
     sidecars
-        .lock()
+        .lock_at(site!("resolve_speech_caller"))
         .map_err(|_| speech_error_value("SPEECH_MANAGER_UNAVAILABLE"))?
         .resolve_session_process_source(sidecar_id, generation)
         .ok_or_else(|| speech_error_value("SPEECH_SESSION_REQUIRED"))

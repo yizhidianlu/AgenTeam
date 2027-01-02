@@ -806,6 +806,20 @@ function isCurrentSessionGoal(
   return Boolean(goal);
 }
 
+function resolveErrorBannerTargetUserMessage(
+  messages: readonly Message[],
+  agentErrorUserMessageId?: string | null,
+): Message | null {
+  if (agentErrorUserMessageId != null) {
+    return messages.find(row => row.role === 'user' && row.id === agentErrorUserMessageId) ?? null;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const row = messages[i];
+    if (row.role === 'user' && !row.deliveryStatus && !row.id.startsWith('task-notification-')) return row;
+  }
+  return null;
+}
+
 export default function Chat({
   registerFileEditSubmitter,
   windowPresentation,
@@ -6881,8 +6895,8 @@ export default function Chat({
     conversationOperationPendingRef.current = true;
     const { messageId, content, attachments } = rewindTarget;
 
-    // 快照：保存当前 messages 以便后端失败时回滚
-    const snapshot = messagesRef.current.slice();
+    // TabProvider invokes the updater synchronously with history before local previews.
+    let snapshot: Message[];
     const composerSnapshot = {
       value: chatInputRef.current?.getCurrentValue() ?? '',
       context: chatInputRef.current?.getQueryContext(),
@@ -6900,6 +6914,7 @@ export default function Chat({
     pauseAutoScroll();
     setRewindTarget(null);
     setMessages((prev) => {
+      snapshot = prev.slice();
       const idx = prev.findIndex((m) => m.id === messageId);
       return idx >= 0 ? prev.slice(0, idx) : prev;
     });
@@ -7106,6 +7121,7 @@ export default function Chat({
       for (let i = aIdx - 1; i >= 0; i--) {
         if (
           msgs[i].role === 'user' &&
+          !msgs[i].deliveryStatus &&
           !msgs[i].id.startsWith('task-notification-')
         ) {
           userMsg = msgs[i];
@@ -7198,24 +7214,7 @@ export default function Chat({
     }
   }, [setAgentError]);
   const handleRetryLastUserMessage = useCallback(() => {
-    const msgs = messagesRef.current;
-    let userMsg: (typeof msgs)[number] | null = agentErrorUserMessageId
-      ? (msgs.find(
-          (message) =>
-            message.id === agentErrorUserMessageId && message.role === 'user',
-        ) ?? null)
-      : null;
-    if (!agentErrorUserMessageId) {
-      for (let i = msgs.length - 1; !userMsg && i >= 0; i--) {
-        if (
-          msgs[i].role === 'user' &&
-          !msgs[i].id.startsWith('task-notification-')
-        ) {
-          userMsg = msgs[i];
-          break;
-        }
-      }
-    }
+    const userMsg = resolveErrorBannerTargetUserMessage(messagesRef.current, agentErrorUserMessageId);
     if (!userMsg) return;
     if (userMsg.deliveryStatus === 'failed') {
       if (userMsg.deliveryUnconfirmed) setUnconfirmedRetry(userMsg);
@@ -7852,26 +7851,7 @@ export default function Chat({
               (() => {
                 // Find the last real user message — drives both the oversized-image
                 // rewind hint and the banner-level "重新发送" button (issue #183).
-                const msgs = messagesRef.current;
-                let lastUserMsg: (typeof msgs)[number] | null =
-                  agentErrorUserMessageId
-                    ? (msgs.find(
-                        (message) =>
-                          message.id === agentErrorUserMessageId &&
-                          message.role === 'user',
-                      ) ?? null)
-                    : null;
-                if (!agentErrorUserMessageId) {
-                  for (let i = msgs.length - 1; !lastUserMsg && i >= 0; i--) {
-                    if (
-                      msgs[i].role === 'user' &&
-                      !msgs[i].id.startsWith('task-notification-')
-                    ) {
-                      lastUserMsg = msgs[i];
-                      break;
-                    }
-                  }
-                }
+                const lastUserMsg = resolveErrorBannerTargetUserMessage(messagesRef.current, agentErrorUserMessageId);
                 const isAntigravityActiveForBanner =
                   currentRuntime === 'antigravity' ||
                   inPlaceActiveTarget?.providerId === ANTIGRAVITY_CLI_PROVIDER_ID;

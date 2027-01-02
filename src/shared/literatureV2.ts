@@ -38,6 +38,11 @@ export type LiteratureExitCode =
  */
 export type LiteratureFailureCode =
   | 'network_offline'
+  | 'workspace_unavailable'
+  | 'challenge_required'
+  | 'institution_manual_required'
+  | 'link_unavailable'
+  | 'capture_timeout'
   | 'institution_login_needed'
   | 'institution_not_subscribed'
   | 'publisher_rate_limited'
@@ -62,6 +67,16 @@ export function getLiteratureFailureDisplay(
         message: '网络没连上',
         suggestedActions: ['retry'],
       };
+    case 'workspace_unavailable':
+      return { code, message: '工作区不可用，请恢复工作目录并确认 papers 是普通目录后重试', suggestedActions: ['retry'] };
+    case 'challenge_required':
+      return {code, message:'请在普通浏览器完成验证并认领文件', suggestedActions:[]};
+    case 'institution_manual_required':
+      return {code, message:'请从学校门户逐篇下载并认领', suggestedActions:[]};
+    case 'link_unavailable':
+      return {code, message:'链接不可用，请认领本地文件', suggestedActions:[]};
+    case 'capture_timeout':
+      return {code, message:'等待下载超时，请认领本地文件', suggestedActions:[]};
     case 'institution_login_needed':
       return {
         code,
@@ -283,7 +298,12 @@ export interface LiteratureDisambiguationCandidate {
   landingUrl?: string;
 }
 
-export interface LiteratureJobItem {
+export interface LiteratureProgress {
+  phase?: 'searching' | 'downloading' | 'waiting_user' | 'completed' | 'failed';
+  recommendedAction?: 'open_browser_verify' | 'open_school_portal' | 'claim_local_pdf';
+}
+
+export interface LiteratureJobItem extends LiteratureProgress {
   itemId: string;
   rawQuery: string;
   doi?: string;
@@ -324,7 +344,12 @@ export type LiteratureJobStatus =
   | 'completed'
   | 'cancelled';
 
-export interface LiteratureJobRecord {
+export interface LiteratureJobRecord extends LiteratureProgress {
+  workspaceRoot?: string;
+  subpath?: string;
+  batchId?: string;
+  schoolId?: string;
+  failureCode?: LiteratureFailureCode;
   jobId: string;
   kind: LiteratureJobKind;
   origin: 'user_specified' | 'agent_selected';

@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::*;
 
 // ============= Legacy Compatibility Functions =============
@@ -34,7 +35,7 @@ pub fn get_sidecar_status(state: &ManagedSidecar) -> Result<SidecarStatus, Strin
 /// Legacy: Check if process is alive
 pub fn check_process_alive(state: &ManagedSidecar) -> Result<bool, String> {
     const LEGACY_TAB_ID: &str = "__legacy__";
-    let mut manager_guard = state.lock().map_err(|e| e.to_string())?;
+    let mut manager_guard = state.lock_at(site!("check_process_alive")).map_err(|e| e.to_string())?;
 
     if let Some(instance) = manager_guard.get_instance_mut(LEGACY_TAB_ID) {
         Ok(instance.is_running())
@@ -52,7 +53,7 @@ pub fn restart_sidecar<R: Runtime>(
 
     // Get current config
     let agent_dir = {
-        let manager_guard = state.lock().map_err(|e| e.to_string())?;
+        let manager_guard = state.lock_at(site!("restart_sidecar")).map_err(|e| e.to_string())?;
         manager_guard
             .get_instance(LEGACY_TAB_ID)
             .and_then(|i| i.agent_dir.clone())
@@ -78,7 +79,7 @@ pub fn ensure_sidecar_running<R: Runtime>(
     // Reusing a running legacy Global instance is still an admission: the
     // launcher may have been removed or replaced since this Sidecar was born.
     let running_port = {
-        let mut manager_guard = state.lock().map_err(|e| e.to_string())?;
+        let mut manager_guard = state.lock_at(site!("ensure_sidecar_running")).map_err(|e| e.to_string())?;
         if let Some(instance) = manager_guard.get_instance_mut(LEGACY_TAB_ID) {
             if instance.is_running() {
                 Some(instance.port)

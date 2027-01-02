@@ -73,6 +73,7 @@ import {
 import {
   getGlobalLiteratureJobQueue,
   LiteratureJobQueueService,
+  resolveJobScope, LiteratureInputError,
   type CreateLiteratureJobInput,
 } from './literature-queue';
 import {
@@ -809,7 +810,7 @@ export async function handleLiteratureRoutes(
 
   if (pathname === '/api/plugins/literature/institution/confirm-login' && request.method === 'POST') {
     try {
-      const body = await request.json() as { schoolId?: string; batchSessionId?: string };
+      const body = await request.json() as { schoolId?: string; batchSessionId?: string; workspaceRoot?: string; sessionId?: string; jobId?: string };
       const inst = readLiteratureConfigInternal(userDir, { secretVault: deps.secretVault }).config.institution;
       const schoolId = resolveStableSchoolEntityId(inst?.schoolId || inst?.schoolName);
       const persistence = inst?.sessionPersistence ?? 'shared';
@@ -818,11 +819,11 @@ export async function handleLiteratureRoutes(
           !await manager.confirmLogin(schoolId, persistence, body.batchSessionId)) {
         return json({ success: false, error: 'SESSION_NOT_READY' }, 409);
       }
-      const queue = getJobQueue();
-      if (persistence === 'ephemeral') {
-        if (body.batchSessionId) await queue.resumeJob(body.batchSessionId, { includeLoginNeeded: true, includeRateLimited: false });
-      } else {
-        await queue.notifyInstitutionLoginReady();
+      const jobId = body.jobId ?? body.batchSessionId;
+      if (jobId && body.workspaceRoot) {
+        await getJobQueue().notifyInstitutionLoginReady({
+          schoolId, jobId, sessionId: body.sessionId, workspaceRoot: resolveJobScope(body.workspaceRoot).workspaceRoot,
+        });
       }
       return json({ success: true });
     } catch (error) {
@@ -852,11 +853,8 @@ export async function handleLiteratureRoutes(
       );
       const mgr = deps.browserManager ?? getGlobalLiteratureBrowserManager(userDir);
       const persistence = body.persistence ?? internal.institution?.sessionPersistence ?? 'shared';
-      const waiting = getJobQueue().listJobs().find(({ job }) =>
-        (!body.batchSessionId || job.jobId === body.batchSessionId) && job.items.some(item => item.status === 'login_needed'));
-      const batchSessionId = persistence === 'ephemeral' ? body.batchSessionId || waiting?.job.jobId : undefined;
-      const pending = waiting?.job.items.find(item => item.status === 'login_needed');
-      const loginUrl = body.loginUrl || pending?.landingUrl || (pending?.doi ? 'https://doi.org/' + pending.doi : undefined);
+      const batchSessionId = persistence === 'ephemeral' ? body.batchSessionId : undefined;
+      const loginUrl = body.loginUrl;
       const validated = loginUrl ? await validateExternalBrowserUrlAsync(loginUrl) : undefined;
       const opened = await mgr.openVisibleContext({
         schoolId,
@@ -1089,7 +1087,13 @@ export async function handleLiteratureRoutes(
 
   // GET /api/plugins/literature/jobs
   if (pathname === '/api/plugins/literature/jobs' && request.method === 'GET') {
-    return json({ success: true, jobs: getJobQueue().listJobs() });
+    const workspace = url.searchParams.get('workspace');
+    try {
+      if (!workspace) return json({success:false,error:'请选择工作区'},400);
+      const root = resolveJobScope(workspace).workspaceRoot;
+      const jobs = getJobQueue().listJobs().filter(({job}) => (job.workspaceRoot ?? job.workspaceDir) === root);
+      return json({ success: true, jobs });
+    } catch { return json({ success:false, error:'工作区无效' },400); }
   }
 
   // POST /api/plugins/literature/jobs
@@ -1097,11 +1101,28 @@ export async function handleLiteratureRoutes(
     try {
       const body = (await request.json()) as CreateLiteratureJobInput;
       if (!body?.workspaceDir || !Array.isArray(body.items) || body.items.length === 0) {
-        return json({ success: false, error: 'workspaceDir and non-empty items are required' }, 400);
+        return json({ success: false, error: '请选择工作目录并至少提供一篇论文' }, 400);
       }
-      const created = await getJobQueue().createJob(body);
+      let root = body.workspaceRoot;
+      if (body.sessionId !== undefined && body.sessionId !== null) {
+        const {getSessionMetadata} = await import('../SessionStore');
+        const dir = typeof body.sessionId === 'string' && getSessionMetadata(body.sessionId)?.agentDir;
+        if (!dir || (root !== undefined && resolveJobScope(dir).workspaceRoot !== resolveJobScope(root).workspaceRoot))
+          throw new LiteratureInputError('会话与工作区不匹配');
+        root = dir;
+      } else if (!deps.userDir) {
+        const scope = resolveJobScope(body.workspaceDir, root);
+        const {loadProjects} = await import('../utils/admin-config');
+        if (!loadProjects().some(project => {
+          try { return resolveJobScope(project.path).workspaceRoot === scope.workspaceRoot; }
+          catch { return false; }
+        })) throw new LiteratureInputError('工作区尚未登记');
+      }
+      const created = await getJobQueue().createJob({...body,workspaceRoot:root});
       return json({ success: true, ...created }, 201);
     } catch (error) {
+      if (error instanceof LiteratureInputError) return json({success:false,index:error.index,error:error.message},400);
+      if (error instanceof SyntaxError) return json({success:false,error:'请求格式错误'},400);
       return json({ success: false, error: safeErrorMessage(error, userDir) }, 500);
     }
   }

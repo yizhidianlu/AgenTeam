@@ -119,7 +119,7 @@ function useHost(props: Props) {
     async function load() {
       const [ledger, list] = await Promise.all([
         api.fetchLiteratureLedger(workspace).catch(() => null),
-        api.fetchLiteratureJobs().catch(() => null),
+        api.fetchLiteratureJobs(workspace).catch(() => null),
       ]);
       if (stopped) return;
       const jobs = list?.success
@@ -127,8 +127,7 @@ function useHost(props: Props) {
             .map((s) => s.job)
             .filter(
               (j) =>
-                j.sessionId &&
-                normalize(j.workspaceDir) === normalize(workspace) &&
+                normalize(j.workspaceRoot ?? j.workspaceDir) === normalize(workspace) &&
                 j.status !== 'cancelled',
             )
         : undefined;
@@ -154,12 +153,13 @@ function useHost(props: Props) {
   const entries = current?.entries ?? [];
   const available = enabled || entries.length > 0;
   const jobs = current?.jobs ?? [];
-  const own = jobs.filter((j) => j.sessionId === session);
+  const own = [...jobs.filter((j) => j.sessionId === session),
+    ...jobs.filter((j) => !j.sessionId && (j.status === 'running' || j.status === 'waiting_user'))];
   const needs = (j: Job) =>
     j.requiresConfirmation ||
     j.items.some((i) => i.status === 'login_needed' || i.status === 'disambiguation_needed');
   const pending = own.find(needs) ?? jobs.find(needs);
-  const id = pending?.sessionId === session ? pending?.jobId : undefined;
+  const id = (!pending?.sessionId || pending.sessionId === session) ? pending?.jobId : undefined;
   useEffect(() => {
     const el = ref.current;
     if (!id || !el || typeof IntersectionObserver === 'undefined') return;
@@ -228,7 +228,7 @@ export function LiteraturePill() {
   const j = h?.pending;
   if (!h || !j) return null;
   const count = j.items.filter((i) => i.status === 'login_needed').length;
-  const local = j.sessionId === h.props.session;
+  const local = !j.sessionId || j.sessionId === h.props.session;
   return (
     <LiteratureFloatingPill
       className="pointer-events-auto absolute bottom-20 right-6 z-[45]"

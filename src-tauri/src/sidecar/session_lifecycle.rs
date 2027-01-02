@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::manager::{IdleTabHibernateAttempt, LingeringClaimOutcome, SessionOwnerRelease};
 use super::runtime_identity::{admit_runtime_identity, distribution_default_runtime_identity};
 use super::*;
@@ -30,18 +31,18 @@ pub(crate) async fn try_acquire_session_lifecycle(
 /// lock, then move the exact process into manager-owned recovery state.
 fn replace_session_sidecar_after_drain<'a>(
     manager: &'a ManagedSidecarManager,
-    mut manager_guard: std::sync::MutexGuard<'a, SidecarManager>,
+    mut manager_guard: crate::lock_watchdog::Guard<std::sync::MutexGuard<'a, SidecarManager>>,
     session_id: &str,
-) -> Result<std::sync::MutexGuard<'a, SidecarManager>, String> {
+) -> Result<crate::lock_watchdog::Guard<std::sync::MutexGuard<'a, SidecarManager>>, String> {
     let drain = manager_guard.prepare_session_sidecar_replacement(session_id);
     drop(manager_guard);
     if let Some(drain) = drain {
         drain.wait();
-        manager_guard = manager.lock().map_err(|error| error.to_string())?;
+        manager_guard = manager.lock_at(site!("replace_session_sidecar_after_drain")).map_err(|error| error.to_string())?;
         manager_guard.finish_session_sidecar_replacement(&drain);
         Ok(manager_guard)
     } else {
-        manager.lock().map_err(|error| error.to_string())
+        manager.lock_at(site!("replace_session_sidecar_after_drain")).map_err(|error| error.to_string())
     }
 }
 
@@ -55,13 +56,13 @@ fn finish_unowned_session_after_drain(
 ) -> Result<(), String> {
     drain.wait();
     let retirement = {
-        let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("finish_unowned_session_after_drain")).map_err(|error| error.to_string())?;
         manager_guard.prepare_unowned_session_retirement(session_id)
     };
     if let Some(retirement) = retirement {
         retirement.wait();
         let retired = {
-            let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+            let mut manager_guard = manager.lock_at(site!("finish_unowned_session_after_drain")).map_err(|error| error.to_string())?;
             manager_guard.finish_unowned_session_retirement(&retirement)
         };
         drop(retired);
@@ -113,7 +114,7 @@ pub(crate) fn desktop_session_reset_port(
     channel_key: Option<&str>,
     retained_identity: bool,
 ) -> Result<Option<u16>, String> {
-    let mut state = manager.lock().map_err(|error| error.to_string())?;
+    let mut state = manager.lock_at(site!("desktop_session_reset_port")).map_err(|error| error.to_string())?;
     if !state.session_has_exact_owner(source, &SidecarOwner::Tab(tab_id.to_string())) {
         return Err("The Tab no longer owns this Session".to_string());
     }
@@ -135,7 +136,7 @@ pub(crate) async fn preserve_desktop_session<R: Runtime>(
     tab_id: &str,
 ) -> Result<NewDesktopSessionResult, String> {
     if !manager
-        .lock()
+        .lock_at(site!("preserve_desktop_session"))
         .map_err(|error| error.to_string())?
         .session_has_exact_owner(source, &SidecarOwner::Tab(tab_id.to_string()))
     {
@@ -362,7 +363,7 @@ async fn transition_desktop_runtime_with_client(
     // Keep this exact writer manager-owned even if its final Tab closes while
     // Node is processing the request. A timeout does not release this lease.
     let Some(dispatch) = manager
-        .lock()
+        .lock_at(site!("transition_desktop_runtime_with_client"))
         .map_err(|error| error.to_string())?
         .acquire_session_dispatch(source)?
     else {
@@ -410,7 +411,7 @@ async fn transition_desktop_runtime_with_client(
         source.to_string()
     };
     let (current_token, next_token) = manager
-        .lock()
+        .lock_at(site!("transition_desktop_runtime_with_client"))
         .map_err(|error| error.to_string())?
         .reserve_activity_rebind(source, target, dispatch.generation())
         .ok_or_else(|| "Session activity binding changed before transition".to_owned())?;
@@ -427,7 +428,7 @@ async fn transition_desktop_runtime_with_client(
             DesktopTransitionFailure::Busy | DesktopTransitionFailure::Rejected(_)
         ) {
             manager
-                .lock()
+                .lock_at(site!("transition_desktop_runtime_with_client"))
                 .map_err(|error| error.to_string())?
                 .cancel_activity_rebind(source, dispatch.generation(), next_token);
         }
@@ -456,7 +457,7 @@ pub(crate) async fn commit_desktop_runtime_transition(
     dispatch: super::manager::SidecarHttpDispatch,
 ) -> Result<bool, String> {
     let rekeyed = {
-        let mut state = manager.lock().map_err(|error| error.to_string())?;
+        let mut state = manager.lock_at(site!("commit_desktop_runtime_transition")).map_err(|error| error.to_string())?;
         state.commit_desktop_runtime_rebind(
             source,
             target,
@@ -484,7 +485,7 @@ pub(crate) async fn retire_failed_desktop_transition(
         // still pins it. Otherwise last-owner release could remove the entry
         // before process termination, making absence look like cancellation.
         {
-            let mut state = manager.lock().map_err(|error| error.to_string())?;
+            let mut state = manager.lock_at(site!("retire_failed_desktop_transition")).map_err(|error| error.to_string())?;
             if state.current_generation(&source) != dispatch.generation() {
                 return Err("Session writer generation changed during transition".to_string());
             }
@@ -501,7 +502,7 @@ pub(crate) async fn retire_failed_desktop_transition(
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             let exited = manager
-                .lock()
+                .lock_at(site!("retire_failed_desktop_transition"))
                 .map_err(|error| error.to_string())?
                 .sidecars
                 .get_mut(&source)
@@ -533,7 +534,7 @@ pub(crate) fn session_exists_for_continuation(
     session_id: &str,
 ) -> bool {
     manager
-        .lock()
+        .lock_at(site!("session_exists_for_continuation"))
         .is_ok_and(|state| state.session_has_owners(session_id))
         || resolve_session_runtime_identity_full(session_id).is_some()
 }
@@ -545,7 +546,7 @@ async fn deletion_blocker(
     bots: &crate::im::ManagedImBots,
 ) -> Result<Option<&'static str>, String> {
     if let Some(reason) = state
-        .lock()
+        .lock_at(site!("deletion_blocker"))
         .map_err(|e| e.to_string())?
         .session_deletion_blocker(session_id, None)
     {
@@ -614,7 +615,7 @@ pub(super) fn ensure_session_sidecar_with_runtime_identity_override<R: Runtime>(
     let mut result = match attempt_result {
         Ok(result) => result,
         Err(error) => {
-            if let Ok(mut manager_guard) = manager.lock() {
+            if let Ok(mut manager_guard) = manager.lock_at(site!("ensure_session_sidecar_with_runtime_identity_override")) {
                 if error != RECOVERY_ATTEMPT_STALE {
                     if let Some(failure) = manager_guard.record_session_recovery_failure(
                         session_id,
@@ -639,11 +640,11 @@ pub(super) fn ensure_session_sidecar_with_runtime_identity_override<R: Runtime>(
     };
     let should_commit = result.is_new
         || manager
-            .lock()
+            .lock_at(site!("ensure_session_sidecar_with_runtime_identity_override"))
             .map_err(|error| error.to_string())?
             .has_session_recovery(session_id);
     if should_commit {
-        let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("ensure_session_sidecar_with_runtime_identity_override")).map_err(|error| error.to_string())?;
         let Some(commit) = manager_guard.commit_ready_session_sidecar(session_id) else {
             let error = format!(
                 "Session {} replacement on port {} lost lifecycle authority before commit",
@@ -914,7 +915,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
     wait_for_startup_cleanup(Duration::from_secs(15))?;
 
     ulog_debug!("[sidecar] Acquiring manager lock...");
-    let mut manager_guard = manager.lock().map_err(|e| {
+    let mut manager_guard = manager.lock_at(site!("ensure_session_sidecar_attempt")).map_err(|e| {
         ulog_error!("[sidecar] Failed to acquire manager lock: {}", e);
         e.to_string()
     })?;
@@ -1084,7 +1085,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
     if let Some(sidecar) = rejected_linger {
         drop(manager_guard);
         retire_detached_session_sidecars(manager, vec![sidecar]);
-        manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        manager_guard = manager.lock_at(site!("ensure_session_sidecar_attempt")).map_err(|e| e.to_string())?;
     }
     if replace_existing {
         manager_guard = replace_session_sidecar_after_drain(manager, manager_guard, session_id)?;
@@ -1165,7 +1166,7 @@ fn ensure_session_sidecar_attempt<R: Runtime>(
         );
 
         // Re-acquire lock after HTTP check
-        let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("ensure_session_sidecar_attempt")).map_err(|e| e.to_string())?;
         if expected_recovery_epoch.is_some_and(|epoch| {
             !manager_guard.recovery_attempt_is_authorized(session_id, epoch, &owner)
         }) {
@@ -1423,7 +1424,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     manager: &'a ManagedSidecarManager,
     request: SessionSidecarRequest<'_>,
     owner: SidecarOwner,
-    mut manager_guard: std::sync::MutexGuard<'a, SidecarManager>,
+    mut manager_guard: crate::lock_watchdog::Guard<std::sync::MutexGuard<'a, SidecarManager>>,
     resolved_identity: &RuntimeIdentity,
     attempt: u32,
 ) -> Result<EnsureSidecarResult, String> {
@@ -1473,7 +1474,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     let port_allocator = manager_guard.port_allocator();
     drop(manager_guard);
     let port = allocate_sidecar_port(&port_allocator)?;
-    let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+    let mut manager_guard = manager.lock_at(site!("create_new_session_sidecar")).map_err(|error| error.to_string())?;
     if expected_recovery_epoch.is_some_and(|epoch| {
         !manager_guard.recovery_attempt_is_authorized(session_id, epoch, &owner)
     }) {
@@ -1675,7 +1676,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     let liveness_manager = manager.clone();
     let liveness_session_id = session_id.to_string();
     let alive_check: Box<dyn Fn() -> bool> = Box::new(move || {
-        if let Ok(mut guard) = liveness_manager.lock() {
+        if let Ok(mut guard) = liveness_manager.lock_at(site!("create_new_session_sidecar")) {
             if let Some(sidecar) = guard.sidecars.get_mut(&liveness_session_id) {
                 matches!(sidecar.process.try_wait(), Ok(None))
             } else {
@@ -1720,7 +1721,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
                         .detail("port", port)
                         .detail("error", &e),
                 );
-                let mut manager_guard = manager.lock().map_err(|_| e.clone())?;
+                let mut manager_guard = manager.lock_at(site!("create_new_session_sidecar")).map_err(|_| e.clone())?;
                 let port_matches = manager_guard
                     .sidecars
                     .get(session_id)
@@ -1735,7 +1736,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
             }
             // Mark as healthy — verify port to avoid mutating a replacement sidecar
             // that was created by another thread (e.g., health monitor) during the wait.
-            let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+            let mut manager_guard = manager.lock_at(site!("create_new_session_sidecar")).map_err(|e| e.to_string())?;
             if let Some(sidecar) = manager_guard.sidecars.get_mut(session_id) {
                 if sidecar.port == port {
                     sidecar.state = SidecarState::Healthy;
@@ -1776,7 +1777,7 @@ fn create_new_session_sidecar<'a, R: Runtime>(
                     .detail("port", port)
                     .detail("error", &e),
             );
-            let mut manager_guard = manager.lock().map_err(|_| e.clone())?;
+            let mut manager_guard = manager.lock_at(site!("create_new_session_sidecar")).map_err(|_| e.clone())?;
             // Verify port before acting — another thread may have replaced the sidecar
             let port_matches = manager_guard
                 .sidecars
@@ -1816,7 +1817,7 @@ fn notify_browser_host_session_retire(
     }
     let browser_host = {
         let mut manager_guard = manager
-            .lock()
+            .lock_at(site!("notify_browser_host_session_retire"))
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         manager_guard.global_process_binding()
     };
@@ -1910,7 +1911,7 @@ fn finish_session_owner_release_with_policy(
             // returning an error would strand a half-retired Sidecar that no
             // caller can safely roll back.
             let mut manager_guard = manager
-                .lock()
+                .lock_at(site!("finish_session_owner_release_with_policy"))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             manager_guard.finish_unowned_session_retirement_with_linger(
                 &drain,
@@ -1930,7 +1931,7 @@ fn release_session_sidecar_blocking(
 ) -> Result<bool, String> {
     let release = {
         let mut manager_guard = manager
-            .lock()
+            .lock_at(site!("release_session_sidecar_blocking"))
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         manager_guard.remove_session_owner(session_id, owner)
     };
@@ -1996,7 +1997,7 @@ pub(crate) async fn release_session_owner_everywhere(
     tauri::async_runtime::spawn_blocking(move || {
         let releases = {
             let mut manager_guard = manager
-                .lock()
+                .lock_at(site!("release_session_owner_everywhere"))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             manager_guard.remove_owner_from_all_sessions(&owner)
         };
@@ -2043,7 +2044,7 @@ pub fn get_session_sidecar_port(
     manager: &ManagedSidecarManager,
     session_id: &str,
 ) -> Result<Option<u16>, String> {
-    let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+    let mut manager_guard = manager.lock_at(site!("get_session_sidecar_port")).map_err(|e| e.to_string())?;
     Ok(manager_guard.get_session_port(session_id))
 }
 
@@ -2052,7 +2053,7 @@ pub fn has_session_sidecar(
     manager: &ManagedSidecarManager,
     session_id: &str,
 ) -> Result<bool, String> {
-    let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+    let mut manager_guard = manager.lock_at(site!("has_session_sidecar")).map_err(|e| e.to_string())?;
     Ok(manager_guard.has_session_sidecar(session_id))
 }
 
@@ -2061,7 +2062,7 @@ pub fn get_session_generation(
     manager: &ManagedSidecarManager,
     session_id: &str,
 ) -> Result<Option<u64>, String> {
-    let manager_guard = manager.lock().map_err(|e| e.to_string())?;
+    let manager_guard = manager.lock_at(site!("get_session_generation")).map_err(|e| e.to_string())?;
     Ok(manager_guard.generation_for(session_id))
 }
 
@@ -2121,7 +2122,7 @@ where
         return Err("The Tab no longer owns this Session".into());
     }
     {
-        let mut state = manager.lock().map_err(|error| error.to_string())?;
+        let mut state = manager.lock_at(site!("attach_tab_for_reset")).map_err(|error| error.to_string())?;
         if let Some((owners, _)) = state.session_owners_and_workspace(source) {
             if owners
                 .iter()
@@ -2302,7 +2303,7 @@ pub async fn cmd_upgrade_session_id(
     };
     let _lifecycle = acquire_session_lifecycle(&[&oldSessionId, &newSessionId]).await;
     {
-        let manager = state.lock().map_err(|e| e.to_string())?;
+        let manager = state.lock_at(site!("cmd_upgrade_session_id")).map_err(|e| e.to_string())?;
         if manager.session_id_upgrade_is_already_applied_for_desktop_owner(
             &oldSessionId,
             &newSessionId,
@@ -2316,7 +2317,7 @@ pub async fn cmd_upgrade_session_id(
     {
         return Ok(false);
     }
-    let mut manager = state.lock().map_err(|e| e.to_string())?;
+    let mut manager = state.lock_at(site!("cmd_upgrade_session_id")).map_err(|e| e.to_string())?;
     // The exact-owner predicate rejects every additional Tab/background owner,
     // while allowing the Companion itself to materialize its own fresh birth.
     Ok(manager.upgrade_session_id_for_desktop_owner(&oldSessionId, &newSessionId, &owner))
@@ -2442,20 +2443,20 @@ fn stop_displaced_session_sidecar_strict(mut sidecar: SessionSidecar) -> Result<
 /// recovery, so mounted owners can resume the unchanged source identity.
 fn retire_session_writer(sidecars: &ManagedSidecarManager, session_id: &str) -> Result<(), String> {
     let lingering = {
-        let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+        let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
         manager.evict_lingering_sidecar(session_id)
     };
     if let Some(lingering) = lingering {
         stop_lingering_session_sidecar_strict(sidecars, lingering)?;
     }
     let drain = {
-        let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+        let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
         manager.prepare_session_sidecar_replacement(session_id)
     };
     let mut displaced_strict = None;
     if let Some(drain) = drain {
         drain.wait();
-        let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+        let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
         let has_existing_recovery = manager.recovering_sidecars.contains_key(session_id);
         if has_existing_recovery {
             let active_matches = drain.active.as_ref().is_some_and(|active| {
@@ -2488,7 +2489,7 @@ fn retire_session_writer(sidecars: &ManagedSidecarManager, session_id: &str) -> 
         stop_displaced_session_sidecar_strict(displaced)?;
     }
     {
-        let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+        let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
         if let Some(previous) = manager.recovering_sidecars.get_mut(session_id) {
             previous
                 .process
@@ -2499,7 +2500,7 @@ fn retire_session_writer(sidecars: &ManagedSidecarManager, session_id: &str) -> 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         let exited = {
-            let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+            let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
             match manager.recovering_sidecars.get_mut(session_id) {
                 Some(previous) => previous
                     .process
@@ -2511,13 +2512,13 @@ fn retire_session_writer(sidecars: &ManagedSidecarManager, session_id: &str) -> 
         };
         if exited {
             let unowned = sidecars
-                .lock()
+                .lock_at(site!("retire_session_writer"))
                 .map_err(|error| error.to_string())?
                 .prepare_unowned_session_retirement(session_id);
             if let Some(unowned) = unowned {
                 unowned.wait();
                 let retired = sidecars
-                    .lock()
+                    .lock_at(site!("retire_session_writer"))
                     .map_err(|error| error.to_string())?
                     .finish_unowned_session_retirement(&unowned);
                 for mut sidecar in retired {
@@ -2536,7 +2537,7 @@ fn retire_session_writer(sidecars: &ManagedSidecarManager, session_id: &str) -> 
                     drop(sidecar);
                 }
             }
-            let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+            let mut manager = sidecars.lock_at(site!("retire_session_writer")).map_err(|error| error.to_string())?;
             if manager.sidecars.contains_key(session_id)
                 || manager.lingering_sidecars.contains_key(session_id)
             {
@@ -2588,7 +2589,7 @@ pub(crate) fn retire_session_writer_strict(
             trimmed, err
         )
     })?;
-    let mut manager = sidecars.lock().map_err(|error| {
+    let mut manager = sidecars.lock_at(site!("retire_session_writer_strict")).map_err(|error| {
         format!(
             "[managed-team-cleanup] Failed to clear activity marker for {}: {}",
             trimmed, error
@@ -2615,7 +2616,7 @@ pub(crate) fn retire_session_writer_best_effort(
             err
         );
     }
-    if let Ok(mut manager) = sidecars.lock() {
+    if let Ok(mut manager) = sidecars.lock_at(site!("retire_session_writer_best_effort")) {
         manager.session_activity.remove(trimmed);
     }
 }
@@ -2693,7 +2694,7 @@ pub async fn cmd_delete_session_if_unowned(
 
     tauri::async_runtime::spawn_blocking(move || {
         let session_port = {
-            let manager = sidecars.lock().map_err(|error| error.to_string())?;
+            let manager = sidecars.lock_at(site!("cmd_delete_session_if_unowned")).map_err(|error| error.to_string())?;
             if let Some(reason) =
                 manager.session_deletion_blocker(&sessionId, Some(&releasable_tab_ids))
             {
@@ -2715,7 +2716,7 @@ pub async fn cmd_delete_session_if_unowned(
         // The activity request intentionally runs without the manager lock.
         // Revalidate owners before the storage mutation while the outer
         // per-Session lifecycle fence still excludes new owner acquisition.
-        let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+        let mut manager = sidecars.lock_at(site!("cmd_delete_session_if_unowned")).map_err(|error| error.to_string())?;
         if let Some(reason) =
             manager.session_deletion_blocker(&sessionId, Some(&releasable_tab_ids))
         {
@@ -2793,7 +2794,7 @@ pub async fn cmd_delete_session_if_unowned(
         // only the App-authorized Tab owners after storage has reached that
         // terminal state; every refusal above leaves them untouched.
         let releases = {
-            let mut manager = sidecars.lock().map_err(|error| error.to_string())?;
+            let mut manager = sidecars.lock_at(site!("cmd_delete_session_if_unowned")).map_err(|error| error.to_string())?;
             manager.session_activity.remove(&sessionId);
             releasable_tab_ids
                 .iter()
@@ -2831,7 +2832,7 @@ pub async fn cmd_release_tab_session(
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let release = {
-            let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+            let mut manager_guard = manager.lock_at(site!("cmd_release_tab_session")).map_err(|error| error.to_string())?;
             manager_guard.release_tab_session(&sessionId, &tabId, has_persisted_owner)
         };
         let (removed, stopped) = finish_session_owner_release(&manager, release)?;
@@ -2906,7 +2907,7 @@ pub async fn cmd_hibernate_idle_tab_session(
     let manager = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let attempt = {
-            let mut manager_guard = manager.lock().map_err(|error| error.to_string())?;
+            let mut manager_guard = manager.lock_at(site!("cmd_hibernate_idle_tab_session")).map_err(|error| error.to_string())?;
             manager_guard.prepare_idle_tab_hibernation(&sessionId, &tabId)
         };
         match attempt {
