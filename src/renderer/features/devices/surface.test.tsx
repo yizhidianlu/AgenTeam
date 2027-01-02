@@ -370,3 +370,58 @@ it('ends state polling on completion and unmount', async () => {
     vi.useRealTimers();
   }
 });
+
+it('keeps polling through a pair_busy snapshot without replaying old SAS', async () => {
+  vi.useFakeTimers();
+  try {
+    const { show, send, frame, client, rerender, container, button } = pairingFlow();
+    show('compare', 'S1');
+    expect(button('match')).toBeEnabled();
+    rerender(
+      <Surface
+        client={client}
+        frame={result.parse({ ...frame, scene: 'S0', data: { ...frame.data, pairings: [] } })}
+      />,
+    );
+    expect(container.querySelector('dialog')).toHaveTextContent(zh.devices.wait);
+    expect(button('match')).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(send).toHaveBeenCalledWith({ op: 'state' });
+    show('active', 'S3');
+    expect(container.querySelector('dialog')).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it('prioritizes the completed local pair over unrelated pending SSE rows', () => {
+  const { frame, client, rerender, container } = setup('S1', 'confirm');
+  const pair = frame.data.pairings[0];
+  rerender(
+    <Surface
+      client={client}
+      frame={result.parse({
+        ...frame,
+        scene: 'S3',
+        neg: '',
+        data: {
+          ...frame.data,
+          pairings: [
+            { ...pair, pairingId: crypto.randomUUID(), state: 'claimed', sasHex: null, code: null },
+            {
+              ...pair,
+              state: 'active',
+              sasHex: null,
+              code: null,
+              oldConfirmed: true,
+              candidateConfirmed: true,
+              sasConfirmed: true,
+            },
+          ],
+        },
+      })}
+    />,
+  );
+  expect(container.querySelector('[data-scene=S3]')).toBeTruthy();
+});

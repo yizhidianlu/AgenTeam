@@ -182,12 +182,17 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const last = data.pairings.at(-1);
   const completed = last && ['active', 'already_paired'].includes(last.state);
   const overview = frame.scene === 'S0' || frame.scene === 'S3';
+  // A refresh temporarily takes the pair out of the session. Retain only its
+  // polling identity and deadline, never a previously displayed code or SAS.
+  const [tracking, track] = useState<{ pairingId: string; expiresAtMs: number }>();
+  const waiting = local === null && overview && code === 'OK' && !last ? tracking : undefined;
   const scene =
     local ??
-    (frame.scene === 'S1' && completed
+    ((frame.scene === 'S1' || overview) && completed
       ? 'S3'
       : overview &&
           (live ||
+            waiting ||
             ['expired', 'rejected'].includes(last?.state ?? '') ||
             ['CODE_EXPIRED', 'CODE_INVALID', 'CODE_USED', 'MISMATCH'].includes(code))
         ? 'S1'
@@ -219,7 +224,8 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const sas =
     pair?.sasHex && ['compare', 'one_confirmed'].includes(pair.state) ? pattern(pair.sasHex) : null;
   const currentTime = Math.max(now, Date.now());
-  const expired = !!pair && pair.expiresAtMs <= currentTime;
+  const progress = pair ?? waiting;
+  const expired = !!progress && progress.expiresAtMs <= currentTime;
   const error = code === 'OK' || local ? '' : errorCopy[code];
   const locked =
     disabled ||
@@ -249,18 +255,24 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
         ? 'mismatch'
         : error || neg;
   const pollingId =
-    pair &&
+    progress &&
     !['expired', 'used', 'mismatch', 'revoked', 'repair', 'retry', 'invalidCode'].includes(
       pairState,
     )
-      ? pair.pairingId
+      ? progress.pairingId
       : null;
-  const expiresAt = useRef(pair?.expiresAtMs);
+  const deadline = progress?.expiresAtMs;
+  useLayoutEffect(() => {
+    if (waiting) return;
+    if (pollingId && deadline !== undefined) track({ pairingId: pollingId, expiresAtMs: deadline });
+    else track(undefined);
+  }, [pollingId, deadline, waiting]);
+  const expiresAt = useRef(deadline);
   const busy = useRef(pending);
   useLayoutEffect(() => {
     busy.current = pending;
-    expiresAt.current = pair?.expiresAtMs;
-  }, [pending, pair?.expiresAtMs]);
+    expiresAt.current = deadline;
+  }, [pending, deadline]);
   useEffect(() => {
     if (!pollingId) return;
     let refreshing = false;
@@ -977,8 +989,8 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                       {btn('regenerate', offer, false, true)}
                     </footer>
                   )}
-                  {pair && !offered && !sas && status('wait')}
-                  {!pair && (
+                  {progress && !offered && !sas && status('wait')}
+                  {!progress && (
                     <>
                       <label>
                         {label('claim')}
