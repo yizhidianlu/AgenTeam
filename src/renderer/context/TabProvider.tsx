@@ -1291,11 +1291,11 @@ export default function TabProvider({
         });
         const remaining = pending.filter(preview => {
           const previewReqId = preview.metadata?.clientRequestId;
+          if (!previewReqId) return true;
           // Preserve locally failed rows from dispatch_failed retraction against
           // late echoes carrying the same retracted clientRequestId.
           if (
             preview.deliveryStatus === 'failed' &&
-            previewReqId &&
             retractedClientRequestIdsRef.current.has(previewReqId)
           ) {
             return true;

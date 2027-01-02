@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
   config: {} as UseConfigResult,
   realPicker: false,
   input: null as ComponentProps<typeof SimpleChatInput> | null,
+  onRewindMessage: null as ((id: string) => void) | null,
   onRetryMessage: null as ((assistantMessageId: string) => void) | null,
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
@@ -180,7 +181,8 @@ vi.mock("@/components/BrowserPanel", () => ({
   default: () => <div data-testid="browser-panel" />,
 }));
 vi.mock("@/components/MessageList", () => ({
-  default: ({ onRetry }: { onRetry?: (assistantMessageId: string) => void }) => {
+  default: ({ onRetry, onRewind }: { onRewind?: (id: string) => void; onRetry?: (assistantMessageId: string) => void }) => {
+    mocks.onRewindMessage = onRewind ?? null;
     mocks.onRetryMessage = onRetry ?? null;
     return null;
   },
@@ -294,6 +296,7 @@ function Harness({
   isLoading,
   queuedMessages,
   messages,
+  setMessages,
   ...props
 }: Partial<ComponentProps<typeof Chat>> & {
   active?: boolean;
@@ -309,6 +312,7 @@ function Harness({
   sessionState?: TabContextValue["sessionState"];
   isLoading?: boolean;
   queuedMessages?: TabContextValue["queuedMessages"];
+  setMessages?: TabContextValue["setMessages"];
   messages?: TabContextValue["messages"];
 }) {
   const defaults = useContext(TabContext);
@@ -321,6 +325,7 @@ function Harness({
       <TabContext.Provider
         value={{
           ...defaults,
+          ...(setMessages ? { setMessages } : {}),
           tabId: "tab-selection",
           agentDir,
           sessionId,
@@ -363,6 +368,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.inlineWorkspace = false;
   mocks.input = null;
+  mocks.onRewindMessage = null;
   mocks.onRetryMessage = null;
   mocks.realPicker = false;
   mocks.publishMetadata = null;
@@ -411,6 +417,52 @@ beforeEach(() => {
 });
 
 describe("Chat execution selection (#685)", () => {
+  type Row = TabContextValue["messages"][number];
+  const user = (id: string, deliveryStatus?: Row["deliveryStatus"]): Row =>
+    ({ id, role: "user", content: id, timestamp: new Date(), deliveryStatus });
+  const reply: Row = { id: "reply", role: "assistant", content: "reply", timestamp: new Date() };
+  const task = user("task-notification-job");
+  const failed = user("failed", "failed");
+  const sending = user("sending", "sending");
+
+  it.each([
+    { name: "failed", rows: [user("A"), failed], target: "A" },
+    { name: "sending", rows: [user("A"), sending], target: "A" },
+    { name: "task", rows: [user("A"), task], target: "A" },
+    { name: "mixed", rows: [user("A"), failed, task], target: "A" },
+    { name: "no history", rows: [failed, sending, task], target: null },
+    { name: "no user", rows: [], target: null },
+  ])("fix2 assistant retry skips $name", async ({ rows, target }) => {
+    render(<Harness runtime="builtin" source={null} messages={[...rows, reply, user("later")]} />);
+    await waitFor(() => expect(mocks.onRetryMessage).not.toBeNull());
+    mocks.post.mockClear();
+    await act(async () => { mocks.onRetryMessage!("reply"); });
+    if (target) {
+      expect(mocks.post).toHaveBeenCalledWith("/chat/retry", expect.objectContaining({ userMessageId: target }));
+    } else {
+      expect(mocks.post.mock.calls.filter(([path]) => path === "/chat/retry")).toHaveLength(0);
+    }
+  });
+
+  it.each(["failure", "rejection", "transport"])("fix2 rewind keeps previews out of history on %s", async outcome => {
+    const original = [user("A"), user("B"), reply];
+    let history = original;
+    const setMessages = vi.fn<TabContextValue["setMessages"]>(action => {
+      history = typeof action === "function" ? action(history) : action;
+    });
+    render(<Harness runtime="builtin" source={null} sessionState="idle" setMessages={setMessages}
+      messages={[original[0], failed, original[1], reply]} />);
+    await waitFor(() => expect(mocks.onRewindMessage).not.toBeNull());
+    act(() => mocks.onRewindMessage!("B"));
+    if (outcome === "failure") mocks.post.mockResolvedValueOnce({ success: false });
+    else mocks.post.mockRejectedValueOnce(outcome === "rejection" ? { status: 409 } : new Error("offline"));
+    const confirm = document.querySelector<HTMLButtonElement>(".glass-panel button:last-child")!;
+    await act(async () => { fireEvent.click(confirm); });
+    expect(mocks.post).toHaveBeenCalledWith("/chat/rewind", { userMessageId: "B" });
+    expect(setMessages).toHaveBeenCalledTimes(outcome === "transport" ? 1 : 2);
+    expect(history).toEqual(outcome === "transport" ? original.slice(0, 1) : original);
+  });
+
   it.each([true, false])("send order retries only canonical A with sending=%s", async sending => {
     const messages: TabContextValue["messages"] = [
       { id: "A", role: "user", content: "A", timestamp: new Date() },

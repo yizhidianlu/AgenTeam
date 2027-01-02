@@ -3718,6 +3718,19 @@ describe('TabProvider question receipts and Task history ownership', () => {
     expect(contents()).toEqual([...expected.filter(id => id !== 'B'), 'reply']);
   });
 
+  it('fix2 keeps a queue-only cancellation through unrelated untagged history updates', async () => {
+    const { start, get, echo, contents } = await orderHarness();
+    const a = await start('A');
+    a.cancel(false);
+    expect(get().messages.find(row => row.id === 'q-A')?.deliveryStatus).toBe('failed');
+    echo('other');
+    await a.finish('queue');
+    expect(contents()).toEqual(['H', 'A', 'other']);
+    expect(get().messages[1]).toMatchObject({ id: 'q-A', deliveryStatus: 'failed', localSendOrder: 1 });
+    act(() => get().deleteFailedMessage?.('q-A'));
+    expect(contents()).toEqual(['H', 'other']);
+  });
+
   it.each(['client', 'queue', 'early'])('send order restores delayed queue failure via %s', async kind => {
     const { start, contents, get } = await orderHarness();
     const a = await start('A');

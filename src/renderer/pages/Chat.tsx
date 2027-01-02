@@ -6895,8 +6895,8 @@ export default function Chat({
     conversationOperationPendingRef.current = true;
     const { messageId, content, attachments } = rewindTarget;
 
-    // 快照：保存当前 messages 以便后端失败时回滚
-    const snapshot = messagesRef.current.slice();
+    // TabProvider invokes the updater synchronously with history before local previews.
+    let snapshot: Message[];
     const composerSnapshot = {
       value: chatInputRef.current?.getCurrentValue() ?? '',
       context: chatInputRef.current?.getQueryContext(),
@@ -6914,6 +6914,7 @@ export default function Chat({
     pauseAutoScroll();
     setRewindTarget(null);
     setMessages((prev) => {
+      snapshot = prev.slice();
       const idx = prev.findIndex((m) => m.id === messageId);
       return idx >= 0 ? prev.slice(0, idx) : prev;
     });
@@ -7120,6 +7121,7 @@ export default function Chat({
       for (let i = aIdx - 1; i >= 0; i--) {
         if (
           msgs[i].role === 'user' &&
+          !msgs[i].deliveryStatus &&
           !msgs[i].id.startsWith('task-notification-')
         ) {
           userMsg = msgs[i];
