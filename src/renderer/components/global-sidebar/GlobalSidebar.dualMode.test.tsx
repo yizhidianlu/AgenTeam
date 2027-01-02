@@ -167,11 +167,11 @@ describe('GlobalSidebar dual-mode switch (智能体会话 ↔ 智能体会议)',
     expect(meetingTab).toHaveAttribute('aria-selected', 'false');
     expect(meetingTab).toHaveTextContent('会议');
 
-    // A3 four directory entries stay resident in fixed order
+    // Five directory entries stay resident in fixed order
     const navCards = Array.from(document.querySelectorAll<HTMLElement>('[data-global-sidebar-nav-card]')).map(
       (el) => el.getAttribute('data-global-sidebar-nav-card'),
     );
-    expect(navCards).toEqual(['create-session', 'project-management', 'tasks', 'knowledge']);
+    expect(navCards).toEqual(['create-session', 'project-management', 'tasks', 'knowledge', 'devices']);
 
     // Double-sided 180deg flipper structure & face isolation
     const flipper = document.querySelector<HTMLElement>('[data-sidebar-mode-flipper]')!;

@@ -1,0 +1,134 @@
+[
+  {
+    "id": "add",
+    "layer": "http",
+    "initial": {
+      "devices": 3,
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "BC_gen": 0,
+      "BC_dead": true,
+      "stored_pair": null
+    },
+    "input": {
+      "pair_mode": "add_edge",
+      "pairing_id": "p1",
+      "edge_gen": 1,
+      "peers": "BC",
+      "signatures": 3
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "writes": 1
+      },
+      "final": {
+        "devices": 3,
+        "BC_gen": 1,
+        "BC_dead": false
+      }
+    }
+  },
+  {
+    "id": "retry",
+    "layer": "http",
+    "initial": {
+      "devices": 3,
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "BC_gen": 1,
+      "BC_dead": false,
+      "stored_pair": "p1"
+    },
+    "input": {
+      "pair_mode": "add_edge",
+      "pairing_id": "p1",
+      "edge_gen": 1,
+      "peers": "BC",
+      "signatures": 3
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "writes": 0
+      },
+      "final": {
+        "devices": 3,
+        "BC_gen": 1,
+        "BC_dead": false
+      }
+    }
+  },
+  {
+    "id": "repair",
+    "layer": "http",
+    "initial": {
+      "devices": 3,
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "BC_gen": 1,
+      "BC_dead": true,
+      "stored_pair": null
+    },
+    "input": {
+      "pair_mode": "add_edge",
+      "pairing_id": "p2",
+      "edge_gen": 2,
+      "peers": "BC",
+      "signatures": 3
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "writes": 1
+      },
+      "final": {
+        "devices": 3,
+        "BC_gen": 2,
+        "BC_dead": false
+      }
+    }
+  },
+  {
+    "id": "old",
+    "layer": "http",
+    "initial": {
+      "devices": 3,
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "BC_gen": 2,
+      "BC_dead": false,
+      "stored_pair": "p2"
+    },
+    "input": {
+      "pair_mode": "add_edge",
+      "pairing_id": "p1",
+      "edge_gen": 1,
+      "peers": "BC",
+      "signatures": 3
+    },
+    "expected": {
+      "status": 409,
+      "code": "STALE",
+      "output": {
+        "writes": 0
+      },
+      "final": {
+        "devices": 3,
+        "BC_gen": 2,
+        "BC_dead": false
+      }
+    }
+  }
+]

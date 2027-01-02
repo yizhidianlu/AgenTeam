@@ -54,6 +54,7 @@ import ConfirmDialog from '@/components/ConfirmDialog';
 import FirstRunThemeOnboardingModal from '@/components/FirstRunThemeOnboardingModal';
 import { DispatchTaskDialog } from '@/components/task-center/DispatchTaskDialog';
 import CustomTitleBar from '@/components/CustomTitleBar';
+import { useOnlineDevices } from '@/features/devices/useDevices';
 import GlobalSidebar from '@/components/global-sidebar/GlobalSidebar';
 import { FloatingAssistant } from '@/components/FloatingAssistant';
 import {
@@ -4161,6 +4162,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [acknowledgeNotificationTarget, t, tabWorkspaceController],
   );
 
+  const onlineDevices = useOnlineDevices();
   const handleOpenProjectManagement = useCallback(() => {
     tabWorkspaceController.open('projectmanagement', {
       title: t('tabs.projectManagement'),
@@ -5458,6 +5460,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       meeting: {
         onOpenSession: handleOpenMeetingTargetSession,
       },
+      devices: null,
       projectmanagement: {
         onOpenSession: handleOpenMeetingTargetSession,
         onOpenWorkspace: (project) => handleOpenWorkspaceFromSidebar(project),
@@ -5524,6 +5527,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             onOpenTaskCenter={handleOpenTaskCenter}
             onOpenMeeting={handleOpenMeeting}
             onSwitchToChatMode={handleSwitchToChatMode}
+            onOpenDevices={() => tabWorkspaceController.open('devices', { title: t('globalSidebar.devices') })}
+            onlineDevices={onlineDevices}
+            isDevicesActive={activeTab?.view === 'devices'}
             onOpenKnowledge={handleOpenKnowledgeManager}
             onOpenProjectManagement={handleOpenProjectManagement}
             projectManagementAlertCount={projectManagementAlertCount}
