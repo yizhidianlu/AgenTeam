@@ -503,6 +503,7 @@ import {
   setCurrentTurnAnalyticsSource,
   setCurrentTurnCompactResult,
   setCurrentTurnInboxMeta,
+  setCurrentTurnPresentation,
   setCurrentTurnImTerminalEmitted,
   setCurrentTurnProviderAnalytics,
   setCurrentOutputOwnerAssistantMessageId,
@@ -9752,6 +9753,7 @@ export async function enqueueUserMessage(
     groupGoal?: boolean;
     queueResponseModeOverride?: 'realtime' | 'turn';
     inputSource?: 'inbox';
+    turnPresentation?: import('../shared/types/session-message').TurnPresentation;
     /** Infrastructure-only gate after Query-changing config, before user/session persistence. */
     beforeUserPersistence?: import('./session-core/turn-queue').DispatchGuard;
     beforeDispatch?: import('./session-core/turn-queue').DispatchGuard;
@@ -10522,6 +10524,7 @@ export async function enqueueUserMessage(
       providerAnalytics: turnProviderAnalytics,
       inboxMeta,
       inputSource: options?.inputSource,
+      turnPresentation: options?.turnPresentation,
       groupGoal: options?.groupGoal,
       turnOwner: options?.turnOwner,
       onTerminal: admissionCallbacks.onTerminal,
@@ -10730,6 +10733,7 @@ export async function enqueueUserMessage(
     providerAnalytics: turnProviderAnalytics,
     inboxMeta,
     inputSource: options?.inputSource,
+    turnPresentation: options?.turnPresentation,
     groupGoal: options?.groupGoal,
     turnOwner: options?.turnOwner,
     onTerminal: admissionCallbacks.onTerminal,
@@ -16256,7 +16260,10 @@ async function* messageGenerator(
 
     // Queued Inbox inputs may join the running SDK turn. Bind them at the
     // native replay/assistant-start receipt, never merely at stdin yield.
-    if (!item.wasQueued && !item.transientProviderRetry) setCurrentTurnInboxMeta(item.inboxMeta, getSessionId());
+    if (!item.wasQueued && !item.transientProviderRetry) {
+      setCurrentTurnInboxMeta(item.inboxMeta, getSessionId());
+      setCurrentTurnPresentation(item.turnPresentation);
+    }
 
     // Modality re-check at dequeue (see prior comment in pre-fix file).
     const hostSkill = item.hostSkill?.();

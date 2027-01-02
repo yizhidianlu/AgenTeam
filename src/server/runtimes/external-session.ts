@@ -641,8 +641,13 @@ import {
   setExternalPermissionSuggestions,
   setExternalTurnInboxMeta,
   appendExternalTurnInboxMeta,
+  getExternalTurnPresentation,
+  isExternalTurnExplicitlyPromotedToUser,
+  mergeExternalJoinedTurnPresentation,
+  setExternalTurnPresentation,
   snapshotExternalTurnReplyState,
 } from './external-session/interactive';
+import { resolveFinalTurnPresentation } from '../turn-presentation';
 import {
   normalizeAntigravityAutoCompactOverride,
 } from './antigravity';
@@ -1440,6 +1445,7 @@ function surfaceRealtimeSteeredUserMessage(
     entry.operation.context.inboxMeta,
     entry.operation.context.sessionId ?? getExternalLifecycleSessionId(),
   );
+  mergeExternalJoinedTurnPresentation(entry.operation.context.turnPresentation);
   entry.operation.context.inboxMeta = undefined;
   // Native consumption transfers reply/projection authority from queue to turn,
   // even if the steer RPC is still waiting for its transport response.
@@ -6686,6 +6692,10 @@ async function dispatchExternalMessageOperation(
     context?.inboxMeta ?? null,
     context?.sessionId ?? getExternalLifecycleSessionId(),
   );
+  setExternalTurnPresentation(
+    context?.turnPresentation,
+    !(context?.inboxInput || context?.inboxMeta),
+  );
   resetExternalTurnAttachmentHints();
 
   // Pattern B — set the active IM trace ID *after* the previous turn has
@@ -10581,6 +10591,15 @@ async function persistTurnResult(
     const persistedContent = productTranscript
       ? null
       : getExternalTurnContentSnapshotPersistedContent(turnContentSnapshot);
+    const resolvedExternalTerminalStatus = effectiveTurnSucceeded ? 'complete' : 'error';
+    const resolvedExternalPresentation = resolveFinalTurnPresentation(
+      getExternalTurnPresentation(),
+      {
+        terminalStatus: resolvedExternalTerminalStatus,
+        explicitUserPromotion: isExternalTurnExplicitlyPromotedToUser(),
+        hadError: !effectiveTurnSucceeded,
+      },
+    );
     activityOwnedByTranscriptPersist = true;
     const persistResult = await appendAndPersistExternalAssistantTurn({
       sessionId: lifecycleSessionId,
@@ -10597,7 +10616,11 @@ async function persistTurnResult(
         getCurrentRuntimeType() === 'codex'
           ? (runtimeTurnAnchor ?? undefined)
           : undefined,
-      terminalStatus: effectiveTurnSucceeded ? 'complete' : 'error',
+      completionState: effectiveTurnSucceeded ? undefined : 'partial',
+      terminalStatus: resolvedExternalTerminalStatus,
+      ...(resolvedExternalPresentation
+        ? { presentation: resolvedExternalPresentation }
+        : {}),
     });
     if (persistResult.appendedAssistant) {
       resetIfStillOurs();
@@ -10690,6 +10713,12 @@ async function persistTurnResult(
             ...(completedAt ? { completed_at: completedAt } : {}),
             ...(runtimeTurnAnchor
               ? { runtime_turn_anchor: runtimeTurnAnchor }
+              : {}),
+            ...(resolvedExternalPresentation
+              ? { presentation: resolvedExternalPresentation }
+              : {}),
+            ...(!effectiveTurnSucceeded
+              ? { terminalStatus: 'error' as const, completionState: 'partial' as const }
               : {}),
           },
           completionTerminal,

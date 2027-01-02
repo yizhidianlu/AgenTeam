@@ -6,6 +6,11 @@ import {
   persistInboxTurnMeta,
   resolveEffectiveInboxSessionId,
 } from '../../inbox/turn-meta-store';
+import type { TurnPresentation } from '../../../shared/types/session-message';
+import {
+  mergeJoinedTurnPresentation,
+  normalizeTurnPresentation,
+} from '../../turn-presentation';
 import type { InboxTurnMeta } from '../../inbox/types';
 import { imEventBus, type ImEventType } from '../../utils/im-event-bus';
 import { imRequestRegistry } from '../../utils/im-request-registry';
@@ -24,12 +29,18 @@ const currentTurnAttachmentHints: string[] = [];
 const pendingPermissionSuggestions = new Map<string, unknown[] | undefined>();
 const pendingExternalAskUserQuestions = new Map<string, { input: Record<string, unknown> }>();
 const pendingExternalInteractiveRequests = new Map<string, ExternalPendingInteractiveRequest>();
+let currentExternalTurnPresentation: TurnPresentation | undefined = undefined;
+let currentExternalTurnExplicitUserPromotion = false;
+let currentExternalTurnIsHuman = false;
 
 export function resetExternalInteractiveState(): void {
   activeRequestId = null;
   activeRequestIds.clear();
   currentTurnInboxMetas.length = 0;
   hydratedExternalInboxMetaSessionId = null;
+  currentExternalTurnPresentation = undefined;
+  currentExternalTurnExplicitUserPromotion = false;
+  currentExternalTurnIsHuman = false;
   currentTurnAttachmentHints.length = 0;
   pendingPermissionSuggestions.clear();
   pendingExternalAskUserQuestions.clear();
@@ -158,6 +169,40 @@ export function appendExternalTurnInboxMeta(meta: InboxTurnMeta | null | undefin
 
 export function getExternalTurnInboxMeta(): InboxTurnMeta | null {
   return currentTurnInboxMetas[0] ?? null;
+}
+
+export function setExternalTurnPresentation(
+  presentation: TurnPresentation | undefined,
+  isHumanTurn = false,
+): void {
+  currentExternalTurnPresentation = normalizeTurnPresentation(presentation);
+  currentExternalTurnExplicitUserPromotion = false;
+  currentExternalTurnIsHuman = isHumanTurn;
+}
+
+export function mergeExternalJoinedTurnPresentation(
+  incoming: TurnPresentation | undefined,
+): void {
+  currentExternalTurnPresentation = mergeJoinedTurnPresentation(
+    currentExternalTurnPresentation,
+    incoming,
+    currentExternalTurnIsHuman || currentExternalTurnPresentation === undefined,
+  );
+}
+
+export function getExternalTurnPresentation(): TurnPresentation | undefined {
+  return currentExternalTurnPresentation;
+}
+
+export function promoteExternalTurnToUser(): void {
+  currentExternalTurnExplicitUserPromotion = true;
+  if (currentExternalTurnPresentation) {
+    currentExternalTurnPresentation = { ...currentExternalTurnPresentation, audience: 'user' };
+  }
+}
+
+export function isExternalTurnExplicitlyPromotedToUser(): boolean {
+  return currentExternalTurnExplicitUserPromotion;
 }
 
 export function clearExternalTurnInboxMeta(): void {

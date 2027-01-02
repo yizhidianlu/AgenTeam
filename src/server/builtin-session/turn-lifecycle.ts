@@ -26,6 +26,8 @@ import {
   getCurrentTurnText,
   takeCurrentTurnInboxMetas,
   getCurrentTurnSourceItem,
+  getCurrentTurnPresentation,
+  isCurrentTurnExplicitlyPromotedToUser,
   getCurrentTurnAnalyticsSource,
   getCurrentTurnAnalyticsOrigin,
   getCurrentTurnCompactResult,
@@ -77,6 +79,7 @@ import {
   type UsageTurnStatus,
 } from '../usage/usage-reporter';
 import { recordUsageShadowObservation } from '../usage/shadow-observer';
+import { resolveFinalTurnPresentation } from '../turn-presentation';
 
 export type BuiltinTurnTraceSnapshot = {
   turnId: string;
@@ -288,10 +291,35 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     const settledDurationMs = durationMs
       ?? (turnStartTime ? Date.now() - turnStartTime : undefined);
     const product = getBuiltinProductContent();
+    const resolvedStatus = terminalKind === 'cancelled'
+      ? 'stopped'
+      : (terminalError ? 'error' : 'complete');
+    const resolvedPresentation = resolveFinalTurnPresentation(getCurrentTurnPresentation(), {
+      terminalStatus: resolvedStatus,
+      explicitUserPromotion: isCurrentTurnExplicitlyPromotedToUser(),
+      hadError: Boolean(terminalError),
+    });
     if (product) {
       stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(),
         toolCount: getCurrentTurnToolCount(), durationMs: settledDurationMs });
-      product.finishTurn(terminalKind === 'cancelled' ? 'stopped' : (terminalError ? 'error' : 'complete'), { completedAt });
+      product.finishTurn(resolvedStatus, {
+        completedAt,
+        ...(resolvedStatus !== 'complete'
+          ? { completionState: 'partial' as const, terminalStatus: resolvedStatus }
+          : {}),
+        ...(resolvedPresentation ? { presentation: resolvedPresentation } : {}),
+      });
+    } else {
+      const last = getMessages().at(-1);
+      if (last?.role === 'assistant') {
+        if (resolvedStatus !== 'complete') {
+          last.completionState = 'partial';
+          last.terminalStatus = resolvedStatus;
+        }
+        if (resolvedPresentation) {
+          last.presentation = resolvedPresentation;
+        }
+      }
     }
     let confirmedQueueTurnKeepStreaming = false;
     let surfaceNextInput: (() => void) | undefined;
@@ -433,9 +461,24 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
   const stopTurn = (): SessionCompletionTerminal | null => {
     deps.setStreamingMessage(false);
     const product = getBuiltinProductContent();
+    const stoppedPresentation = resolveFinalTurnPresentation(getCurrentTurnPresentation(), {
+      terminalStatus: 'stopped',
+      explicitUserPromotion: isCurrentTurnExplicitlyPromotedToUser(),
+    });
     if (product) {
       stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(), toolCount: getCurrentTurnToolCount() });
-      product.finishTurn('stopped');
+      product.finishTurn('stopped', {
+        completionState: 'partial',
+        terminalStatus: 'stopped',
+        ...(stoppedPresentation ? { presentation: stoppedPresentation } : {}),
+      });
+    } else {
+      const last = getMessages().at(-1);
+      if (last?.role === 'assistant') {
+        last.completionState = 'partial';
+        last.terminalStatus = 'stopped';
+        if (stoppedPresentation) last.presentation = stoppedPresentation;
+      }
     }
     const terminalOutcome = snapshotCurrentTurnTerminalOutcome('stopped', {
       error: 'Execution stopped',
@@ -508,8 +551,24 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
       console.log('[agent] Skipping error persistence for expected termination:', error);
     }
     stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(), toolCount: getCurrentTurnToolCount() });
+    const errorPresentation = resolveFinalTurnPresentation(getCurrentTurnPresentation(), {
+      terminalStatus: 'error',
+      explicitUserPromotion: isCurrentTurnExplicitlyPromotedToUser(),
+      hadError: true,
+    });
     if (product) {
-      product.finishTurn('error');
+      product.finishTurn('error', {
+        completionState: 'partial',
+        terminalStatus: 'error',
+        ...(errorPresentation ? { presentation: errorPresentation } : {}),
+      });
+    } else {
+      const last = getMessages().at(-1);
+      if (last?.role === 'assistant') {
+        last.completionState = 'partial';
+        last.terminalStatus = 'error';
+        if (errorPresentation) last.presentation = errorPresentation;
+      }
     }
     lastTurnEndPersist = deps.persistTranscript(undefined, activityAt);
     void lastTurnEndPersist.catch(err => console.error('[agent] persistMessagesToStorage failed:', err));
@@ -827,6 +886,11 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
       );
     } else {
       const completedAt = !isAbortResult && !terminalError ? new Date().toISOString() : undefined;
+      const completionPresentation = resolveFinalTurnPresentation(getCurrentTurnPresentation(), {
+        terminalStatus: isAbortResult ? 'stopped' : (terminalError ? 'error' : 'complete'),
+        explicitUserPromotion: isCurrentTurnExplicitlyPromotedToUser(),
+        hadError: Boolean(terminalError),
+      });
       const completionEvent = {
         completed_at: completedAt,
         model: finalTurnUsage.model,
@@ -840,6 +904,8 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         assistant_sdk_uuid: lastAssistant?.sdkUuid,
         assistant_message_id: lastAssistant?.id,
         compact_result: successfulCompactControlTurn ? 'success' : undefined,
+        ...(completionPresentation ? { presentation: completionPresentation } : {}),
+        ...(terminalError ? { terminalStatus: 'error' as const, completionState: 'partial' as const } : {}),
       };
 
       // Snapshot before completeTurn schedules persistence. The caller clears

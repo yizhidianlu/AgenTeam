@@ -42,4 +42,21 @@ describe("desktop mention query annotations", () => {
     expect(sessionMessageToMessageWire(transcript)).toMatchObject(message);
     expect(transcript.desktopQuery?.visibleText).toBe("Ask @Agent-id:local");
   });
+  it("preserves terminalStatus and completionState across builtin codecs and transcript projection", () => {
+    const message: MessageWire = {
+      id: "interrupted-assistant",
+      role: "assistant",
+      content: "partial text",
+      timestamp: "2027-01-02T15:00:00Z",
+      turnId: "turn-1",
+      transcriptState: "interrupted",
+      completionState: "partial",
+      terminalStatus: "error",
+    };
+    const stored = messageWireToSessionMessage(message);
+    const transcript = toStoredTranscriptMessage(
+      fromStoredTranscriptMessage(stored),
+    );
+    expect(sessionMessageToMessageWire(transcript)).toMatchObject(message);
+  });
 });

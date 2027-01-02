@@ -11,7 +11,7 @@ import type { SystemInitInfo } from '../../shared/types/system';
 import type { SessionOrigin } from '../../shared/session-origin';
 import type { InboxTurnMeta } from '../inbox/types';
 import type { ImagePayload } from '../runtimes/types';
-import type { MessageUsage, SessionSource, TurnAnalyticsSource } from '../types/session';
+import type { MessageUsage, SessionSource, TurnAnalyticsSource, TurnPresentation } from '../types/session';
 import type { MirrorImage } from '../utils/im-mirror';
 import type { ProviderEnv } from '../provider-types';
 import type {
@@ -92,6 +92,9 @@ export type MessageWire = {
   turnId?: string;
   transcriptState?: 'streaming' | 'complete' | 'interrupted';
   messageKind?: 'diagnostic';
+  completionState?: 'partial';
+  terminalStatus?: 'stopped' | 'error';
+  presentation?: TurnPresentation;
   sdkUuid?: string;
   sdkInputUuid?: string;
   attachments?: MessageWireAttachment[];
@@ -160,6 +163,7 @@ export type MessageQueueItem = {
   providerAnalytics?: TurnProviderAnalytics;
   inputSource?: 'inbox';
   inboxMeta?: InboxTurnMeta;
+  turnPresentation?: TurnPresentation;
   turnOwner?: TurnOwner;
   onTerminal?: TurnTerminalObserver;
   beforeDispatch?: DispatchGuard;

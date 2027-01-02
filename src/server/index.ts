@@ -11743,6 +11743,7 @@ description: >
       if (
         (pathname === '/api/inbox/start' ||
           pathname === '/api/inbox/drain' ||
+          pathname === '/api/session/notify-user' ||
           pathname === '/api/internal/session/text-page' ||
           pathname === '/api/internal/session/sync-config') &&
         request.method === 'POST'
@@ -12101,6 +12102,96 @@ description: >
         }
       }
 
+      // POST /api/session/notify-user — Host explicit user-visible notification
+      // channel (#232 A+): produces an independent, durable, searchable
+      // `audience: 'user'` assistant message with host deduplication, and
+      // promotes the active turn so final deliveries/alerts/decisions never
+      // fold away in desktop-only sessions.
+      if (pathname === '/api/session/notify-user' && request.method === 'POST') {
+        try {
+          const body = (await request.json().catch(() => null)) as {
+            text?: string;
+            sessionId?: string;
+            turnId?: string;
+            dedupeKey?: string;
+            triggerKind?: 'session_request' | 'session_result';
+            triggerEventId?: string;
+          } | null;
+          const text = typeof body?.text === 'string' ? body.text.trim() : '';
+          if (!text) {
+            return jsonResponse({ ok: false, error: 'text is required' }, 400);
+          }
+          const targetSessionId =
+            (typeof body?.sessionId === 'string' && body.sessionId.trim())
+            || getRuntimeSessionIdForRequest();
+          const engine = getSessionEngine();
+          const turnId =
+            (typeof body?.turnId === 'string' && body.turnId.trim())
+            || engine.getExecutionTurnId()
+            || undefined;
+          const {
+            buildUserVisibleNotificationMessage,
+            defaultUserNotificationDeduper,
+          } = await import('./turn-presentation');
+          const claimed = defaultUserNotificationDeduper.claim(
+            targetSessionId,
+            turnId,
+            text,
+            typeof body?.dedupeKey === 'string' ? body.dedupeKey : undefined,
+          );
+          if (!claimed) {
+            return jsonResponse({ ok: true, deduplicated: true, sessionId: targetSessionId, turnId });
+          }
+
+          const { promoteCurrentTurnToUser } = await import('./builtin-session/turn');
+          const { promoteExternalTurnToUser } = await import('./runtimes/external-session/interactive');
+          promoteCurrentTurnToUser();
+          promoteExternalTurnToUser();
+
+          const notificationMessage = buildUserVisibleNotificationMessage({
+            text,
+            turnId,
+            triggerKind: body?.triggerKind,
+            triggerEventId: typeof body?.triggerEventId === 'string' ? body.triggerEventId : undefined,
+          });
+
+          const activeTranscript = getActiveSessionTranscript(targetSessionId);
+          if (activeTranscript) {
+            const { fromStoredTranscriptMessage } = await import('../shared/sessionTranscript');
+            const { transcriptMessageOperations } = await import('./session-transcript/operations');
+            for (const op of transcriptMessageOperations(fromStoredTranscriptMessage(notificationMessage))) {
+              activeTranscript.writer.observe(op);
+            }
+            activeTranscript.writer.requestCommit();
+          } else {
+            const { appendSessionMessages, loadSessionTranscript } = await import('./SessionStore');
+            const loaded = await loadSessionTranscript(targetSessionId);
+            await appendSessionMessages(targetSessionId, loaded.cursor, [notificationMessage]);
+          }
+
+          const { createLiveUserMessageReplay } = await import('../shared/chatMessageReplay');
+          broadcast(
+            'chat:message-replay',
+            createLiveUserMessageReplay(targetSessionId, notificationMessage),
+          );
+
+          return jsonResponse({
+            ok: true,
+            deduplicated: false,
+            sessionId: targetSessionId,
+            turnId,
+            messageId: notificationMessage.id,
+            presentation: notificationMessage.presentation,
+          });
+        } catch (error) {
+          console.error('[session/notify-user] Error:', error);
+          return jsonResponse(
+            { ok: false, error: error instanceof Error ? error.message : String(error) },
+            500,
+          );
+        }
+      }
+
       // POST /api/inbox/drain — Internal endpoint: Rust pushes
       // PendingInboxMessage[] here after queuing in target sidecar's vec.
       // We unwrap, format the prompt, and enqueue via the appropriate runtime.
@@ -12171,6 +12262,7 @@ description: >
                 workspacePath:
                   sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(),
                 inboxMeta,
+                turnPresentation: options?.turnPresentation,
                 allowLazySessionMaterialization:
                   options?.allowLazySessionMaterialization,
                 analyticsOrigin: inboxOrigin,

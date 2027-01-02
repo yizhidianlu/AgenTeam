@@ -601,6 +601,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
           queueId: request.queueId,
           queueResponseModeOverride: 'turn',
           inputSource: 'inbox',
+          turnPresentation: request.turnPresentation,
           beforeDispatch: request.beforeDispatch,
           channelDelivery: request.beforeDispatch && 'mirrorToBoundChannel' in request.beforeDispatch
             && request.beforeDispatch.mirrorToBoundChannel === true

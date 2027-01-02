@@ -13,6 +13,9 @@ export type {
   TurnAnalyticsSource,
   RuntimeTurnAnchor,
   RuntimeOperationAnchor,
+  TurnPresentation,
+  TurnPresentationTriggerKind,
+  TurnPresentationAudience,
 } from '../../shared/types/session-message';
 import { randomUUID } from 'crypto';
 import type { AgentPluginOverrides } from '../../shared/unifiedPlugin';
