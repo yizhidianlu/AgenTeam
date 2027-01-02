@@ -54,8 +54,8 @@ pub(super) fn find(state: &State, input: &Create) -> Result<Option<MatterRecord>
         if state.legacy_history_ids.contains(id) {
             continue;
         }
-        let row = state.get(id)?;
-        if matches(&row) {
+        let row = state.cold.get(id).ok_or("Missing archive")?;
+        if matches(row) {
             return Err("Source archived".into());
         }
     }
@@ -198,7 +198,7 @@ impl MatterStore {
                 if state.legacy_history_ids.contains(id) {
                     continue;
                 }
-                if chain.links(&state.get(id)?) {
+                if chain.links(state.cold.get(id).ok_or("Missing archive")?) {
                     return Err("Source archived".into());
                 }
             }
@@ -218,6 +218,7 @@ impl MatterStore {
             row.bump();
             state.save(&row)?;
         }
+        drop(state);
         Ok((
             row.projection(&self.root)?,
             Outcome::Attached,

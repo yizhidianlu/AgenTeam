@@ -70,7 +70,88 @@ fn mask(clean: &str) -> (String, HashMap<String,String>) {
     });
     (text.into_owned(),map)
 }
-pub(crate) fn project(input: &str) -> String { mask(&hard(input)).0 }
+pub(crate) fn unescape_wrapper_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub(crate) fn project(text:&str)->String {
+    let decoded = unescape_wrapper_entities(text);
+    let text = decoded.as_str();
+    // Strip whole injected blocks before redaction. An unfinished block consumes the tail.
+    let lower = text.to_ascii_lowercase();
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find('<') {
+        let start = pos + offset;
+        if depth == 0 {
+            visible.push_str(&text[pos..start]);
+        }
+        let rest = &lower[start + 1..];
+        let closing = rest.starts_with('/');
+        let name = rest
+            .trim_start_matches('/')
+            .split([' ', '>', '/', '\n', '\t', '\r'])
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            name,
+            "system-reminder"
+                | "channel_context"
+                | "agenteam-session-event"
+                | "quoted_message"
+                | "network_resume"
+                | "task-notification"
+                | "heartbeat"
+                | "user-request"
+        ) {
+            let Some(end) = rest.find('>') else {
+                pos = text.len();
+                break;
+            };
+            if name != "user-request" {
+                if closing {
+                    depth = depth.saturating_sub(1);
+                } else if !rest[..end].ends_with('/') {
+                    depth += 1;
+                }
+            }
+            visible.push('\n');
+            pos = start + end + 2;
+        } else {
+            if depth == 0 {
+                visible.push('<');
+            }
+            pos = start + 1;
+        }
+    }
+    if depth == 0 {
+        visible.push_str(&text[pos..]);
+    }
+
+    static NOISE:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"(?ix)
+      session[\s_-]*id["']?\s*(?:[:=：]\s*[^\s,;，；。]*)?|session[\s_-]*i$
+      |(?:ma-session:|ma-agent:|emp-)[a-z0-9:_-]*
+      |[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9-]*
+      |(?:file://|\b[a-z]:[\\/]|\\\\|/(?:users|home|tmp|var|opt|mnt)/|~/)[^\r\n，。；]*
+      |(?:bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*|sk-)[^\s,;，；。]*
+      |<(?:(?:system-rem|channel_con|agenteam-ses)[^>]*)$
+    "#).unwrap());
+    static SECRET:LazyLock<Regex>=LazyLock::new(||Regex::new(r"[A-Za-z0-9_+/=-]{12,}").unwrap());
+    let filtered=hard(&visible);
+    let clean=NOISE.replace_all(&filtered," ");
+    let clean=SECRET.replace_all(&clean,|c:&regex::Captures<'_>|{
+        let v=&c[0];
+        let mixed=v.bytes().any(|b|b.is_ascii_digit()) && v.bytes().any(|b|b.is_ascii_alphabetic());
+        if (mixed && (v.len()>=20 || v.bytes().all(|b|b.is_ascii_hexdigit()) ||
+            (v.bytes().any(|b|b.is_ascii_uppercase()) && v.bytes().any(|b|b.is_ascii_lowercase()))))
+            || (v.len()>=24 && v.bytes().filter(u8::is_ascii_uppercase).count()>4 && v.bytes().filter(u8::is_ascii_lowercase).count()>4)
+        {" ".to_owned()} else {v.to_owned()}
+    });
+    mask(&clean).0
+}
 
 pub(crate) fn safe_bytes(bytes: &[u8]) -> bool {
     use std::io::{Cursor, Read};

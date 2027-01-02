@@ -68,30 +68,9 @@ fn truncate_utf8_string(mut text: String, max_bytes: usize) -> String {
 }
 
 fn join_text_blocks_bounded(blocks: &[serde_json::Value], max_bytes: usize) -> String {
-    let mut out = String::new();
-    for block in blocks {
-        if block.get("type").and_then(|t| t.as_str()) != Some("text") {
-            continue;
-        }
-        let Some(text) = block.get("text").and_then(|t| t.as_str()) else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
-        }
-        if out.len() >= max_bytes {
-            break;
-        }
-        if !out.is_empty() {
-            if out.len() + 1 > max_bytes {
-                break;
-            }
-            out.push(' ');
-        }
-        let remaining = max_bytes - out.len();
-        out.push_str(truncate_utf8_bytes(text, remaining));
-    }
-    out
+    let raw = blocks.iter().filter(|b| b["type"]=="text")
+        .filter_map(|b|b["text"].as_str()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ");
+    truncate_utf8_string(crate::privacy::project(&raw), max_bytes)
 }
 
 /// Counts documents and text bytes queued into `IndexWriter` since the last
@@ -327,6 +306,7 @@ impl SessionIndex {
         })
     }
 
+    #[cfg(test)]
     pub fn reindex_session(&self, session_id: &str, sessions_dir: &Path) -> Result<(), String> {
         let ids = [session_id.to_owned()];
         let outcome = self.with_recovery("session reindex", |state| {
@@ -338,6 +318,7 @@ impl SessionIndex {
         }
     }
 
+    #[cfg(test)]
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
         self.with_recovery("session delete", |state| state.delete_session(session_id))
     }
@@ -744,8 +725,7 @@ impl SessionIndexState {
             match self.reindex_into(
                 &mut writer,
                 &mut cursors,
-                &mut staging,
-                &mut tracker,
+                (&mut staging,&mut tracker),
                 session_id,
                 target,
                 by_id.get(session_id.as_str()).copied(),
@@ -824,12 +804,12 @@ impl SessionIndexState {
         &self,
         writer: &mut IndexWriter,
         cursors: &mut VecDeque<(String, Transcript, u64)>,
-        staging: &mut BatchStaging,
-        tracker: &mut BatchCommitTracker,
+        batch: (&mut BatchStaging,&mut BatchCommitTracker),
         session_id: &str,
         target: ReindexTarget<'_>,
         meta: Option<&serde_json::Value>,
     ) -> Result<bool, String> {
+        let (staging,tracker)=batch;
         let format = session_transcript::session_format(target.data_dir, session_id, meta)?;
         if !meta.is_some_and(|m| {
             crate::session_visibility::is_history_visible_session(m, target.sessions_dir)
@@ -841,8 +821,7 @@ impl SessionIndexState {
             TranscriptFormat::V2 => self.reindex_v2_into(
                 writer,
                 cursors,
-                staging,
-                tracker,
+                (staging,tracker),
                 session_id,
                 target,
                 meta.ok_or("Missing metadata")?,
@@ -896,8 +875,7 @@ impl SessionIndexState {
                 session_id,
                 target,
                 meta,
-                saved_offset,
-                current_size,
+                saved_offset..current_size,
             )?;
             if let Some(offset) = offset {
                 staging.offsets.push((session_id.to_owned(), offset));
@@ -951,14 +929,16 @@ impl SessionIndexState {
         &self,
         writer: &mut IndexWriter,
         cursors: &mut VecDeque<(String, Transcript, u64)>,
-        staging: &mut BatchStaging,
-        tracker: &mut BatchCommitTracker,
+        batch: (&mut BatchStaging,&mut BatchCommitTracker),
         session_id: &str,
         target: ReindexTarget<'_>,
         meta: &serde_json::Value,
     ) -> Result<bool, String> {
+        let (staging,tracker)=batch;
         let started = trace_start();
         let title = meta["title"].as_str().unwrap_or("New Chat");
+        let safe_title = crate::privacy::project(title);
+        let title = safe_title.as_str();
         let title_hash = sha256_hex(title.as_bytes());
         let cached = take_cached_transcript(cursors, session_id);
         let path = target
@@ -967,7 +947,8 @@ impl SessionIndexState {
             .join(format!("{session_id}.jsonl"));
 
         let mut cold_reason: Option<&'static str> = None;
-        let read = (|| -> Result<Option<(Transcript, Option<HashSet<String>>)>, String> {
+        type Delta = (Transcript, Option<HashSet<String>>);
+        let read = (|| -> Result<Option<Delta>, String> {
             let mut file = File::open(&path).map_err(|e| format!("Open V2 transcript: {e}"))?;
             if let Some((_, mut transcript)) = cached {
                 if let Some(touched) = transcript.extend_file(&mut file)? {
@@ -1151,9 +1132,9 @@ impl SessionIndexState {
         session_id: &str,
         target: ReindexTarget<'_>,
         meta: &serde_json::Value,
-        from: u64,
-        to: u64,
+        range: std::ops::Range<u64>,
     ) -> Result<Option<u64>, String> {
+        let (from,to)=(range.start,range.end);
         let trace_started = trace_start();
         let jsonl_path = target.sessions_dir.join(format!("{}.jsonl", session_id));
         let to = to.min(jsonl_path.metadata().map(|m| m.len()).unwrap_or(to));
@@ -1190,6 +1171,8 @@ impl SessionIndexState {
             .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or("(无标题)");
+        let safe_title = crate::privacy::project(title);
+        let title = safe_title.as_str();
         let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
         let last_active_at = meta
             .get("lastActiveAt")
@@ -1336,6 +1319,8 @@ impl SessionIndexState {
             .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or("(无标题)");
+        let safe_title = crate::privacy::project(title);
+        let title = safe_title.as_str();
         let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
         let last_active_at = meta
             .get("lastActiveAt")
@@ -1372,6 +1357,7 @@ impl SessionIndexState {
     }
 
     /// Delete all documents for a session.
+    #[cfg(test)]
     pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
         let mut writer = self
             .writer
@@ -1513,6 +1499,8 @@ fn index_v2_message(
 ) -> Result<(), String> {
     let session_id = meta["id"].as_str().ok_or("Missing session ID")?;
     let title = meta["title"].as_str().unwrap_or("New Chat");
+    let safe_title = crate::privacy::project(title);
+    let title = safe_title.as_str();
     let text = message
         .map(extract_text_content)
         .unwrap_or_else(|| truncate_utf8_bytes(title, MAX_SESSION_MESSAGE_CONTENT_BYTES).to_owned());
@@ -1619,6 +1607,8 @@ fn index_single_session(
         .get("title")
         .and_then(|v| v.as_str())
         .unwrap_or("New Chat");
+    let safe_title = crate::privacy::project(title);
+    let title = safe_title.as_str();
     let agent_dir = session_meta
         .get("agentDir")
         .and_then(|v| v.as_str())
@@ -1722,7 +1712,7 @@ fn extract_text_content(msg: &serde_json::Value) -> String {
         // Plain user message string. Hidden system-reminder payload is model
         // context, not user-visible/searchable history.
         return truncate_utf8_string(
-            strip_leading_system_reminder(s),
+            crate::privacy::project(&strip_leading_system_reminder(s)),
             MAX_SESSION_MESSAGE_CONTENT_BYTES,
         );
     }
@@ -2625,6 +2615,13 @@ mod tests {
         assert!(truncated_emoji.len() <= MAX_SESSION_MESSAGE_CONTENT_BYTES);
         assert_eq!(truncated_emoji.len(), 65_533);
         assert!(truncated_emoji.ends_with('🚀'));
+    }
+
+    #[test]
+    fn w1a_secret_crossing_index_boundary() {
+        let text = format!("{} Bearer syntheticSecret", "x".repeat(MAX_SESSION_MESSAGE_CONTENT_BYTES-12));
+        let projected=extract_text_content(&json!({"content":text}));
+        assert!(!projected.contains("Bearer")&&!projected.contains("synt"));
     }
 
     #[test]

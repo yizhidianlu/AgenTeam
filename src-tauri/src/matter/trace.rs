@@ -12,19 +12,20 @@ const LIMIT: usize = 4 * 1024 * 1024;
 pub(super) enum MatterEngineMode {
     Wave1Only,
     Wave1ShadowV2,
-    V2Active,
 }
 impl MatterEngineMode {
     pub fn read(root: &Path) -> Self {
-        let mode = std::env::var("AGENTEAM_MATTER_ENGINE").ok().or_else(|| {
+        Self::resolve(root, std::env::var("AGENTEAM_MATTER_ENGINE").ok())
+    }
+    fn resolve(root: &Path, env: Option<String>) -> Self {
+        let mode = env.or_else(|| {
             let config: Value =
                 serde_json::from_slice(&fs::read(root.join("config.json")).ok()?).ok()?;
             Some(config["matterEngineMode"].as_str()?.to_owned())
         });
         match mode.as_deref() {
-            Some("wave1" | "wave1_only") => Self::Wave1Only,
-            Some("v2" | "v2_active") => Self::V2Active,
-            _ => Self::Wave1ShadowV2,
+            Some("shadow" | "wave1_shadow_v2") => Self::Wave1ShadowV2,
+            _ => Self::Wave1Only,
         }
     }
 }
@@ -135,9 +136,6 @@ fn asks_user(text: &str) -> bool {
     .any(|prompt| last.contains(prompt))
 }
 fn excerpt(s: &str) -> String {
-    if collector::sensitive(s) {
-        return String::new();
-    }
     evidence::safe_excerpt(s)
         .unwrap_or_default()
         .chars()
@@ -463,6 +461,13 @@ impl Ledger {
     ) -> Result<(), String> {
         let key = format!("final:{}:{message}", r.id);
         for (k, mut item) in items {
+            use sha2::{Digest, Sha256};
+            let k = format!("{:x}", Sha256::digest(k.as_bytes()));
+            if !item.path_or_url.starts_with("https://")
+                || clean(&item.path_or_url) != item.path_or_url
+            {
+                item.path_or_url.clear();
+            }
             if let Some(old) = r.trace.artifacts.get(&k) {
                 item.version = old.version + u64::from(old.sha256 != item.sha256);
             }
@@ -478,6 +483,7 @@ impl Ledger {
     fn list(&self, live: &LiveActivityEvidence) -> Vec<Value> {
         self.visible_list(live, None, false, false)
     }
+    #[cfg(test)]
     pub fn visible_list(
         &self,
         live: &LiveActivityEvidence,
@@ -501,6 +507,7 @@ impl Ledger {
             .filter(|v| history || archived || v["status"] != "archived")
             .collect()
     }
+    #[cfg(test)]
     pub fn detail(&self, id: &str, live: &LiveActivityEvidence) -> Option<Value> {
         Some(
             self.data
@@ -519,6 +526,7 @@ impl Ledger {
     }
 }
 impl Matter {
+    #[cfg(test)]
     fn visible(&self, caller: Option<&Caller>) -> bool {
         !self.suppressed
             && caller.is_none_or(|c| {
@@ -722,9 +730,16 @@ pub(crate) fn nested(root: &(String, String), actor: &str, team: &str, id: &str,
         return;
     };
     let Ok(mut state) = store.lock() else { return };
-    if state.ledger.is_none() {
-        return;
-    }
+    nested_in(&mut state, root, actor, team, id, target);
+}
+fn nested_in(
+    state: &mut State,
+    root: &(String, String),
+    actor: &str,
+    team: &str,
+    id: &str,
+    target: &str,
+) {
     let mut candidates = state
         .snapshot
         .records
@@ -804,7 +819,7 @@ fn settle_in(
     workspace: &Path,
     chain: Option<&lifecycle::Chain>,
     hint: Option<&Value>,
-    direct: Option<impl FnOnce() -> Option<Value>>,
+    _direct: Option<impl FnOnce() -> Option<Value>>,
 ) -> Result<(), String> {
     if !crate::session_transcript::is_valid_session_id(session) {
         return Ok(());
@@ -843,11 +858,9 @@ fn settle_in(
             {
                 return Ok(());
             }
-            Some((r.id.clone(), r.revision, r.created_at_ms))
-        } else if state.mode != MatterEngineMode::V2Active || chain.is_some() || direct.is_none() {
-            return Ok(());
+            (r.id.clone(), r.revision, r.created_at_ms)
         } else {
-            None
+            return Ok(());
         }
     };
     let path = store
@@ -858,7 +871,7 @@ fn settle_in(
     let p = &transcript.projection;
     let mut edits = Vec::new();
     let mut last = None;
-    let mut action = false;
+
     for key in &p.order {
         let Some(row) = p.messages.get(key) else {
             continue;
@@ -876,17 +889,12 @@ fn settle_in(
         last = Some((key, evidence::content(row)));
         for block in row["content"].as_array().into_iter().flatten() {
             if block["type"] == "tool_use"
-                && block["name"].as_str().is_some_and(|n| {
-                    matches!(
-                        n,
-                        "Write" | "Edit" | "MultiEdit" | "Bash" | "apply_patch" | "exec_command"
-                    )
-                })
-            {
-                action = true;
-            }
-            if block["type"] == "tool_use"
-                && matches!(block["name"].as_str(), Some("Write" | "Edit" | "MultiEdit"))
+                && block["is_error"] != true
+                && block["status"] == "success"
+                && matches!(
+                    block["name"].as_str(),
+                    Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+                )
             {
                 if let Some(file) = block["input"]["file_path"].as_str() {
                     edits.push(file.to_owned());
@@ -919,7 +927,7 @@ fn settle_in(
                 edits.push(path.to_owned());
             }
         }
-        let created = identity.as_ref().map_or_else(now, |v| v.2);
+        let created = identity.2;
         let start = p
             .turns
             .get(turn)
@@ -930,27 +938,7 @@ fn settle_in(
             .map_or(created, |t| created.min(t.timestamp_millis()));
         // Never hash user files or read transcripts under the single-writer lock.
         let items = collector::collect(&text, &edits, workspace, start);
-        let (id, revision, _) = if let Some(existing) = identity {
-            existing
-        } else {
-            // A terminal event alone is insufficient to promote a conversation.
-            if !action
-                && !items
-                    .values()
-                    .any(|a| a.role == "primary" && (a.evidence == "verified" || a.kind == "pr"))
-            {
-                return Ok(());
-            }
-            let Some(input) = direct.and_then(|f| f()) else {
-                return Ok(());
-            };
-            let file = format!("file:{turn}");
-            let mut proof = ownership::Evidence::default();
-            let (r, _, _) = store.dispatch_with_keys(input, &file, session, &mut proof)?;
-            store.finish_with_keys(&file, session, false, now(), &[])?;
-            let r = store.lock()?.get(required(&r, "id")?)?;
-            (r.id, r.revision, r.created_at_ms)
-        };
+        let (id, revision, _) = identity;
         let mut state = store.lock()?;
         if let Some(l) = state.ledger.as_mut() {
             if let Some(row) = l

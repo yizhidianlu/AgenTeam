@@ -309,7 +309,7 @@ fn a_refused_dispatch_leaves_one_row_without_its_text() {
     assert_eq!(seen[0]["signal"], "dispatch");
     assert_eq!(seen[0]["outcome"], "rejected");
     assert_eq!(seen[0]["reason"], "turn_missing");
-    assert_eq!(seen[0]["mergeKey"], format!("reply:{}", msg.message_id));
+    assert!(seen[0].get("mergeKey").is_none());
     assert!(!seen.to_string().contains("private words"));
     // A reply is not a dispatch and leaves nothing.
     msg.kind = crate::inbox::InboxMessageKind::Reply;
@@ -338,7 +338,7 @@ async fn a_request_its_goal_cannot_track_says_why() {
     assert_eq!(seen[0]["signal"], "dispatch");
     assert_eq!(seen[0]["outcome"], "failed");
     assert_eq!(seen[0]["reason"], "goal_unavailable");
-    assert_eq!(seen[0]["mergeKey"], format!("reply:{}", msg.message_id));
+    assert!(seen[0].get("mergeKey").is_none());
 }
 
 #[tokio::test]
@@ -364,7 +364,7 @@ async fn a_goal_without_a_turn_says_why() {
     assert_eq!(seen.as_array().unwrap().len(), 1);
     assert_eq!(seen[0]["signal"], "goal");
     assert_eq!(seen[0]["reason"], "turn_missing");
-    assert_eq!(seen[0]["mergeKey"], format!("goal:{}", goal.id));
+    assert!(seen[0].get("mergeKey").is_none());
     assert_eq!(seen[0]["turnId"], Value::Null);
     assert!(!seen.to_string().contains("private words"));
 }
@@ -465,16 +465,8 @@ impl World {
         if let Some((plan, _)) = plan {
             return Ok(plan);
         }
-        let seen = crate::matter::decision::diagnose("team")["decisions"].clone();
-        let key = format!("reply:{}", msg.message_id);
-        let row = seen
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["mergeKey"] == key)
-            .expect("a refusal must leave its reason");
-        assert_eq!(row["outcome"], "rejected");
-        Err(row["reason"].as_str().unwrap().into())
+        Err(crate::matter::decision::refusal_for("team", &format!("reply:{}", msg.message_id))
+            .expect("a refusal must leave its reason"))
     }
 
     fn open(&self, text: &str) -> Value {

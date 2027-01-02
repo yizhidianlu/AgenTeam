@@ -10,6 +10,7 @@ fn create() -> Value {
 
 fn fixture() -> (tempfile::TempDir, MatterStore) {
     let dir = tempfile::tempdir().unwrap();
+    assert!(dir.path().starts_with(std::env::temp_dir()));
     fs::create_dir(dir.path().join("sessions")).unwrap();
     fs::write(
         dir.path().join("sessions/s.jsonl"),
@@ -305,7 +306,17 @@ fn v2_source_and_decision_bind_to_host_identity() {
     assert_eq!(minimal["sourceAnchor"]["messageId"], "u1");
     request["sourceAnchor"] = json!({"quote":"第一条问题"});
     let row = store.execute("create", request, Some(&caller)).unwrap();
-    assert_eq!(row["sourceAnchor"]["messageId"], "u1");
+    assert!(row.get("sourceAnchor").is_none());
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get(row["id"].as_str().unwrap())
+            .unwrap()
+            .source_anchor
+            .message_id,
+        "u1"
+    );
     let mut ask = json!({"id":row["id"], "expectedRevision":1,"decision":{
         "kind":"business_choice","options":[],"prompt":"send?","decisionId":"d","requestId":"q"
     }});
@@ -318,6 +329,8 @@ fn v2_source_and_decision_bind_to_host_identity() {
         .unwrap()
         .remove("sourceGeneration");
     let row = store.execute("ask-decision", ask, Some(&caller)).unwrap();
+    assert!(row["decisions"][0].get("sourceGeneration").is_none());
+    let row = store.execute("get", json!({"id":row["id"]}), None).unwrap();
     assert_eq!(row["decisions"][0]["sourceGeneration"], 1);
     assert_eq!(row["decisions"][0]["sourceSessionId"], "s");
     assert_eq!(row["decisions"][0]["sourceTurnId"], "t");
@@ -788,7 +801,13 @@ fn artifact_management_access_and_snapshot_limits() {
     group.channel_kind = "im_group".into();
     assert_eq!(update(&group).unwrap_err(), "Matter not found");
     let noted = update(&agent()).unwrap();
-    assert_eq!(noted["deliverables"][0]["comments"][0]["author"], "s");
+    assert!(noted["deliverables"][0].get("comments").is_none());
+    let stored = store
+        .lock()
+        .unwrap()
+        .get(row["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(stored.deliverables[0].comments[0]["author"], "s");
     fs::write(dir.path().join("draft.md"), vec![b'a'; 65537]).unwrap();
     let large = artifact(&store, &noted, json!({"op":"refresh"})).unwrap();
     let version = &large["deliverables"][0]["versions"][1];
@@ -1276,7 +1295,7 @@ fn dispatch_sample(dir: &Path, store: &MatterStore, n: usize, body: &str) -> Val
     let (row, outcome, reason) = store
         .dispatch_with_keys(input, &format!("reply:r{n}"), "child", &mut proof)
         .unwrap();
-    if !row["suggestedMergeMatterIds"].is_null() {
+    if !proof.suggestions.is_empty() {
         assert_eq!(outcome, decision::Outcome::Suggested);
         assert_eq!(reason, Some(decision::Reason::AmbiguousMerge));
         assert!(proof.matched.is_some());
@@ -1394,9 +1413,19 @@ fn ambiguous_evidence_only_suggests() {
     );
     assert_ne!(x["id"], z["id"]);
     assert_ne!(y["id"], z["id"]);
-    let ids = z["suggestedMergeMatterIds"].as_array().unwrap();
-    assert_eq!(ids.len(), 2);
-    assert!(ids.contains(&x["id"]) && ids.contains(&y["id"]));
+    assert!(z.get("suggestedMergeMatterIds").is_none());
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get(z["id"].as_str().unwrap())
+            .unwrap()
+            .host_trace
+            .unwrap()
+            .suggested_merge_matter_ids
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -1857,7 +1886,7 @@ fn iss045_matter_owner_direct_bypasses_and_legacy_deserialization() {
         )
         .unwrap();
     assert_eq!(updated["ownerEmployeeId"], "emp-coord-2");
-    assert_eq!(updated["directBypasses"][0]["reason"], "urgent");
+    assert_eq!(updated["directBypassCount"], 1);
     assert_eq!(updated["dispatchStats"]["workItems"], 3);
 
     // Reopen from disk and verify persistence.
@@ -1865,10 +1894,7 @@ fn iss045_matter_owner_direct_bypasses_and_legacy_deserialization() {
     let reopened = MatterStore::open(dir.path()).unwrap();
     let fetched = reopened.execute("get", json!({ "id": id }), None).unwrap();
     assert_eq!(fetched["ownerEmployeeId"], "emp-coord-2");
-    assert_eq!(
-        fetched["directBypasses"][0]["targetEmployeeId"],
-        "emp-worker-1"
-    );
+    assert_eq!(fetched["directBypassCount"], 1);
     assert_eq!(fetched["dispatchStats"]["roundTrips"], 4);
 
     // Legacy persisted MatterRecord JSON without directBypasses / dispatchStats
@@ -1946,7 +1972,7 @@ fn iss045_hierarchy_query_and_sync_single_writer_roundtrip() {
         .unwrap();
     assert_eq!(after["found"], true);
     assert_eq!(after["ownerEmployeeId"], "emp-coord-1");
-    assert_eq!(after["directBypasses"][0]["reason"], "urgent");
+    assert_eq!(after["directBypassCount"], 1);
     assert_eq!(after["dispatchStats"]["workItems"], 3);
 }
 
@@ -2102,7 +2128,302 @@ async fn w1a_recovery_preserves_inflight_and_settles_orphans() {
     let store = MatterStore::open(dir.path()).unwrap();
     projection::reconcile_pending(&store).await.unwrap();
     let r = read(&store, &id);
-    assert_eq!(r["hostRequests"], json!({"a":"desk"}));
+    assert!(r.get("hostRequests").is_none());
     assert!(store.host_finish("reply:a", "desk", false, now()).unwrap());
     assert_eq!(read(&store, &id)["status"], "ended");
+}
+
+#[test]
+fn w1a_private_fields() {
+    let (_d, s) = fixture();
+    let v = s.execute("create", create(), Some(&agent())).unwrap();
+    let (_d2, host) = fixture();
+    let h = host.host_start(create(), "reply:1", "desk").unwrap().0;
+    for q in [
+        h,
+        v.clone(),
+        s.execute("get", json!({"id":v["id"]}), None).unwrap(),
+    ] {
+        for key in [
+            "hostTrace",
+            "hostRequests",
+            "sourceTurnIds",
+            "watcherGenerations",
+            "suggestedMergeMatterIds",
+            "directBypasses",
+        ] {
+            assert!(q.get(key).is_none(), "{key}");
+        }
+    }
+}
+
+#[test]
+fn w1a_clean_before_storage() {
+    let (d, s) = fixture();
+    let mut c = create();
+    c["title"] = json!("report Session_id = syntheticSecret");
+    s.execute("create", c, None).unwrap();
+    assert!(!fs::read_to_string(d.path().join("matters/snapshot.json"))
+        .unwrap()
+        .contains("syntheticSecret"));
+}
+
+#[test]
+fn w1a_anchor_change() {
+    let (d, s) = fixture();
+    let v = s.execute("create", create(), None).unwrap();
+    fs::write(
+        d.path().join("sessions/s.jsonl"),
+        r#"{"id":"u","role":"user","turnId":"t","content":"write b report"}"#,
+    )
+    .unwrap();
+    assert!(s
+        .execute("confirm", json!({"id":v["id"],"expectedRevision":1}), None)
+        .is_err());
+}
+
+#[test]
+fn w1a_clamp() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("config.json"),
+        r#"{"matterEngineMode":"v2_active"}"#,
+    )
+    .unwrap();
+    assert!(trace::MatterEngineMode::read(d.path()) == trace::MatterEngineMode::Wave1Only);
+}
+
+#[test]
+fn w1a_lock_io() {
+    let (d, s) = fixture();
+    LOCK_IO.set([0; 3]);
+    let v = s.execute("create", create(), None).unwrap();
+    let id = &v["id"];
+    let p = d.path().join("report.txt");
+    fs::write(&p, "data").unwrap();
+    s.execute("add-deliverable",json!({"id":id,"expectedRevision":1,"deliverable":{"id":"d","label":"report","pathOrUrl":p,"kind":"local_file","required":true,"version":1}}),None).unwrap();
+    s.execute("deliver", json!({"id":id,"expectedRevision":2}), None)
+        .unwrap();
+    s.execute("archive", json!({"id":id,"expectedRevision":3}), None)
+        .unwrap();
+    s.execute("list", json!({"includeArchived":true}), None)
+        .unwrap();
+    s.execute("get", json!({"id":id}), None).unwrap();
+    assert_eq!(LOCK_IO.get(), [0; 3]);
+}
+
+#[test]
+fn w1a_safe_quote_and_revocation() {
+    let (d, s) = fixture();
+    let text = "write report SessionID: syntheticSecret today";
+    let msg = d.path().join("sessions/s.jsonl");
+    fs::write(
+        &msg,
+        json!({"id":"u","role":"user","turnId":"t","content":text}).to_string(),
+    )
+    .unwrap();
+    let mut c = create();
+    c["sourceAnchor"]["quote"] = json!(text);
+    let v = s.execute("create", c, None).unwrap();
+    let id = v["id"].as_str().unwrap();
+    assert!(!v.to_string().contains("syntheticSecret"));
+    assert!(!text.contains(v["sourceAnchor"]["quote"].as_str().unwrap()));
+    for f in ["snapshot.json", "wal.jsonl"] {
+        assert!(!fs::read_to_string(d.path().join("matters").join(f))
+            .unwrap()
+            .contains("syntheticSecret"));
+    }
+    s.execute("confirm", json!({"id":id,"expectedRevision":1}), None)
+        .unwrap();
+    let path = d
+        .path()
+        .join(format!("matters/evidence-anchors.v1/{id}.sha256"));
+    fs::write(&path, "broken").unwrap();
+    let confirm = || s.execute("confirm", json!({"id":id,"expectedRevision":2}), None);
+    assert!(confirm().is_err());
+    fs::remove_file(path).unwrap();
+    assert!(confirm().is_err());
+    assert_eq!(s.lock().unwrap().get(id).unwrap().revision, 2);
+}
+
+#[test]
+fn w1a_noise() {
+    for noise in [
+        "SessionID:",
+        "SeSSion_id = syntheticSecret",
+        r"C:\private\report.txt",
+        "~/private",
+        "/Users/me/private",
+        "file:///home/private",
+        "<system-reminder>hidden",
+        "Bearer abc",
+        "[REDACTED]",
+        "ab67e786cdef",
+        "ma-session:1:private",
+        "emp-abc123",
+    ] {
+        assert!(title(noise).is_err(), "{noise}");
+    }
+    for text in [
+        "一份没有任何凭据的长期项目进展报告",
+        "A detailed report about international collaboration",
+    ] {
+        assert_eq!(title(text).unwrap(), text);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn w1a_hold_through_commit() {
+    let (d, s) = fixture();
+    let p = d.path().join("report.txt");
+    fs::write(&p, "abc").unwrap();
+    let v = s.execute("create", create(), None).unwrap();
+    let r = s.lock().unwrap().get(v["id"].as_str().unwrap()).unwrap();
+    let seq = s.lock().unwrap().snapshot.sequence;
+    let guards = artifact::protect(
+        &r,
+        "add-deliverable",
+        &json!({"deliverable":{"kind":"local_file","pathOrUrl":p}}),
+    )
+    .unwrap();
+    assert!(fs::write(&p, "def").is_err());
+    assert!(fs::rename(&p, p.with_extension("old")).is_err());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                s.execute(
+                    "update",
+                    json!({"id":r.id,"expectedRevision":1,"patch":{"title":"new"}}),
+                    None,
+                )
+            })
+            .join()
+            .unwrap()
+            .unwrap();
+    });
+    assert!(s.cas(seq).is_err());
+    drop(guards);
+    fs::write(p, "def").unwrap();
+}
+
+#[test]
+fn w1a_archive_projection_preserves_original_bytes() {
+    let (d, s) = fixture();
+    let v = s.host_start(create(), "reply:1", "desk").unwrap().0;
+    let id = v["id"].as_str().unwrap();
+    let mut row = s.lock().unwrap().get(id).unwrap();
+    let secret = "SessionID: syntheticSecret";
+    row.title = secret.into();
+    row.source_anchor.quote = secret.into();
+    row.progress_summary = secret.into();
+    let trace = row.host_trace.as_mut().unwrap();
+    trace
+        .suggested_merge_matter_ids
+        .push("foreign-matter".into());
+    trace.source_turn_ids.push("private-turn".into());
+    row.bump();
+    row.status = Status::Archived;
+    s.lock().unwrap().save(&row).unwrap();
+    drop(s);
+    let path = d.path().join(format!("matters/archive/{id}.json"));
+    let before = fs::read(&path).unwrap();
+    let reopened = MatterStore::open(d.path()).unwrap();
+    for caller in [None, Some(&agent())] {
+        for out in [
+            reopened.execute("get", json!({"id":id}), caller).unwrap(),
+            reopened
+                .execute("list", json!({"includeArchived":true}), caller)
+                .unwrap(),
+        ] {
+            for forbidden in [
+                "syntheticSecret",
+                "foreign-matter",
+                "private-turn",
+                "hostRequests",
+                "directBypasses",
+                "hostTrace",
+                "sourceTurnIds",
+                "suggestedMergeMatterIds",
+                "watcherGenerations",
+            ] {
+                assert!(!out.to_string().contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+    assert_eq!(before, fs::read(path).unwrap());
+}
+
+#[test]
+fn w1a_scope_and_receipt_fields() {
+    let (_dir, s) = fixture();
+    let value = s.execute("create", create(), None).unwrap();
+    let id = value["id"].as_str().unwrap();
+    assert_eq!(
+        s.hierarchy_query("team", Some(id), "foreign", Some("t"))
+            .unwrap(),
+        json!({"found":false})
+    );
+    for (key, v) in [
+        (
+            "found",
+            s.hierarchy_query("team", Some(id), "s", Some("t")).unwrap(),
+        ),
+        (
+            "ok",
+            s.hierarchy_sync("team", id, None, None, None).unwrap(),
+        ),
+    ] {
+        let fields = v.as_object().unwrap();
+        assert_eq!(fields.len(), 7);
+        for name in [
+            key,
+            "matterId",
+            "teamId",
+            "status",
+            "ownerEmployeeId",
+            "directBypassCount",
+            "dispatchStats",
+        ] {
+            assert!(fields.contains_key(name), "{name}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn w1a_blocked_hash_allows_writer_and_loses_cas() {
+    let (d, s) = fixture();
+    let p = d.path().join("draft.txt");
+    fs::write(&p, "data").unwrap();
+    let row = s.execute("create", create(), None).unwrap();
+    let id = row["id"].clone();
+    let (started, rx) = std::sync::mpsc::channel();
+    let (resume, go) = std::sync::mpsc::channel();
+    let timeout = std::time::Duration::from_secs(15);
+    std::thread::scope(|scope| {
+        let store = &s;
+        let input = json!({"id":id,"expectedRevision":1,"deliverable":{"id":"d","kind":"local_file","label":"test","version":1,"required":true,"pathOrUrl":p}});
+        let work = scope.spawn(move || {
+            artifact::BEFORE_HASH.set(Some(Box::new(move || {
+                started.send(()).unwrap();
+                go.recv_timeout(timeout).unwrap();
+            })));
+            store.execute("add-deliverable", input, None)
+        });
+        rx.recv_timeout(timeout).unwrap();
+        assert!(fs::write(&p, "edit").is_err());
+        assert!(fs::rename(&p, p.with_extension("old")).is_err());
+        s.execute(
+            "update",
+            json!({"id":id,"expectedRevision":1,"patch":{"title":"concurrent"}}),
+            None,
+        )
+        .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(work.join().unwrap().unwrap_err(), "Revision conflict");
+    });
+    let current = s.execute("get", json!({"id":id}), None).unwrap();
+    assert_eq!(current["title"], "concurrent");
+    assert_eq!(current["deliverables"], json!([]));
 }

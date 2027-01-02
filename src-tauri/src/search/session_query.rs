@@ -332,8 +332,8 @@ fn read_eligible_metadata(
         .filter(|s| {
             crate::session_visibility::is_history_visible_session(s, &sessions_dir)
                 && !crate::session_visibility::is_meeting_session(s)
-                && tag.map_or(true, |t| crate::session_tags::session_has_user_tag(s, t))
-                && scope.as_ref().map_or(true, |paths| {
+                && tag.is_none_or(|t| crate::session_tags::session_has_user_tag(s, t))
+                && scope.as_ref().is_none_or(|paths| {
                     paths.contains(&crate::cron_task::normalize_path(metadata_text(
                         s, "agentDir",
                     )))
@@ -509,8 +509,8 @@ impl SessionIndexState {
                 .doc::<tantivy::TantivyDocument>(*address)
                 .map_err(|e| tantivy_error("Doc retrieval error", e))?;
             let role = get_text_field(&doc, self.fields.role);
-            let title = metadata_text(session, "title").to_string();
-            let content = get_text_field(&doc, self.fields.content);
+            let title = crate::privacy::project(metadata_text(session, "title"));
+            let content = crate::privacy::project(&get_text_field(&doc, self.fields.content));
             let content_lower = content.to_lowercase();
             let anchor = snapshot
                 .highlight_terms
@@ -651,7 +651,7 @@ impl Collector for SessionCollector {
                 check()?;
             }
             let doc = scorer.doc();
-            if alive.map_or(true, |a| a.is_alive(doc)) {
+            if alive.is_none_or(|a| a.is_alive(doc)) {
                 collector.collect(doc, if self.scoring { scorer.score() } else { 0.0 });
             }
             scorer.advance();
@@ -693,7 +693,7 @@ impl SegmentCollector for SessionSegmentCollector {
             if winner.is_none() {
                 self.matched.push(ord);
             }
-            if winner.map_or(true, |(best, old_doc)| {
+            if winner.is_none_or(|(best, old_doc)| {
                 score > best || (score == best && doc < old_doc)
             }) {
                 *winner = Some((score, doc));

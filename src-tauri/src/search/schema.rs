@@ -19,9 +19,9 @@ use super::tokenizer::TOKENIZER_NAME;
 pub const SCHEMA_VERSION: u32 = 3;
 // Session grouping uses raw string fast fields; workspace file indices keep
 // their existing schema so a history-search upgrade does not rebuild them.
-pub const SESSION_SCHEMA_VERSION: u32 = 4;
-pub const RECORD_SCHEMA_VERSION: u32 = 2;
-pub(super) const KNOWLEDGE_SCHEMA_VERSION: u32 = 3;
+pub const SESSION_SCHEMA_VERSION: u32 = 5;
+pub const RECORD_SCHEMA_VERSION: u32 = 3;
+pub(super) const KNOWLEDGE_SCHEMA_VERSION: u32 = 4;
 
 fn chinese_text_options() -> TextOptions {
     TextOptions::default().set_stored().set_indexing_options(

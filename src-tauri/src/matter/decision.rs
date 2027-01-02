@@ -40,6 +40,7 @@ pub(crate) enum Reason {
     ChannelUnverified,
     CrossTeam,
     DesktopUnattended,
+    #[cfg(test)]
     FreshSession,
     GoalContinuation,
     GoalInactive,
@@ -163,16 +164,14 @@ impl Trace {
         let Some((row, alarm)) = pushed else { return };
         let reason = row.reason.map_or("-".into(), |r| code(&r));
         crate::ulog_info!(
-            "matter.trigger.decision signal={} outcome={} reason={} matterId={} mergeKey={}",
-            code(&row.signal), code(&row.outcome), reason,
-            row.matter_id.as_deref().unwrap_or("-"), row.merge_key;
-            session_id = row.session_id.as_deref().unwrap_or("-"),
-            turn_id = row.turn_id.as_deref().unwrap_or("-")
+            "matter.trigger.decision signal={} outcome={} reason={}",
+            code(&row.signal),
+            code(&row.outcome),
+            reason
         );
         if alarm {
             crate::ulog_warn!(
-                "matter.trigger.blackhole teamId={} misses={} lastReason={}",
-                row.team_id.as_deref().map_or("-".into(), opaque),
+                "matter.trigger.blackhole misses={} lastReason={}",
                 ALARM_AFTER,
                 reason
             );
@@ -183,13 +182,10 @@ impl Trace {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Row {
-    at_ms: i64,
     signal: Signal,
     outcome: Outcome,
     reason: Option<Reason>,
-    matter_id: Option<String>,
-    session_id: Option<String>,
-    turn_id: Option<String>,
+    #[serde(skip)]
     merge_key: String,
     #[serde(skip)]
     team_id: Option<String>,
@@ -198,15 +194,11 @@ struct Row {
 }
 
 impl Row {
-    fn new(trace: &Trace, outcome: Outcome, reason: Option<Reason>, matter: Option<&str>) -> Self {
+    fn new(trace: &Trace, outcome: Outcome, reason: Option<Reason>, _matter: Option<&str>) -> Self {
         Self {
-            at_ms: super::now(),
             signal: trace.signal,
             outcome,
             reason,
-            matter_id: matter.map(opaque),
-            session_id: trace.session_id.as_deref().map(opaque),
-            turn_id: trace.turn_id.as_deref().map(opaque),
             merge_key: opaque_key(&trace.merge_key),
             team_id: trace.team_id.clone(),
             human: trace.human,
@@ -335,7 +327,7 @@ impl Log {
             }
         }
         json!({
-            "decisions": rows,
+            "decisions": rows.iter().map(|r|json!({"signal":r.signal,"outcome":r.outcome,"reason":r.reason})).collect::<Vec<_>>(),
             "outcomeCounts": outcomes,
             "reasonCounts": reasons,
             "unattributed": self.rows.iter().filter(|r| r.team_id.is_none()).count(),
@@ -356,6 +348,19 @@ pub(crate) fn goal_known(goal_key: &str, reason: Reason) -> bool {
 }
 
 /// Another team's rows are only counted, never shown.
+#[cfg(test)]
+pub(crate) fn refusal_for(team: &str, key: &str) -> Option<String> {
+    let key = opaque_key(key);
+    let log = log();
+    let r = log
+        .rows
+        .iter()
+        .rev()
+        .find(|r| r.team_id.as_deref() == Some(team) && r.merge_key == key)?;
+    assert_eq!(r.outcome, Outcome::Rejected);
+    r.reason.map(|v| code(&v))
+}
+
 pub(crate) fn diagnose(team: &str) -> Value {
     let mut report = log().report(team);
     report["store"] = ipc::status(team);

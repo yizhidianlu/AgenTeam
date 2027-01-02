@@ -172,7 +172,7 @@ async fn excluded_sessions_only_reenter_on_a_fresh_query() {
 
 #[tokio::test]
 async fn uses_current_metadata_dates_with_offsets_unknowns_and_stable_ties() {
-    let (temp, index, mut metadata) = fixture(&vec!["needle"; 5]);
+    let (temp, index, mut metadata) = fixture(&["needle"; 5]);
     metadata[0]["lastActiveAt"] = json!("2026-09-01T01:00:00+08:00");
     metadata[1]["lastActiveAt"] = json!("2026-08-31T18:00:00Z");
     metadata[2]["lastActiveAt"] = json!("2026-08-31T18:00:00Z");
@@ -360,13 +360,15 @@ fn session_schema_upgrade_preserves_file_schema_version() {
     assert_eq!(super::super::super::schema::SCHEMA_VERSION, 3);
     let (temp, index, _) = fixture(&["needle"]);
     drop(index);
-    fs::write(temp.path().join("index/.schema_version"), "3").unwrap();
+    fs::write(temp.path().join("index/.schema_version"), "4").unwrap();
     let reopened = SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap();
     reopened.index_all_sessions(temp.path()).unwrap();
     assert_eq!(reopened.search("needle", 20).unwrap().total_count, 1);
+    reopened.delete_session("session-0000").unwrap();
+    assert_eq!(reopened.search("needle",20).unwrap().total_count,0);
     assert_eq!(
         fs::read_to_string(temp.path().join("index/.schema_version")).unwrap(),
-        "4"
+        "5"
     );
 }
 

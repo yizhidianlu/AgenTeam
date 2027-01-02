@@ -100,67 +100,8 @@ pub(super) fn bind_input(
     Ok(())
 }
 
-fn unescape_wrapper_entities(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 pub(super) fn safe_excerpt(text: &str) -> Option<String> {
-    let decoded = unescape_wrapper_entities(text);
-    let text = decoded.as_str();
-    // Strip whole injected blocks before redaction. An unfinished block consumes the tail.
-    let lower = text.to_ascii_lowercase();
-    let mut visible = String::new();
-    let mut depth = 0usize;
-    let mut pos = 0;
-    while let Some(offset) = lower[pos..].find('<') {
-        let start = pos + offset;
-        if depth == 0 {
-            visible.push_str(&text[pos..start]);
-        }
-        let rest = &lower[start + 1..];
-        let closing = rest.starts_with('/');
-        let name = rest
-            .trim_start_matches('/')
-            .split([' ', '>', '/', '\n', '\t', '\r'])
-            .next()
-            .unwrap_or_default();
-        if matches!(
-            name,
-            "system-reminder"
-                | "channel_context"
-                | "agenteam-session-event"
-                | "quoted_message"
-                | "network_resume"
-                | "task-notification"
-                | "heartbeat"
-                | "user-request"
-        ) {
-            let Some(end) = rest.find('>') else {
-                pos = text.len();
-                break;
-            };
-            if name != "user-request" {
-                if closing {
-                    depth = depth.saturating_sub(1);
-                } else if !rest[..end].ends_with('/') {
-                    depth += 1;
-                }
-            }
-            visible.push('\n');
-            pos = start + end + 2;
-        } else {
-            if depth == 0 {
-                visible.push('<');
-            }
-            pos = start + 1;
-        }
-    }
-    if depth == 0 {
-        visible.push_str(&text[pos..]);
-    }
-    let clean = crate::privacy::project(&visible);
+    let clean = crate::privacy::project(text);
     clean
         .lines()
         .map(|s| {
@@ -196,11 +137,11 @@ pub(super) fn safe_excerpt(text: &str) -> Option<String> {
                 .take(26)
                 .collect::<String>()
         })
-        .find(|s| !s.is_empty() && text.contains(s))
+        .find(|s| s.chars().any(char::is_alphanumeric))
 }
 
 pub(super) fn has_wrapper_noise(text: &str) -> bool {
-    let decoded = unescape_wrapper_entities(text);
+    let decoded = crate::privacy::unescape_wrapper_entities(text);
     let lower = decoded.to_ascii_lowercase();
     lower.contains("<channel_context")
         || lower.contains("<system-reminder")
@@ -226,7 +167,11 @@ pub(super) fn content(row: &Value) -> String {
         .join("\n")
 }
 
-pub(super) fn check_anchor(root: &Path, anchor: &SourceAnchor, agent: bool) -> Result<(), String> {
+pub(super) fn authenticated(
+    root: &Path,
+    anchor: &SourceAnchor,
+    agent: bool,
+) -> Result<String, String> {
     let row = message(root, &anchor.session_id, &anchor.message_id)?;
     let source = row["metadata"]["source"].as_str().unwrap_or_default();
     if source == "desktop"
@@ -293,19 +238,96 @@ pub(super) fn check_anchor(root: &Path, anchor: &SourceAnchor, agent: bool) -> R
     ) || !row["metadata"]["cronTaskId"].is_null()
         || !row["metadata"]["maintenance"].is_null()
         || turn != anchor.turn_id
-        || anchor.quote.trim().is_empty()
-        || !content(&row).contains(&anchor.quote)
+        || row["metadata"]["imGroup"] == true
         || anchor.channel_kind != channel
         || (agent && (row["role"] != "user" || channel == "im_group"))
         || !matches!(row["role"].as_str(), Some("user" | "assistant"))
     {
         return Err("Message anchor does not match the original turn".into());
     }
+    Ok(content(&row))
+}
+
+pub(super) fn check_anchor(root: &Path, a: &SourceAnchor, agent: bool) -> Result<String, String> {
+    let raw = authenticated(root, a, agent)?;
+    if a.quote.trim().is_empty()
+        || !(raw.contains(&a.quote) || safe_excerpt(&raw).as_ref() == Some(&a.quote))
+    {
+        return Err("Message anchor does not match the original turn".into());
+    }
+    Ok(raw)
+}
+
+// UUID version 8 distinguishes fingerprinted records even if their private file disappears.
+fn fingerprint(row: &MatterRecord, raw: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let binding = serde_json::to_vec(&(
+        &row.team_id,
+        &row.workspace_id,
+        &row.source_anchor.session_id,
+        &row.source_anchor.message_id,
+        &row.source_anchor.turn_id,
+        &row.source_anchor.channel_kind,
+        0,
+        raw.len(),
+        raw,
+    ))
+    .map_err(err)?;
+    Ok(format!("{:x}", Sha256::digest(binding)))
+}
+fn anchor_path(root: &Path, id: &str) -> PathBuf {
+    root.join("matters/evidence-anchors.v1")
+        .join(format!("{id}.sha256"))
+}
+pub(super) fn bind(root: &Path, row: &mut MatterRecord, raw: &str) -> Result<(), String> {
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    bytes[6] = (bytes[6] & 15) | 128;
+    row.id = uuid::Uuid::from_bytes(bytes).to_string();
+    let path = anchor_path(root, &row.id);
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+    crate::task::write_atomic_text(&path, &fingerprint(row, raw)?)?;
+    row.source_anchor.quote = crate::privacy::project(&row.source_anchor.quote)
+        .chars()
+        .take(160)
+        .collect();
+    Ok(())
+}
+pub(super) fn recheck(root: &Path, row: &MatterRecord) -> Result<(), String> {
+    let a = &row.source_anchor;
+    if a.source_kind != SourceKind::Chat {
+        return Ok(());
+    }
+    if !cfg!(test) || root.join("projects.json").exists() {
+        let current = crate::management_api::matter::evaluate_sessions(
+            root,
+            std::slice::from_ref(&a.session_id),
+        )
+        .pop()
+        .ok_or("Unverified session")?;
+        if current["admitted"] != true
+            || current["teamId"] != row.team_id
+            || current["channelKind"] != a.channel_kind
+        {
+            return Err("Unverified session".into());
+        }
+    }
+    if uuid::Uuid::parse_str(&row.id).is_ok_and(|id| id.get_version_num() == 8) {
+        let raw = authenticated(root, a, true)?;
+        if std::fs::read_to_string(anchor_path(root, &row.id)).map_err(|_| "Missing evidence")?
+            != fingerprint(row, &raw)?
+        {
+            return Err("Message anchor changed".into());
+        }
+    } else {
+        check_anchor(root, a, true)?;
+    }
     Ok(())
 }
 
 impl MatterDeliverable {
     pub(super) fn verify(&mut self, root: &Path, session: &str) -> Result<(), String> {
+        #[cfg(test)]
+        crate::matter::io_probe(1);
         let value = self.input.path_or_url.as_str();
         if self.input.version == 0
             || self.input.id.trim().is_empty()
