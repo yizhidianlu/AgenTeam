@@ -45,7 +45,9 @@ impl MatterRecord {
                 Ok(changed)
             }
             "wait-set" => {
-                let wait: WaitInput = serde_json::from_value(input).map_err(err)?;
+                let mut wait: WaitInput = serde_json::from_value(input).map_err(err)?;
+                wait.reason = clean(&wait.reason);
+                wait.r#ref = clean(&wait.r#ref);
                 if wait.wait_key.is_empty()
                     || wait.wait_key.len() > 128
                     || !wait
@@ -195,7 +197,6 @@ pub(crate) struct WaitContinuation {
     pub session_id: String,
     pub matter_id: String,
     pub matter_title: String,
-    pub wait_key: String,
     pub wait_id: String,
     pub revision: u64,
 }
@@ -213,8 +214,8 @@ impl WaitContinuation {
             from_label: "Matter Wait Resolver".to_string(),
             to_session_id: self.session_id.clone(),
             text: format!(
-                "[Matter Wait Cleared] External disk wait `{}` for confirmed matter \"{}\" ({}) is now satisfied. Continue the matter without waiting for manual confirmation.",
-                self.wait_key, self.matter_title, self.matter_id
+                "[Matter Wait Cleared] External disk wait for confirmed matter \"{}\" is now satisfied. Continue the matter without waiting for manual confirmation.",
+                clean(&self.matter_title)
             ),
             attachments: None,
             reply_back: false,
@@ -280,12 +281,16 @@ impl MatterStore {
             state.save(&row)?;
             result.cleared += 1;
 
-            let mut trigger_input =
-                crate::wake_policy::WakeInput::new(crate::wake_policy::Signal::Trigger, ts.max(0) as u64);
+            let mut trigger_input = crate::wake_policy::WakeInput::new(
+                crate::wake_policy::Signal::Trigger,
+                ts.max(0) as u64,
+            );
             trigger_input.remaining_waits = Some(remaining);
             if matches!(
                 crate::wake_policy::evaluate(&trigger_input),
-                crate::wake_policy::Decision::ResolveWait { emit_continue: true }
+                crate::wake_policy::Decision::ResolveWait {
+                    emit_continue: true
+                }
             ) && !row.blocked()
             {
                 let mut cont_input = crate::wake_policy::WakeInput::new(
@@ -302,8 +307,7 @@ impl MatterStore {
                     result.continuations.push(WaitContinuation {
                         session_id: row.source_anchor.session_id.clone(),
                         matter_id: row.id.clone(),
-                        matter_title: row.title.clone(),
-                        wait_key: removed.input.wait_key,
+                        matter_title: clean(&row.title),
                         wait_id: removed.wait_id,
                         revision: row.revision,
                     });
@@ -360,6 +364,7 @@ pub(super) fn reset() {
     RESET.notify_one();
 }
 
+#[cfg(test)]
 pub(crate) async fn resolve_and_deliver_watcher_disk_waits<F, Fut>(
     store: &MatterStore,
     task_id: &str,
@@ -372,12 +377,10 @@ where
     F: FnMut(crate::inbox::types::PendingInboxMessage) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let outcome = store.resolve_watcher_disk_waits(
-        task_id,
-        lease_generation,
-        parent_ids,
-        |sid| active_goal_sessions.contains(sid),
-    )?;
+    let outcome =
+        store.resolve_watcher_disk_waits(task_id, lease_generation, parent_ids, |sid| {
+            active_goal_sessions.contains(sid)
+        })?;
     for cont in &outcome.continuations {
         deliver(cont.to_inbox_message()).await;
     }
@@ -423,12 +426,9 @@ pub(crate) async fn try_resolve_disk_wait_from_watcher(
                 active_goal_sessions.insert(sid);
             }
         }
-        store.resolve_watcher_disk_waits(
-            &task.id,
-            lease.generation,
-            &lease.parent_ids,
-            |sid| active_goal_sessions.contains(sid),
-        )?
+        store.resolve_watcher_disk_waits(&task.id, lease.generation, &lease.parent_ids, |sid| {
+            active_goal_sessions.contains(sid)
+        })?
     };
     if outcome.cleared > 0 {
         ipc::broadcast();
@@ -494,8 +494,27 @@ fn requests(root: &Path) -> Vec<Value> {
         .collect()
 }
 
+pub(super) type Pending = BTreeMap<String, BTreeMap<String, String>>;
+pub(super) fn pending(
+    rows: impl Iterator<Item = impl std::borrow::Borrow<MatterRecord>>,
+) -> Pending {
+    rows.filter_map(|r| {
+        let r = r.borrow();
+        let trace = r.host_trace.as_ref()?;
+        Some((
+            r.id.clone(),
+            trace
+                .pending
+                .iter()
+                .filter_map(|(k, v)| Some((k.strip_prefix("reply:")?.to_owned(), v.clone())))
+                .collect(),
+        ))
+    })
+    .collect()
+}
 fn compose(
     row: &mut Value,
+    facts: &Pending,
     requests: &[Value],
     watches: &[Value],
     owners: &BTreeMap<(String, String), String>,
@@ -507,9 +526,7 @@ fn compose(
             .unwrap_or_default()
             .to_owned(),
     );
-    let trusted = row
-        .as_object_mut()
-        .and_then(|obj| obj.remove("hostRequests"));
+    let trusted = facts.get(row["id"].as_str().unwrap_or_default());
     let Some(session) = trusted
         .as_ref()
         .and_then(|_| row["sourceAnchor"]["sessionId"].as_str())
@@ -533,7 +550,7 @@ fn compose(
             if let (Some(target), Some(id)) = (r["toSessionId"].as_str(), r["messageId"].as_str()) {
                 if trusted
                     .as_ref()
-                    .is_some_and(|requests| requests[id] != target)
+                    .is_some_and(|requests| requests.get(id).map(String::as_str) != Some(target))
                 {
                     continue;
                 }
@@ -565,12 +582,13 @@ fn compose(
     }
     row["waitingOn"] = Value::Array(waits);
 }
-pub(super) async fn project(result: &mut Value, root: &Path) {
-    project_with_owners(result, root).await;
+pub(super) async fn project(result: &mut Value, root: &Path, facts: &Pending) {
+    project_with_owners(result, facts, root).await;
 }
 
 pub(super) async fn project_with_owners(
     result: &mut Value,
+    facts: &Pending,
     root: &Path,
 ) -> BTreeMap<(String, String), String> {
     let rows = match result {
@@ -592,7 +610,7 @@ pub(super) async fn project_with_owners(
     let watches = crate::management_api::matter::watch_index().await;
     let (pending, owners) = pending.await.unwrap_or_default();
     for row in rows {
-        compose(row, &pending, &watches, &owners);
+        compose(row, facts, &pending, &watches, &owners);
     }
     owners
 }
@@ -613,7 +631,13 @@ mod tests {
         write("C", false, "pending_dispatch");
         let count = |w: &[Value]| {
             let mut row = json!({"sourceAnchor":{"sessionId":"parent"},"status":"in_progress"});
-            compose(&mut row, &requests(dir.path()), w, &BTreeMap::new());
+            compose(
+                &mut row,
+                &Pending::new(),
+                &requests(dir.path()),
+                w,
+                &BTreeMap::new(),
+            );
             row["waitingOn"].as_array().unwrap().len()
         };
         assert_eq!(

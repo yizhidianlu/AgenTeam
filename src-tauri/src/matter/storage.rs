@@ -127,6 +127,7 @@ pub(super) struct State {
     pub legacy_history_ids: BTreeSet<String>,
     // Exclude history from all mutation, merge and scheduler scans.
     pub history: BTreeMap<String, MatterRecord>,
+    pub cold: BTreeMap<String, MatterRecord>,
     pub mode: trace::MatterEngineMode,
     pub ledger: Option<trace::Ledger>,
     pub shadow_error: bool,
@@ -160,6 +161,16 @@ impl State {
             .iter()
             .filter_map(|id| snapshot.records.remove(id).map(|row| (id.clone(), row)))
             .collect();
+        let mut cold = BTreeMap::new();
+        for id in &snapshot.archived {
+            // archived minus cold is the quarantine set. Never republish an unreadable row.
+            match read_archive(&dir, id) {
+                Ok(row) => {
+                    cold.insert(id.clone(), index_row(row));
+                }
+                Err(_) => crate::ulog_warn!("[matter] isolated unreadable archive"),
+            }
+        }
         let journal = DurableRecordJournal::open(wal, ID, 1, LIMIT)?;
         let mode = trace::MatterEngineMode::read(root);
         let mut shadow_error = false;
@@ -174,15 +185,16 @@ impl State {
                     l.sync(r, true)?;
                 }
                 for id in &snapshot.archived {
-                    if !l.has_archive(id, legacy_history_ids.contains(id)) {
+                    if cold.contains_key(id) && !l.has_archive(id, legacy_history_ids.contains(id))
+                    {
                         l.sync(&read_archive(&dir, id)?, legacy_history_ids.contains(id))?;
                     }
                 }
                 l.reconcile_removed(&snapshot, &history)?;
+                l.defer_writes();
                 Ok(l)
             }) {
                 Ok(l) => Some(l),
-                Err(e) if mode == trace::MatterEngineMode::V2Active => return Err(e),
                 Err(_) => {
                     shadow_error = true;
                     None
@@ -191,6 +203,7 @@ impl State {
         };
         Ok(Self {
             mode,
+            cold,
             ledger,
             shadow_error,
             dir,
@@ -210,10 +223,7 @@ impl State {
         {
             return Ok(row.clone());
         }
-        if !self.snapshot.archived.contains(id) || uuid::Uuid::parse_str(id).is_err() {
-            return Err("Matter not found".into());
-        }
-        read_archive(&self.dir, id)
+        Err("Matter not found".into())
     }
 
     pub fn save(&mut self, row: &MatterRecord) -> Result<(), String> {
@@ -257,6 +267,7 @@ impl State {
         let mut writer = self.journal.take().ok_or("Matter journal needs recovery")?;
         let entry = writer.append(now(), 0, event)?;
         self.journal = Some(writer);
+        // Stage only in-memory deltas. Guard::drop flushes after releasing the primary lock.
         if let Some(ledger) = self.ledger.as_mut() {
             let sync = entry
                 .event
@@ -277,11 +288,14 @@ impl State {
                 self.ledger = None;
             }
         }
+        if let Some(row) = archived {
+            self.cold.insert(row.id.clone(), index_row(row.clone()));
+        }
         self.snapshot.apply(entry.event);
         // The journal is the commit point. A failed checkpoint never turns a
         // successful claim into a client retry or truncates uncheckpointed data.
-        if let Err(error) = self.checkpoint(entry.seq) {
-            crate::ulog_warn!("[matter] checkpoint deferred: {}", error);
+        if (self.checkpoint(entry.seq)).is_err() {
+            crate::ulog_warn!("[matter] checkpoint deferred");
         }
         Ok(())
     }
@@ -310,7 +324,21 @@ impl State {
     }
 }
 
-fn read_archive(dir: &Path, id: &str) -> Result<MatterRecord, String> {
+fn index_row(mut r: MatterRecord) -> MatterRecord {
+    r.deliverables = vec![];
+    r.decisions = vec![];
+    r.undo_history = vec![];
+    r.external_waits = vec![];
+    r.title = String::new();
+    r.progress_summary = String::new();
+    r.source_anchor.quote = String::new();
+    r.direct_bypasses = vec![];
+    r
+}
+
+pub(super) fn read_archive(dir: &Path, id: &str) -> Result<MatterRecord, String> {
+    #[cfg(test)]
+    crate::matter::io_probe(0);
     if uuid::Uuid::parse_str(id).is_err() {
         return Err("Invalid archive id".into());
     }

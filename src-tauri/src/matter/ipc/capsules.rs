@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_activity::{SessionActivity, SessionActivityRegistry};
-use SessionActivity::*;
 use std::collections::BTreeSet;
+use SessionActivity::*;
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,14 +32,21 @@ struct Facts {
 impl Facts {
     fn add(&mut self, row: &Value, at: i64) {
         let Some(id) = row["id"].as_str() else { return };
-        let deferred = row["snoozedUntilMs"].as_i64().is_some_and(|until| at < until);
+        let deferred = row["snoozedUntilMs"]
+            .as_i64()
+            .is_some_and(|until| at < until);
         for wait in row["waitingOn"].as_array().into_iter().flatten() {
             let target = match wait["kind"].as_str() {
                 Some("user") if !deferred => &mut self.user,
                 Some("agent") => {
-                    let Some(key) = wait["ref"].as_str() else { continue };
+                    let Some(key) = wait["ref"].as_str() else {
+                        continue;
+                    };
                     self.requests.insert((
-                        wait["targetSessionId"].as_str().unwrap_or_default().to_owned(),
+                        wait["targetSessionId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
                         key.to_owned(),
                     ));
                     &mut self.agents
@@ -57,10 +64,18 @@ impl Facts {
             _ if self.user.is_some() => (Label::NeedsYou, self.user.clone(), 0),
             Some(Error) => (Label::Error, None, 0),
             Some(Running) => (Label::Working, None, 0),
-            _ if self.agents.is_some() => (Label::WaitingAgents, self.agents.clone(), self.requests.len()),
+            _ if self.agents.is_some() => (
+                Label::WaitingAgents,
+                self.agents.clone(),
+                self.requests.len(),
+            ),
             _ => (Label::WaitingExternal, Some(self.external.clone()?), 0),
         };
-        Some(Capsule { status, matter_id, count })
+        Some(Capsule {
+            status,
+            matter_id,
+            count,
+        })
     }
 }
 
@@ -70,20 +85,34 @@ pub(crate) async fn cmd_employee_capsules(
 ) -> Result<BTreeMap<String, Capsule>, String> {
     let store = store()?;
     // Copy only live owner facts under the matter lock. Never call another store here.
-    let mut records = store.lock()?.snapshot.records.values()
-        .filter(|r| r.visible(None) && r.confidence_tier == Confidence::Confirmed
-            && matches!(r.status, Status::NeedsMe | Status::InProgress))
-        .cloned().collect::<Vec<_>>();
+    let mut records = store
+        .lock()?
+        .snapshot
+        .records
+        .values()
+        .filter(|r| {
+            r.visible(None)
+                && r.confidence_tier == Confidence::Confirmed
+                && matches!(r.status, Status::NeedsMe | Status::InProgress)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     records.sort_by(|a, b| {
-        b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.id.cmp(&b.id))
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
     });
-    let mut rows = serde_json::to_value(records).map_err(err)?;
-    let owners = waits::project_with_owners(&mut rows, &store.root).await;
+    let pending = waits::pending(records.iter());
+    let mut rows = Value::Array(records.iter().map(|r| r.dto(true)).collect());
+    let owners = waits::project_with_owners(&mut rows, &pending, &store.root).await;
     let activity = registry.snapshot();
     let mut facts = BTreeMap::<String, Facts>::new();
     let at = now();
     for row in rows.as_array().into_iter().flatten() {
-        let owner = (required(row, "teamId")?.to_owned(), required(row, "ownerEmployeeId")?.to_owned());
+        let owner = (
+            required(row, "teamId")?.to_owned(),
+            required(row, "ownerEmployeeId")?.to_owned(),
+        );
         if let Some(session) = owners.get(&owner) {
             facts.entry(session.clone()).or_default().add(row, at);
         }
@@ -91,10 +120,13 @@ pub(crate) async fn cmd_employee_capsules(
     for session in activity.keys() {
         facts.entry(session.clone()).or_default();
     }
-    Ok(facts.into_iter().filter_map(|(id, fact)| {
-        let capsule = fact.resolve(activity.get(&id).copied())?;
-        Some((id, capsule))
-    }).collect())
+    Ok(facts
+        .into_iter()
+        .filter_map(|(id, fact)| {
+            let capsule = fact.resolve(activity.get(&id).copied())?;
+            Some((id, capsule))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -125,6 +157,9 @@ mod tests {
         assert!(cleared.resolve(Some(Completed)).is_none());
         row["snoozedUntilMs"] = Value::Null;
         cleared.add(&row, 10);
-        assert_eq!(cleared.resolve(Some(Running)).unwrap().matter_id.as_deref(), Some("m"));
+        assert_eq!(
+            cleared.resolve(Some(Running)).unwrap().matter_id.as_deref(),
+            Some("m")
+        );
     }
 }

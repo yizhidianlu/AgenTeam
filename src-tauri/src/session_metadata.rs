@@ -385,6 +385,7 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
         let current = match read_projection_snapshot() {
             Ok(current) => current,
             Err(error) => {
+                crate::matter::invalidate_authorizations();
                 // Keep the last good baseline. Atomic SessionStore writes make
                 // this rare; retaining it ensures the next filesystem event
                 // still computes a real delta instead of accepting corruption.
@@ -392,6 +393,15 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
                 continue;
             }
         };
+        // A title or timestamp refresh alone cannot revoke a live turn.
+        if snapshot.as_ref().is_none_or(|old| old.iter().any(|(id, before)| {
+            current.get(id).is_none_or(|after| {
+                ["origin", "source", "teamId", "agentDir", "employeeId", "imGroup", "sourceType", "groupId", "archived", "deleted"]
+                    .iter().any(|key| before[*key] != after[*key])
+            })
+        })) {
+            crate::matter::invalidate_authorizations();
+        }
         if let Some(previous) = snapshot.as_ref() {
             for (id, row) in &current {
                 if row["titleSource"] == "auto"

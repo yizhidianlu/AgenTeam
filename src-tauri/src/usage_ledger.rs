@@ -248,6 +248,8 @@ fn months_between(from_ms: u64, to_ms: u64) -> Vec<String> {
 }
 
 fn read_ledger_file(path: &Path) -> Vec<UsageRow> {
+    #[cfg(test)]
+    crate::matter::io_probe(2);
     let Ok(file) = fs::File::open(path) else {
         return Vec::new();
     };
@@ -267,10 +269,28 @@ fn read_ledger_file(path: &Path) -> Vec<UsageRow> {
 
 // ===== Store =====
 
+type TurnTotals = HashMap<String, HashMap<String, [u64; 4]>>;
+fn accumulate(index: &mut TurnTotals, row: &UsageRow) {
+    let totals = index
+        .entry(row.session_id.clone())
+        .or_default()
+        .entry(row.turn_id.clone())
+        .or_default();
+    for (sum, n) in totals.iter_mut().zip([
+        row.input_tokens,
+        row.output_tokens,
+        row.cache_read_tokens,
+        row.cache_write_tokens,
+    ]) {
+        *sum = sum.saturating_add(n.unwrap_or_default());
+    }
+}
+
 #[derive(Default)]
 struct LedgerState {
     /// Keys of rows already appended, per loaded month (dedupe on retry).
     seen: HashMap<String, HashSet<String>>,
+    totals: Option<TurnTotals>,
 }
 
 pub(crate) struct UsageLedger {
@@ -287,6 +307,7 @@ impl UsageLedger {
             dir,
             state: Mutex::new(LedgerState {
                 seen: HashMap::new(),
+                totals: None,
             }),
             write_lock: Mutex::new(()),
             app: OnceLock::new(),
@@ -402,6 +423,11 @@ impl UsageLedger {
             for row in &fresh {
                 seen.insert(row.key());
             }
+            if let Some(index) = state.totals.as_mut() {
+                for row in &fresh {
+                    accumulate(index, row);
+                }
+            }
         }
         self.emit(
             "usage:ledger-changed",
@@ -412,8 +438,44 @@ impl UsageLedger {
         Ok(fresh.len())
     }
 
+    pub(crate) fn matter_totals(&self, session: &str, turns: &HashSet<&str>) -> (u64, [u64; 4]) {
+        let _writer = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = state.totals.get_or_insert_with(|| {
+            let mut index = TurnTotals::new();
+            for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(LEDGER_PREFIX) && name.ends_with(LEDGER_SUFFIX) {
+                    for row in read_ledger_file(&entry.path()) {
+                        accumulate(&mut index, &row);
+                    }
+                }
+            }
+            index
+        });
+        let mut sums = [0u64; 4];
+        let mut count = 0;
+        if let Some(rows) = index.get(session) {
+            for turn in turns {
+                if let Some(values) = rows.get(*turn) {
+                    count += 1;
+                    for (sum, n) in sums.iter_mut().zip(values) {
+                        *sum = sum.saturating_add(*n);
+                    }
+                }
+            }
+        }
+        (count, sums)
+    }
+
     /// Rows whose completion falls in `[from_ms, to_ms]`, oldest first.
     pub(crate) fn rows_between(&self, from_ms: u64, to_ms: u64) -> Vec<UsageRow> {
+        #[cfg(test)]
+        crate::matter::io_probe(2);
         if from_ms > to_ms {
             return Vec::new();
         }
@@ -517,6 +579,14 @@ mod tests {
             Ok(1)
         );
         assert_eq!(reopened.rows_between(0, u64::MAX / 2).len(), 3);
+        let turns = HashSet::from(["t1", "t2", "t3"]);
+        assert_eq!(reopened.matter_totals("s1", &turns).1[0], 6);
+        assert_eq!(reopened.matter_totals("s2", &turns).0, 0);
+        assert_eq!(
+            reopened.record_turn("s1", turn("t3", vec![model("claude-x", Some(4), None)])),
+            Ok(1)
+        );
+        assert_eq!(reopened.matter_totals("s1", &turns).1[0], 10);
     }
 
     #[test]

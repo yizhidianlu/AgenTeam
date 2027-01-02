@@ -95,13 +95,13 @@ async fn drain_retirements() -> Result<(), String> {
 
 pub(crate) async fn recover() {
     if let Ok(store) = store() {
-        if let Err(e) = projection::reconcile_pending(store).await {
-            crate::ulog_warn!("[matter] startup reconciliation deferred: {}", e);
+        if (projection::reconcile_pending(store).await).is_err() {
+            crate::ulog_warn!("[matter] startup reconciliation deferred");
         }
         tauri::async_runtime::spawn(async move {
             loop {
-                if let Err(error) = waits::run(store).await {
-                    crate::ulog_warn!("[matter] deadline failed: {}", error);
+                if (waits::run(store).await).is_err() {
+                    crate::ulog_warn!("[matter] deadline failed");
                     waits::on_change().await;
                 }
             }
@@ -109,8 +109,8 @@ pub(crate) async fn recover() {
     }
     let _control = CONTROL.lock().await;
     let before = store().and_then(|s| Ok(s.lock()?.snapshot.sequence)).ok();
-    if let Err(e) = drain_retirements().await {
-        crate::ulog_warn!("[matter] pending retirement recovery: {}", e);
+    if (drain_retirements().await).is_err() {
+        crate::ulog_warn!("[matter] pending retirement recovery");
     }
     let after = store().and_then(|s| Ok(s.lock()?.snapshot.sequence)).ok();
     drop(_control);
@@ -137,6 +137,7 @@ pub(crate) async fn dispatch(
     let _control = CONTROL.lock().await;
     let before = store()?.lock()?.snapshot.sequence;
     let live = LiveActivityEvidence::collect(store()?).await?;
+    let desktop = caller.is_none();
     let close = matches!(action.as_str(), "deliver" | "archive");
     let result = tauri::async_runtime::spawn_blocking(move || {
         let store = store()?;
@@ -163,16 +164,21 @@ pub(crate) async fn dispatch(
     })
     .await
     .map_err(err)?;
-    if close {
-        if let Err(e) = drain_retirements().await {
-            crate::ulog_warn!("[matter] retirement remains in durable outbox: {}", e);
-        }
+    if close && drain_retirements().await.is_err() {
+        crate::ulog_warn!("[matter] retirement remains in durable outbox");
     }
     let after = store()?.lock()?.snapshot.sequence;
     drop(_control);
     notify_commit(before, after, broadcast);
     let mut result = result?;
-    waits::project(&mut result, &store()?.root).await;
+    if desktop {
+        let store = store()?;
+        let facts = {
+            let state = store.lock()?;
+            waits::pending(state.snapshot.records.values())
+        };
+        waits::project(&mut result, &store.root, &facts).await;
+    }
     Ok(result)
 }
 pub(super) fn notify_commit(before: u64, after: u64, emit: impl FnOnce()) {

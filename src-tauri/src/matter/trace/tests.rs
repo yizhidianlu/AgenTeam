@@ -159,7 +159,8 @@ fn mode_switch_reopens_compatible_snapshot() {
     {
         let s = open("v2_active");
         let list = s.execute("list", json!({}), None).unwrap();
-        assert_eq!(list[0]["traceContext"]["traceId"], "m0");
+        assert!(list[0].get("traceContext").is_none());
+        assert!(s.lock().unwrap().ledger.is_none());
     }
     let s = open("wave1_only");
     assert!(s.lock().unwrap().ledger.is_none());
@@ -194,7 +195,7 @@ fn final_reply_does_not_close_running_child_or_accept_stale_edits() {
 fn same_turn_work_keys_split_and_replay_without_duplicate_requests() {
     let d = tempfile::tempdir().unwrap();
     transcript(d.path(), "Write");
-    let store = MatterStore::open(d.path()).unwrap();
+    let store = open(d.path(), "shadow").unwrap();
     let input = json!({"expectedRevision":0,"title":"report","teamId":"team","workspaceId":"ws","ownerEmployeeId":"owner","sourceAnchor":{"sessionId":"s","turnId":"t","messageId":"u","quote":"report","channelKind":"desktop"}});
     for i in [1, 2, 1, 2] {
         let keys = [format!("work:{i}")];
@@ -212,7 +213,7 @@ fn same_turn_work_keys_split_and_replay_without_duplicate_requests() {
             .unwrap();
     }
     drop(store);
-    let s = MatterStore::open(d.path()).unwrap();
+    let s = open(d.path(), "shadow").unwrap();
     for i in [2, 1] {
         s.finish_with_keys(
             &format!("reply:{i}"),
@@ -287,7 +288,7 @@ fn archived_and_suppressed_visibility() {
             .unwrap();
     }
     drop(s);
-    let s = MatterStore::open(d.path()).unwrap();
+    let s = open(d.path(), "shadow").unwrap();
     for input in [json!({}), json!({"includeHistory":true})] {
         assert_eq!(s.execute("list", input, None).unwrap(), json!([]));
     }
@@ -325,8 +326,7 @@ fn legacy_history_projection_is_read_only() {
     assert_eq!(rows[0]["legacyHistory"], true);
     let detail = s.execute("get", json!({"id":"m0"}), None).unwrap();
     assert_eq!(detail["legacyHistory"], true);
-    assert_eq!(detail["traceContext"]["traceId"], "m0");
-    assert_eq!(detail["activeEvidence"], json!([]));
+    assert!(detail.get("traceContext").is_none());
     assert!(s
         .execute(
             "update",
@@ -346,7 +346,12 @@ fn damaged_middle_record_fails_closed_without_truncation() {
     fs::write(&p, &bytes).unwrap();
     assert!(Ledger::open(d.path()).is_err());
     assert_eq!(fs::read(&p).unwrap(), bytes);
-    assert!(open(d.path(), "v2_active").is_err());
+    assert!(open(d.path(), "v2_active")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .ledger
+        .is_none());
     let s = open(d.path(), "wave1_shadow_v2").unwrap();
     let state = s.lock().unwrap();
     assert!(state.shadow_error && state.ledger.is_none());
@@ -405,14 +410,13 @@ fn search_alone_does_not_create() {
     assert_eq!(direct_case("v2_active", "Read", json!({})), json!([]));
 }
 #[test]
-fn runtime_edit_paths_are_verified() {
+fn edit_hints_cannot_create() {
     let rows = direct_case(
         "v2_active",
         "Write",
         json!({"editPaths":["report.pdf","report.pdf","../private.pdf",".env"]}),
     );
-    assert_eq!(rows[0]["artifactCount"], 1);
-    assert_eq!(rows[0]["mainArtifact"]["evidence"], "verified");
+    assert_eq!(rows, json!([]));
 }
 #[test]
 fn distinguish_question_from_url_or_rhetoric() {
@@ -452,7 +456,7 @@ fn strictly_reject_torn_tail_and_checksum_damage() {
     }
 }
 #[test]
-fn cold_archive_backfilled_once_and_listed_from_memory() {
+fn active_request_cannot_hide_missing_archive() {
     let d = tempfile::tempdir().unwrap();
     let s = open(d.path(), "wave1_only").unwrap();
     let mut r = row(0);
@@ -462,8 +466,105 @@ fn cold_archive_backfilled_once_and_listed_from_memory() {
     drop(s);
     let s = open(d.path(), "v2_active").unwrap();
     fs::remove_file(d.path().join(format!("matters/archive/{}.json", r.id))).unwrap();
-    let all = s
+    assert!(s
         .execute("list", json!({"includeArchived":true}), None)
-        .unwrap();
-    assert_eq!(all[0]["id"], r.id);
+        .is_err());
+}
+
+#[test]
+fn w1a_shadow_independent() {
+    let d = tempfile::tempdir().unwrap();
+    transcript(d.path(), "Read");
+    let s = open(d.path(), "wave1").unwrap();
+    for i in 1..=2 {
+        let keys = [format!("work:{i}")];
+        let mut proof = ownership::Evidence {
+            keys: &keys,
+            ..Default::default()
+        };
+        s.dispatch_with_keys(json!({"expectedRevision":0,"title":"report","teamId":"team","workspaceId":"ws","ownerEmployeeId":"owner","sourceAnchor":{"sessionId":"s","turnId":"t","messageId":"u","quote":"report","channelKind":"desktop"}}),&format!("reply:{i}"),&format!("worker{i}"),&mut proof).unwrap();
+    }
+    let mut st = s.lock().unwrap();
+    nested_in(
+        &mut st,
+        &("s".into(), "t".into()),
+        "worker1",
+        "team",
+        "nested",
+        "leaf",
+    );
+    assert_eq!(st.snapshot.records.len(), 2);
+    assert!(st.snapshot.records.values().any(|r| r
+        .host_trace
+        .as_ref()
+        .unwrap()
+        .pending
+        .contains_key("reply:nested")));
+}
+
+#[test]
+fn w1a_env_overrides_shadow_even_with_old_ledger() {
+    let (d, l) = setup(1);
+    drop(l);
+    let s = open(d.path(), "shadow").unwrap();
+    assert!(s.lock().unwrap().ledger.is_some());
+    for v in ["v2", "v2_active", "unknown"] {
+        assert!(MatterEngineMode::resolve(d.path(), Some(v.into())) == MatterEngineMode::Wave1Only);
+    }
+    for tool in ["Bash", "exec_command", "Unknown"] {
+        assert_eq!(direct_case("shadow", tool, json!({})), json!([]));
+    }
+}
+
+#[test]
+fn w1a_shadow_append_failure_is_not_a_primary_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path(), "shadow").unwrap();
+    let mut state = s.lock().unwrap();
+    state.ledger.as_mut().unwrap().writer = None;
+    state.save(&row(0)).unwrap();
+    assert!(state.shadow_error && state.ledger.is_none());
+    assert_eq!(state.get("m0").unwrap().revision, 1);
+}
+
+#[test]
+fn w1r3_shadow_io() {
+    let d = tempfile::tempdir().unwrap();
+    let store = open(d.path(), "shadow").unwrap();
+    LOCK_IO.set([0; 6]);
+    store.lock().unwrap().save(&row(0)).unwrap();
+    assert!(
+        fs::metadata(d.path().join("matters-v2/wal.jsonl"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(LOCK_IO.get(), [0; 6]);
+}
+
+#[test]
+fn w1r3_shadow_order_and_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let store = open(d.path(), "shadow").unwrap();
+    LOCK_IO.set([0; 6]);
+    {
+        let mut state = store.lock().unwrap();
+        state
+            .commit((0..130).map(|i| Change::Save(Box::new(row(i)))).collect())
+            .unwrap();
+        state
+            .commit(vec![Change::Suppress("m1".into(), "s".into(), "t1".into())])
+            .unwrap();
+    }
+    let replay = Ledger::open(d.path()).unwrap();
+    assert_eq!(replay.data.rows.len(), 130);
+    assert!(replay.data.rows["m1"].suppressed);
+    assert_eq!(LOCK_IO.get(), [0; 6]);
+    let path = d.path().join("matters-v2/wal.jsonl");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    store.lock().unwrap().save(&row(131)).unwrap();
+    let state = store.lock().unwrap();
+    assert!(state.shadow_error && state.ledger.is_none());
+    assert_eq!(state.get("m131").unwrap().revision, 1);
 }

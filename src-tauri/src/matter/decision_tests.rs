@@ -43,8 +43,7 @@ fn keeps_the_latest_two_hundred_rows() {
     let report = log.report("team");
     let rows = report["decisions"].as_array().unwrap();
     assert_eq!(rows.len(), 200);
-    assert_eq!(rows[0]["mergeKey"], format!("reply:{}", id(204)));
-    assert_eq!(rows[199]["mergeKey"], format!("reply:{}", id(5)));
+    assert!(rows.iter().all(|r| r.get("mergeKey").is_none()));
 }
 
 #[test]
@@ -153,9 +152,7 @@ fn an_ascii_secret_in_an_identity_never_reaches_a_row() {
             let line = serde_json::to_string(&row).unwrap();
             assert!(!line.contains(secret), "{line}");
             assert!(!log.report("team").to_string().contains(secret));
-            // Rows about the same identity can still be matched to each other.
-            assert_eq!(row.session_id, row.turn_id);
-            assert_ne!(row.session_id, Some(opaque("someone-else")));
+            assert!(!line.contains("sessionId") && !line.contains("turnId"));
         }
     }
     let goal = format!("goal_{}", id(7).replace('-', ""));
@@ -245,7 +242,6 @@ fn ambiguous_merge_is_a_landed_decision_without_raw_evidence() {
     let value = json!(entry);
     assert_eq!(value["outcome"], "suggested");
     assert_eq!(value["reason"], "ambiguous_merge");
-    assert!(value["matterId"].is_string());
-    assert!(value["mergeKey"].as_str().unwrap().starts_with("artifact:"));
+    assert!(value.get("matterId").is_none() && value.get("mergeKey").is_none());
     assert!(!value.to_string().contains("private"));
 }

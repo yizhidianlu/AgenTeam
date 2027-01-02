@@ -3,6 +3,41 @@ mod artifact;
 mod collector;
 pub(crate) mod decision;
 mod evidence;
+
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+static AUTH_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn invalidate_authorizations() {
+    AUTH_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+}
+fn auth_epoch() -> u64 {
+    AUTH_EPOCH.load(AtomicOrdering::SeqCst)
+}
+
+struct CheckedWrite<'a> {
+    actor: Option<&'a Caller>,
+    token: Option<evidence::AuthCheckToken>,
+    files: Vec<artifact::ProtectedFile>,
+}
+impl CheckedWrite<'_> {
+    fn commit<'a>(
+        &self,
+        store: &'a MatterStore,
+        seq: u64,
+        row: &MatterRecord,
+    ) -> Result<Guard<'a>, String> {
+        artifact::validate(&self.files)?;
+        if let Some(token) = &self.token {
+            if *token != evidence::capture(&store.root, row, self.actor)? {
+                return Err("Authorization changed".into());
+            }
+        }
+        let state = store.cas(seq)?;
+        if self.token.as_ref().is_some_and(|t| t.epoch != auth_epoch()) {
+            return Err("Authorization changed".into());
+        }
+        Ok(state)
+    }
+}
 mod interaction;
 pub(crate) mod ipc;
 pub(crate) mod lifecycle;
@@ -29,8 +64,53 @@ pub(crate) use types::{Caller, WatcherGrant};
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
+use crate::privacy::sanitize_matter_text as clean;
+fn details(items: &[Value], keys: &[&str]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                let mut out = json!({});
+                for &key in keys {
+                    let v = &item[key];
+                    if let Some(s) = v.as_str() {
+                        out[key] = if matches!(key, "sha256" | "id") {
+                            json!(s)
+                        } else {
+                            json!(clean(s))
+                        };
+                    } else if v.is_number() || v.is_boolean() {
+                        out[key] = v.clone();
+                    }
+                }
+                out
+            })
+            .collect(),
+    )
+}
+fn title(s: &str) -> Result<String, String> {
+    let text = clean(s);
+    if text.trim().starts_with('[')
+        && text.trim().ends_with(']')
+        && text.split_whitespace().all(|p| {
+            p.starts_with('[') && p.ends_with(']') && (p.contains('#') || p == "[REDACTED]")
+        })
+    {
+        return Err("Missing title".into());
+    }
+    if !text
+        .replace("[REDACTED]", "")
+        .replace("[凭据]", "")
+        .replace("[证件或卡号]", "")
+        .chars()
+        .any(char::is_alphanumeric)
+    {
+        return Err("Missing title".into());
+    }
+    Ok(text.trim().to_owned())
+}
+fn err(_: impl std::fmt::Display) -> String {
+    "Invalid matter data".into()
 }
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]
@@ -76,30 +156,11 @@ impl MatterRecord {
                 }
             }
         }
-        let mut total_input: u64 = 0;
-        let mut total_output: u64 = 0;
-        let mut total_cache_read: u64 = 0;
-        let mut total_cache_write: u64 = 0;
-        let mut reported_turns: u64 = 0;
-        if !self.source_anchor.session_id.is_empty() && !turns.is_empty() {
-            if let Some(ledger) = crate::usage_ledger::global() {
-                let mut seen_turns = std::collections::HashSet::new();
-                for row in ledger.rows_between(0, u64::MAX) {
-                    if row.session_id == self.source_anchor.session_id
-                        && turns.contains(row.turn_id.as_str())
-                    {
-                        seen_turns.insert(row.turn_id);
-                        total_input = total_input.saturating_add(row.input_tokens.unwrap_or(0));
-                        total_output = total_output.saturating_add(row.output_tokens.unwrap_or(0));
-                        total_cache_read =
-                            total_cache_read.saturating_add(row.cache_read_tokens.unwrap_or(0));
-                        total_cache_write =
-                            total_cache_write.saturating_add(row.cache_write_tokens.unwrap_or(0));
-                    }
-                }
-                reported_turns = seen_turns.len() as u64;
-            }
-        }
+        let (reported_turns, [total_input, total_output, total_cache_read, total_cache_write]) =
+            crate::usage_ledger::global()
+                .filter(|_| !turns.is_empty())
+                .map(|l| l.matter_totals(&self.source_anchor.session_id, &turns))
+                .unwrap_or_default();
         let resolved_decisions = self
             .decisions
             .iter()
@@ -125,10 +186,10 @@ impl MatterRecord {
         json!({
             "matterId": self.id,
             "reportedTurns": reported_turns,
-            "totalInputTokens": total_input,
-            "totalOutputTokens": total_output,
-            "totalCacheReadTokens": total_cache_read,
-            "totalCacheWriteTokens": total_cache_write,
+            "totalInputTokens": (reported_turns>0).then_some(total_input),
+            "totalOutputTokens": (reported_turns>0).then_some(total_output),
+            "totalCacheReadTokens": (reported_turns>0).then_some(total_cache_read),
+            "totalCacheWriteTokens": (reported_turns>0).then_some(total_cache_write),
             "humanInterventions": resolved_decisions + manual_edits,
             "firstPassAccepted": first_pass_accepted,
         })
@@ -169,6 +230,7 @@ impl MatterRecord {
             .iter()
             .filter(|s| s.revision > revision)
             .flat_map(|s| s.after.keys())
+            .filter(|k| EDITABLE.contains(&k.as_str()))
             .collect();
         Err(format!(
             "Revision conflict: current {}, changed {fields:?}",
@@ -210,6 +272,89 @@ impl MatterRecord {
             && self.clone().preflight(root).is_ok()
     }
 
+    fn dto(&self, desktop: bool) -> Value {
+        let mut out = json!({"id":self.id,"revision":self.revision,"title":clean(&self.title),"progressSummary":clean(&self.progress_summary),"status":self.status,"confidenceTier":self.confidence_tier,
+            "decisions":self.decisions.iter().map(|d|{
+                let i=&d.input;
+                let mut item=json!({"decisionId":i.decision_id,"kind":i.kind,"prompt":clean(&i.prompt),"options":i.options.iter().map(|v|clean(v)).collect::<Vec<_>>(),"status":d.status,"expiresAtMs":i.expires_at_ms});
+                if desktop {
+                    item["requestId"]=json!(i.request_id);
+                    item["sourceSessionId"]=json!(i.source_session_id);
+                    item["sourceTurnId"]=json!(i.source_turn_id);
+                    item["sourceGeneration"]=json!(i.source_generation);
+                    item["requestKind"]=json!(i.request_kind);
+                    item["answer"]=json!(d.answer.as_deref().map(clean));
+                    item["claimedActionId"]=json!(d.claimed_action_id);
+                    item["claimedRevision"]=json!(d.claimed_revision);
+                }
+                item
+            }).collect::<Vec<_>>(),
+            "deliverables":self.deliverables.iter().map(|d|{
+                let mut item=json!({"id":d.input.id,"kind":d.input.kind,"label":clean(&d.input.label),"version":d.input.version,"required":d.input.required,"verificationStatus":d.verification_status,"verifiedSizeBytes":d.verified_size_bytes,"stale":d.stale,"sha256":d.sha256});
+                if desktop {
+                    item["pathOrUrl"]=json!(crate::privacy::locator(&d.input.path_or_url));
+                    item["versions"]=details(&d.versions,&["version","sha256","bytes","hasText","registeredAt"]);
+                    item["comments"]=details(&d.comments,&["id","version","sha256","body","excerpt","author","status","startLine","endLine","createdAt"]);
+                    item["reviews"]=details(&d.reviews,&["version","sha256","verdict","summary","reviewerModel","stale","requestedAt","isolationMode"]);
+                }
+                item
+            }).collect::<Vec<_>>(),
+            "externalWaits":self.external_waits.iter().map(|w|json!({"kind":w.input.kind,"waitId":w.wait_id,"waitKey":clean(&w.input.wait_key),"ref":clean(&w.input.r#ref),"reason":clean(&w.input.reason),"notBeforeMs":w.input.not_before_ms,"sinceMs":w.since_ms,"addedRevision":w.added_revision})).collect::<Vec<_>>()});
+        if desktop {
+            if let Some(trace) = &self.host_trace {
+                out["hostAutoTitle"] = json!(trace.auto_title);
+                out["hostGoalActive"] =
+                    json!(trace.pending.keys().any(|key| key.starts_with("goal:")));
+                out["hostBlocked"] = json!(trace.blocked);
+                out["pendingDelegations"] = json!(trace
+                    .pending
+                    .keys()
+                    .filter(|k| k.starts_with("reply:"))
+                    .count());
+            }
+
+            out["participantEmployeeIds"] = json!(self.participant_employee_ids);
+            out["expiresAtMs"] = json!(self.expires_at_ms);
+            out["snoozedUntilMs"] = json!(self.snoozed_until_ms);
+            out["acceptedAtMs"] = json!(self.accepted_at_ms);
+            out["requireHumanAcceptance"] = json!(self.require_human_acceptance);
+
+            out["reviewGate"] = json!(self.review_gate);
+        }
+        let a = &self.source_anchor;
+        out["sourceAnchor"] = json!({"sourceKind":a.source_kind,"sessionId":a.session_id,"turnId":a.turn_id,"channelKind":a.channel_kind,"goalId":a.goal_id,"legacyId":a.legacy_id,"createdAtMs":self.created_at_ms,"quote":clean(&a.quote)});
+        if desktop {
+            out["sourceAnchor"]["messageId"] = json!(a.message_id);
+        }
+        out["teamId"] = json!(self.team_id);
+        out["workspaceId"] = json!(self.workspace_id);
+        out["ownerEmployeeId"] = json!(self.owner_employee_id);
+        out["agentId"] = Value::Null;
+        out["manual"] = json!(
+            a.source_kind == SourceKind::Manual
+                || self
+                    .undo_history
+                    .first()
+                    .is_some_and(|u| u.revision == 1 && u.manual)
+        );
+        out["candidate"] = json!(self.confidence_tier == Confidence::Candidate);
+        out["revisionOfMatterId"] = json!(self.revision_of_matter_id);
+        out["createdAtMs"] = json!(self.created_at_ms);
+        out["updatedAtMs"] = json!(self.updated_at_ms);
+        out["lastActivityAtMs"] = json!(self.updated_at_ms);
+        out["archivedAtMs"] =
+            json!((self.status == Status::Archived).then_some(self.updated_at_ms));
+        out["deliveredAtMs"] =
+            json!((self.status == Status::Delivered).then_some(self.updated_at_ms));
+        out["directBypassCount"] = json!(self.direct_bypasses.len());
+        if let Some(s) = &self.dispatch_stats {
+            out["dispatchStats"] = json!({"workItems":s.work_items,"roundTrips":s.round_trips,"distinctWorkers":s.distinct_workers});
+        } else if !desktop {
+            out["dispatchStats"] = Value::Null;
+        }
+        out
+    }
+
     fn projection(&self, root: &Path) -> Result<Value, String> {
         self.project(root, true, false, &LiveActivityEvidence::default())
     }
@@ -220,8 +365,7 @@ impl MatterRecord {
         legacy: bool,
         live: &LiveActivityEvidence,
     ) -> Result<Value, String> {
-        let mut out = serde_json::to_value(self).map_err(err)?;
-        out.as_object_mut().unwrap().remove("watcherGenerations");
+        let mut out = self.dto(true);
         out["awaitingAcceptance"] = json!(self.awaiting_acceptance(root));
         out["candidateActive"] = json!(self.is_candidate_active());
         if include_attribution {
@@ -235,36 +379,17 @@ impl MatterRecord {
         out["hasActiveEvidence"] = json!(derived.active);
         out["reminderMuted"] = json!(derived.muted);
         out["dormantGraceElapsed"] = json!(derived.grace);
-        if let Some(trace) = &self.host_trace {
-            if !trace.suggested_merge_matter_ids.is_empty() {
-                out["suggestedMergeMatterIds"] = json!(trace.suggested_merge_matter_ids);
-            }
-            out["sourceTurnIds"] = json!(trace.source_turn_ids);
-            out["hostRequests"] = json!(trace
-                .pending
-                .iter()
-                .filter_map(|(k, v)| k.strip_prefix("reply:").map(|id| (id, v)))
-                .collect::<BTreeMap<_, _>>());
-            out["hostAutoTitle"] = json!(trace.auto_title);
-            out["hostGoalActive"] = json!(trace.pending.keys().any(|key| key.starts_with("goal:")));
-            out["hostBlocked"] = json!(trace.blocked);
-            out["pendingDelegations"] = json!(trace
-                .pending
-                .keys()
-                .filter(|k| k.starts_with("reply:"))
-                .count());
-        }
-        out.as_object_mut().unwrap().remove("hostTrace");
         out["undoHistory"] = Value::Array(self.undo_history.iter().map(|step|
-            json!({"revision":step.revision,"fields":step.before.keys().collect::<Vec<_>>()})
+            json!({"revision":step.revision,"fields":step.before.keys().filter(|k|EDITABLE.contains(&k.as_str())||matches!(k.as_str(),"decisions"|"deliverables")).collect::<Vec<_>>()})
         ).collect());
         if matches!(self.status, Status::Delivered | Status::Archived) {
             for (i, item) in self.deliverables.iter().enumerate() {
                 if item.verification_status == Verification::Verified
-                    && item
-                        .clone()
-                        .verify(root, &self.source_anchor.session_id)
-                        .is_err()
+                    && (!item.current()
+                        || item
+                            .clone()
+                            .verify(root, &self.source_anchor.session_id)
+                            .is_err())
                 {
                     out["deliverables"][i]["verificationStatus"] = json!("unavailable");
                 }
@@ -283,13 +408,19 @@ impl MatterRecord {
                 || (!manual
                     && (self.locked_fields.contains(field) || field == "requireHumanAcceptance"))
             {
-                return Err(format!("Locked or protected field: {field}"));
+                return Err("Locked or protected field".into());
             }
             value[field.as_str()] = v.clone();
         }
-        required(&value, "title")?;
+        value["title"] = json!(title(required(&value, "title")?)?);
+        value["progressSummary"] =
+            json!(clean(value["progressSummary"].as_str().unwrap_or_default()));
         required(&value, "ownerEmployeeId")?;
         *self = serde_json::from_value(value).map_err(err)?;
+        for bypass in &mut self.direct_bypasses {
+            bypass.reason = clean(&bypass.reason);
+            bypass.summary = bypass.summary.as_deref().map(clean);
+        }
         self.accepted_at_ms = None;
         if manual {
             for field in patch.into_keys() {
@@ -302,7 +433,10 @@ impl MatterRecord {
     }
 
     fn remember(&mut self, prior: &Self, manual: bool) -> Result<(), String> {
-        let before = serde_json::to_value(prior).map_err(err)?;
+        let mut before = serde_json::to_value(prior).map_err(err)?;
+        for field in ["title", "progressSummary"] {
+            before[field] = json!(clean(before[field].as_str().unwrap_or_default()));
+        }
         let after = serde_json::to_value(&*self).map_err(err)?;
         let mut step = UndoStep {
             revision: self.revision,
@@ -352,10 +486,11 @@ impl MatterRecord {
                     .iter()
                     .any(|later| later.after.contains_key(field))
             {
-                return Err(format!(
-                    "Undo conflict: {field} currently {}",
-                    value[field.as_str()]
-                ));
+                return Err(if EDITABLE.contains(&field.as_str()) {
+                    format!("Undo conflict: {field}")
+                } else {
+                    "Undo conflict: field changed".into()
+                });
             }
             value[field.as_str()] = step.before[field].clone();
         }
@@ -371,6 +506,50 @@ pub(crate) struct MatterStore {
     state: Mutex<State>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOCK_IO: std::cell::Cell<[usize;6]> = const { std::cell::Cell::new([0;6]) };
+}
+#[cfg(test)]
+pub(crate) fn io_probe(i: usize) {
+    if HELD.get() {
+        let mut n = LOCK_IO.get();
+        n[i] += 1;
+        LOCK_IO.set(n);
+    }
+}
+struct Guard<'a> {
+    shadow_seq: u64,
+    inner: Option<std::sync::MutexGuard<'a, State>>,
+    store: &'a MatterStore,
+}
+impl std::ops::Deref for Guard<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.inner.as_deref().expect("live matter guard")
+    }
+}
+impl std::ops::DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.inner.as_deref_mut().expect("live matter guard")
+    }
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let writer = self
+            .ledger
+            .as_ref()
+            .and_then(|l| l.pending_writer(self.shadow_seq));
+        drop(self.inner.take());
+        #[cfg(test)]
+        HELD.set(false);
+        if let Some(writer) = writer {
+            trace::Ledger::flush(self.store, writer);
+        }
+    }
+}
+
 impl MatterStore {
     fn open(root: &Path) -> Result<Self, String> {
         Ok(Self {
@@ -379,19 +558,27 @@ impl MatterStore {
         })
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, String> {
-        self.state
-            .lock()
-            .map_err(|_| "Matter store unavailable".into())
+    fn lock(&self) -> Result<Guard<'_>, String> {
+        let guard = self.state.lock().map_err(|_| "Matter store unavailable")?;
+        #[cfg(test)]
+        HELD.set(true);
+        Ok(Guard {
+            shadow_seq: guard.ledger.as_ref().map_or(0, trace::Ledger::sequence),
+            inner: Some(guard),
+            store: self,
+        })
     }
 
-    fn create(
-        &self,
-        state: &mut State,
+    fn create<'a>(
+        &'a self,
+        mut state: Guard<'a>,
         mut input: Create,
         caller: Option<&Caller>,
         mut host: Option<(&str, &str, &mut ownership::Evidence<'_>)>,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Guard<'a>), String> {
+        let seq = state.snapshot.sequence;
+        let epoch = auth_epoch();
+        let mut original = None;
         let a = &mut input.source_anchor;
         if a.source_kind != SourceKind::Chat {
             if caller.is_some()
@@ -407,17 +594,11 @@ impl MatterStore {
                 SourceKind::Manual if a.goal_id.is_none() && a.legacy_id.is_none() => (),
                 SourceKind::LegacyMigration
                     if a.goal_id.is_none()
-                        && a.legacy_id.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
-                {
-                    ()
-                }
+                        && a.legacy_id.as_deref().is_some_and(|s| !s.trim().is_empty()) => {}
                 SourceKind::Goal
                     if a.legacy_id.is_none()
                         && !a.session_id.is_empty()
-                        && a.goal_id.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
-                {
-                    ()
-                }
+                        && a.goal_id.as_deref().is_some_and(|s| !s.trim().is_empty()) => {}
                 _ => return Err("Invalid desktop source".into()),
             }
         } else {
@@ -434,7 +615,12 @@ impl MatterStore {
             {
                 return Err("Source suppressed by undo".into());
             }
-            evidence::check_anchor(&self.root, a, caller.is_some() || host.is_some())?;
+            drop(state);
+            original = Some(evidence::check_anchor(&self.root, a, true)?);
+            state = self.cas(seq)?;
+            if epoch != auth_epoch() {
+                return Err("Authorization changed".into());
+            }
         }
         let a = &input.source_anchor;
         if a.goal_id.as_ref().is_some_and(|id| {
@@ -466,9 +652,9 @@ impl MatterStore {
                 return Err("Source is outside this turn".into());
             }
         }
+        input.title = title(&input.title)?;
         let work = host
             .as_ref()
-            .filter(|_| state.ledger.is_some())
             .and_then(|h| h.2.keys.iter().find(|k| k.starts_with("work:")));
         let existing = if let Some(work) = work {
             state
@@ -487,7 +673,7 @@ impl MatterStore {
                 })
                 .cloned()
         } else {
-            lifecycle::find(state, &input)?.or_else(|| host.as_mut()?.2.resolve(state, &input))
+            lifecycle::find(&state, &input)?.or_else(|| host.as_mut()?.2.resolve(&state, &input))
         };
         if let Some(mut existing) = existing {
             if !existing.visible(caller) || existing.status == Status::Archived {
@@ -505,13 +691,14 @@ impl MatterStore {
                     state.save(&existing)?;
                 }
             }
-            return existing.projection(&self.root);
+            return Ok((existing.dto(caller.is_none()), state));
         }
         let automated = caller.is_some() || host.is_some();
         if automated && a.goal_id.is_none() {
-            lifecycle::check_new_title(&a.quote)?;
+            lifecycle::check_new_title(&title(&a.quote)?)?;
         }
         let ts = now();
+        input.progress_summary = clean(&input.progress_summary);
         let mut row = MatterRecord {
             id: uuid::Uuid::new_v4().to_string(),
             revision: 1,
@@ -556,8 +743,29 @@ impl MatterStore {
                 t.suggested_merge_matter_ids = proof.suggestions.clone();
             }
         }
+        if let Some(raw) = original {
+            drop(state);
+            evidence::bind(&self.root, &mut row, &raw)?;
+            let prepared = evidence::recheck(&self.root, &row)
+                .and_then(|_| self.cas(seq))
+                .and_then(|guard| {
+                    if epoch != auth_epoch() {
+                        Err("Authorization changed".into())
+                    } else {
+                        Ok(guard)
+                    }
+                });
+            state = match prepared {
+                Ok(g) => g,
+                Err(e) => {
+                    evidence::discard(&self.root, &row);
+                    return Err(e);
+                }
+            };
+        }
+        // A save error may follow a durable WAL append. Keep evidence on ambiguous failure.
         state.save(&row)?;
-        row.projection(&self.root)
+        Ok((row.dto(caller.is_none()), state))
     }
 
     #[cfg(test)]
@@ -569,7 +777,60 @@ impl MatterStore {
     ) -> Result<Value, String> {
         self.execute_live(action, input, caller, &LiveActivityEvidence::default())
     }
+    // Every persisted mutation advances sequence, including authorization,
+    // artifact and archive changes. Reject even unrelated intervening writes.
+    fn cas(&self, seq: u64) -> Result<Guard<'_>, String> {
+        let state = self.lock()?;
+        if state.snapshot.sequence != seq {
+            return Err("Revision conflict".into());
+        }
+        Ok(state)
+    }
+    fn load_row(
+        &self,
+        id: &str,
+        seq: u64,
+        caller: Option<&Caller>,
+    ) -> Result<(MatterRecord, bool), String> {
+        let state = self.cas(seq)?;
+        let legacy = state.legacy_history_ids.contains(id);
+        let row = if let Some(index) = state.cold.get(id) {
+            if !index.visible(caller) {
+                return Err("Matter not found".into());
+            }
+            let revision = index.revision;
+            drop(state);
+            let r = storage::read_archive(&self.root.join("matters"), id)?;
+            if revision != r.revision {
+                return Err("Archive mismatch".into());
+            }
+            r
+        } else {
+            state.get(id)?
+        };
+        if !row.visible(caller) {
+            return Err("Matter not found".into());
+        }
+        Ok((row, legacy))
+    }
     fn execute_live(
+        &self,
+        action: &str,
+        input: Value,
+        caller: Option<&Caller>,
+        live: &LiveActivityEvidence,
+    ) -> Result<Value, String> {
+        if matches!(action, "list" | "get") {
+            for _ in 0..2 {
+                match self.execute_once(action, input.clone(), caller, live) {
+                    Err(e) if e == "Revision conflict" => continue,
+                    result => return result,
+                }
+            }
+        }
+        self.execute_once(action, input, caller, live)
+    }
+    fn execute_once(
         &self,
         action: &str,
         mut input: Value,
@@ -586,88 +847,97 @@ impl MatterStore {
         if let Some(actor) = caller {
             evidence::bind_input(&self.root, action, &mut input, actor)?;
         }
-        let mut state = self.lock()?;
+        let state = self.lock()?;
         let manual = caller.is_none();
         if action == "create" && caller.is_some_and(|c| c.bound_only) {
             return Err("Matter not found".into());
         }
-        if state.mode == trace::MatterEngineMode::V2Active && state.ledger.is_none() {
-            return Err("Trace ledger unavailable".into());
-        }
+        let seq = state.snapshot.sequence;
         if action == "list" {
-            if state.mode == trace::MatterEngineMode::V2Active {
-                let rows = state
-                    .ledger
-                    .as_ref()
-                    .ok_or("Trace unavailable")?
-                    .visible_list(
-                        live,
-                        caller,
-                        input["includeHistory"] == true,
-                        input["includeArchived"] == true,
-                    );
-                return Ok(Value::Array(rows));
-            }
-            let mut rows = Vec::new();
             let history = input["includeHistory"] == true || input["includeArchived"] == true;
-            for row in state
+            let mut rows = Vec::new();
+            let mut handles = Vec::new();
+            let ids = state
                 .snapshot
                 .records
                 .values()
                 .chain(state.history.values().filter(|_| history))
+                .chain(state.cold.values().filter(|r| {
+                    history
+                        && (input["includeArchived"] == true
+                            || state.legacy_history_ids.contains(&r.id))
+                }))
                 .filter(|r| r.visible(caller))
-            {
-                let legacy = state.legacy_history_ids.contains(&row.id);
-                let value = row.project(&self.root, false, legacy, live)?;
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>();
+            drop(state);
+            for id in ids {
+                let (r, legacy) = self.load_row(&id, seq, caller)?;
+                handles.extend(artifact::protect(&r, "get", &Value::Null)?);
+                let value = if manual {
+                    r.project(&self.root, false, legacy, live)?
+                } else {
+                    r.dto(false)
+                };
                 if history || value["status"] != "archived" {
                     rows.push(value);
                 }
             }
-            if history {
-                for id in &state.snapshot.archived {
-                    let legacy = state.legacy_history_ids.contains(id);
-                    if !legacy && input["includeArchived"] != true {
-                        continue;
-                    }
-                    let row = state.get(id)?;
-                    if row.visible(caller) {
-                        rows.push(row.project(&self.root, false, legacy, live)?);
-                    }
-                }
-            }
+            artifact::validate(&handles)?;
+            self.cas(seq)?;
             return Ok(Value::Array(rows));
         }
         if action == "create" {
-            return self.create(
-                &mut state,
+            let (created, state) = self.create(
+                state,
                 serde_json::from_value(input).map_err(err)?,
                 caller,
                 None,
-            );
+            )?;
+            if !manual {
+                return Ok(created);
+            }
+            let row = state.get(required(&created, "id")?)?;
+            drop(state);
+            return row.projection(&self.root);
         }
-        let mut row = state.get(required(&input, "id")?)?;
-        if !row.visible(caller) {
-            return Err("Matter not found".into());
-        }
-        let legacy = state.legacy_history_ids.contains(&row.id);
+        drop(state);
+        let (mut row, legacy) = self.load_row(required(&input, "id")?, seq, caller)?;
+        let mut seq = seq;
+        let needs_auth = matches!(action, "confirm" | "accept" | "deliver" | "add-deliverable")
+            || (!manual && action != "get")
+            || input.get("artifact").is_some();
+        let checked = CheckedWrite {
+            actor: caller,
+            token: needs_auth
+                .then(|| evidence::capture(&self.root, &row, caller))
+                .transpose()?,
+            files: artifact::protect(&row, action, &input)?,
+        };
         if legacy && action != "get" {
             return Err("Read-only matter".into());
         }
         if !legacy
-            && matches!(action, "get" | "deliver" | "accept")
+            && action == "get"
             && !matches!(row.status, Status::Delivered | Status::Archived)
             && row.invalidate()
         {
             row.bump();
+            let mut state = checked.commit(self, seq, &row)?;
             state.save(&row)?;
+            seq = state.snapshot.sequence;
         }
         if action == "update" && input.get("artifact").is_some() {
             row.check_revision(expected(&input)?)?;
-            return self.artifact(&mut state, row, &input["artifact"], caller);
+            return self.artifact(seq, row, &input["artifact"], &checked);
         }
         if action == "get" {
             // Report drift without modifying sealed evidence or reviving any watchers.
-            let mut out = row.project(&self.root, true, legacy, live)?;
+            let mut out = if manual {
+                row.project(&self.root, true, legacy, live)?
+            } else {
+                row.dto(false)
+            };
             for (i, d) in row.deliverables.iter().enumerate() {
                 if d.sha256.is_some()
                     && (matches!(row.status, Status::Delivered | Status::Archived)
@@ -677,36 +947,24 @@ impl MatterStore {
                     out["deliverables"][i]["stale"] = json!(true);
                 }
             }
-            if state.mode == trace::MatterEngineMode::V2Active {
-                let v = state
-                    .ledger
-                    .as_ref()
-                    .and_then(|l| l.detail(&row.id, live))
-                    .ok_or("Missing trace")?;
-                if let (Some(map), Value::Object(fields)) = (out.as_object_mut(), v) {
-                    map.extend(fields);
-                }
-            }
+            checked.commit(self, seq, &row)?;
             return Ok(out);
         }
         if matches!(action, "wait-set" | "wait-clear" | "snooze") {
-            if !manual {
-                evidence::check_anchor(&self.root, &row.source_anchor, true)?;
-            }
             if row.mutate_wait(action, input, caller, &self.root)? {
                 row.bump();
-                state.save(&row)?;
+                checked.commit(self, seq, &row)?.save(&row)?;
             }
-            drop(state);
-            return row.projection(&self.root);
+            return if manual {
+                row.projection(&self.root)
+            } else {
+                Ok(row.dto(false))
+            };
         }
         let req: Mutation = serde_json::from_value(input).map_err(err)?;
         row.check_revision(req.expected_revision)?;
         if req.id != row.id || row.status == Status::Archived {
             return Err("Read-only matter".into());
-        }
-        if !manual {
-            evidence::check_anchor(&self.root, &row.source_anchor, true)?;
         }
         if row.status == Status::Delivered && !matches!(action, "archive" | "unavailable") {
             return Err("Delivered matter is sealed".into());
@@ -739,6 +997,10 @@ impl MatterStore {
             "ask-decision" => {
                 let mut d = req.decision.ok_or("Missing decision")?;
                 d.request_kind = interaction::bound_kind(&d);
+                d.prompt = title(&d.prompt)?;
+                for option in &mut d.options {
+                    *option = title(option)?;
+                }
                 if [
                     &d.decision_id,
                     &d.request_id,
@@ -758,7 +1020,7 @@ impl MatterStore {
                                 && q.input.request_kind == d.request_kind)
                     })
                     || (d.request_kind.is_some()
-                        && state.snapshot.records.values().any(|other| {
+                        && self.cas(seq)?.snapshot.records.values().any(|other| {
                             other.id != row.id
                                 && other.decisions.iter().any(|q| {
                                     q.input.request_id == d.request_id
@@ -783,10 +1045,11 @@ impl MatterStore {
                 row.accepted_at_ms = None;
             }
             "add-deliverable" => {
-                let item = req.deliverable.ok_or("Missing deliverable")?;
+                let mut item = req.deliverable.ok_or("Missing deliverable")?;
+                item.label = title(&item.label)?;
                 let field = format!("deliverables.{}", item.id);
                 if !manual && row.locked_fields.contains(&field) {
-                    return Err(format!("Locked field: {field}"));
+                    return Err("Locked field".into());
                 }
                 let producer = caller.map_or_else(
                     || row.source_anchor.session_id.clone(),
@@ -831,11 +1094,13 @@ impl MatterStore {
                     if row.revision != 1 || (!manual && row.undo_history[0].manual) {
                         return Err("Undo conflict: matter has changed or is manually owned".into());
                     }
-                    state.commit(vec![Change::Suppress(
-                        row.id.clone(),
-                        row.source_anchor.session_id,
-                        row.source_anchor.turn_id,
-                    )])?;
+                    checked
+                        .commit(self, seq, &row)?
+                        .commit(vec![Change::Suppress(
+                            row.id.clone(),
+                            row.source_anchor.session_id,
+                            row.source_anchor.turn_id,
+                        )])?;
                     return Ok(json!({"removed":row.id}));
                 }
                 row.compensate(target, manual)?;
@@ -870,8 +1135,12 @@ impl MatterStore {
         {
             row.remember(&prior, manual)?;
         }
-        state.save(&row)?;
-        row.projection(&self.root)
+        checked.commit(self, seq, &row)?.save(&row)?;
+        if manual {
+            row.projection(&self.root)
+        } else {
+            Ok(row.dto(false))
+        }
     }
 
     fn claim_decision(
@@ -894,6 +1163,8 @@ impl MatterStore {
             .ok_or("Unknown decision")?;
         // Return the original claim receipt even if confirmation arrived
         // between attempts. Consumers refetch the card for its live state.
+        let answer = clean(answer);
+        let answer = answer.as_str();
         let receipt = |claimed_revision: u64| {
             json!({
                 "id": id, "decisionId": decision_id, "actionId": action_id,
@@ -951,6 +1222,7 @@ impl MatterStore {
             })
             .ok_or("Claim mismatch")?;
         if d.status == DecisionStatus::Resolved {
+            drop(state);
             return row.projection(&self.root);
         }
         if d.status != DecisionStatus::Confirming {
@@ -961,6 +1233,7 @@ impl MatterStore {
         d.resolved_at_ms = Some(now());
         row.bump();
         state.save(&row)?;
+        drop(state);
         row.projection(&self.root)
     }
 
@@ -981,7 +1254,21 @@ impl MatterStore {
         };
         let found =
             if let Some(id) = matter_id.map(str::trim).filter(|s| !s.is_empty()) {
-                state.snapshot.records.get(id).filter(|row| is_active(row))
+                state.snapshot.records.get(id).filter(|row| {
+                    is_active(row)
+                        && !caller_session_id.is_empty()
+                        && ((row.source_anchor.session_id == caller_session_id
+                            && caller_turn_id.is_none_or(|t| {
+                                t == row.source_anchor.turn_id
+                                    || row
+                                        .host_trace
+                                        .as_ref()
+                                        .is_some_and(|h| h.source_turn_ids.iter().any(|s| s == t))
+                            }))
+                            || row.host_trace.as_ref().is_some_and(|h| {
+                                h.pending.values().any(|v| v == caller_session_id)
+                            }))
+                })
             } else {
                 let turn = caller_turn_id.map(str::trim).filter(|s| !s.is_empty());
                 state
@@ -1013,8 +1300,8 @@ impl MatterStore {
                 "teamId": row.team_id,
                 "status": row.status,
                 "ownerEmployeeId": row.owner_employee_id,
-                "directBypasses": row.direct_bypasses,
-                "dispatchStats": row.dispatch_stats,
+                "directBypassCount": row.direct_bypasses.len(),
+                "dispatchStats": row.dispatch_stats.as_ref().map(|s|json!({"workItems":s.work_items,"roundTrips":s.round_trips,"distinctWorkers":s.distinct_workers})),
             })),
             None => Ok(json!({ "found": false })),
         }
@@ -1035,7 +1322,11 @@ impl MatterStore {
             .snapshot
             .records
             .get(matter_id)
-            .filter(|r| r.team_id == team_id)
+            .filter(|r| {
+                r.team_id == team_id
+                    && r.visible(None)
+                    && !matches!(r.status, Status::Delivered | Status::Archived)
+            })
             .cloned()
             .ok_or_else(|| "Matter not found".to_string())?;
         if let Some(owner) = owner_employee_id
@@ -1046,6 +1337,17 @@ impl MatterStore {
         }
         if let Some(bypass_val) = direct_bypass {
             let bypass: MatterDirectBypass = serde_json::from_value(bypass_val).map_err(err)?;
+            if bypass.caller_session_id != row.source_anchor.session_id
+                && !row
+                    .host_trace
+                    .as_ref()
+                    .is_some_and(|h| h.pending.values().any(|v| v == &bypass.caller_session_id))
+            {
+                return Err("Matter not found".into());
+            }
+            let mut bypass = bypass;
+            bypass.reason = clean(&bypass.reason);
+            bypass.summary = bypass.summary.as_deref().map(clean);
             row.direct_bypasses.push(bypass);
         }
         if let Some(stats_val) = dispatch_stats {
@@ -1057,10 +1359,10 @@ impl MatterStore {
         Ok(json!({
             "ok": true,
             "matterId": row.id,
-            "revision": row.revision,
+            "teamId":row.team_id,"status":row.status,
             "ownerEmployeeId": row.owner_employee_id,
             "directBypassCount": row.direct_bypasses.len(),
-            "dispatchStats": row.dispatch_stats,
+            "dispatchStats": row.dispatch_stats.as_ref().map(|s|json!({"workItems":s.work_items,"roundTrips":s.round_trips,"distinctWorkers":s.distinct_workers})),
         }))
     }
 }

@@ -54,8 +54,10 @@ pub(super) fn find(state: &State, input: &Create) -> Result<Option<MatterRecord>
         if state.legacy_history_ids.contains(id) {
             continue;
         }
-        let row = state.get(id)?;
-        if matches(&row) {
+        let Some(row) = state.cold.get(id) else {
+            continue;
+        };
+        if matches(row) {
             return Err("Source archived".into());
         }
     }
@@ -99,10 +101,10 @@ impl MatterStore {
         target: &str,
         proof: &mut ownership::Evidence<'_>,
     ) -> Result<(Value, Outcome, Option<Reason>), String> {
-        let mut state = self.lock()?;
+        let state = self.lock()?;
         let before = state.snapshot.sequence;
-        let row = self.create(
-            &mut state,
+        let (row, state) = self.create(
+            state,
             serde_json::from_value(input).map_err(err)?,
             None,
             Some((key, target, proof)),
@@ -198,7 +200,7 @@ impl MatterStore {
                 if state.legacy_history_ids.contains(id) {
                     continue;
                 }
-                if chain.links(&state.get(id)?) {
+                if state.cold.get(id).is_some_and(|row| chain.links(row)) {
                     return Err("Source archived".into());
                 }
             }
@@ -218,6 +220,7 @@ impl MatterStore {
             row.bump();
             state.save(&row)?;
         }
+        drop(state);
         Ok((
             row.projection(&self.root)?,
             Outcome::Attached,
@@ -361,6 +364,9 @@ pub(crate) fn mature_title(session: &str, title: &str) {
     let Some(store) = ipc::initialized() else {
         return;
     };
+    mature_in(store, session, title);
+}
+pub(super) fn mature_in(store: &MatterStore, session: &str, title: String) {
     let Ok(mut state) = store.lock() else { return };
     let mut matches = state
         .snapshot
@@ -378,8 +384,9 @@ pub(crate) fn mature_title(session: &str, title: &str) {
         || row.title == title
         || state.snapshot.archived.iter().any(|id| {
             state
+                .cold
                 .get(id)
-                .map_or(true, |r| r.source_anchor.session_id == session)
+                .is_some_and(|r| r.source_anchor.session_id == session)
         })
     {
         return;

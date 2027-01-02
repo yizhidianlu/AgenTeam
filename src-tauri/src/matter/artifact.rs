@@ -2,12 +2,141 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read};
 
+fn protected(path: &Path) -> Result<fs::File, String> {
+    #[cfg(test)]
+    crate::matter::io_probe(1);
+    let raw = path.to_str().ok_or("Invalid path")?;
+    #[cfg(windows)]
+    if !matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("Expected a local drive".into());
+    }
+    #[cfg(not(windows))]
+    if raw.starts_with("//") {
+        return Err("Expected a local path".into());
+    }
+    let root = path
+        .ancestors()
+        .last()
+        .filter(|p| p.is_absolute())
+        .ok_or("Invalid path")?;
+    crate::workspace_files::path_safety::open_workspace_file_strict(root, raw, "matter")
+        .map_err(|_| "Unavailable evidence".into())
+}
+
+pub(super) struct ProtectedFile {
+    _handle: fs::File,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    stamp: FileStamp,
+}
+
+#[cfg(unix)]
+type FileStamp = (u64, u64, u64, i64, i64, [u8; 32]);
+
+#[cfg(unix)]
+fn stamp(file: &fs::File, path: &Path) -> Result<FileStamp, String> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let identity = |m: fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    let before = identity(file.metadata().map_err(err)?);
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0)).map_err(err)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut reader, &mut hash).map_err(err)?;
+    if before != identity(file.metadata().map_err(err)?)
+        || before != identity(fs::symlink_metadata(path).map_err(err)?)
+    {
+        return Err("Evidence changed".into());
+    }
+    Ok((
+        before.0,
+        before.1,
+        before.2,
+        before.3,
+        before.4,
+        hash.finalize().into(),
+    ))
+}
+
+fn hold(path: &Path) -> Result<ProtectedFile, String> {
+    let file = protected(path)?;
+    Ok(ProtectedFile {
+        #[cfg(unix)]
+        stamp: stamp(&file, path)?,
+        #[cfg(unix)]
+        path: path.to_owned(),
+        _handle: file,
+    })
+}
+
+pub(super) fn validate(_files: &[ProtectedFile]) -> Result<(), String> {
+    #[cfg(unix)]
+    for f in _files {
+        if stamp(&f._handle, &f.path)? != f.stamp {
+            return Err("Evidence changed".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn protect(
+    row: &MatterRecord,
+    action: &str,
+    input: &Value,
+) -> Result<Vec<ProtectedFile>, String> {
+    let mut files = Vec::new();
+    if action == "add-deliverable"
+        && matches!(
+            input["deliverable"]["kind"].as_str(),
+            Some("local_file" | "image")
+        )
+    {
+        files.push(hold(Path::new(required(
+            &input["deliverable"],
+            "pathOrUrl",
+        )?))?);
+    }
+    if action == "get" {
+        for d in &row.deliverables {
+            if matches!(d.input.kind, Kind::Image | Kind::LocalFile) {
+                if let Ok(f) = hold(Path::new(&d.input.path_or_url)) {
+                    files.push(f);
+                }
+            }
+        }
+    }
+    if matches!(action, "deliver" | "accept") || input.get("artifact").is_some() {
+        for d in &row.deliverables {
+            if matches!(d.input.kind, Kind::Image | Kind::LocalFile) {
+                files.push(hold(Path::new(&d.input.path_or_url))?);
+            }
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)};
+}
+
 const TEXT_LIMIT: usize = 64 * 1024;
-pub(super) fn fingerprint(path: &Path, capture: bool) -> Result<(String, u64, Option<String>), String> {
+pub(super) fn fingerprint(
+    path: &Path,
+    capture: bool,
+) -> Result<(String, u64, Option<String>), String> {
+    #[cfg(test)]
+    crate::matter::io_probe(1);
     if !path.is_file() {
         return Err("Missing artifact".into());
     }
-    let mut file = fs::File::open(path).map_err(err)?;
+    let mut file = protected(path)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_HASH.take() {
+        hook();
+    }
     let meta = file.metadata().map_err(err)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err("Missing artifact".into());
@@ -229,11 +358,11 @@ fn receipt(root: &Path, request: &Value) -> Result<Value, String> {
             .filter(|m| !m.trim().is_empty())
             .ok_or("Missing reviewer model")?;
         let mut review = request.clone();
-        review["reviewerModel"] = json!(model);
+        review["reviewerModel"] = json!(clean(model));
         // Shared product sessions have neither an isolated filesystem nor an attested read-only context.
         review["isolationMode"] = json!("independent_review");
         review["verdict"] = answer["verdict"].clone();
-        review["summary"] = json!(summary);
+        review["summary"] = json!(clean(summary));
         review["recordedAt"] = json!(now());
         review["stale"] = json!(false);
         found = Some(review);
@@ -267,7 +396,7 @@ impl MatterRecord {
     pub(super) fn revision_draft(&self) -> Self {
         let mut row = self.clone();
         row.id = uuid::Uuid::new_v4().to_string();
-        row.host_trace=None;
+        row.host_trace = None;
         row.revision_of_matter_id = Some(self.id.clone());
         row.revision = 1;
         row.created_at_ms = now();
@@ -293,11 +422,12 @@ impl MatterRecord {
 impl MatterStore {
     pub(super) fn artifact(
         &self,
-        state: &mut State,
+        seq: u64,
         mut row: MatterRecord,
         a: &Value,
-        actor: Option<&Caller>,
+        checked: &CheckedWrite<'_>,
     ) -> Result<Value, String> {
+        let actor = checked.actor;
         let op = required(a, "op")?;
         if actor.is_some() {
             if !matches!(op, "comment" | "resolve" | "diff")
@@ -308,11 +438,27 @@ impl MatterStore {
             {
                 return Err("Matter not found".into());
             }
-            evidence::check_anchor(&self.root, &row.source_anchor, true)?;
+            evidence::recheck(&self.root, &row)?;
         }
         if op == "revise" && row.status == Status::Delivered {
             let draft = row.revision_draft();
-            state.save(&draft)?;
+            let mut draft = draft;
+            evidence::recheck(&self.root, &row)?;
+            if row.source_anchor.source_kind == SourceKind::Chat {
+                let raw = evidence::authenticated(&self.root, &row.source_anchor, true)?;
+                evidence::bind(&self.root, &mut draft, &raw)?;
+            }
+            let mut guard = match checked.commit(self, seq, &row) {
+                Ok(g) => g,
+                Err(e) => {
+                    if row.source_anchor.source_kind == SourceKind::Chat {
+                        evidence::discard(&self.root, &draft);
+                    }
+                    return Err(e);
+                }
+            };
+            guard.save(&draft)?;
+            drop(guard);
             return draft.projection(&self.root);
         }
         let sealed = matches!(row.status, Status::Archived | Status::Delivered);
@@ -359,7 +505,7 @@ impl MatterStore {
                 if op == "diff" {
                     let read =
                         |key: &str| d.text(&self.root, a[key].as_u64().ok_or("Version required")?);
-                    return Ok(json!({"diff":diff(&read("from")?,&read("to")?)}));
+                    return Ok(json!({"diff":clean(&diff(&read("from")?,&read("to")?))}));
                 }
                 if !d.current() {
                     return Err("Stale artifact".into());
@@ -387,7 +533,7 @@ impl MatterStore {
                         if body.len() > 4096 || excerpt.len() > 4096 || !range.contains(excerpt) {
                             return Err("Invalid excerpt".into());
                         }
-                        d.comments.push(json!({"id":uuid::Uuid::new_v4(),"deliverableId":id,"version":d.input.version,"sha256":d.sha256,"excerpt":excerpt,"body":body,"author":author,"createdAt":now(),"status":"open","startLine":a["startLine"],"endLine":a["endLine"]}));
+                        d.comments.push(json!({"id":uuid::Uuid::new_v4(),"deliverableId":id,"version":d.input.version,"sha256":d.sha256,"excerpt":clean(excerpt),"body":clean(body),"author":author,"createdAt":now(),"status":"open","startLine":a["startLine"],"endLine":a["endLine"]}));
                     }
                     "resolve" => {
                         let cid = required(a, "commentId")?;
@@ -416,7 +562,7 @@ impl MatterStore {
                             return Err("No open comments".into());
                         }
                         send = Some(
-                            json!({"toSessionId":session,"messageId":uuid::Uuid::new_v4(),"payload":{"matterId":row.id,"deliverableId":id,"path":d.input.path_or_url,"version":d.input.version,"sha256":d.sha256,"comments":comments}}),
+                            json!({"toSessionId":session,"messageId":uuid::Uuid::new_v4(),"payload":{"matterId":row.id,"deliverableId":id,"path":crate::privacy::locator(&d.input.path_or_url),"version":d.input.version,"sha256":d.sha256,"comments":comments}}),
                         );
                         d.pending_review = None;
                         for r in &mut d.reviews {
@@ -436,7 +582,7 @@ impl MatterStore {
                         }
                         let request = json!({"requestId":uuid::Uuid::new_v4(),"reviewerSessionId":session,"employeeId":employee,"deliverableId":id,"version":d.input.version,"sha256":d.sha256,"requestedAt":now()});
                         send = Some(
-                            json!({"toSessionId":session,"messageId":request["requestId"],"payload":{"path":d.input.path_or_url,"requestId":request["requestId"],"deliverableId":id,"version":d.input.version,"sha256":d.sha256}}),
+                            json!({"toSessionId":session,"messageId":request["requestId"],"payload":{"path":crate::privacy::locator(&d.input.path_or_url),"requestId":request["requestId"],"deliverableId":id,"version":d.input.version,"sha256":d.sha256}}),
                         );
                         d.pending_review = Some(request);
                     }
@@ -461,8 +607,12 @@ impl MatterStore {
         }
         row.accepted_at_ms = None;
         row.bump();
-        state.save(&row)?;
-        let mut result = row.projection(&self.root)?;
+        checked.commit(self, seq, &row)?.save(&row)?;
+        let mut result = if actor.is_some() {
+            row.dto(false)
+        } else {
+            row.projection(&self.root)?
+        };
         if let Some(send) = send {
             result["dispatch"] = send
         }

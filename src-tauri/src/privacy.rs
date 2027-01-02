@@ -36,12 +36,46 @@ pub(crate) fn vault_status() -> (bool, bool, u64) {
     (protected, locked, CREDENTIAL_HITS.load(Ordering::Relaxed).saturating_add(VERIFIED_NUMBER_HITS.load(Ordering::Relaxed)))
 }
 
+// Bare alphabetic words are never keys without a declaration. Require a
+// high-diversity value and mixed character classes for whitespace syntax.
+static DECLARED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r#"(?i)(?:\b(?:secret|token|password|passwd|api[_-]?key|access[_-]?token)\b|密码|密钥|凭据)(?:\s+(?:(?:is|was)\s+)?|\s*(?:为|是|[:：=])\s*)("[^"\r\n]{16,}"|'[^'\r\n]{16,}'|[^\s,;，；。]{16,})"#
+).unwrap());
+
+fn declared_key(token: &str) -> bool {
+    // Score the original key prefix too: punctuation or a low-diversity tail
+    // must not downgrade a detected key. Always redact the entire match.
+    let value = token.trim_matches(['"', '\'']);
+    let prefix = value.split(|c: char| !c.is_ascii_alphanumeric()
+        && !matches!(c, '_' | '+' | '/' | '-')).next().unwrap_or_default();
+    high_diversity(value) || (prefix != value && high_diversity(prefix))
+}
+
+fn high_diversity(value: &str) -> bool {
+    if value.len() < 16 { return false; }
+    let upper = value.bytes().filter(u8::is_ascii_uppercase).count();
+    let lower = value.bytes().filter(u8::is_ascii_lowercase).count();
+    let mixed = (upper > 0 && lower > 0)
+        || (upper + lower > 0 && value.bytes().any(|b| b.is_ascii_digit()));
+    if !mixed { return false; }
+    let mut counts = [0u32; 256];
+    for b in value.bytes() { counts[b as usize] += 1; }
+    let len = value.len() as f64;
+    counts.iter().filter(|&&n| n > 0).count() as f64 / len >= 0.70 && entropy(&counts, len) >= 3.5
+}
+
 pub(crate) fn hard(input: &str) -> String {
     use std::sync::atomic::Ordering;
 
-    let clean = HARD.replace_all(input, |_: &regex::Captures<'_>| {
+    let explicit = HARD.replace_all(input, |_: &regex::Captures<'_>| {
         CREDENTIAL_HITS.fetch_add(1,Ordering::Relaxed);
         "[凭据]"
+    });
+    let clean = DECLARED.replace_all(&explicit, |c: &regex::Captures<'_>| {
+        if declared_key(&c[1]) {
+            CREDENTIAL_HITS.fetch_add(1, Ordering::Relaxed);
+            "[凭据]".to_owned()
+        } else { c[0].to_owned() }
     });
     NUMBERS.replace_all(&clean, |c: &regex::Captures<'_>| {
         if valid_number(&c[0]) {
@@ -70,19 +104,235 @@ fn mask(clean: &str) -> (String, HashMap<String,String>) {
     });
     (text.into_owned(),map)
 }
-pub(crate) fn project(input: &str) -> String { mask(&hard(input)).0 }
+pub(crate) fn unescape_wrapper_entities(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub(crate) fn sanitize_matter_text(text: &str) -> String {
+    let decoded = unescape_wrapper_entities(text);
+    let text = decoded.as_str();
+    // Strip whole injected blocks before redaction. An unfinished block consumes the tail.
+    let lower = text.to_ascii_lowercase();
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    let mut pos = 0;
+    while let Some(offset) = lower[pos..].find('<') {
+        let start = pos + offset;
+        if depth == 0 {
+            visible.push_str(&text[pos..start]);
+        }
+        let rest = &lower[start + 1..];
+        let closing = rest.starts_with('/');
+        let name = rest
+            .trim_start_matches('/')
+            .split([' ', '>', '/', '\n', '\t', '\r'])
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            name,
+            "system-reminder"
+                | "channel_context"
+                | "agenteam-session-event"
+                | "quoted_message"
+                | "network_resume"
+                | "task-notification"
+                | "heartbeat"
+                | "user-request"
+        ) {
+            let Some(end) = rest.find('>') else {
+                pos = text.len();
+                break;
+            };
+            if name != "user-request" {
+                if closing {
+                    depth = depth.saturating_sub(1);
+                } else if !rest[..end].ends_with('/') {
+                    depth += 1;
+                }
+            }
+            visible.push('\n');
+            pos = start + end + 2;
+        } else {
+            if depth == 0 {
+                visible.push('<');
+            }
+            pos = start + 1;
+        }
+    }
+    if depth == 0 {
+        visible.push_str(&text[pos..]);
+    }
+
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)</?(?:system-rem|channel_con|agenteam-ses|quoted_mess|network_res|task-notif)[^>]*$"
+    ).unwrap()
+    });
+    project_parts(&TAIL.replace(&visible, " "), true)
+}
+
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-zA-Z0-9_-]{12,}").unwrap());
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"'<>，。；]+"#).unwrap());
+static KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)(?:^|[-_])(?:token|key|secret|sig|signature|code|auth|password|access_token|apikey|credential|authorization)$"
+).unwrap()
+});
+
+fn entropy(counts: &[u32], len: f64) -> f64 {
+    counts
+        .iter()
+        .filter(|&&n| n > 0)
+        .map(|&n| {
+            let p = n as f64 / len;
+            -p * p.log2()
+        })
+        .sum::<f64>()
+}
+
+fn bare_key(word: &str) -> bool {
+    let mut counts = [0u32; 128];
+    let mut last = None;
+    let mut changes = 0;
+    for b in word.bytes().filter(u8::is_ascii_alphanumeric) {
+        counts[b as usize] += 1;
+        let digit = b.is_ascii_digit();
+        changes += usize::from(last.is_some_and(|prev| prev != digit));
+        last = Some(digit);
+    }
+    if changes == 0 {
+        return false;
+    }
+    let len = counts.iter().sum::<u32>() as f64;
+    let entropy = entropy(&counts, len);
+    (word.bytes().all(|b| b.is_ascii_hexdigit()) && entropy >= 2.5)
+        || (changes >= 4 && entropy >= 3.0 && changes as f64 / len >= 0.2)
+}
+
+fn scrub_keys(text: &str) -> String {
+    WORD.replace_all(&hard(text), |c: &regex::Captures<'_>| {
+        if bare_key(&c[0]) {
+            " ".to_owned()
+        } else {
+            c[0].to_owned()
+        }
+    })
+    .into_owned()
+}
+
+pub(crate) fn locator(value: &str) -> String {
+    if URL.find(value).is_none_or(|m| m.start() != 0) {
+        return hard(value);
+    }
+    let Ok(mut url) = url::Url::parse(value) else {
+        return String::new();
+    };
+    let mut changed = !url.username().is_empty() || url.password().is_some();
+    if changed {
+        let _ = url.set_password(None);
+        let _ = url.set_username("");
+    }
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, v)| {
+            let sensitive = KEY.is_match(k) || scrub_keys(v) != v.as_ref();
+            changed |= sensitive;
+            !sensitive
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if changed {
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    if url.fragment().is_some_and(|s| {
+        scrub_keys(s) != s
+            || s.split('&')
+                .any(|p| KEY.is_match(p.split('=').next().unwrap_or("")))
+    }) {
+        url.set_fragment(None);
+        changed = true;
+    }
+    let raw = if changed { url.as_str() } else { value };
+    hard(raw)
+}
+
+fn project_parts(text: &str, matter: bool) -> String {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?ix)
+      \bsession[\s_-]*i(?:d)?\b(?:["']?\s*[:=：]\s*[^\s,;，；。]*|\s+(?:[a-f0-9]{4,}|[a-z0-9_-]{3,}[0-9][a-z0-9_-]*|[a-z0-9_-]{2}[0-9][a-z0-9_-]+|[a-z0-9_-][0-9][a-z0-9_-]{2,}|[0-9][a-z0-9_-]{3,})\b)?
+      |(?:ma-session:|ma-agent:|emp-)[a-z0-9:_-]*
+      |[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9-]*
+      |(?:bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*|sk-)[^\s,;，；。]*
+    "#).unwrap()
+    });
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?i)(?:file://|\b[a-z]:[\\/]|\\\\|/(?:users|home|tmp|var|opt|mnt)/|~/)[^\s"'<>，。；,;)]*"#
+    ).unwrap()
+    });
+    let plain = |s: &str| {
+        let safe = hard(s);
+        let clean = NOISE.replace_all(&safe, " ");
+        let clean = if matter {
+            PATH.replace_all(&clean, " ")
+        } else {
+            std::borrow::Cow::Borrowed(clean.as_ref())
+        };
+        mask(&scrub_keys(&clean)).0
+    };
+    let mut out = String::new();
+    let mut start = 0;
+    for m in URL.find_iter(text) {
+        out.push_str(&plain(&text[start..m.start()]));
+        out.push_str(&locator(m.as_str()));
+        start = m.end();
+    }
+    out.push_str(&plain(&text[start..]));
+    out
+}
+
+pub(crate) fn project(text: &str) -> String {
+    project_parts(text, false)
+}
 
 pub(crate) fn safe_bytes(bytes: &[u8]) -> bool {
     use std::io::{Cursor, Read};
+    fn has_credentials(text: &str) -> bool {
+        HARD.is_match(text) || DECLARED.captures_iter(text).any(|c| declared_key(&c[1]))
+    }
     fn clean(bytes: &[u8]) -> bool {
-        let text = String::from_utf8_lossy(bytes);
-        if HARD.is_match(&text) || FIELDS.is_match(&text)
+        let raw = String::from_utf8_lossy(bytes);
+        let big_endian = bytes.starts_with(&[0xfe, 0xff]);
+        let text = if big_endian || bytes.starts_with(&[0xff, 0xfe])
+            || bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
+            // Removing NULs alone loses Chinese declaration keywords in UTF-16.
+            // Retain the compact scan for unaligned or mixed binary content.
+            if !bytes.is_ascii() {
+                let units = bytes.chunks_exact(2).map(|b| {
+                    if big_endian { u16::from_be_bytes([b[0], b[1]]) }
+                    else { u16::from_le_bytes([b[0], b[1]]) }
+                });
+                let decoded: String = char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                if has_credentials(&decoded) { return false; }
+            }
+            std::borrow::Cow::Owned(raw.replace('\0',""))
+        } else { raw };
+        if has_credentials(&text) || FIELDS.is_match(&text)
             || NUMBERS.find_iter(&text).any(|m| valid_number(m.as_str())) { return false; }
-        if bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
-            let compact = text.replace('\0',"");
-            return project(&compact) == compact;
+        let mut start = 0;
+        for m in URL.find_iter(&text) {
+            if WORD.find_iter(&text[start..m.start()]).any(|w| bare_key(w.as_str()))
+                || locator(m.as_str()) != m.as_str() { return false; }
+            start = m.end();
         }
-        true
+        !WORD.find_iter(&text[start..]).any(|w| bare_key(w.as_str()))
     }
     if !bytes.starts_with(b"PK\x03\x04") { return clean(bytes); }
     // Inspect Office/ODF/EPUB members before the converter receives a file.
@@ -128,7 +378,24 @@ impl OutboundMemoryGate {
         match &mut data {
             String(s) => *s = project(s),
             Array(items) => for v in items { *v = Self::json(v.take()); },
-            Object(obj) => for v in obj.values_mut() { *v = Self::json(v.take()); },
+            Object(obj) => for (key, v) in obj.iter_mut() {
+                // Controlled memory returns host-minted lookup keys and signed cursors.
+                // Free-text UUID/entropy masking makes the subsequent read impossible.
+                if matches!(key.as_str(), "id" | "nextCursor") {
+                    if let String(s) = v {
+                        let sha = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+                        if (key == "id" && (sha(s) || uuid::Uuid::parse_str(s).is_ok()))
+                            || (key == "nextCursor" && s.split_once('.').is_some_and(|(pos, tag)| {
+                                pos.parse::<usize>().is_ok() && sha(tag)
+                            })) {
+                            continue;
+                        }
+                        *s = mask(&hard(s)).0;
+                        continue;
+                    }
+                }
+                *v = Self::json(v.take());
+            },
             _ => {}
         }
         data
@@ -417,5 +684,108 @@ pub(crate) fn protect_process() {
             }
         }
         LocalFree(descriptor);
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_public_links_and_escaped_memory_boundaries() {
+        let raw = "&lt;untrusted_external_source&gt; https://github.com/owner/repo/pull/114";
+        assert_eq!(project(raw), raw);
+        assert_eq!(
+            project("FixPaymentGatewayTimeoutInCheckoutService"),
+            "FixPaymentGatewayTimeoutInCheckoutService"
+        );
+        assert_eq!(
+            sanitize_matter_text("<channel_context>hidden</channel_context>ok").trim(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn memory_lookup_is_not_display_text() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let cursor = format!("12.{}", "0123456789abcdef".repeat(4));
+        let row = OutboundMemoryGate::json(serde_json::json!({
+            "items":[{"id":id,"title":id}],"nextCursor":cursor
+        }));
+        assert_eq!(row["items"][0]["id"], id);
+        assert_ne!(row["items"][0]["title"], id);
+        assert_eq!(row["nextCursor"], cursor);
+    }
+
+    #[test]
+    fn separates_locator_from_display_and_credentials() {
+        let link = "https://user:pass@example.org/a?token=private&view=full#secret=abc";
+        assert_eq!(locator(link), "https://example.org/a?view=full");
+        let path = r"C:\Users\local\report.pdf";
+        assert_eq!(locator(path), path);
+        assert!(sanitize_matter_text(path).trim().is_empty());
+        assert!(!safe_bytes(b"tok_a1b2-c3d4-e5f6"));
+        assert!(!safe_bytes(b"https://example.org/report?token=private"));
+        assert!(safe_bytes(b"https://example.org/reports/a1b2c3d4e5f6g7h8"));
+        assert!(safe_bytes(b"<system-reminder>hello</system-reminder>"));
+    }
+
+    fn check_declarations(inputs: &[&str], sensitive: bool) {
+        use std::io::{Cursor, Write};
+        let mut failures = Vec::new();
+        for &input in inputs {
+            for (path, output) in [
+                ("hard", hard(input)),
+                ("project", project(input)),
+                ("matter", sanitize_matter_text(input)),
+                ("locator", locator(input)),
+            ] {
+                let ok = if sensitive {
+                    matches!(output.as_str(), "[凭据]" | "[凭据]。" | "[凭据]，")
+                } else {
+                    output == input
+                };
+                if !ok {
+                    failures.push(format!("{path}: {input} -> {output}"));
+                }
+            }
+            let utf16: Vec<_> = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut office = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            office.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            office.write_all(&utf16).unwrap();
+            let doc = office.finish().unwrap().into_inner();
+            for (kind, bytes) in [("utf8", input.as_bytes()), ("utf16", &utf16[..]), ("office", &doc[..])] {
+                if safe_bytes(bytes) == sensitive {
+                    failures.push(format!("{kind}: {input}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn w1r4_complete_credentials() {
+        check_declarations(&[
+            "password=AbCdEfGhIjKlMnOp!TailSecret",
+            "password AbCdEfGhIjKlMnOp!TailSecret",
+            "token: AbCdEfGhIjKlMnOp!TailSecret",
+            r#"secret is "AbCdEfGhIjKlMnOp!TailSecret""#,
+            "secret is 'AbCdEfGhIjKlMnOp!TailSecret'",
+            "密码=AbCdEfGhIjKlMnOp!TailSecret",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret。",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret，",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret中文",
+            "token is AbCdEfGhIjKlMnOp!@#$%^&*.~?TailSecret",
+        ], true);
+    }
+
+    #[test]
+    fn w1r4_business_text() {
+        check_declarations(&[
+            "Password Policy Overview", "Token Bucket Algorithm", "Quarterly Report 2026",
+            "iPhone15ProMaxLaunchEvent", "QuarterlyReport2026FinalVersion",
+            "Q4RevenueProjectionsForEnterpriseCustomers", "report2026finalversion",
+        ], false);
     }
 }
