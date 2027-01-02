@@ -1087,8 +1087,8 @@ function createOfficialLucideGlyph(name: string, iconNode: LucideIconNode): AppI
 export const ComposerChevronUpIcon = createOfficialLucideGlyph('chevron-up', LucideChevronUp);
 export const DevicesIcon = createAppIcon('devices', <>
  <path d="M8.5 12.5H4.5a1.5 1.5 0 0 1-1.5-1.5V5.75a1.5 1.5 0 0 1 1.5-1.5h7.75a1.5 1.5 0 0 1 1.5 1.5V8.25"/>
- <path d="M2.25 15h5.75"/>
- <rect x="9.5" y="9.25" width="8.25" height="6.25" rx="1.5"/>
+ <path d="M2.5 15h5.5"/>
+ <rect x="9.25" y="9.25" width="8.25" height="6.25" rx="1.5"/>
 </>, {viewBox:'0 0 20 20',defaultStrokeWidth:1.6,strokeScale:1});
 
 export const MemoryBrainIcon = createOfficialLucideGlyph('memory-brain', LucideBrain);
