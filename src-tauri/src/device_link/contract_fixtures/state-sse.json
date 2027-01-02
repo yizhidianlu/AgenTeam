@@ -1,0 +1,97 @@
+[
+  {
+    "id": "steady",
+    "layer": "sse",
+    "initial": {
+      "transfers": 2,
+      "pages": 5,
+      "seq": 8,
+      "window_ms": 60000
+    },
+    "input": {
+      "lease_updates": 48
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "state_gets": 0
+      },
+      "final": {
+        "transfers": 2,
+        "pages": 5,
+        "seq": 8,
+        "window_ms": 60000
+      }
+    }
+  },
+  {
+    "id": "gap",
+    "layer": "sse",
+    "initial": {
+      "transfers": 2,
+      "pages": 5,
+      "seq": 8,
+      "window_ms": 60000
+    },
+    "input": {
+      "events": [
+        [
+          0,
+          10
+        ],
+        [
+          120,
+          11
+        ],
+        [
+          499,
+          12
+        ]
+      ],
+      "snapshot_seq": 12,
+      "barrier": 12
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "clear_ms": 0,
+        "first_get_ms": 500,
+        "state_gets": 5
+      },
+      "final": {
+        "seq": 12,
+        "resumed_old_streams": 0
+      }
+    }
+  },
+  {
+    "id": "limit",
+    "layer": "sse",
+    "initial": {
+      "transfers": 2,
+      "pages": 5,
+      "seq": 8,
+      "window_ms": 60000
+    },
+    "input": {
+      "gap_ms": [
+        0,
+        10000,
+        20000,
+        30000
+      ]
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "state_gets": 15
+      },
+      "final": {
+        "blocked": true
+      }
+    }
+  }
+]

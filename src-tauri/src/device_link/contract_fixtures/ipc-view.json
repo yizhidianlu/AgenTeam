@@ -1,0 +1,107 @@
+[
+  {
+    "id": "boot",
+    "layer": "ipc",
+    "initial": {
+      "generation": 7
+    },
+    "input": {
+      "account_generation": null,
+      "action": {
+        "op": "state"
+      }
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "account_generation": 7,
+        "data": {
+          "devices": [],
+          "edges": [],
+          "quota": null,
+          "transfers": [],
+          "pairings": [],
+          "previews": [],
+          "items": [],
+          "stateEpoch": 0
+        }
+      },
+      "final": {
+        "bound": 7
+      }
+    }
+  },
+  {
+    "id": "stale",
+    "layer": "ipc",
+    "initial": {
+      "generation": 8
+    },
+    "input": {
+      "account_generation": 7,
+      "action": {
+        "op": "state"
+      }
+    },
+    "expected": {
+      "status": null,
+      "code": "ACCOUNT_GEN_STALE",
+      "output": {},
+      "final": {
+        "reset": true
+      }
+    }
+  },
+  {
+    "id": "revokeEdge",
+    "layer": "ipc",
+    "initial": {
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "self": "B"
+    },
+    "input": {
+      "op": "revokeEdge",
+      "accountGeneration": 7,
+      "pairingId": "AB",
+      "edgeGen": 1
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {},
+      "final": {
+        "circleEdges": [
+          "AC"
+        ]
+      }
+    }
+  },
+  {
+    "id": "revokeDevice",
+    "layer": "ipc",
+    "initial": {
+      "edges": [
+        "AB",
+        "AC"
+      ],
+      "self": "B"
+    },
+    "input": {
+      "op": "revokeDevice",
+      "accountGeneration": 7,
+      "deviceId": "A"
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {},
+      "final": {
+        "circleEdges": []
+      }
+    }
+  }
+]

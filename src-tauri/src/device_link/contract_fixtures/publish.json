@@ -1,0 +1,158 @@
+[
+  {
+    "id": "create",
+    "layer": "http",
+    "initial": {
+      "expected_ver": 0,
+      "share_ver": 1,
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "input": {
+      "status": 404,
+      "code": "NOT_FOUND"
+    },
+    "expected": {
+      "status": 404,
+      "code": "NOT_FOUND",
+      "output": {
+        "action": "retry",
+        "repost": {
+          "expected_ver": 0,
+          "share_ver": 1,
+          "publish_op_id": "01900000-0000-7000-8000-000000000001",
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "final": {
+        "current": 0,
+        "closed": true
+      }
+    }
+  },
+  {
+    "id": "previous",
+    "layer": "http",
+    "initial": {
+      "expected_ver": 4,
+      "share_ver": 5,
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "input": {
+      "ver": 4,
+      "last_publish_ver": 4,
+      "live": true,
+      "cause": "publish",
+      "publish_op_id": "01900000-0000-7000-8000-000000000002",
+      "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "action": "retry",
+        "repost": {
+          "expected_ver": 4,
+          "share_ver": 5,
+          "publish_op_id": "01900000-0000-7000-8000-000000000001",
+          "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "final": {
+        "current": 4,
+        "closed": true
+      }
+    }
+  },
+  {
+    "id": "match",
+    "layer": "http",
+    "initial": {
+      "expected_ver": 4,
+      "share_ver": 5,
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "input": {
+      "ver": 5,
+      "last_publish_ver": 5,
+      "live": true,
+      "cause": "publish",
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "action": "switch",
+        "repost": null
+      },
+      "final": {
+        "current": 5,
+        "closed": false
+      }
+    }
+  },
+  {
+    "id": "digest",
+    "layer": "http",
+    "initial": {
+      "expected_ver": 4,
+      "share_ver": 5,
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "input": {
+      "ver": 5,
+      "last_publish_ver": 5,
+      "live": true,
+      "cause": "publish",
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "expected": {
+      "status": 409,
+      "code": "PUBLISH_CONFLICT",
+      "output": {
+        "action": "block",
+        "repost": null
+      },
+      "final": {
+        "current": 4,
+        "closed": true
+      }
+    }
+  },
+  {
+    "id": "other",
+    "layer": "http",
+    "initial": {
+      "expected_ver": 4,
+      "share_ver": 5,
+      "publish_op_id": "01900000-0000-7000-8000-000000000001",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "input": {
+      "ver": 5,
+      "last_publish_ver": 5,
+      "live": true,
+      "cause": "publish",
+      "publish_op_id": "01900000-0000-7000-8000-000000000002",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "expected": {
+      "status": 409,
+      "code": "PUBLISH_CONFLICT",
+      "output": {
+        "action": "block",
+        "repost": null
+      },
+      "final": {
+        "current": 4,
+        "closed": true
+      }
+    }
+  }
+]
