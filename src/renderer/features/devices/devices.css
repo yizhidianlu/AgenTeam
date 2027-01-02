@@ -440,3 +440,6 @@
 .devices .notice.error {
   background: color-mix(in srgb, var(--error) 10%, var(--paper-elevated));
 }
+.devices .notice .btn {
+  color: var(--ink);
+}
