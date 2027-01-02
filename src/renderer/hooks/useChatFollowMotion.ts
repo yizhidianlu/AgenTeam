@@ -52,6 +52,7 @@ export function useChatFollowMotion({
     let lastWriteTime = 0;
     let oscillationReversals = 0;
     let oscillationSettledUntil = 0;
+    let cooldownTimer: number | null = null;
 
     const cancelShrinkConfirm = () => {
       if (shrinkConfirmFrame !== null) cancelAnimationFrame(shrinkConfirmFrame);
@@ -81,6 +82,13 @@ export function useChatFollowMotion({
             oscillationSettledUntil = now + OSCILLATION_WINDOW_MS;
             oscillationReversals = 0;
             lastWriteDirection = 0;
+            // The final measurement may arrive during cooldown. Re-read once
+            // even if there is no later commit or resize to wake following.
+            if (cooldownTimer !== null) window.clearTimeout(cooldownTimer);
+            cooldownTimer = window.setTimeout(() => {
+              cooldownTimer = null;
+              align();
+            }, OSCILLATION_WINDOW_MS + 1);
             return false;
           }
         }
@@ -200,6 +208,7 @@ export function useChatFollowMotion({
     motionPreference?.addEventListener('change', align);
     align();
     return () => {
+      if (cooldownTimer !== null) window.clearTimeout(cooldownTimer);
       activeRef.current = false;
       alignRef.current = () => {};
       cancel();
