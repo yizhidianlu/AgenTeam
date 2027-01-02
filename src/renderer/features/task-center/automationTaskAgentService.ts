@@ -204,6 +204,19 @@ export function isVisibleInAutomationTaskCenter(
   return hasScheduledOrMonitoringTrigger(task);
 }
 
+export function isVisibleInLegacyReviewBucket(task: Task): boolean {
+  if (task.deleted || isManagedScheduledJob(task) || task.effectiveAudience !== 'unclassified') {
+    return false;
+  }
+  if (task.status === 'done' || task.status === 'archived') return false;
+  if (task.status === 'stopped' || task.status === 'blocked') {
+    const limit = task.endConditions?.maxExecutions;
+    if (limit != null && (task.executionCount ?? 0) >= limit) return false;
+  }
+  const lastTransition = task.statusHistory?.at(-1);
+  return task.status !== 'stopped' || !lastTransition || lastTransition.actor === 'user';
+}
+
 export function resolveAutomationTaskSource(
   task: Task,
   projects: readonly Project[],

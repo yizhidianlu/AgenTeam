@@ -22,6 +22,7 @@ import {
   findTaskOwnerProject,
   formatAutomationScheduleLabel,
   isVisibleInAutomationTaskCenter,
+  isVisibleInLegacyReviewBucket,
   resolveAutomationTaskSource,
   resolveAutomationTaskStatusBucket,
   resolveTaskModelDisplay,
@@ -199,7 +200,7 @@ export default function TaskCenter({
     [allTasks, independentLabel, projects, unknownTeamLabel],
   );
 
-  const legacy = allTasks.filter(task => !task.deleted && !task.managedKind && task.effectiveAudience === 'unclassified');
+  const legacy = allTasks.filter(isVisibleInLegacyReviewBucket);
 
   // Build dynamic source filter pills: All + Independent (if present) + teams with visible tasks.
   const sourceTabs = useMemo(() => {

@@ -151,3 +151,159 @@ async fn only_explicit_exclusive_same_generation_watchers_retire() {
         }
     }
 }
+
+fn command_rule() -> Task {
+    let mut row = legacy();
+    row.trigger = Some(
+        serde_json::from_value(serde_json::json!({
+            "source": {"type": "time"},
+            "detector": {"type": "command", "command": {"executable": "detector"}}
+        }))
+        .unwrap(),
+    );
+    row
+}
+
+#[test]
+fn calendar_rules_allow_command_detectors_and_daily_inspections() {
+    let mut misses = Vec::new();
+    for (name, cron, command) in [
+        ("订阅续费提醒", "0 9 * * *", true),
+        ("行业简报 · 智能体与具身智能", "0 9 * * *", true),
+        ("行业简报 · 江浙沪 AI 路演与活动", "2 9 * * *", true),
+        ("浦江术前录入表推送检查", "10 7,10 * * *", true),
+        ("每日定时磁盘低风险清理与空间巡检", "0 17 * * *", false),
+        ("每周一发票巡检与待报销确认", "0 9 * * 1", false),
+        // Frequency alone is not evidence of a temporary watcher.
+        ("每分钟天气提醒", "* * * * *", true),
+    ] {
+        let mut row = if command { command_rule() } else { legacy() };
+        row.name = name.into();
+        row.cron_expression = Some(cron.into());
+        if classify_task_audience(&row) != TaskAudience::UserAutomation {
+            misses.push(name);
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+fn scheduled_reminders_need_a_positive_time_and_no_detector() {
+    for command in [false, true] {
+        let mut row = if command { command_rule() } else { legacy() };
+        row.name = "OPC超级个体大赛报名截止前1天提醒".into();
+        row.execution_mode = TaskExecutionMode::Scheduled;
+        row.cron_expression = None;
+        for at in [None, Some(0), Some(-1), Some(2_000_000_000_000)] {
+            row.dispatch_at = at;
+            let expected = if !command && at.is_some_and(|ts| ts > 0) {
+                TaskAudience::UserAutomation
+            } else {
+                TaskAudience::Unclassified
+            };
+            assert_eq!(classify_task_audience(&row), expected);
+        }
+    }
+}
+
+#[test]
+fn empty_cron_and_detector_interval_do_not_promote() {
+    for cron in [None, Some(""), Some("   ")] {
+        for command in [false, true] {
+            let mut row = if command { command_rule() } else { legacy() };
+            row.cron_expression = cron.map(str::to_owned);
+            for minutes in [None, Some(1), Some(0)] {
+                row.interval_minutes = minutes;
+                let expected = if !command && minutes == Some(1) {
+                    TaskAudience::UserAutomation
+                } else {
+                    TaskAudience::Unclassified
+                };
+                assert_eq!(classify_task_audience(&row), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_titles_never_become_silent_watchers() {
+    let mut row = legacy();
+    let mut misses = Vec::new();
+    for title in [
+        "每周检查产品发版计划",
+        "每日核对订单合入结果",
+        "检查 Cisco 设备状态",
+        "Apple Watch 价格提醒",
+        "Smart Watch 促销",
+        "检查 Gucci 订单",
+        "Apollo 日报",
+        "Watchlist 摘要",
+    ] {
+        row.name = title.into();
+        if classify_task_audience(&row) != TaskAudience::UserAutomation {
+            misses.push(title);
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+fn uncertain_engineering_rules_are_not_silenced() {
+    let mut row = legacy();
+    for title in [
+        "续接",
+        "补跑",
+        "临时",
+        "PR #1",
+        "pr#2",
+        "GitHub Actions",
+        "release-1",
+        "release CI",
+        "main test",
+        "主干 test",
+        "终态守卫",
+        "盯守",
+        "检查CI结果",
+        "poll",
+        "watch",
+        "Apple Watch watch",
+    ] {
+        row.name = title.into();
+        assert_eq!(
+            classify_task_audience(&row),
+            TaskAudience::Unclassified,
+            "{title}"
+        );
+    }
+    for title in [
+        "PR #1 watch",
+        "PR/CI巡检",
+        "检查 CI 任务",
+        "github actions poll",
+    ] {
+        row.name = title.into();
+        assert_eq!(
+            classify_task_audience(&row),
+            TaskAudience::InternalWatcher,
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn guarded_rules_respect_parent_end_conditions_and_explicit_audience() {
+    let mut row = command_rule();
+    row.end_conditions = Some(TaskEndConditions {
+        deadline: None,
+        max_executions: Some(1),
+        ai_can_exit: true,
+    });
+    assert_eq!(classify_task_audience(&row), TaskAudience::Unclassified);
+    row.end_conditions = None;
+    row.parent_matter_id = Some("m".into());
+    assert_eq!(classify_task_audience(&row), TaskAudience::InternalWatcher);
+    row.audience = Some(TaskAudience::UserAutomation);
+    assert_eq!(classify_task_audience(&row), TaskAudience::UserAutomation);
+    row.managed_kind = Some("knowledge_curator".into());
+    assert_eq!(classify_task_audience(&row), TaskAudience::System);
+}
