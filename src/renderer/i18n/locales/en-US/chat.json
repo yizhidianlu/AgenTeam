@@ -1607,9 +1607,8 @@
     "setup": {
       "effort": { "low": "Low", "medium": "Medium", "high": "High" },
       "other": "Other members (off by default): {{names}}",
-      "minimum": "Select at least 2 reviewers",
+      "minimum": "Select at least 2 available reviewers",
       "skip": "Off",
-      "title": "Create advisory team",
       "lead": "Advisory team lead",
       "leadBadge": "Summary",
       "leadHint": "Current model",

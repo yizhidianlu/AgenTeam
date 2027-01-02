@@ -1607,9 +1607,8 @@
     "setup": {
       "effort": { "low": "低", "medium": "中", "high": "高" },
       "other": "其他成员（默认不参评）：{{names}}",
-      "minimum": "至少选择 2 个席位",
+      "minimum": "至少选择 2 个可用席位",
       "skip": "不参与",
-      "title": "创建顾问团队",
       "lead": "顾问团队负责人",
       "leadBadge": "汇总",
       "leadHint": "沿用当前模型",

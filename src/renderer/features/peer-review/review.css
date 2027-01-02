@@ -195,6 +195,10 @@ html[data-color-scheme='dark'] .pr-card {
   color: var(--mu);
   font-size: 12px;
 }
+.pr-team-btn:is(:hover, :focus-visible, [aria-expanded='true']) .t-kind,
+.pr-team-pop button:is(:hover, :focus-visible) .t-kind {
+  color: var(--ink);
+}
 .pr-team-btn .chev {
   margin-left: auto;
   color: var(--mu);
@@ -281,6 +285,13 @@ html[data-color-scheme='dark'] .pr-card {
   background: var(--hover-bg);
 }
 
+.pr-adapt-panel ~ .sl,
+.pr-adapt-panel ~ .pr-readonly-hint {
+  margin-top: 10px;
+}
+.pr-adapt-panel ~ :is(.rw, .ftr) {
+  --adapt-gap: 10px;
+}
 .pr-adapt-panel {
   display: grid;
   gap: 10px;
@@ -489,9 +500,6 @@ html[data-color-scheme='dark'] .pr-notice.partial {
   overflow: hidden;
   min-width: 0;
 }
-.pr-card .sr label.is-disabled {
-  cursor: not-allowed;
-}
 .pr-card .sr b {
   font-weight: 500;
   overflow: hidden;
@@ -541,10 +549,7 @@ html[data-color-scheme='dark'] .pr-card .sr small.bad-tag {
 .pr-card .sr input[type='checkbox']:not(:checked) ~ [data-vendor] {
   opacity: 0.65;
 }
-.pr-card .sr.off-row b {
-  color: var(--mu);
-  font-weight: 400;
-} /* 其他成员折叠行 */
+/* 其他成员折叠行 */
 .pr-card .oth {
   width: 100%;
   height: 34px;
@@ -573,7 +578,7 @@ html[data-color-scheme='dark'] .pr-card .sr small.bad-tag {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 11px;
+  margin-top: calc(11px + var(--adapt-gap, 0px));
   font-size: 13px;
   color: var(--mu);
 }
@@ -582,7 +587,7 @@ html[data-color-scheme='dark'] .pr-card .sr small.bad-tag {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 11px;
+  margin-top: calc(11px + var(--adapt-gap, 0px));
   padding-top: 11px;
   border-top: 1px solid var(--line);
   font-size: 13px;
@@ -653,6 +658,11 @@ html[data-color-scheme='dark'] .pr-card .ftr .warn-txt {
     align-items: center;
     max-width: 62%;
     min-width: 0;
+  }
+  .pr-pickers button:disabled {
+    opacity: 1;
+    color: var(--mu);
+    cursor: not-allowed;
   }
   .pr-pickers button span {
     color: inherit;

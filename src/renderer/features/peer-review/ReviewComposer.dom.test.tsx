@@ -35,7 +35,8 @@ vi.mock('@/config/services/employeeService', () => ({
 }));
 vi.mock('@/api/sessionClient', () => ({ getSessions: async () => [{ id: '1', runtime: 'builtin', model: 'live', providerId: 'p' }] }));
 vi.mock('../team-templates/useTemplateModelCatalogs', () => ({ useTemplateModelCatalogs: () => ({visibleProviders: [], defaultModelSelection:{}}) }));
-vi.mock('../team-templates/TemplateConfigView', () => ({ MemberModelPicker: () => <span>model</span> }));
+vi.mock('../team-templates/TemplateConfigView', () => ({ MemberModelPicker: ({disabled, onSelect}: {disabled:boolean; onSelect:(target:object)=>void}) =>
+  <button disabled={disabled} onClick={()=>onSelect({runtime:'builtin',providerId:'p',model:'fixed'})}>model</button> }));
 vi.mock('../team-templates/templateProvisioner', () => ({ provisionTeamFromTemplate: vi.fn() }));
 function Harness() {
   const review = useReviewComposer({sessionId: 'test', workspacePath: '/work', messages: [], tabApi: { apiGet: vi.fn(), apiPost: start }}, send);
@@ -240,7 +241,7 @@ it('selects additional moderators explicitly and sends only checked legacy revie
   box.focus();
   fireEvent.click(box);
   expect(box).toHaveFocus();
-  expect(screen.getByText('至少选择 2 个席位')).toBeVisible();
+  expect(screen.getByText('至少选择 2 个可用席位')).toBeVisible();
   expect(screen.getByText('关联并开启')).toBeDisabled();
   fireEvent.click(screen.getByText(/其他成员/));
   const other = screen.getByLabelText('圆桌主持专员');
@@ -361,12 +362,33 @@ it('keeps a shortage visible and opens independent configuration',async()=>{
   const card=await setupCard();
   expect(await screen.findByText('模型不可用')).toBeVisible();
   expect(card).toHaveTextContent('至少需 2 席方可开启评审');
+  expect(screen.getByLabelText('Gemini')).toBeDisabled();
+  expect(card).toHaveTextContent('至少选择 2 个可用席位');
   expect(screen.getByText('关联并开启')).toBeDisabled();
   fireEvent.click(screen.getByText('配置顾问团队'));
   const drawer=await screen.findByTestId('peer-review-config-drawer');
   expect(drawer.querySelector('header .sg,.pr-team-btn')).toBeNull();
   expect(drawer.querySelector('header .pr-lead-tag')).toHaveTextContent('顾问团队');
 });
+it('shows disabled pickers on unchecked seats and counts only usable selections', async () => {
+  short = true;
+  await setupCard();
+  fireEvent.click(screen.getByText('配置顾问团队'));
+  const drawer = await screen.findByTestId('peer-review-config-drawer');
+  const box = screen.getByLabelText('Gemini');
+  const model = box.closest('.sr')?.querySelector<HTMLButtonElement>('.pr-pickers button');
+  expect(box).not.toBeChecked();
+  expect(model).toBeDisabled();
+  expect(screen.getByLabelText('Gemini 思考')).toBeDisabled();
+  fireEvent.click(box);
+  expect(model).toBeEnabled();
+  expect(drawer).toHaveTextContent('至少选择 2 个可用席位');
+  expect(screen.getByText('保存')).toBeDisabled();
+  fireEvent.click(model!);
+  expect(drawer).not.toHaveTextContent('至少选择 2 个可用席位');
+  expect(screen.getByText('保存')).toBeEnabled();
+});
+
 it('does not arm or launch a pinned shortage',async()=>{
   short=true;
   updatePeerReviewPreferences({linkedTeamId:'team',pinned:true});

@@ -418,6 +418,7 @@ function SetupForm(
     m: TemplateMemberDraft,
     onEdit: (patch: Partial<TemplateMemberDraft>) => void,
     ariaName = m.name,
+    disabled = busy,
   ) => {
     const effort = m.reasoningEffort || 'default';
     const choices = reasoningEffortChoices(
@@ -435,7 +436,7 @@ function SetupForm(
           runtimeDetections={catalogs.runtimeDetections}
           antigravityCatalog={catalogs.antigravityCatalog}
           codexCliCatalog={catalogs.codexCliCatalog}
-          disabled={busy}
+          disabled={disabled}
           onSelect={(sel) =>
             onEdit({
               runtime: sel.runtime,
@@ -449,7 +450,7 @@ function SetupForm(
         <ReviewSelect
           ariaLabel={ariaName + ' ' + t('peerReview.setup.thinking')}
           value={effort}
-          disabled={busy}
+          disabled={disabled}
           options={Array.from(new Set(['default', ...(choices ?? []), effort])).map((value) => ({
             value,
             label: effortLabel(value),
@@ -535,14 +536,14 @@ function SetupForm(
         <span className="sp" />
         {unavailable ? (
           <small className="bad-tag">{t('peerReview.setup.bad')}</small>
-        ) : !enabled ? (
+        ) : !enabled && !configure ? (
           <small>{t('peerReview.setup.skip')}</small>
         ) : !configure && !creating ? (
           <small className="truncate">
             {m.model} · {effortLabel(effort)}
           </small>
         ) : (
-          renderPickers(m, (patch) => edit(id, patch))
+          renderPickers(m, (patch) => edit(id, patch), m.name, busy || !enabled)
         )}
       </div>
     );
