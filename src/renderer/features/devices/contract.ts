@@ -216,7 +216,7 @@ const view = obj({
 });
 export const states = {
   S0: ['', 'loc', 'acct', 'switched', 'account_switched'],
-  S1: ['code', 'confirm', 'expired', 'used', 'mismatch', 'revoked'],
+  S1: ['', 'code', 'confirm', 'expired', 'used', 'mismatch', 'revoked'],
   S3: ['', 'relay', 'offline', 'reconnect'],
   S4: ['', 'excl', 'on', 'gen', 'space', 'fail', 'revoked', 'allout', 'stopped'],
   S5: ['', 'doc', 'img', 'limit', 'unsup', 'cloud', 'offline', 'revoked'],

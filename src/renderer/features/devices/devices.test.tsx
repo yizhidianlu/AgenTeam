@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { it, expect, vi, afterEach } from 'vitest';
-import { render, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { fireEvent, render, cleanup, renderHook, waitFor } from '@testing-library/react';
 import sas from './fixtures/factor-sas.json';
 import boot from './fixtures/ipc-view.json';
 import events from './fixtures/state-sse.json';
@@ -107,3 +107,17 @@ for (const [scene, neg] of [
     expect(container.querySelector('[data-scene="' + scene + '"]')).toBeTruthy();
     expect(container.querySelector('[data-unsafe]')).toBeNull();
   });
+
+for(const label of ['browser','companion','missing'])it('blocks IPC retries in '+label,async()=>{
+ vi.spyOn(browser,'isTauriEnvironment').mockReturnValue(label!=='browser')
+ const invoke=vi.fn().mockResolvedValue(null)
+ vi.stubGlobal('__TAURI_INTERNALS__',{invoke,metadata:label==='missing'?undefined:{currentWindow:{label:label==='browser'?'main':label}}})
+ const {default:Page}=await import('./DevicesPage')
+ await devices.start()
+ devices.retry()
+ const retry=vi.spyOn(devices,'retry')
+ const {container}=render(<Page isActive/>)
+ fireEvent.click(container.querySelector('button')!)
+ expect(invoke).not.toHaveBeenCalled()
+ expect(retry).not.toHaveBeenCalled()
+})

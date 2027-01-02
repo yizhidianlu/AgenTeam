@@ -241,48 +241,67 @@ it('account switch drops outstanding action, AUTH clears and invokes login', asy
   expect(login).toHaveBeenCalledOnce();
 });
 
-it('destroys an in-flight image when the Hub switches accounts', async () => {
-  const preview: Preview = {
-    deviceId: id(2),
-    shareId: id(3),
-    previewId: id(4),
-    transferId: id(5),
-    shareVer: 1,
-    kind: 'image',
-    relPath: 'a.png',
-    leaseExpiresAtMs: Date.now() + 30000,
-  };
-  const payload = images[0].expected.output.payload!;
-  const channel = { onmessage: (_chunk: ImageChunk) => {} };
-  const pending = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
-  const c = new Client(
-    async (_, { call }) => {
-      const data = { ...empty.data, quota, previews: [preview] };
-      return call.action.op === 'state'
-        ? frame(call, { data })
-        : frame(call, {
-            data,
-            scene: 'S5',
-            detail: { kind: 'opened', value: { ...preview, kind: 'image', payload } },
-          });
-    },
-    async () => {
-      entered.resolve();
-      await pending.promise;
-    },
-    () => channel,
-  );
-  await c.start();
-  const operation = c.send(open);
-  await entered.promise;
-  c.accountChanged(false);
-  channel.onmessage({ ...images[1].expected.output.chunks![0], previewId: id(4) });
-  pending.resolve();
-  await operation;
-  expect(c.current).toBeNull();
-  expect(c.image).toBeUndefined();
-});
+for (const switched of [true, false])
+  it('handles a state event during image claim, account switched: ' + switched, async () => {
+    const preview: Preview = {
+      deviceId: id(2),
+      shareId: id(3),
+      previewId: id(4),
+      transferId: id(5),
+      shareVer: 1,
+      kind: 'image',
+      relPath: 'a.png',
+      leaseExpiresAtMs: Date.now() + 30000,
+    };
+    const payload = images[0].expected.output.payload!;
+    const channel = { onmessage: (_chunk: ImageChunk) => {} };
+    const pending = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const c = new Client(
+      async (_, { call }) => {
+        const data = { ...empty.data, quota, previews: [preview] };
+        return call.action.op === 'state'
+          ? frame(call, { data })
+          : frame(call, {
+              data,
+              scene: 'S5',
+              detail: { kind: 'opened', value: { ...preview, kind: 'image', payload } },
+            });
+      },
+      async () => {
+        entered.resolve();
+        await pending.promise;
+      },
+      () => channel,
+    );
+    await c.start();
+    const operation = c.send(open);
+    await entered.promise;
+    if (switched) c.accountChanged(false);
+    else
+      c.event(
+        result.parse({
+          ...empty,
+          seq: 2,
+          data: { ...empty.data, quota, previews: [preview], stateEpoch: 9 },
+        }),
+      );
+    channel.onmessage({ ...images[1].expected.output.chunks![0], previewId: id(4) });
+    pending.resolve();
+    await operation;
+    if (!switched) {
+      expect(c.current).toMatchObject({
+        scene: 'S5',
+        seq: 2,
+        data: { stateEpoch: 9 },
+        detail: { kind: 'opened' },
+      });
+      expect(c.image?.[3]).toBe(255);
+      c.stop();
+    }
+    expect(c.current).toBeNull();
+    expect(c.image).toBeUndefined();
+  });
 it('ignores old snapshots and progress does not replay state', async () => {
   const invoke = vi.fn(async (_: string, { call }: { call: Call }) => frame(call));
   const c = new Client(invoke);
@@ -292,4 +311,124 @@ it('ignores old snapshots and progress does not replay state', async () => {
   c.event({ account_generation: 6, private: 'old' });
   expect(c.current?.account_generation).toBe(7);
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+for (const code of [
+  'REVOKED',
+  'OFFLINE',
+  'AUTH',
+  'NOT_FOUND',
+  'STALE',
+  'LEASE_EXPIRED',
+  'PUBLISH_CONFLICT',
+  'OK',
+] as const)
+  it('keeps image through ordinary snapshots until ' + code, async () => {
+    const preview: Preview = {
+      deviceId: id(2),
+      shareId: id(3),
+      previewId: id(4),
+      transferId: id(5),
+      shareVer: 1,
+      kind: 'image',
+      relPath: 'a.png',
+      leaseExpiresAtMs: Date.now() + 30000,
+    };
+    const data = { ...empty.data, quota, previews: [preview] };
+    const channel = { onmessage: (_chunk: ImageChunk) => {} };
+    const c = new Client(
+      async (_, { call }) =>
+        result.parse(
+          frame(
+            call,
+            call.action.op === 'state'
+              ? { data }
+              : {
+                  data,
+                  seq: 2,
+                  scene: 'S5',
+                  detail: {
+                    kind: 'opened',
+                    value: {
+                      ...preview,
+                      kind: 'image',
+                      payload: images[0].expected.output.payload!,
+                    },
+                  },
+                },
+          ),
+        ),
+      async () => channel.onmessage({ ...images[1].expected.output.chunks![0], previewId: id(4) }),
+      () => channel,
+    );
+    await c.start();
+    await c.send(open);
+    const bytes = c.image!;
+    expect(bytes[3]).toBe(255);
+    let seq = 2;
+    try {
+      for (const update of ['OK', 'OK', 'BUSY', 'RATE'] as const) {
+        c.event(
+          result.parse({
+            ...empty,
+            seq: ++seq,
+            scene: seq === 3 ? 'S0' : 'S3',
+            data: { ...data, stateEpoch: seq },
+            code: update,
+          }),
+        );
+        expect(c.current?.scene).toBe('S5');
+        expect(c.current?.detail?.kind).toBe('opened');
+        expect(c.current?.data.stateEpoch).toBe(seq);
+        expect(c.image).toBe(bytes);
+        expect(bytes[3]).toBe(255);
+      }
+      c.event(
+        result.parse({ ...empty, seq: ++seq, code, data: code === 'OK' ? empty.data : data }),
+      );
+      expect(c.image).toBeUndefined();
+      expect(bytes[3]).toBe(0);
+      expect(c.current?.detail).toBeFalsy();
+    } finally {
+      c.stop();
+    }
+  });
+
+it('keeps opened text while refreshing the device view and drops it on offline', async () => {
+  const preview: Preview = {
+    deviceId: id(2),
+    shareId: id(3),
+    previewId: id(4),
+    transferId: id(5),
+    shareVer: 1,
+    kind: 'text',
+    relPath: 'a.txt',
+    leaseExpiresAtMs: Date.now() + 30000,
+  };
+  const data = { ...empty.data, quota, previews: [preview] };
+  let seq = 0;
+  const c = new Client(async (_, { call }) =>
+    result.parse(
+      frame(call, {
+        data,
+        seq: ++seq,
+        ...(call.action.op === 'preview_open'
+          ? {
+              scene: 'S5',
+              detail: { kind: 'opened', value: { ...preview, kind: 'text', payload: 'content' } },
+            }
+          : { scene: 'S3' }),
+      }),
+    ),
+  );
+  await c.start();
+  await c.send({ ...open, op: 'preview_open', kind: 'text', relPath: 'a.txt' });
+  await c.send({ op: 'state' });
+  expect(c.current).toMatchObject({
+    scene: 'S5',
+    detail: { kind: 'opened', value: { payload: 'content' } },
+  });
+  c.event(result.parse({ ...empty, data, scene: 'S5', seq: ++seq, neg: 'offline' }));
+  expect(c.current?.detail).toBeNull();
+  c.stop();
 });

@@ -1,13 +1,11 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { CUSTOM_EVENTS } from '../../../shared/constants';
 import {
   HUB_ACCOUNT_CHANGED_EVENT,
   type HubAccountStatus,
 } from '@/config/services/hubAccountService';
-import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
-import { Client } from './deviceLinkClient';
+import { Client, isDeviceWindow } from './deviceLinkClient';
 
 export const devices = new Client(undefined, undefined, undefined, () =>
   window.dispatchEvent(new Event(CUSTOM_EVENTS.OPEN_ACCOUNT_LOGIN)),
@@ -15,13 +13,7 @@ export const devices = new Client(undefined, undefined, undefined, () =>
 export function useOnlineDevices() {
   const view = useSyncExternalStore(devices.subscribe, devices.snapshot);
   useEffect(() => {
-    if (!isTauriEnvironment()) return;
-    // Browser shells can expose the bridge before window metadata is available.
-    try {
-      if (getCurrentWindow().label !== 'main') return;
-    } catch {
-      return;
-    }
+    if (!isDeviceWindow()) return;
     const controller = new AbortController();
     let generation = -1;
     void Promise.all([

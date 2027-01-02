@@ -1,3 +1,5 @@
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { isTauriEnvironment } from '@/utils/browserMock';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import {
   result,
@@ -9,6 +11,13 @@ import {
 } from './contract';
 import { Gate } from './sseGate';
 
+export function isDeviceWindow() {
+  try {
+    return isTauriEnvironment() && getCurrentWindow().label === 'main';
+  } catch {
+    return false;
+  }
+}
 class Stream {
   private offset = 0;
   private index = 0;
@@ -91,7 +100,8 @@ export class Client {
   image?: Uint8ClampedArray;
   constructor(
     private transport: Transport = invoke,
-    private claim: Claim = (args) => invoke('preview_claim_image', args),
+    private claim: Claim = (args) =>
+      isDeviceWindow() ? invoke('preview_claim_image', args) : Promise.reject('NOT_FOUND'),
     private channel = (): Pick<Channel<ImageChunk>, 'onmessage'> => new Channel<ImageChunk>(),
     private login = () => {},
   ) {}
@@ -127,10 +137,15 @@ export class Client {
     this.gate = new Gate();
     this.emit(null);
   }
+  private available() {
+    return this.transport !== invoke || isDeviceWindow();
+  }
   retry() {
+    if (!this.available()) return;
     if (!this.gate.clear) void this.start();
   }
   async start() {
+    if (!this.available()) return;
     this.stop();
     await this.request({ op: 'state' }, true);
   }
@@ -219,22 +234,22 @@ export class Client {
   };
   private accept(f: Result) {
     if (f.code !== 'OK' && f.detail?.kind === 'opened') f = { ...f, detail: null };
-    if (f.code === 'CANCELLED') return;
-    if (
-      this.active &&
-      (f.code !== 'OK' ||
-        !f.data.previews.some((p) => p.previewId === this.active) ||
-        f.scene !== 'S5')
-    )
-      this.wipe();
-    if (
-      f.code === 'REVOKED' ||
-      f.neg === 'revoked' ||
-      f.neg === 'offline' ||
-      f.code === 'PUBLISH_CONFLICT'
-    ) {
+
+    const invalid =
+      ['OFFLINE', 'REVOKED', 'PUBLISH_CONFLICT', 'LEASE_EXPIRED', 'NOT_FOUND', 'STALE'].includes(
+        f.code,
+      ) || ['offline', 'revoked'].includes(f.neg);
+    if (invalid || (this.active && !f.data.previews.some((p) => p.previewId === this.active))) {
       this.wipe();
       f = { ...f, detail: null };
+    } else if (f.code === 'CANCELLED') return;
+    else if (
+      this.active &&
+      this.current?.detail?.kind === 'opened' &&
+      !f.detail &&
+      (['S0', 'S3', 'S5'].includes(f.scene) || f.code !== 'OK')
+    ) {
+      f = { ...f, scene: 'S5', neg: this.current.neg, detail: this.current.detail };
     }
     if (f.code === 'UNKNOWN' || f.code === 'UNSUPPORTED_TIER') {
       this.stop();
@@ -350,6 +365,7 @@ export class Client {
     boot = false,
     recovery = false,
   ): Promise<Result | undefined> {
+    if (!this.available()) return;
     const version = this.revision;
     const previewRevision = this.previewRevision;
     const request_id = crypto.randomUUID();
@@ -397,6 +413,7 @@ export class Client {
         if (this.active !== action.previewId) return;
         if (f.code === 'OK' && f.detail?.kind === 'renewed' && f.detail.previewId === this.active)
           this.renew(this.active, f.detail.leaseExpiresAtMs);
+        else if (['BUSY', 'RATE'].includes(f.code)) this.accept(f);
         else {
           this.close();
           if (this.current)
@@ -428,8 +445,14 @@ export class Client {
           return;
         if (!(await this.open(f.detail.value)) || version !== this.revision) return;
         if (f.seq < this.gate.seq) {
-          this.close();
-          return;
+          // An unrelated snapshot may arrive while the image channel is draining.
+          const latest = this.current;
+          if (!latest?.data.previews.some((p) => p.previewId === this.active)) {
+            this.close();
+            return;
+          }
+          f.data = latest.data;
+          f.seq = latest.seq;
         }
       }
       this.accept(f);

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import DevicesPage, { Surface } from './DevicesPage';
 import { Client } from './deviceLinkClient';
-import type { Result } from './contract';
+import { result, type Pairing, type Result } from './contract';
 import sas from './fixtures/factor-sas.json';
 import zh from '@/i18n/locales/zh-CN/app.json';
 import en from '@/i18n/locales/en-US/app.json';
@@ -259,4 +259,114 @@ it('renders verification progress and offers a retry on expiry', () => {
   rerender(<Surface frame={{ ...frame, code: 'FACTOR_EXPIRED' }} client={client} />);
   fireEvent.click(button('again')!);
   expect(send).toHaveBeenCalledWith({ op: 'init' });
+});
+
+function pairingFlow() {
+  const ui = setup('S3', '');
+  const show = (
+    state: Pairing['state'],
+    scene: Result['scene'] = 'S3',
+    code: Result['code'] = 'OK',
+  ) => {
+    const pair = {
+      pairingId: id,
+      pairMode: 'add_edge',
+      state,
+      expiresAtMs: Date.now() + 60000,
+      code: state === 'offered' ? 'ABCD-1234' : null,
+      sasHex: ['compare', 'one_confirmed'].includes(state) ? sas[0].input.sasHex : null,
+      sasConfirmed: state === 'one_confirmed',
+      oldConfirmed: state === 'one_confirmed',
+      candidateConfirmed: false,
+    };
+    const frame = result.parse({
+      ...ui.frame,
+      scene,
+      code,
+      data: { ...ui.frame.data, pairings: code === 'OK' ? [pair] : [] },
+    });
+    ui.rerender(<Surface frame={frame} client={ui.client} />);
+  };
+  return { ...ui, show };
+}
+it('follows Rust pairing views without a presentation hint', () => {
+  const { show, container, button } = pairingFlow();
+  show('offered', 'S0');
+  expect(container.querySelector('dialog')).toHaveTextContent('ABCD-1234');
+  show('claimed');
+  expect(container.querySelector('dialog')).toHaveTextContent(zh.devices.wait);
+  expect(container.querySelector('input')).toBeNull();
+  show('compare');
+  expect(container.querySelectorAll('[data-bit]')).toHaveLength(128);
+  expect(container.querySelectorAll('.gray span')).toHaveLength(9);
+  expect(button('match')).toBeEnabled();
+  show('one_confirmed');
+  expect(button('match')).toBeNull();
+  expect(container).toHaveTextContent(zh.devices.wait);
+  for (const state of ['active', 'already_paired'] as const) {
+    show(state, 'S1');
+    expect(container.querySelector('[data-scene=S3]')).toBeTruthy();
+  }
+});
+it('accepts Rust S1 empty neg and handles rejection and expiry', () => {
+  const { show, button, container } = pairingFlow();
+  show('rejected', 'S1');
+  expect(button('repair')).toBeEnabled();
+  show('expired', 'S1');
+  expect(button('regenerate')).toBeEnabled();
+  for (const code of ['CODE_USED', 'CODE_EXPIRED', 'CODE_INVALID'] as const) {
+    show('expired', 'S1', code);
+    expect(container.querySelector('dialog')).toHaveTextContent(zh.devices[errorCopy[code]]);
+    expect(
+      code === 'CODE_INVALID' ? container.querySelector('input') : button('regenerate'),
+    ).toBeTruthy();
+  }
+});
+it('polls every two seconds across snapshots except hidden, pending or terminal', async () => {
+  vi.useFakeTimers();
+  try {
+    const { show, send, button } = pairingFlow();
+    const step = async (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    show('offered');
+    await step(2000);
+    expect(send).not.toHaveBeenCalled();
+    hidden.mockReturnValue(false);
+    await step(1000);
+    show('claimed');
+    await step(1000);
+    expect(send).toHaveBeenCalledWith({ op: 'state' });
+    show('compare');
+    send.mockReturnValueOnce(new Promise(() => {}));
+    fireEvent.click(button('match')!);
+    await step(4000);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
+it('ends state polling on completion and unmount', async () => {
+  vi.useFakeTimers();
+  try {
+    const { show, send } = pairingFlow();
+    show('claimed');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    show('active');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    show('offered');
+    cleanup();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -26,7 +26,7 @@ import {
   PanelRightIcon,
 } from '@/components/icons';
 import type { Action, Result, Share, Device } from './contract';
-import type { Client } from './deviceLinkClient';
+import { isDeviceWindow, type Client } from './deviceLinkClient';
 import { devices } from './useDevices';
 import { pattern } from './sas';
 import { errorCopy } from './errorCopy';
@@ -143,7 +143,7 @@ export default function DevicesPage({
   if (!frame)
     return (
       <div className="devices">
-        <button onClick={() => client.retry()}>
+        <button onClick={() => isDeviceWindow() && client.retry()}>
           {t('devices.failure')} · {t('devices.retry')}
         </button>
       </div>
@@ -175,7 +175,24 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const [pending, setPending] = useState(false);
   const [auth, setAuth] = useState<'init' | 'reset'>('init');
   const [now, tick] = useState(Date.now);
-  const scene = local ?? frame.scene;
+  // Session::result appends the local pair after pending SSE entries.
+  const live = [...data.pairings]
+    .reverse()
+    .find((p) => ['offered', 'claimed', 'compare', 'one_confirmed'].includes(p.state));
+  const last = data.pairings.at(-1);
+  const completed = last && ['active', 'already_paired'].includes(last.state);
+  const overview = frame.scene === 'S0' || frame.scene === 'S3';
+  const scene =
+    local ??
+    (frame.scene === 'S1' && completed
+      ? 'S3'
+      : overview &&
+          (live ||
+            ['expired', 'rejected'].includes(last?.state ?? '') ||
+            ['CODE_EXPIRED', 'CODE_INVALID', 'CODE_USED', 'MISMATCH'].includes(code))
+        ? 'S1'
+        : frame.scene);
+
   const neg = local ? '' : frame.neg;
   const q = data.quota;
   const quota = !!q && q.usedBytes + q.heldBytes < q.limitBytes;
@@ -196,13 +213,13 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     code === 'PUBLISH_CONFLICT' ||
     code === 'OFFLINE' ||
     code === 'REVOKED';
-  const pair = data.pairings.find(
-    (p) =>
-      code !== 'CODE_INVALID' &&
-      ['offered', 'claimed', 'compare', 'one_confirmed'].includes(p.state),
-  );
-  const sas = pair?.sasHex ? pattern(pair.sasHex) : null;
-  const expired = !!pair && pair.expiresAtMs <= now;
+
+  const pair = scene === 'S1' ? live : undefined;
+  const offered = pair?.state === 'offered' && pair.code;
+  const sas =
+    pair?.sasHex && ['compare', 'one_confirmed'].includes(pair.state) ? pattern(pair.sasHex) : null;
+  const currentTime = Math.max(now, Date.now());
+  const expired = !!pair && pair.expiresAtMs <= currentTime;
   const error = code === 'OK' || local ? '' : errorCopy[code];
   const locked =
     disabled ||
@@ -224,11 +241,51 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
             s.shareId === target.share.shareId && s.ver === target.share.ver && s.status === 'live',
         ),
     );
+
+  const pairState =
+    expired || (!pair && last?.state === 'expired')
+      ? 'expired'
+      : !pair && last?.state === 'rejected'
+        ? 'mismatch'
+        : error || neg;
+  const pollingId =
+    pair &&
+    !['expired', 'used', 'mismatch', 'revoked', 'repair', 'retry', 'invalidCode'].includes(
+      pairState,
+    )
+      ? pair.pairingId
+      : null;
+  const expiresAt = useRef(pair?.expiresAtMs);
+  const busy = useRef(pending);
+  useLayoutEffect(() => {
+    busy.current = pending;
+    expiresAt.current = pair?.expiresAtMs;
+  }, [pending, pair?.expiresAtMs]);
   useEffect(() => {
-    if (!pair) return;
-    const timer = setInterval(() => tick(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [pair]);
+    if (!pollingId) return;
+    let refreshing = false;
+    const clock = setInterval(() => tick(Date.now()), 1000);
+    const poll = setInterval(async () => {
+      if (
+        !expiresAt.current ||
+        Date.now() >= expiresAt.current ||
+        document.hidden ||
+        busy.current ||
+        refreshing
+      )
+        return;
+      refreshing = true;
+      try {
+        await client.send({ op: 'state' });
+      } finally {
+        refreshing = false;
+      }
+    }, 2000);
+    return () => {
+      clearInterval(clock);
+      clearInterval(poll);
+    };
+  }, [client, pollingId]);
   useEffect(() => {
     if (locked || (target && !available)) {
       setTree(undefined);
@@ -237,9 +294,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
       client.close?.();
     }
   }, [locked, available, target, client]);
-  useEffect(() => {
-    if (frame.scene === 'S1' && frame.neg === 'confirm') setLocal(null);
-  }, [frame]);
+
   const run = async (action: Action) => {
     setPending(true);
     try {
@@ -374,7 +429,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   };
   const permission = code === 'MOTW_UNAVAILABLE';
   const conflict = neg === 'conflict' || code === 'EXISTS';
-  const pairState = expired ? 'expired' : error || neg;
+
   const native = async (op: 'reset' | 'init') => {
     setAuth(op);
     setModal('pending');
@@ -390,7 +445,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const peer = data.devices.find(
     (d) => d.deviceId === data.edges.find((e) => e.pairingId === pair?.pairingId)?.peerDeviceId,
   );
-  const seconds = Math.max(0, Math.ceil(((pair?.expiresAtMs ?? now) - now) / 1000));
+  const seconds = Math.max(0, Math.ceil(((pair?.expiresAtMs ?? now) - currentTime) / 1000));
   const shareMeta = (s: Share) =>
     [
       s.fileCount === null ? null : s.fileCount + ' ' + label('files'),
@@ -846,9 +901,9 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
               ) : (
                 <>
                   {pairState === 'invalidCode' && status('invalidCode')}
-                  {pair?.code && !sas && (
+                  {offered && !sas && (
                     <div className="pair-code">
-                      <strong>{pair.code}</strong>
+                      <strong>{offered}</strong>
                       <small>
                         <ClockIcon size={14} />
                         {String(Math.floor(seconds / 60)).padStart(2, '0')}:
@@ -916,13 +971,14 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                       )}
                     </>
                   )}
-                  {!sas && pair?.code && (
+                  {!sas && offered && (
                     <footer>
                       {btn('claim', () => setModal('add'))}
                       {btn('regenerate', offer, false, true)}
                     </footer>
                   )}
-                  {!sas && !pair?.code && (
+                  {pair && !offered && !sas && status('wait')}
+                  {!pair && (
                     <>
                       <label>
                         {label('claim')}
