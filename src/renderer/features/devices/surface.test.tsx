@@ -183,3 +183,17 @@ it('never escalates a disappeared pairing to whole device revocation', () => {
   expect(remove).not.toHaveBeenCalled();
   expect(revoke).not.toHaveBeenCalled();
 });
+
+it('shows an invalid pairing code in the dialog and accepts a corrected code', async () => {
+  const { container, client, frame, rerender, send } = setup('S1', 'code');
+  const rejected: Result = { ...frame, code: 'CODE_INVALID', data: { ...frame.data, pairings: [] } };
+  rerender(<Surface client={client} frame={rejected} />);
+  const dialog = container.querySelector('dialog')!;
+  expect(dialog.querySelector('[role="status"]')).toHaveTextContent('请重新输入配对码');
+  const submit = dialog.querySelector('[data-action="confirm"]')!;
+  expect(submit).toBeDisabled();
+  fireEvent.change(dialog.querySelector('input')!, { target: { value: '654321' } });
+  expect(submit).toBeEnabled();
+  fireEvent.click(submit);
+  await waitFor(() => expect(send).toHaveBeenCalledWith({ op: 'claim', code: '654321' }));
+});

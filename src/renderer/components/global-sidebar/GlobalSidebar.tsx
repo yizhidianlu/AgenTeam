@@ -357,7 +357,7 @@ interface GlobalSidebarProps {
   onOpenMeeting?: () => void | boolean | Promise<void | boolean>;
   /** Switch back to 智能体会话 mode (leaves meeting view when currently on it). */
   onSwitchToChatMode?: () => void;
-  /** 知识库: Launcher knowledge manager surface. */
+  /** 我的设备: Devices workspace. */
   onOpenDevices?: () => void;
   onlineDevices?: number;
   isDevicesActive?: boolean;

@@ -130,6 +130,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     code === 'OFFLINE' ||
     code === 'REVOKED';
   const pair = data.pairings.find((p) =>
+    code !== 'CODE_INVALID' &&
     ['offered', 'claimed', 'compare', 'one_confirmed'].includes(p.state),
   );
   const sas = pair?.sasHex ? pattern(pair.sasHex) : null;
@@ -367,7 +368,8 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
           </button>
         </header>
         <div className={scene === 'S0' ? 'empty' : 'col'}>
-          {error && error !== neg && !['pending', 'expiredFactor'].includes(error) && status(error)}
+          {error && error !== neg && !(scene === 'S1' && error === 'invalidCode') &&
+            !['pending', 'expiredFactor'].includes(error) && status(error)}
           {['retry', 'broken', 'reconnect', 'version', 'fail'].includes(error) &&
             btn('retry', () => run({ op: 'state' }))}
           {sync && status('sync')}
@@ -619,6 +621,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                 </>
               ) : (
                 <>
+                  {pairState === 'invalidCode' && status('invalidCode')}
                   {pair?.code && (
                     <>
                       <strong>{pair.code}</strong>
