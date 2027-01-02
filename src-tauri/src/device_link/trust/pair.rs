@@ -54,6 +54,7 @@ struct Status {
     candidate_sig: Option<String>,
     edge_gen: Option<u64>,
 }
+#[derive(Clone)]
 pub(in crate::device_link) struct Pair {
     id: String,
     mode: String,
@@ -65,17 +66,44 @@ pub(in crate::device_link) struct Pair {
     t: Option<Value>,
     claim: Option<String>,
     approved: bool,
+    peer_old_sig: bool,
+    peer_candidate_sig: bool,
     state: String,
 }
 impl Pair {
+    fn observe(&mut self, status: &Status) -> Res<()> {
+        let t = self.t.as_ref().ok_or("NOT_READY")?;
+        for (sig, i, role) in [
+            (&status.old_sig, 9, "old"),
+            (&status.candidate_sig, 12, "candidate"),
+        ] {
+            if let Some(sig) = sig {
+                verify(
+                    t[i].as_str().ok_or("BAD_INPUT")?,
+                    &json!(["approve", role, t]),
+                    sig,
+                )?;
+            }
+        }
+        self.peer_old_sig |= status.old_sig.is_some();
+        self.peer_candidate_sig |= status.candidate_sig.is_some();
+        Ok(())
+    }
     pub(in crate::device_link) fn view(&self) -> Value {
         let live = now().is_ok_and(|n| n < self.expires)
             && matches!(
                 self.state.as_str(),
                 "offered" | "claimed" | "compare" | "one_confirmed"
             );
-        let hex = self.t.as_ref().filter(|_| live).and_then(|t| sas(t).ok());
-        json!({"pairingId":self.id,"pairMode":self.mode,"expiresAtMs":self.expires*1000,"code":self.code.as_ref().filter(|_|live&&self.state=="offered").map(|c|format!("{}-{}",&c[..4],&c[4..])),"state":if !live&&self.state!="active"&&self.state!="already_paired"&&self.state!="rejected"{"expired"}else{&self.state},"sasHex":hex,"sasConfirmed":self.approved,"oldConfirmed":self.old&&self.approved,"candidateConfirmed":!self.old&&self.approved})
+        let hex = self
+            .t
+            .as_ref()
+            .filter(|_| {
+                self.state == "active"
+                    || live && matches!(self.state.as_str(), "compare" | "one_confirmed")
+            })
+            .and_then(|t| sas(t).ok());
+        json!({"pairingId":self.id,"pairMode":self.mode,"expiresAtMs":self.expires*1000,"code":self.code.as_ref().filter(|_|live&&self.state=="offered").map(|c|format!("{}-{}",&c[..4],&c[4..])),"state":if !live&&self.state!="active"&&self.state!="already_paired"&&self.state!="rejected"{"expired"}else{&self.state},"sasHex":hex,"sasConfirmed":self.approved,"oldConfirmed":(self.old&&self.approved)||self.peer_old_sig,"candidateConfirmed":(!self.old&&self.approved)||self.peer_candidate_sig})
     }
     fn check(&self, a: &Account<'_, SystemVault>, t: &Value) -> Res<()> {
         sas(t)?;
@@ -152,17 +180,21 @@ impl Pair {
             "rejected" | "expired" | "cancelled" => {
                 self.code = None;
                 self.state = s.state;
-                return Err("CODE_USED");
+                return Err(if self.state == "expired" {
+                    "CODE_EXPIRED"
+                } else {
+                    "CODE_USED"
+                });
             }
             "compare" | "one_confirmed" | "active" => (),
             _ => return Err("STALE"),
         }
-        let t = s.transcript.ok_or("PROOF_INVALID")?;
+        let t = s.transcript.clone().ok_or("PROOF_INVALID")?;
         self.check(&a, &t)?;
         if s.edge_gen != t[6].as_u64() {
             return Err("STALE");
         }
-        let claim = s.claim.ok_or("PROOF_INVALID")?;
+        let claim = s.claim.clone().ok_or("PROOF_INVALID")?;
         if self.claim.as_ref().is_some_and(|c| c != &claim) {
             return Err("MISMATCH");
         }
@@ -174,6 +206,7 @@ impl Pair {
         self.code = None;
         self.t = Some(t.clone());
         self.claim = Some(claim.clone());
+        self.observe(&s)?;
         if s.state == "active" {
             if !self.approved {
                 return Err("PROOF_INVALID");
@@ -248,6 +281,7 @@ impl Pair {
         {
             return Err("STALE");
         }
+        self.observe(&status)?;
         self.approved = true;
         self.refresh(id).await
     }
@@ -322,6 +356,8 @@ pub(in crate::device_link) async fn start(id: &PersistedHubIdentity, action: &Va
             t: None,
             claim: None,
             approved: false,
+            peer_old_sig: false,
+            peer_candidate_sig: false,
             state: "offered".into(),
         });
     }
@@ -386,6 +422,8 @@ pub(in crate::device_link) async fn start(id: &PersistedHubIdentity, action: &Va
             t: None,
             claim: None,
             approved: false,
+            peer_old_sig: false,
+            peer_candidate_sig: false,
             state: "already_paired".into(),
         });
     }
@@ -421,6 +459,8 @@ pub(in crate::device_link) async fn start(id: &PersistedHubIdentity, action: &Va
         t: Some(t.clone()),
         claim: Some(claim.clone()),
         approved: false,
+        peer_old_sig: false,
+        peer_candidate_sig: false,
         state: "compare".into(),
     };
     pair.check(&a, &t)?;
@@ -436,4 +476,81 @@ pub(in crate::device_link) async fn start(id: &PersistedHubIdentity, action: &Va
         return Err("STALE");
     }
     Ok(pair)
+}
+
+#[test]
+fn signatures_drive_both_confirmations() {
+    let mut pair = sample("one_confirmed");
+    pair.peer_candidate_sig = false;
+    let candidate = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let t = pair.t.as_mut().unwrap();
+    t[9] = json!(spki(&pair.subject.key).unwrap());
+    t[12] = json!(spki(&candidate).unwrap());
+    let old = sign(&pair.subject.key, &json!(["approve", "old", t]));
+    let other = sign(&candidate, &json!(["approve", "candidate", t]));
+    let mut status = Status {
+        state: "one_confirmed".into(),
+        transcript: None,
+        claim: None,
+        old_sig: None,
+        candidate_sig: Some(old.clone()),
+        edge_gen: Some(1),
+    };
+    assert_eq!(pair.observe(&status), Err("PROOF_INVALID"));
+    assert_eq!(pair.view()["candidateConfirmed"], false);
+    status.candidate_sig = Some(other);
+    pair.observe(&status).unwrap();
+    assert_eq!(pair.view()["candidateConfirmed"], true);
+    assert_eq!(pair.view()["sasConfirmed"], false);
+    pair.old = false;
+    pair.peer_candidate_sig = false;
+    status.candidate_sig = None;
+    status.old_sig = Some(old);
+    pair.observe(&status).unwrap();
+    assert_eq!(pair.view()["oldConfirmed"], true);
+    assert_eq!(pair.view()["candidateConfirmed"], false);
+}
+
+#[cfg(test)]
+pub(in crate::device_link) fn sample(state: &str) -> Pair {
+    let id = "00000000-0000-4000-8000-000000000003";
+    let subject = Bound {
+        id: "00000000-0000-4000-8000-000000000001".into(),
+        epoch: 1,
+        key: SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng),
+    };
+    let t = matches!(state, "compare" | "one_confirmed" | "active" | "rejected").then(|| {
+        json!([
+            "DL1",
+            "https://example.invalid",
+            "u",
+            "1",
+            id,
+            "add_edge",
+            1,
+            subject.id,
+            "a",
+            "pa",
+            "b",
+            "lb",
+            "pb",
+            "no",
+            "nn"
+        ])
+    });
+    Pair {
+        id: id.into(),
+        mode: "add_edge".into(),
+        expires: 4102444800,
+        code: Some(Zeroizing::new("ABCDEFGH".into())),
+        old: true,
+        subject,
+        nonce_o: "no".into(),
+        t,
+        claim: None,
+        approved: state == "active",
+        peer_old_sig: state == "active",
+        peer_candidate_sig: matches!(state, "one_confirmed" | "active"),
+        state: state.into(),
+    }
 }

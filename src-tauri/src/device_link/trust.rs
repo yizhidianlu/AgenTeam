@@ -98,12 +98,18 @@ pub(super) fn persist(dir: &Path, name: &str, value: &Value) -> Res<()> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
+    #[serde(default = "legacy_sent")]
+    sent: bool,
     action: String,
     expected_epoch: u64,
     login_id: String,
     link_id: String,
     spki: String,
     key_ref: String,
+}
+// R1 records may already have reached the Hub.
+fn legacy_sent() -> bool {
+    true
 }
 struct Account<'a, V> {
     dir: PathBuf,
@@ -145,6 +151,7 @@ impl<V: Vault> Account<'_, V> {
         let link_id = uuid::Uuid::new_v4().to_string();
         let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
         let p = Pending {
+            sent: false,
             action: action.into(),
             expected_epoch: epoch,
             login_id: self.login.into(),
@@ -152,10 +159,10 @@ impl<V: Vault> Account<'_, V> {
             link_id,
             spki: spki(&key)?,
         };
-        persist(&self.dir, "pending.json", &json!(p))?;
         let der = key.to_pkcs8_der().map_err(|_| "KEY_LOST")?;
         self.vault.put(&p.key_ref, der.as_bytes())?;
         let read = self.recover(&p)?;
+        persist(&self.dir, "pending.json", &json!(p))?;
         Ok((p, read))
     }
 }
@@ -181,6 +188,76 @@ mod tests {
         }
         fn get(&self, name: &str) -> Res<Zeroizing<Vec<u8>>> {
             self.0.borrow().get(name).cloned().ok_or("KEY_LOST")
+        }
+    }
+    #[test]
+    fn failed_put_leaves_no_pending() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Account {
+            dir: d.path().into(),
+            origin: "o",
+            user: "u",
+            login: "l",
+            vault: SystemVault,
+        };
+        assert!(a.prepare("init", 0).is_err());
+        assert!(a.pending().unwrap().is_none());
+    }
+    #[test]
+    fn recovery_matrix() {
+        for (sent, committed, missing, expected) in [
+            (false, false, true, "retry"),
+            (true, false, true, "retry"),
+            (true, false, false, "reuse"),
+            (true, true, false, "seal"),
+            (true, true, true, "KEY_LOST"),
+            (false, true, false, "STALE"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let a = Account {
+                dir: d.path().into(),
+                origin: "o",
+                user: "u",
+                login: "l",
+                vault: MemoryKeyring::default(),
+            };
+            let (mut p, _) = a.prepare("init", 0).unwrap();
+            assert!(!a.pending().unwrap().unwrap().sent);
+            p.sent = sent;
+            persist(&a.dir, "pending.json", &json!(p)).unwrap();
+            if missing {
+                a.vault.0.borrow_mut().clear();
+            }
+            let mut boot = Boot {
+                seq: 1,
+                trust_epoch: u64::from(committed),
+                binding: committed.then(|| Binding {
+                    device_id: p.link_id.clone(),
+                    spki: p.spki.clone(),
+                    revoked: false,
+                }),
+            };
+            assert!(matches!(a.resume("reset", &boot), Err("STALE")));
+            if let Some(b) = boot.binding.as_mut() {
+                b.revoked = true;
+                assert!(matches!(a.resume("init", &boot), Err("STALE")));
+                boot.binding.as_mut().unwrap().revoked = false;
+            }
+            let outcome = match a.resume("init", &boot) {
+                Ok(None) => {
+                    assert!(a.pending().unwrap().is_none());
+                    a.prepare("init", 0).unwrap();
+                    "retry"
+                }
+                Ok(Some((p, k))) if committed => {
+                    a.seal(&k, &p).unwrap();
+                    assert!(a.pending().unwrap().is_none());
+                    "seal"
+                }
+                Ok(Some(_)) => "reuse",
+                Err(e) => e,
+            };
+            assert_eq!(outcome, expected);
         }
     }
     #[test]
@@ -274,6 +351,7 @@ fn local(identity: &PersistedHubIdentity) -> Res<Account<'_, SystemVault>> {
         .join("device-link/v1")
         .join(format!("{:x}", Sha256::digest(origin)))
         .join(user);
+    files::first_access(&dir)?;
     Ok(Account {
         dir,
         origin,
@@ -291,6 +369,37 @@ impl<V: Vault> Account<'_, V> {
         serde_json::from_slice(&std::fs::read(path).map_err(|_| "IO")?)
             .map(Some)
             .map_err(|_| "STALE")
+    }
+    fn resume(&self, action: &str, boot: &Boot) -> Res<Option<(Pending, SigningKey)>> {
+        let Some(p) = self.pending()? else {
+            return Ok(None);
+        };
+        if p.action != action || p.login_id != self.login || p.expected_epoch >= MAX {
+            return Err("STALE");
+        }
+        let committed = boot.trust_epoch == p.expected_epoch + 1;
+        if committed {
+            if !p.sent
+                || !boot
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| !b.revoked && b.device_id == p.link_id && b.spki == p.spki)
+            {
+                return Err("STALE");
+            }
+        } else if boot.trust_epoch != p.expected_epoch
+            || (action == "init" && boot.binding.is_some())
+        {
+            return Err("STALE");
+        }
+        match self.recover(&p) {
+            Ok(key) => Ok(Some((p, key))),
+            Err("KEY_LOST") if !committed => {
+                std::fs::remove_file(self.dir.join("pending.json")).map_err(|_| "IO")?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
     fn seal(&self, key: &SigningKey, p: &Pending) -> Res<()> {
         let record = json!([
@@ -356,8 +465,7 @@ pub(super) async fn change(
         return Err("BAD_INPUT");
     }
     std::fs::create_dir_all(&account.dir).map_err(|_| "IO")?;
-    let (p, key) = if let Some(p) = account.pending()? {
-        let key = account.recover(&p)?;
+    let (mut p, key) = if let Some((p, key)) = account.resume(action, &boot)? {
         if boot.trust_epoch == p.expected_epoch + 1 {
             let b = boot.binding.ok_or("STALE")?;
             if b.revoked || b.device_id != p.link_id || b.spki != p.spki {
@@ -406,6 +514,8 @@ pub(super) async fn change(
             )))
         ]),
     );
+    p.sent = true;
+    persist(&account.dir, "pending.json", &json!(p))?;
     let result:Registered=request(identity,action,Some(json!({"expected_epoch":p.expected_epoch,"link_id":p.link_id,"spki":p.spki,"step_up":token.as_str(),"self_sig":sig})),Some((&p.link_id,&key)),None).await?;
     if result.e != p.expected_epoch + 1 || result.seq <= boot.seq || result.seq > MAX {
         return Err("STALE");
@@ -481,6 +591,7 @@ pub(super) async fn revoke(
     Ok(())
 }
 
+#[derive(Clone)]
 pub(super) struct Bound {
     pub id: String,
     pub epoch: u64,

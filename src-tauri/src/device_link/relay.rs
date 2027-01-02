@@ -1026,3 +1026,18 @@ pub(super) async fn serve(
     .await
     .map_err(|_| "BROKEN")?
 }
+
+#[cfg(test)]
+pub(super) fn sample_preview(s: &mut commands::Session) -> Value {
+    let id = "00000000-0000-4000-8000-000000000006";
+    let meta = json!({"previewId":id,"deviceId":"00000000-0000-4000-8000-000000000002","transferId":"00000000-0000-4000-8000-000000000005","shareId":"00000000-0000-4000-8000-000000000004","shareVer":1,"relPath":"example.txt","kind":"text","leaseExpiresAtMs":4102444800000u64});
+    s.open.insert(
+        id.into(),
+        Open {
+            meta: meta.clone(),
+            deadline: u64::MAX,
+            task: tauri::async_runtime::spawn(std::future::pending()),
+        },
+    );
+    meta
+}

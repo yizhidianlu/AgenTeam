@@ -338,6 +338,134 @@ static PUBLISH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(super) fn area(id: &PersistedHubIdentity) -> Res<PathBuf> {
     trust::directory(id)
 }
+// Retain the account lock for the process lifetime. Other instances cannot
+// sweep a staging area while this instance is publishing or receiving.
+pub(super) fn first_access(root: &Path) -> Res<()> {
+    static LOCKS: std::sync::Mutex<BTreeMap<PathBuf, File>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut locks = LOCKS.lock().map_err(|_| "IO")?;
+    if !locks.contains_key(root) {
+        fs::create_dir_all(root).map_err(|_| "IO")?;
+        if !plain_dir(root)? {
+            return Err("IO");
+        }
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".staging.lock"))
+            .map_err(|_| "IO")?;
+        fs4::FileExt::try_lock_exclusive(&lock).map_err(|_| "BUSY")?;
+        sweep(root)?;
+        locks.insert(root.to_owned(), lock);
+    }
+    Ok(())
+}
+fn plain_dir(path: &Path) -> Res<bool> {
+    let m = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("IO"),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(m.is_dir() && !m.is_symlink())
+}
+fn sweep(root: &Path) -> Res<()> {
+    if !plain_dir(root)? {
+        return Err("IO");
+    }
+    let dirs = |path: &Path| -> Res<Vec<PathBuf>> {
+        let mut out = vec![];
+        if plain_dir(path)? {
+            for e in fs::read_dir(path).map_err(|_| "IO")? {
+                let p = e.map_err(|_| "IO")?.path();
+                if plain_dir(&p)? {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    };
+    let mut stale = vec![];
+    let inbox = root.join("inbox");
+    if plain_dir(&inbox)? {
+        for p in dirs(&inbox.join(".partial"))? {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| uuid(n).is_ok())
+            {
+                stale.push(p);
+            }
+        }
+    }
+    for share in dirs(&root.join("shares"))? {
+        if share
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(|n| uuid(n).is_err())
+        {
+            continue;
+        }
+        for p in dirs(&share)? {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("build-"))
+            {
+                stale.push(p);
+            }
+        }
+    }
+    for p in stale {
+        // Both formats have a flat layout. Skip any unexpected nested directory or link.
+        let mut files = vec![];
+        let mut safe = true;
+        for entry in fs::read_dir(&p).map_err(|_| "IO")? {
+            let entry = entry.map_err(|_| "IO")?;
+            if !entry.file_type().map_err(|_| "IO")?.is_file() {
+                safe = false;
+                break;
+            }
+            files.push(entry.path());
+        }
+        if safe {
+            for path in files {
+                fs::remove_file(path).map_err(|_| "IO")?;
+            }
+            fs::remove_dir(p).map_err(|_| "IO")?;
+        }
+    }
+    Ok(())
+}
+#[test]
+fn orphan_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let share = root.join("shares").join(new_id());
+    let published = share.join(new_id());
+    let build = share.join("build-test");
+    let partial = root.join("inbox/.partial").join(new_id());
+    let ready = root.join("inbox/ready").join(new_id());
+    for dir in [&published, &build, &partial, &ready] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("payload"), b"x").unwrap();
+    }
+    fs::write(share.join("pending.json"), b"pending").unwrap();
+    sweep(root).unwrap();
+    sweep(root).unwrap();
+    assert!(!build.exists() && !partial.exists());
+    assert!(
+        published.join("payload").exists()
+            && ready.join("payload").exists()
+            && share.join("pending.json").exists()
+    );
+}
 fn disk_share(id: &PersistedHubIdentity, share: &str) -> Res<PathBuf> {
     Ok(area(id)?.join("shares").join(uuid(share)?))
 }

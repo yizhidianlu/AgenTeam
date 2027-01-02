@@ -12,6 +12,25 @@ fn fixtures(name: &str) -> Vec<Value> {
     serde_json::from_slice(&bytes).unwrap()
 }
 #[test]
+fn stale_echo() {
+    let mut s = commands::session(None);
+    s.generation = 8;
+    let rid = "00000000-0000-4000-8000-000000000001";
+    for (g, op, code) in [(7, "state", "ACCOUNT_GEN_STALE"), (8, "bad", "BAD_INPUT")] {
+        let frame = s
+            .decode(json!({"call":{"requestId":rid,"accountGeneration":g,"action":{"op":op}}}))
+            .unwrap_err();
+        assert_eq!(frame["code"], code);
+        assert_eq!(frame["request_id"], rid);
+    }
+}
+#[test]
+fn pairing_scene() {
+    let mut s = commands::session(None);
+    s.view["pairings"] = json!([{"state":"claimed"}]);
+    assert_eq!(s.result(Value::Null, "OK")["scene"], "S1");
+}
+#[test]
 fn frozen() {
     let mut total = 0;
     for line in include_str!("contract_fixtures/SHA256SUMS.txt").lines() {
@@ -522,5 +541,113 @@ fn reject_single_ticket() {
             assert_eq!(f["expected"]["code"], "NOT_READY");
             assert_eq!(f["expected"]["status"], 409);
         }
+    }
+}
+
+#[tokio::test]
+async fn ipc_samples() {
+    let mut s = commands::session(None);
+    s.generation = 8;
+    let rid = json!("00000000-0000-4000-8000-000000000001");
+    let mut out = json!({});
+    out["boot_s0"] = s.result(rid.clone(), "OK");
+    let call =
+        |g: Value| json!({"call":{"accountGeneration":g,"requestId":rid,"action":{"op":"state"}}});
+    out["stale_echo_request_id"] = s.decode(call(json!(7))).unwrap_err();
+    let parsed = s.decode(call(Value::Null)).unwrap();
+    assert_eq!(parsed["account_generation"], 8);
+    let mut snap = stream::sample_projection();
+    assert!(snap.get("_incoming").is_some());
+    let incoming = s.install_projection(snap.take()).unwrap();
+    assert_eq!(incoming, json!([]));
+    out["bound_rehandshake_null_ok"] = s.result(parsed["request_id"].clone(), "OK");
+    let frame = &out["bound_rehandshake_null_ok"];
+    assert_eq!(frame["code"], "OK");
+    assert_eq!(frame["account_generation"], 8);
+    assert_eq!(frame["scene"], "S3");
+    for (key, state) in [
+        ("s1_offered", "offered"),
+        ("s1_claimed", "claimed"),
+        ("s1_compare", "compare"),
+        ("s1_one_confirmed_peer", "one_confirmed"),
+        ("s1_rejected", "rejected"),
+        ("s3_paired_active_with_quota7", "active"),
+    ] {
+        let p = trust::pair::sample(state);
+        let row = p.view();
+        s.view["pairings"] = json!([row]);
+        s.pair = Some(p);
+        let frame = s.result(rid.clone(), "OK");
+        let pair = &frame["data"]["pairings"][0];
+        assert_eq!(pair["state"], state);
+        assert_eq!(frame["scene"], if state == "active" { "S3" } else { "S1" });
+        assert_eq!(
+            pair["sasHex"].as_str().map(str::len),
+            matches!(state, "compare" | "one_confirmed" | "active").then_some(32)
+        );
+        if state == "one_confirmed" {
+            assert_eq!(pair["candidateConfirmed"], true);
+            assert_eq!(pair["oldConfirmed"], false);
+        }
+        out[key] = frame;
+    }
+    assert!(s.pair.is_none());
+    let p = trust::pair::sample("offered");
+    s.view["pairings"] = json!([p.view()]);
+    s.discard(&p);
+    let expired = s.reply(rid.clone(), "CODE_EXPIRED", "state", Value::Null, true);
+    assert_eq!(expired["scene"], "S1");
+    assert_eq!(expired["data"]["pairings"], json!([]));
+    out["s1_expired_cleaned_pairings"] = expired;
+    let mut meta = relay::sample_preview(&mut s);
+    meta["payload"] = json!("Hello");
+    let opened = s.reply(
+        rid.clone(),
+        "OK",
+        "preview_open",
+        json!({"kind":"opened","value":meta}),
+        false,
+    );
+    let background = s.result(Value::Null, "OK");
+    assert_eq!(opened["scene"], "S5");
+    assert_eq!(background["scene"], "S3");
+    assert_eq!(opened["data"]["previews"], background["data"]["previews"]);
+    assert!(background["data"]["previews"][0].get("payload").is_none());
+    out["s5_preview_open_and_background_state_s3"] = json!([opened, background]);
+    for v in out.as_object().unwrap().values() {
+        for frame in v
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(v))
+        {
+            let data = &frame["data"];
+            assert_eq!(frame.as_object().unwrap().len(), 8);
+            assert_eq!(frame["neg"], "");
+            assert_eq!(data.as_object().unwrap().len(), 8);
+            for k in [
+                "devices",
+                "edges",
+                "transfers",
+                "items",
+                "pairings",
+                "previews",
+                "quota",
+                "stateEpoch",
+            ] {
+                assert!(data.get(k).is_some());
+            }
+            if !data["quota"].is_null() {
+                assert_eq!(data["quota"].as_object().unwrap().len(), 7);
+                assert!(data["quota"].get("activeHeldBytes").is_none());
+            }
+        }
+    }
+    s.pair = Some(trust::pair::sample("compare"));
+    for code in ["AUTH", "ACCOUNT_CHANGED"] {
+        assert_eq!(s.result(Value::Null, code)["scene"], "S0");
+    }
+    assert_eq!(s.result(Value::Null, "REVOKED")["scene"], "S1");
+    if let Some(path) = std::env::var_os("DL_SAMPLE_OUTPUT") {
+        std::fs::write(path, serde_json::to_vec_pretty(&out).unwrap()).unwrap();
     }
 }

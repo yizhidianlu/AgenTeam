@@ -21,8 +21,9 @@ pub(crate) struct Session {
     items: Vec<Value>,
     pub(super) open: std::collections::HashMap<String, relay::Open>,
     pub(super) tree: relay::Tree,
-    pair: Option<trust::pair::Pair>,
-    pair_busy: bool,
+    pub(super) pair: Option<trust::pair::Pair>,
+    pair_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) hidden: std::collections::HashSet<String>,
     pub(super) image: Option<Image>,
     started: std::time::Instant,
 }
@@ -30,7 +31,45 @@ pub(super) fn empty() -> Value {
     json!({"stateEpoch":0,"devices":[],"edges":[],"quota":null,"transfers":[],"pairings":[],"previews":[],"items":[]})
 }
 impl Session {
+    pub(super) fn decode(&mut self, raw: Value) -> Result<Value, Value> {
+        let body = raw.get("call").unwrap_or(&raw);
+        let rid = match (body.get("requestId"), body.get("request_id")) {
+            (Some(v), None) | (None, Some(v))
+                if v.as_str().is_some_and(|x| {
+                    uuid::Uuid::parse_str(x).is_ok_and(|i| i.to_string() == x)
+                }) =>
+            {
+                v.clone()
+            }
+            _ => Value::Null,
+        };
+        let pair = matches!(
+            body["action"]["op"].as_str(),
+            Some("offer" | "claim" | "decide")
+        );
+        parse_call(raw, self.generation).map_err(|e| self.reply(rid, e, "", Value::Null, pair))
+    }
     pub(super) fn result(&mut self, id: Value, code: &str) -> Value {
+        self.reply(id, code, "", Value::Null, false)
+    }
+    pub(super) fn discard(&mut self, p: &trust::pair::Pair) {
+        let id = p.view()["pairingId"].clone();
+        if let Some(rows) = self.view["pairings"].as_array_mut() {
+            rows.retain(|v| v["pairingId"] != id);
+        }
+        if let Some(id) = id.as_str() {
+            self.hidden.insert(id.into());
+        }
+        self.pair = None;
+    }
+    pub(super) fn reply(
+        &mut self,
+        id: Value,
+        code: &str,
+        op: &str,
+        detail: Value,
+        pair_error: bool,
+    ) -> Value {
         self.seq += 1;
         let mut view = self.view.clone();
         view["items"] = json!(self.items);
@@ -42,7 +81,43 @@ impl Session {
                 pairs.push(p)
             }
         }
-        json!({"request_id":id,"account_generation":self.generation,"seq":self.seq,"scene":if self.view["devices"].as_array().is_some_and(|d|!d.is_empty()){"S3"}else{"S0"},"neg":if code=="ACCOUNT_CHANGED"{"account_switched"}else{""},"code":code,"data":view,"detail":null})
+        let local = self.pair.as_ref().map(|p| p.view()).unwrap_or_default();
+        let done = matches!(local["state"].as_str(), Some("active" | "already_paired"));
+        let detail = if code == "OK" { detail } else { Value::Null };
+        let scene = if matches!(code, "ACCOUNT_CHANGED" | "AUTH") {
+            "S0"
+        } else if !detail.is_null() {
+            match op {
+                "publish" | "pickShare" | "stop" | "update" => "S4",
+                "fetch" => "S6",
+                _ => "S5",
+            }
+        } else if local["state"] == "rejected"
+            || view["pairings"].as_array().is_some_and(|ps| {
+                ps.iter().any(|p| {
+                    matches!(
+                        p["state"].as_str(),
+                        Some("offered" | "claimed" | "compare" | "one_confirmed")
+                    )
+                })
+            })
+        {
+            "S1"
+        } else if done {
+            "S3"
+        } else if pair_error && code != "OK" {
+            "S1"
+        } else if view["devices"].as_array().is_some_and(|d| !d.is_empty()) {
+            "S3"
+        } else {
+            "S0"
+        };
+        if done && code == "OK" && view["devices"].as_array().is_some_and(|d| !d.is_empty()) {
+            if let Some(p) = self.pair.take() {
+                self.discard(&p);
+            }
+        }
+        json!({"request_id":id,"account_generation":self.generation,"seq":self.seq,"scene":scene,"neg":if code=="ACCOUNT_CHANGED"{"account_switched"}else{""},"code":code,"data":view,"detail":detail})
     }
     fn clear(&mut self) {
         if let Some(task) = self.stream.take() {
@@ -55,7 +130,8 @@ impl Session {
         self.tree = Default::default();
         self.image = None;
         self.pair = None;
-        self.pair_busy = false;
+        self.pair_gate = Default::default();
+        self.hidden.clear();
         self.panel_until = 0;
         self.strong = false;
         self.view = empty();
@@ -76,9 +152,9 @@ impl Session {
     }
 }
 pub(super) type Shared = Mutex<Session>;
-pub(crate) fn install(app: &tauri::App) {
-    app.manage(Mutex::new(Session {
-        identity: hub_account::persisted_hub_identity(),
+pub(super) fn session(identity: Option<PersistedHubIdentity>) -> Session {
+    Session {
+        identity,
         generation: 1,
         stream: None,
         panel_until: 0,
@@ -93,10 +169,14 @@ pub(crate) fn install(app: &tauri::App) {
         open: Default::default(),
         tree: Default::default(),
         pair: None,
-        pair_busy: false,
+        pair_gate: Default::default(),
+        hidden: Default::default(),
         image: None,
         started: std::time::Instant::now(),
-    }));
+    }
+}
+pub(crate) fn install(app: &tauri::App) {
+    app.manage(Mutex::new(session(hub_account::persisted_hub_identity())));
     let handle = app.handle().clone();
     if let Some(main) = handle.get_webview_window("main") {
         let app_handle = handle.clone();
@@ -121,6 +201,40 @@ pub(crate) fn install(app: &tauri::App) {
         }
     });
 }
+pub(super) async fn refresh_pair(state: &Shared, g: u64, id: &PersistedHubIdentity) -> Res<bool> {
+    let (mut p, gate) = {
+        let s = state.lock().map_err(|_| "UNAVAILABLE")?;
+        if s.generation != g {
+            return Err("ACCOUNT_GEN_STALE");
+        }
+        let Some(p) = s.pair.clone() else {
+            return Ok(false);
+        };
+        let Ok(gate) = s.pair_gate.clone().try_lock_owned() else {
+            return Ok(false);
+        };
+        (p, gate)
+    };
+    match p.view()["state"].as_str() {
+        Some("active" | "already_paired") => return Ok(true),
+        Some("offered" | "claimed" | "compare" | "one_confirmed" | "expired") => (),
+        _ => return Ok(false),
+    }
+    let result = p.refresh(id).await;
+    let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
+    if s.generation != g
+        || !std::sync::Arc::ptr_eq(&s.pair_gate, tokio::sync::OwnedMutexGuard::mutex(&gate))
+    {
+        return Err("ACCOUNT_GEN_STALE");
+    }
+    if let Err(code) = result {
+        s.discard(&p);
+        return Err(code);
+    }
+    let complete = p.view()["state"] == "active";
+    s.pair = Some(p);
+    Ok(complete)
+}
 #[tauri::command]
 pub(crate) async fn device_link_call(
     window: WebviewWindow,
@@ -136,25 +250,29 @@ pub(crate) async fn device_link_call(
     };
     let (call, identity) = {
         let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-        let call = match parse_call(raw, s.generation) {
+        let call = match s.decode(raw) {
             Ok(c) => c,
-            Err(e) => return Ok(s.result(Value::Null, e)),
+            Err(frame) => return Ok(frame),
         };
         s.panel_until = s.now().saturating_add(60000);
         (call, s.identity.clone())
     };
     let op = call["action"]["op"].as_str().ok_or("BAD_INPUT")?;
     let mut detail = Value::Null;
+    let g = call["account_generation"].as_u64().ok_or("BAD_INPUT")?;
+    let mut pair_error = matches!(op, "offer" | "claim" | "decide");
     let result = match identity.as_ref().filter(|id| id.signed_in) {
         None => Err("AUTH"),
         Some(id) if matches!(op, "offer" | "claim" | "decide") => {
-            let mut pair = {
+            let (mut pair, gate) = {
                 let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-                if s.pair_busy {
-                    return Ok(s.result(call["request_id"].clone(), "BUSY"));
+                if s.generation != g {
+                    return Err("ACCOUNT_GEN_STALE");
                 }
-                s.pair_busy = true;
-                s.pair.take()
+                let Ok(gate) = s.pair_gate.clone().try_lock_owned() else {
+                    return Ok(s.reply(call["request_id"].clone(), "BUSY", op, Value::Null, true));
+                };
+                (s.pair.clone(), gate)
             };
             let outcome = if op == "decide" {
                 match pair.as_mut() {
@@ -170,74 +288,59 @@ pub(crate) async fn device_link_call(
                     Err(e) => Err(e),
                 }
             };
-            let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-            if call["account_generation"] == s.generation {
-                s.pair_busy = false;
-                if !matches!(
-                    outcome,
-                    Err("MISMATCH" | "PROOF_INVALID" | "CODE_USED" | "CODE_EXPIRED")
-                ) {
-                    s.pair = pair;
-                }
-            }
-            outcome
-        }
-        Some(id) if op == "state" => {
-            let pending = {
+            let complete = {
                 let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-                if !s.pair_busy
-                    && s.pair.as_ref().is_some_and(|p| {
-                        matches!(
-                            p.view()["state"].as_str(),
-                            Some("offered" | "compare" | "claimed" | "one_confirmed")
-                        )
-                    })
+                if s.generation != g
+                    || !std::sync::Arc::ptr_eq(
+                        &s.pair_gate,
+                        tokio::sync::OwnedMutexGuard::mutex(&gate),
+                    )
                 {
-                    s.pair_busy = true;
-                    s.pair.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(mut p) = pending {
-                let refreshed = p.refresh(id).await;
-                let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-                if call["account_generation"] != s.generation {
                     return Ok(s.result(call["request_id"].clone(), "ACCOUNT_GEN_STALE"));
                 }
-                s.pair_busy = false;
-                if let Err(code) = refreshed {
-                    return Ok(s.result(call["request_id"].clone(), code));
-                }
-                s.pair = Some(p);
-            }
-            let running = state.lock().map_err(|_| "UNAVAILABLE")?.stream.is_some();
-            if running {
-                Ok(())
-            } else {
-                match trust::current(id).await {
-                    Err(e) => Err(e),
-                    Ok(None) => Ok(()),
-                    Ok(Some(b)) => {
-                        let mut s = state.lock().map_err(|_| "UNAVAILABLE")?;
-                        if call["account_generation"] != s.generation {
-                            Err("ACCOUNT_GEN_STALE")
-                        } else {
-                            if s.stream.is_none() {
-                                s.recovery.due = Some(s.now());
-                                s.stream = Some(tauri::async_runtime::spawn(stream::run(
-                                    window.clone(),
-                                    s.generation,
-                                    id.clone(),
-                                    b,
-                                )));
-                            }
-                            Err("NOT_READY")
+                if matches!(
+                    outcome,
+                    Err("MISMATCH"
+                        | "PROOF_INVALID"
+                        | "CODE_USED"
+                        | "CODE_EXPIRED"
+                        | "CODE_INVALID"
+                        | "MODE_CONFLICT"
+                        | "STALE"
+                        | "REVOKED"
+                        | "KEY_LOST")
+                ) {
+                    if let Some(p) = pair.as_ref() {
+                        s.discard(p);
+                    }
+                } else {
+                    if op != "decide" && outcome.is_ok() {
+                        if let Some(old) = s.pair.take() {
+                            s.discard(&old);
                         }
                     }
+                    s.pair = pair;
                 }
+                s.pair.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.view()["state"].as_str(),
+                        Some("active" | "already_paired")
+                    )
+                })
+            };
+            if complete && outcome.is_ok() {
+                stream::ensure(&window, g, id, true).await
+            } else {
+                outcome
             }
         }
+        Some(id) if op == "state" => match refresh_pair(&state, g, id).await {
+            Err(code) => {
+                pair_error = true;
+                Err(code)
+            }
+            Ok(force) => stream::ensure(&window, g, id, force).await,
+        },
         Some(id) if matches!(op, "init" | "reset") => {
             use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
             let reset = op == "reset";
@@ -370,16 +473,7 @@ pub(crate) async fn device_link_call(
     {
         s.clear()
     }
-    let mut response = s.result(call["request_id"].clone(), code);
-    if code == "OK" && !detail.is_null() {
-        response["detail"] = detail;
-        response["scene"] = json!(match op {
-            "publish" | "pickShare" | "stop" | "update" => "S4",
-            "fetch" => "S6",
-            _ => "S5",
-        })
-    }
-    Ok(response)
+    Ok(s.reply(call["request_id"].clone(), code, op, detail, pair_error))
 }
 #[tauri::command]
 pub(crate) fn preview_claim_image(
