@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import {
-  isEligibleAdvisoryProject,
+  resolveAdvisoryProjectAdaptationMode,
   isModeratorSeat,
 } from '../../../shared/advisoryTeamPolicy';
 import {
@@ -19,7 +19,7 @@ import type { RuntimeType } from '../../../shared/types/runtime';
 import type { EmployeeRecord } from '@/config/services/employeeService';
 import type { AgentConfig } from '../../../shared/types/agent';
 import { isLeaderEmployee } from '../../../shared/leaderEmployee';
-import type { Project } from '@/config/types';
+import { isProjectActiveForUser, type Project } from '../../../shared/config-types';
 import type { Message } from '@/types/chat';
 
 import { isPeerReviewExecuting } from './peerReviewRunStore';
@@ -43,9 +43,6 @@ const listeners = new Set<() => void>();
 let cachedPrefs: PeerReviewPreferences = readStoredPreferences();
 
 function readStoredPreferences(): PeerReviewPreferences {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return { ...DEFAULT_PREFERENCES };
-  }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_PREFERENCES };
@@ -65,27 +62,31 @@ function readStoredPreferences(): PeerReviewPreferences {
   }
 }
 
-function writeStoredPreferences(next: PeerReviewPreferences): void {
-  cachedPrefs = next;
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore storage quota / private mode errors.
-    }
+function writeStoredPreferences(next: PeerReviewPreferences): boolean {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    return false;
   }
+  cachedPrefs = next;
   for (const listener of [...listeners]) {
     listener();
   }
+  return true;
 }
 
 export function getPeerReviewPreferences(): PeerReviewPreferences {
   return cachedPrefs;
 }
 
-export function updatePeerReviewPreferences(
+export function updatePeerReviewPreferences(patch: Partial<PeerReviewPreferences>): PeerReviewPreferences {
+  persistPeerReviewPreferences(patch);
+  return cachedPrefs;
+}
+
+export function persistPeerReviewPreferences(
   patch: Partial<PeerReviewPreferences>,
-): PeerReviewPreferences {
+): boolean {
   const next: PeerReviewPreferences = {
     linkedTeamId:
       patch.linkedTeamId !== undefined ? patch.linkedTeamId : cachedPrefs.linkedTeamId,
@@ -93,8 +94,7 @@ export function updatePeerReviewPreferences(
     seatsByTeam: patch.seatsByTeam ?? cachedPrefs.seatsByTeam,
     pinned: patch.pinned !== undefined ? patch.pinned : cachedPrefs.pinned,
   };
-  writeStoredPreferences(next);
-  return next;
+  return writeStoredPreferences(next);
 }
 
 /** Test helper: reset in-memory & storage preferences. */
@@ -171,7 +171,8 @@ export function resolveAdvisoryTeamCandidates(params: {
   const candidates: AdvisoryTeamCandidate[] = [];
 
   for (const project of projects) {
-    if (!isEligibleAdvisoryProject(project)) continue;
+    const mode = resolveAdvisoryProjectAdaptationMode(project);
+    if (!mode) continue;
     const agent =
       (project.agentId ? agentsById.get(project.agentId) : undefined) ??
       agentsById.get(project.id);
@@ -180,7 +181,6 @@ export function resolveAdvisoryTeamCandidates(params: {
     if (project.agentId) identitySet.add(project.agentId);
 
     const teamEmployees = employees.filter((emp) => matchesTeamIdentity(emp, identitySet));
-    if (teamEmployees.length === 0) continue;
 
     const snapshot = buildPeerReviewSeatSpecs({
       employees: teamEmployees.map(e => ({ ...e, isCoordinator: isLeaderEmployee(e) })),
@@ -189,7 +189,6 @@ export function resolveAdvisoryTeamCandidates(params: {
       teamDefaultProviderId: agent?.providerId ?? project.providerId ?? null,
       teamDefaultModel: agent?.model ?? project.model ?? null,
     });
-    if (snapshot.seats.length === 0) continue;
 
     const moderatorEmployee = teamEmployees.find(isLeaderEmployee) ?? teamEmployees.find(isModeratorSeat) ?? null;
     candidates.push({
@@ -197,7 +196,7 @@ export function resolveAdvisoryTeamCandidates(params: {
       projectId: project.id,
       name: project.displayName || project.name,
       workspacePath: project.path,
-      isAdvisoryTemplate: true,
+      isAdvisoryTemplate: mode === 'advisory_template',
       employees: teamEmployees,
       moderatorEmployee,
       snapshot,
@@ -377,8 +376,31 @@ export function evaluatePeerReviewSend(params: {
   return { kind: 'start_review' };
 }
 
+export function otherReviewTeams(projects: readonly Project[] | undefined, query = ''): Project[] {
+  if (!Array.isArray(projects)) return [];
+  const q = query.trim().toLowerCase();
+  return projects.filter((p: Project) => isProjectActiveForUser(p) && !resolveAdvisoryProjectAdaptationMode(p)
+    && (p.name.toLowerCase().includes(q) || p.displayName?.toLowerCase().includes(q)));
+}
+
+export function usableSeat(seat: Pick<PeerReviewSeatSpec, 'runtime'|'providerId'|'modelId'>) {
+  return seat.runtime !== 'builtin' || !!(seat.providerId?.trim() && seat.modelId?.trim());
+}
+
+export function usableReviewIds(team: AdvisoryTeamCandidate) {
+  return team.snapshot.seats.filter(usableSeat).map(s=>s.employeeId);
+}
+
 export function selectedReviewIds(team: AdvisoryTeamCandidate) {
   const saved = cachedPrefs.seatsByTeam?.[team.teamId];
-  if (!Array.isArray(saved)) return team.snapshot.seats.map(s => s.employeeId);
-  return team.employees.filter(e => e.id !== team.moderatorEmployee?.id && saved.includes(e.id)).map(e => e.id);
+  const usable = usableReviewIds(team);
+  if (!Array.isArray(saved)) return usable;
+  return team.employees.filter(e => {
+    if (!saved.includes(e.id) || e.id === team.moderatorEmployee?.id) return false;
+    if (usable.includes(e.id)) return true;
+    const target = e.defaultTarget;
+    return team.snapshot.excludedModeratorIds.includes(e.id) && usableSeat({
+      runtime:target?.runtime ?? 'builtin', providerId:target?.providerId ?? null, modelId:target?.model ?? null
+    });
+  }).map(e=>e.id);
 }

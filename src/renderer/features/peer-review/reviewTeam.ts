@@ -6,7 +6,7 @@ import {
 } from '../../../shared/employeeEffectiveTarget';
 import { isLeaderEmployee } from '../../../shared/leaderEmployee';
 import { isModeratorSeat } from '../../../shared/advisoryTeamPolicy';
-import { selectedReviewIds, type AdvisoryTeamCandidate } from './peerReviewConfig';
+import { usableSeat, selectedReviewIds, type AdvisoryTeamCandidate } from './peerReviewConfig';
 
 /** Re-read the active target at dispatch time. Do not silently add new seats. */
 export async function snapshotReviewTeam(team: AdvisoryTeamCandidate) {
@@ -27,7 +27,7 @@ export async function snapshotReviewTeam(team: AdvisoryTeamCandidate) {
       };
     });
   const snapshot = buildPeerReviewSeatSpecs({ employees, explicitEmployeeIds });
-  if (snapshot.seats.length < 2) throw new Error();
+  if (snapshot.seats.length < 2 || !snapshot.seats.every(usableSeat)) throw new Error();
   return {
     ...team,
     employees,
