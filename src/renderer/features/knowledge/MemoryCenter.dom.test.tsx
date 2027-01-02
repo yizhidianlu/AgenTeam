@@ -217,15 +217,18 @@ it('renders real startup blocks and zero unauthorized sources', async () => {
   expect(await screen.findByText('规则')).toBeTruthy();
   expect(screen.getByText(/Plaud.*未授权.*0/)).toBeTruthy();
 });
-it('defaults to locked edits and allows unlocking', async () => {
+it('allows explicit locking while editing an unlocked memory', async () => {
   render(<MemoryCenter />);
   await click('Alpha');
   await click('长期记录');
   await click('编辑');
-  expect((screen.getByLabelText('锁定') as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByLabelText('锁定')).not.toBeChecked();
+  fireEvent.click(screen.getByLabelText('锁定'));
+  expect(screen.getByLabelText('锁定')).toBeChecked();
   fireEvent.change(screen.getByRole('textbox'), { target: { value: '新内容' } });
   await click('保存');
   await action('edit');
+  expect(invoke).toHaveBeenCalledWith('memory_center', { request: expect.objectContaining({ action: 'edit', locked: true }) });
   await click('用户画像');
   fireEvent.click((await screen.findAllByRole('button', { name: '锁定' }))[0]);
   await action('lock');

@@ -1,4 +1,5 @@
-import { parseDisplay, visible } from './memoryDisplay';
+import { digest } from './memoryDisplay';
+import { CheckIcon } from '@/components/icons';
 import { MemoryDiff } from './MemoryDiff';
 import { useTranslation } from 'react-i18next';
 import { useState } from 'react';
@@ -47,13 +48,7 @@ function detectArchiveFormat(filePath: string): 'json' | 'md' {
   return filePath.toLowerCase().endsWith('.md') ? 'md' : 'json';
 }
 
-export function ImportWizard({
-  run,
-  onArchiveImported,
-}: {
-  run: Run;
-  onArchiveImported?: () => void;
-}) {
+export function ImportWizard({ run, onArchiveImported }: { run: Run; onArchiveImported?: () => void }) {
   const { t } = useTranslation('launcher');
   const [source, choose] = useState('');
   const [mode, setMode] = useState<'paste' | 'archive'>('paste');
@@ -89,11 +84,7 @@ export function ImportWizard({
         <span className={hasPreview ? 'cur' : ''}>{t('memory.ui.previewTitle')}</span>
       </div>
       <h2>
-        {!source
-          ? t('memory.ui.choose')
-          : !hasPreview
-            ? t('memory.ui.content')
-            : t('memory.ui.previewTitle')}
+        {!source ? t('memory.ui.choose') : !hasPreview ? t('memory.ui.content') : t('memory.ui.previewTitle')}
       </h2>
       {!source ? (
         <div className="src-grid">
@@ -156,7 +147,9 @@ export function ImportWizard({
               onClick={() =>
                 void run(async () => {
                   await center('external_archive_import', {
-                    ...(path ? { filePath: path, format: detectArchiveFormat(path) } : { text, format: 'json' }),
+                    ...(path
+                      ? { filePath: path, format: detectArchiveFormat(path) }
+                      : { text, format: 'json' }),
                     platform: exportPlatform,
                     previewOnly: false,
                   });
@@ -181,10 +174,7 @@ export function ImportWizard({
           </p>
           <div className="card-stack">
             {preview.items.map((item, index) => (
-              <article
-                className={`mcard compact${item.flags.length > 0 ? ' err-accent' : ''}`}
-                key={index}
-              >
+              <article className={`mcard compact${item.flags.length > 0 ? ' err-accent' : ''}`} key={index}>
                 <div className="flex flex-wrap items-center gap-2">
                   {item.flags.length > 0 && (
                     <span className="chip-tag err mem-warn">{t('memory.ui.suspicious')}</span>
@@ -414,8 +404,11 @@ export function Review({
   const { t } = useTranslation('launcher');
   const [owners, assign] = useState<Record<string, string>>({});
   const [selected, select] = useState<string[]>([]);
-  const rows = queue(data).filter((i) => filter === 'all' || filter === i.kind);
-  const conflictItems = ['all', 'conflict'].includes(filter) ? conflicts(data) : [];
+  const candidates = queue(data);
+  const pendingConflicts = conflicts(data);
+  const total = candidates.length + pendingConflicts.length;
+  const rows = candidates.filter((i) => filter === 'all' || filter === i.kind);
+  const conflictItems = ['all', 'conflict'].includes(filter) ? pendingConflicts : [];
 
   const sourceById = new Map(data.rows.map((r) => [r.id, r.feed]));
   function optionsFor(i: (typeof rows)[number]) {
@@ -435,103 +428,108 @@ export function Review({
     <div className="sec-block">
       <div className="mcard toolbar-card">
         <h2>{t('memory.ui.pending')}</h2>
+        <span className={total ? 'chip-tag warn num' : 'chip-tag ro num'}>{total}</span>
         <div className="sp" />
-        <div className="pills mem-pills">
-          {['all', 'profile', 'external', 'source', 'conflict'].map((k) => (
-            <button className="pill" key={k} aria-pressed={filter === k} onClick={() => setFilter(k)}>
-              {t('memory.ui.' + k)}
-            </button>
-          ))}
-        </div>
+        {total > 0 && (
+          <div className="pills mem-pills">
+            {['all', 'profile', 'external', 'source', 'conflict'].map((k) => (
+              <button className="pill" key={k} aria-pressed={filter === k} onClick={() => setFilter(k)}>
+                {t('memory.ui.' + k)}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
+      {!rows.length && !conflictItems.length && (
+        <section className="mcard empty-card">
+          <span className="empty-glyph">
+            <CheckIcon className="h-5 w-5" />
+          </span>
+          <p className="empty-title">{t(total ? 'memory.ui.noPendingMatch' : 'memory.ui.noPending')}</p>
+        </section>
+      )}
       <div className="card-stack">
-        {rows.map((i) => (
-          <article
-            className={`mcard cand-card ${i.unsafe ? 'err-accent' : 'warm-accent'}`}
-            key={i.id}
-          >
-            <div className="cand-card-row">
-              {i.unsafe ? (
-                <span className="chip-tag err mem-warn">{t('memory.ui.suspicious')}</span>
-              ) : (
-                <input
-                  className="cand-chk"
-                  type="checkbox"
-                  aria-label={t('memory.ui.select') + ' ' + visible(parseDisplay(i.text, t))}
-                  checked={selected.includes(i.id)}
-                  onChange={(e) =>
-                    select(e.target.checked ? [...selected, i.id] : selected.filter((id) => id !== i.id))
-                  }
-                />
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="d-prose">
-                  {'section' in i &&
-                    typeof i.section === 'string' &&
-                    t('memory.ui.' + sections[i.section]) + ' · '}
-                  {visible(parseDisplay(i.text, t))}
-                </p>
+        {rows.map((i) => {
+          const { title, summary } = digest(i.text, '', t);
+          return (
+            <article className={`mcard cand-card ${i.unsafe ? 'err-accent' : 'warm-accent'}`} key={i.id}>
+              <div className="cand-card-row">
+                {i.unsafe ? (
+                  <span className="chip-tag err mem-warn">{t('memory.ui.suspicious')}</span>
+                ) : (
+                  <input
+                    className="cand-chk"
+                    type="checkbox"
+                    aria-label={t('memory.ui.select') + ' ' + title}
+                    checked={selected.includes(i.id)}
+                    onChange={(e) =>
+                      select(e.target.checked ? [...selected, i.id] : selected.filter((id) => id !== i.id))
+                    }
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <h4 className="font-semibold">
+                    {'section' in i &&
+                      typeof i.section === 'string' &&
+                      t('memory.ui.' + sections[i.section]) + ' · '}
+                    {title}
+                  </h4>
+                  {summary && <p className="mem-card-desc">{summary}</p>}
+                </div>
               </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {!i.unsafe && (
-                <>
-                  <div
-                    className={
-                      owners[i.id] ? '' : 'rounded-lg border border-dashed border-[var(--line-strong)]'
-                    }
-                  >
-                    <CustomSelect
-                      ariaLabel={t('memory.ui.chooseOwner')}
-                      value={owners[i.id] ?? ''}
-                      placeholder={
-                        optionsFor(i).length ? t('memory.ui.chooseOwner') : t('memory.ui.grantFirst')
-                      }
-                      options={optionsFor(i)}
-                      onChange={(v) => assign({ ...owners, [i.id]: v })}
-                    />
-                  </div>
-                  <button
-                    disabled={!valid(i)}
-                    className="btn sm pri mem-primary"
-                    onClick={() =>
-                      void run(async () => {
-                        try {
-                          await i.decide(true, owners[i.id]);
-                        } catch (err) {
-                          if (knowledgeErrorCode(err) === 'KB_ACCESS_DENIED' && onWidenScope) {
-                            onWidenScope(() => i.decide(true, owners[i.id], true));
-                            return;
-                          }
-                          throw err;
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {!i.unsafe && (
+                  <>
+                    <div>
+                      <CustomSelect
+                        ariaLabel={t('memory.ui.chooseOwner')}
+                        value={owners[i.id] ?? ''}
+                        placeholder={
+                          optionsFor(i).length ? t('memory.ui.chooseOwner') : t('memory.ui.grantFirst')
                         }
-                      })
-                    }
-                  >
-                    {t('memory.ui.approve')}
-                  </button>
-                </>
-              )}
-              <button className="btn sm" onClick={() => void run(() => i.decide(false, ''))}>
-                {t('memory.ui.dismiss')}
-              </button>
-              <button className="btn sm gho" onClick={() => inspect(i.text)}>
-                {t('memory.ui.view')}
-              </button>
-            </div>
-          </article>
-        ))}
+                        options={optionsFor(i)}
+                        onChange={(v) => assign({ ...owners, [i.id]: v })}
+                      />
+                    </div>
+                    <button
+                      disabled={!valid(i)}
+                      className="btn sm pri mem-primary"
+                      onClick={() =>
+                        void run(async () => {
+                          try {
+                            await i.decide(true, owners[i.id]);
+                          } catch (err) {
+                            if (knowledgeErrorCode(err) === 'KB_ACCESS_DENIED' && onWidenScope) {
+                              onWidenScope(() => i.decide(true, owners[i.id], true));
+                              return;
+                            }
+                            throw err;
+                          }
+                        })
+                      }
+                    >
+                      {t('memory.ui.approve')}
+                    </button>
+                  </>
+                )}
+                <button className="btn sm" onClick={() => void run(() => i.decide(false, ''))}>
+                  {t('memory.ui.dismiss')}
+                </button>
+                <button className="btn sm gho" onClick={() => inspect(i.text)}>
+                  {t('memory.ui.view')}
+                </button>
+              </div>
+            </article>
+          );
+        })}
 
         {conflictItems.map((c) => {
           const isProfile = 'identity' in c;
           const currentText = isProfile ? c.body : c.lockedText;
           const nextText = isProfile ? c.external : c.text;
           return (
-            <article
-              className="mcard cand-card warn-accent"
-              key={isProfile ? c.identity : c.id}
-            >
+            <article className="mcard cand-card warn-accent" key={isProfile ? c.identity : c.id}>
               <div className="flex flex-wrap items-center gap-2">
                 <strong className="text-sm font-semibold">
                   {isProfile ? c.teamName || t('memory.ui.me') : c.title}
@@ -548,26 +546,29 @@ export function Review({
         })}
       </div>
 
-      <div className="batch-bar">
-        <button
-          className="btn sm pri"
-          disabled={!picked.length || !picked.every(valid)}
-          onClick={() =>
-            void run(async () => {
-              const batches = new Map<string, string[]>();
-              for (const i of picked) {
-                const owner = owners[i.id];
-                if (i.kind === 'external') batches.set(owner, [...(batches.get(owner) ?? []), i.id]);
-                else await i.decide(true, owner);
-              }
-              for (const [owner, ids] of batches) await center('candidate_batch_approve', { ids, owner });
-              select([]);
-            })
-          }
-        >
-          {t('memory.ui.batch')}
-        </button>
-      </div>
+      {picked.length > 0 && (
+        <div className="batch-bar">
+          <span className="flex-1">{t('memory.ui.pickedCount', { count: picked.length })}</span>
+          <button
+            className="btn sm pri"
+            disabled={!picked.every(valid)}
+            onClick={() =>
+              void run(async () => {
+                const batches = new Map<string, string[]>();
+                for (const i of picked) {
+                  const owner = owners[i.id];
+                  if (i.kind === 'external') batches.set(owner, [...(batches.get(owner) ?? []), i.id]);
+                  else await i.decide(true, owner);
+                }
+                for (const [owner, ids] of batches) await center('candidate_batch_approve', { ids, owner });
+                select([]);
+              })
+            }
+          >
+            {t('memory.ui.batch')}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -607,11 +608,7 @@ export function Merge({ item, run }: { item: Profile | Row; run: Run }) {
         <button className="btn sm" disabled={!next} onClick={() => resolve('accept_external')}>
           {t('memory.ui.accept')}
         </button>
-        <button
-          disabled={!text.trim()}
-          className="btn sm pri mem-primary"
-          onClick={() => resolve('merge')}
-        >
+        <button disabled={!text.trim()} className="btn sm pri mem-primary" onClick={() => resolve('merge')}>
           {t('memory.ui.merge')}
         </button>
       </div>

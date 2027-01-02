@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { PlusIcon, UserIcon, EditIcon, LockIcon, LockOpenIcon } from '@/components/icons';
+import { AlertIcon, WarningIcon, HistoryIcon, PlusIcon, UserIcon, EditIcon, LockIcon, LockOpenIcon } from '@/components/icons';
 import { profile, sections, type Profile, type Data, type Run } from './memoryModel';
 import { parseDisplay, Reading, visible } from './memoryDisplay';
 import { stripComments } from './memoryProfileDiff';
@@ -143,8 +143,9 @@ export function Me({
     return (
       <>
         {bar}
-        <section className="mcard x-cold err-accent">
-          {t('memory.ui.profileFailed')}
+        <section className="mcard empty-card err-accent">
+          <span className="empty-glyph"><AlertIcon className="h-5 w-5" /></span>
+          <p className="empty-title">{t('memory.ui.profileFailed')}</p>
           <button className="btn" onClick={retry}>
             {t('memory.retry')}
           </button>
@@ -171,6 +172,7 @@ export function Me({
       {bar}
       {readonly && (
         <div className="mcard warn-accent x-note">
+          {p.conflict ? <WarningIcon className="h-4 w-4" /> : <HistoryIcon className="h-4 w-4" />}
           <b>{t(p.conflict ? 'memory.ui.profileConflict' : 'memory.ui.profileRolled')}</b>
           <div className="sp" />
           <button

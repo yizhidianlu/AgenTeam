@@ -157,6 +157,7 @@ export function AiView({ id }: { id: string }) {
 }
 
 export function EditEntry({
+  drawer = false,
   dirty,
   cancel,
   item,
@@ -164,6 +165,7 @@ export function EditEntry({
   teams,
   canChangeScope,
 }: {
+  drawer?: boolean;
   dirty: (v: boolean) => void;
   cancel: () => void;
   item: Row;
@@ -173,13 +175,61 @@ export function EditEntry({
 }) {
   const { t } = useTranslation('launcher');
   const [text, set] = useState(item.text);
-  const [locked, lock] = useState(true);
+  const [locked, lock] = useState(!!item.locked);
   const [scope, change] = useState('');
   const [target, copy] = useState('');
+  const changed = text !== item.text || !!scope || locked !== !!item.locked;
   useEffect(() => {
-    dirty(text !== item.text || !!scope || !locked);
-  }, [text, item.text, scope, locked, dirty]);
+    dirty(changed);
+  }, [changed, dirty]);
   const file = item.origin === 'team_file';
+  const actions = (
+    <>
+      {' '}
+      <label className="inline-flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
+        {t('memory.ui.lock')}
+      </label>
+      <button className="btn" onClick={cancel}>
+        {t('memory.ui.cancel')}
+      </button>
+      <button
+        className="btn pri mem-primary"
+        data-save
+        disabled={!text.trim() || !changed}
+        onClick={() =>
+          void run(async () => {
+            await center('edit', {
+              id: item.id,
+              revision: item.revision,
+              text,
+              locked,
+            });
+            if (scope) await center('scope', { id: item.id, scope });
+          })
+        }
+      >
+        {t('memory.ui.save')}
+      </button>
+    </>
+  );
+  if (drawer)
+    return (
+      <>
+        <div className="d-bd">
+          <div className="d-card">
+            <textarea
+              autoFocus
+              aria-label={t('memory.ui.edit')}
+              className="inp"
+              value={text}
+              onChange={(e) => set(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="d-ft">{actions}</div>
+      </>
+    );
   return (
     <div className="flex flex-col gap-3 entry-editor">
       <h2>{t('memory.ui.edit')}</h2>
@@ -229,33 +279,7 @@ export function EditEntry({
         )
       )}
       <textarea autoFocus rows={12} className="inp" value={text} onChange={(e) => set(e.target.value)} />
-      <div className="flex items-center justify-between gap-3">
-        <label className="inline-flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
-          {t('memory.ui.lock')}
-        </label>
-        <button className="btn" onClick={cancel}>
-          {t('memory.ui.cancel')}
-        </button>
-        <button
-          className="btn pri mem-primary"
-          data-save
-          disabled={!text.trim() || (text === item.text && !scope && locked)}
-          onClick={() =>
-            void run(async () => {
-              await center('edit', {
-                id: item.id,
-                revision: item.revision,
-                text,
-                locked,
-              });
-              if (scope) await center('scope', { id: item.id, scope });
-            })
-          }
-        >
-          {t('memory.ui.save')}
-        </button>
-      </div>
+      <div className="flex items-center justify-between gap-3">{actions}</div>
     </div>
   );
 }

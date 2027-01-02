@@ -1840,3 +1840,39 @@ details[open] > .mem-copy > span:first-child {
 .mem-root :is(.prof-hd, .x-note) .sp {
   flex: 1;
 }
+
+.mem-root .drawer-editor {
+  display: contents;
+}
+.mem-root .drawer-editor .d-card {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.mem-root .drawer-editor textarea {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  resize: none;
+  line-height: 1.6;
+}
+.mem-root .drawer-editor .d-ft label {
+  margin-right: auto;
+}
+.mem-root .err-accent .empty-glyph {
+  color: var(--error);
+}
+
+.mem-root .cand-card:has(.cand-card-row) {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.mem-root .cand-card-row {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mem-root .cand-card-row h4 + p {
+  margin-top: 2px;
+}

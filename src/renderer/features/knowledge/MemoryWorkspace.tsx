@@ -548,7 +548,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             <span className="chip-tag ell">{t('memory.ui.rowFrom', { name: r.teamName })}</span>
           )}
           {r.locked && (
-            <span className="x-lock" aria-label={t('memory.ui.locked')}>
+            <span role="img" className="x-lock" aria-label={t('memory.ui.locked')}>
               <LockIcon className="h-3.5 w-3.5" />
             </span>
           )}
@@ -1107,12 +1107,13 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     </h3>
                   </div>
 
-                  <div className="d-bd">
+                  <div className={writing ? 'entry-editor drawer-editor' : 'd-bd'}>
                     {drawer === 'profile' && copyProfile ? (
                       <TeamReading item={copyProfile} />
                     ) : writing && detail ? (
                       <EditEntry
                         key={detail.id}
+                        drawer
                         dirty={markDirty}
                         cancel={escape}
                         canChangeScope={!!meta?.editable}

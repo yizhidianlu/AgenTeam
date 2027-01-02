@@ -240,3 +240,43 @@ it('confirms discard before switching owner and resumes rolled-back updates', as
   await click('恢复更新');
   expect(profile).toHaveBeenCalledWith(expect.anything(), 'resume');
 });
+
+it('hides empty batch actions and filters when pending is empty', async () => {
+  render(<MemoryCenter />);
+  await click('待确认');
+  expect(
+    screen.getByText('暂无待确认').closest('.empty-card')?.querySelector('.empty-glyph svg'),
+  ).toBeTruthy();
+  expect(document.querySelector('.batch-bar, .mem-main .pills')).toBeNull();
+});
+it('preserves unlocked memory on drawer save', async () => {
+  render(<MemoryCenter />);
+  await click('标题');
+  await click('编辑');
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'changed' } });
+  await click('保存');
+  expect(center).toHaveBeenCalledWith('edit', expect.objectContaining({ locked: false }));
+});
+it('anchors drawer editor actions to its footer', async () => {
+  render(<MemoryCenter />);
+  await click('标题');
+  await click('编辑');
+  expect(screen.getByRole('textbox').closest('.d-card')).toBeTruthy();
+  expect(screen.getByText('保存').closest('.d-ft')).toBeTruthy();
+  expect(document.querySelector('.entry-editor h2')).toBeNull();
+});
+
+it('shows readable pending cards and separates empty filters from zero pending', async () => {
+  const data = await loadMemory();
+  data.candidates = [{ id: 'pending', text: '## 提案\n\n**简洁**', flags: [] }];
+  render(<MemoryCenter />);
+  await click('待确认');
+  expect(screen.getByText('提案').tagName).toBe('H4');
+  expect(screen.getByText('简洁')).toBeTruthy();
+  expect(document.querySelector('.batch-bar, .border-dashed')).toBeNull();
+  fireEvent.click(screen.getByRole('checkbox'));
+  expect(screen.getByText('已选 1 条')).toBeTruthy();
+  await click('画像');
+  expect(screen.getByText('没有匹配的内容')).toBeTruthy();
+  expect(document.querySelector('.batch-bar')).toBeNull();
+});

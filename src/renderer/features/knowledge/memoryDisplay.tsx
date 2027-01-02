@@ -57,6 +57,14 @@ export function parseDisplay(raw: string, t: Translate, profile = false) {
   clean(tree);
   return tree;
 }
+function joinBlocks(parts: string[]) {
+  return parts
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part, i, all) => (i && !/[。！？；.!?;]$/.test(all[i - 1]) ? '；' : '') + part)
+    .join('');
+}
+
 export function visible(n: Nodes): string {
   switch (n.type) {
     case 'text':
@@ -69,27 +77,23 @@ export function visible(n: Nodes): string {
     case 'break':
       return ' ';
     case 'list':
-      return n.children.map((c, i) => (n.ordered ? (n.start ?? 1) + i + '. ' : '') + visible(c)).join('；');
-    default:
-      return 'children' in n
-        ? n.children
-            .map(visible)
-            .filter(Boolean)
-            .join(
-              [
-                'paragraph',
-                'heading',
-                'link',
-                'strong',
-                'emphasis',
-                'delete',
-                'linkReference',
-                'tableCell',
-              ].includes(n.type)
-                ? ''
-                : '；',
-            )
-        : '';
+      return joinBlocks(n.children.map((c, i) => (n.ordered ? (n.start ?? 1) + i + '. ' : '') + visible(c)));
+    default: {
+      if (!('children' in n)) return '';
+      const parts = n.children.map(visible);
+      return [
+        'paragraph',
+        'heading',
+        'link',
+        'strong',
+        'emphasis',
+        'delete',
+        'linkReference',
+        'tableCell',
+      ].includes(n.type)
+        ? parts.join('')
+        : joinBlocks(parts);
+    }
   }
 }
 const cache = new WeakMap<Row, { lang: string; value: ReturnType<typeof digest> }>();
@@ -131,12 +135,12 @@ export function digest(raw: string, fallback: string, t: Translate) {
     title,
     tree,
     text,
-    summary: tree.children
-      .filter((n) => n.type !== 'heading')
-      .map(visible)
-      .filter((s) => s && s !== title)
-      .join('；')
-      .slice(0, 200),
+    summary: joinBlocks(
+      tree.children
+        .filter((n) => n.type !== 'heading')
+        .map((n) => visible(n).trim())
+        .filter((s) => s !== title),
+    ).slice(0, 200),
   };
 }
 function renderNode(n: Nodes, i: number): ReactNode {

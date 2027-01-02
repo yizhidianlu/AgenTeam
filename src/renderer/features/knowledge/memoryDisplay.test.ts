@@ -37,3 +37,12 @@ it('extracts dated list titles', () => {
   expect(result.title).toBe('派单与复核');
   expect(result.summary).toBe('内容');
 });
+
+it.each([
+  ['甲。  \n\n乙', '甲。乙'],
+  ['甲；\n\n乙', '甲；乙'],
+  ['甲\n\n乙', '甲；乙'],
+  ['- 甲。\n- 乙！\n\n> 丙？\n\n丁', '甲。乙！丙？丁'],
+])('joins summary blocks without punctuation collisions %s', (raw, expected) => {
+  expect(digest(raw, 'title', t).summary).toBe(expected);
+});
