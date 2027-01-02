@@ -1,8 +1,9 @@
+import { i18n } from '@/i18n';
 import { resolveLiteratureEffectiveEnabled, useLiteratureEnabled } from './literatureEnabled';
 import type { AgentPluginOverrides } from '../../../shared/unifiedPlugin';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
-import { LiteratureHost, LiteratureCards, LiteraturePane, LiteraturePill } from './LiteratureHost';
+import { LiteratureHost, LiteratureCards, LiteraturePane, LiteraturePill, useLiterature } from './LiteratureHost';
 import { DirectoryPanelTabs } from '@/components/directory-panel/DirectoryPanelTabs';
 import * as api from '@/api/literatureV2';
 import * as v3Api from '@/api/literatureV3';
@@ -83,19 +84,53 @@ const props = {
   jump: vi.fn(),
   open: vi.fn(),
 };
-it('gates the library tab and opens empty library', async () => {
+it.each([
+  ['zh-CN', ['工作区', '团队看板']],
+  ['en-US', ['Workspace', 'Team Board']],
+] as const)('keeps two fixed tabs in %s with or without literature', async (locale, labels) => {
+  await i18n.changeLanguage(locale);
   const ui = (enabled: boolean) => (
     <LiteratureHost {...props} enabled={enabled}>
       <DirectoryPanelTabs value="workspace" onChange={vi.fn()} />
-      <LiteraturePane />
     </LiteratureHost>
   );
+  const tabs = () => screen.getAllByRole('tab').map(tab => tab.textContent);
   const view = render(ui(false));
-  expect(screen.getAllByRole('tab')).toHaveLength(2);
-  view.rerender(ui(true));
-  expect(screen.getAllByRole('tab')).toHaveLength(3);
-  expect(await screen.findByTestId('literature-library-panel')).toBeTruthy();
+  try {
+    expect(tabs()).toEqual(labels);
+    view.rerender(ui(true));
+    expect(tabs()).toEqual(labels);
+  } finally {
+    view.unmount();
+    await i18n.changeLanguage('zh-CN');
+  }
 });
+
+function RequestedPane() {
+  return useLiterature()?.view ? <LiteraturePane /> : null;
+}
+
+it('opens the empty library from a completed batch', async () => {
+  vi.mocked(api.fetchLiteratureJobs).mockResolvedValueOnce({
+    success: true,
+    jobs: [{ job: {
+      jobId: 'batch', workspaceDir: props.workspace, sessionId: 's', status: 'completed',
+      items: [{ itemId: 'i', status: 'completed', rawQuery: 'Study' }],
+    } }],
+  } as unknown as api.LiteratureJobsListResponse);
+  render(
+    <LiteratureHost {...props}>
+      <LiteratureCards />
+      <RequestedPane />
+    </LiteratureHost>,
+  );
+  fireEvent.click(await screen.findByTestId('literature-open-library-btn'));
+  expect(props.expand).toHaveBeenCalled();
+  expect(await screen.findByTestId('literature-library-panel')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '返回工作区' }));
+  expect(screen.queryByTestId('literature-library-panel')).toBeNull();
+});
+
 it('creates search job from compact skill output', async () => {
   const messages = [
     {
