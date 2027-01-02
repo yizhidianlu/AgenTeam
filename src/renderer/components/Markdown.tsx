@@ -25,6 +25,10 @@ import KnowledgeCitationChip from './markdown/KnowledgeCitationChip';
 import SessionMentionChip from './markdown/SessionMentionChip';
 import { MarkdownDocumentDirectoryContext } from './markdown/linkContext';
 import MarkdownTable from './markdown/MarkdownTable';
+import {
+  rehypeProseAlign,
+  rehypeProseAlignStreaming,
+} from './markdown/rehypeProseAlign';
 import { parseKnowledgeRef } from '../../shared/knowledge';
 const MermaidDiagram = lazy(() => import('./markdown/MermaidDiagram'));
 import { useFileAction } from '@/context/fileActionState';
@@ -153,10 +157,30 @@ function rehypeStreamTail() {
   };
 }
 
-// Streaming variant: same chain + the trailing-fade injector last (post-sanitize).
+type MarkdownRehypePluginItem = NonNullable<
+  ComponentProps<typeof ReactMarkdown>['rehypePlugins']
+>[number];
+
+// Standalone prose alignment plugin chains — kept strictly outside shared
+// `MARKDOWN_REHYPE_PLUGINS` so clipboard copy and table export never receive
+// `data-prose-*` attributes (#234). Module-level constant arrays preserve
+// referential stability for memoized `MarkdownChunk` renders.
+// Order: Sanitize → KaTeX → rehypeProseAlign(Streaming) → rehypeStreamTail (→ citationHighlight).
+export const REHYPE_PLUGINS_PROSE: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  ...(MARKDOWN_REHYPE_PLUGINS ?? []),
+  rehypeProseAlign as unknown as MarkdownRehypePluginItem,
+];
+
+export const REHYPE_PLUGINS_PROSE_STREAMING: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  ...(MARKDOWN_REHYPE_PLUGINS ?? []),
+  rehypeProseAlignStreaming as unknown as MarkdownRehypePluginItem,
+  rehypeStreamTail as unknown as MarkdownRehypePluginItem,
+];
+
+// Compact streaming variant skips prose alignment while preserving trailing-edge fade.
 const REHYPE_PLUGINS_STREAMING: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
   ...(MARKDOWN_REHYPE_PLUGINS ?? []),
-  rehypeStreamTail as unknown as NonNullable<ComponentProps<typeof ReactMarkdown>['rehypePlugins']>[number],
+  rehypeStreamTail as unknown as MarkdownRehypePluginItem,
 ];
 
 // Custom link component that opens links in embedded browser panel (if available)
@@ -631,11 +655,12 @@ const Markdown = memo(function Markdown({ children, compact = false, preserveNew
       typeof rangeStart === 'number' &&
       typeof rangeEnd === 'number' &&
       rangeEnd > rangeStart;
+    const enableProseAlign = !raw && !compact;
     return chunks.map((chunk, index) => {
-      const basePlugins =
-        streaming && !raw && index === chunks.length - 1
-          ? REHYPE_PLUGINS_STREAMING
-          : MARKDOWN_REHYPE_PLUGINS;
+      const isStreamingTailChunk = streaming && !raw && index === chunks.length - 1;
+      const basePlugins = enableProseAlign
+        ? (isStreamingTailChunk ? REHYPE_PLUGINS_PROSE_STREAMING : REHYPE_PLUGINS_PROSE)
+        : (isStreamingTailChunk ? REHYPE_PLUGINS_STREAMING : MARKDOWN_REHYPE_PLUGINS);
       if (!hasHighlight) return basePlugins;
       const chunkStart = chunkStarts[index];
       const chunkEnd = chunkStart + chunk.length;
@@ -646,12 +671,10 @@ const Markdown = memo(function Markdown({ children, compact = false, preserveNew
       const localEnd = Math.min(chunk.length, adjEnd - chunkStart);
       return [
         ...(basePlugins ?? []),
-        createRehypeCitationHighlight(localStart, localEnd) as unknown as NonNullable<
-          ComponentProps<typeof ReactMarkdown>['rehypePlugins']
-        >[number],
+        createRehypeCitationHighlight(localStart, localEnd) as unknown as MarkdownRehypePluginItem,
       ];
     });
-  }, [chunks, chunkStarts, highlightUtf16Range, processedOffsetDelta, raw, streaming]);
+  }, [chunks, chunkStarts, compact, highlightUtf16Range, processedOffsetDelta, raw, streaming]);
 
   return (
     <MarkdownDocumentDirectoryContext.Provider value={basePath}>
