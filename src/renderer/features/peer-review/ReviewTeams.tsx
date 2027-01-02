@@ -98,7 +98,11 @@ export function TeamSelector({
                   <TeamIcon className="size-4" />
                   <span className="truncate">{c.name}</span>
                   {kind(c)}
-                  {team.teamId === c.teamId && <CheckIcon className="ck ml-auto size-3.5" />}
+                  {team.teamId === c.teamId && (
+                    <span className="ck inline-flex shrink-0">
+                      <CheckIcon className="size-3.5" />
+                    </span>
+                  )}
                 </button>
               ))}
             </div>

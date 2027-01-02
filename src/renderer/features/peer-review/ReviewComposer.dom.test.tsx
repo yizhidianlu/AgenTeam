@@ -347,6 +347,14 @@ it('shows only eligible teams with their actual qualification',async()=>{
   fireEvent.click(screen.getByLabelText('团队'));
   expect(screen.getAllByRole('menuitem').map(el=>el.textContent)).toEqual(['顾问团队顾问团队模板','顾问团队B只读评审已启用']);
   expect(card).not.toHaveTextContent('KY');
+  const items = screen.getAllByRole('menuitem');
+  expect(items[0].querySelector('span.ck > svg')).toHaveClass('size-3.5');
+  expect(items[1].querySelector('.ck')).toBeNull();
+  fireEvent.click(items[1]);
+  fireEvent.click(screen.getByLabelText('团队'));
+  const switched = screen.getAllByRole('menuitem');
+  expect(switched[0].querySelector('.ck')).toBeNull();
+  expect(switched[1].querySelector('span.ck > svg')).toHaveClass('size-3.5');
 });
 it('offers creation when no teams exist',async()=>{
   projects=[];
