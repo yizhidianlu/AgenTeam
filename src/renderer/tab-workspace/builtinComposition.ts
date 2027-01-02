@@ -1,3 +1,4 @@
+import { devicesTabModule } from '@/features/devices/tabModule';
 import { agentNetworkTabModule } from '@/features/agent-network/tabModule';
 import { botsTabModule } from '@/features/bots/tabModule';
 import { meetingTabModule } from '@/features/meeting/tabModule';
@@ -25,6 +26,7 @@ export const builtinTabModules = defineTabModules<Tab>()({
   bots: botsTabModule,
   meeting: meetingTabModule,
   record: recordTabModule,
+  devices: devicesTabModule,
   projectmanagement: projectManagementTabModule,
 });
 

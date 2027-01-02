@@ -7,6 +7,7 @@ import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import {
   AlertIcon,
+  DevicesIcon,
   MemoryBrainIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -356,7 +357,10 @@ interface GlobalSidebarProps {
   onOpenMeeting?: () => void | boolean | Promise<void | boolean>;
   /** Switch back to 智能体会话 mode (leaves meeting view when currently on it). */
   onSwitchToChatMode?: () => void;
-  /** 知识库: Launcher knowledge manager surface. */
+  /** 我的设备: Devices workspace. */
+  onOpenDevices?: () => void;
+  onlineDevices?: number;
+  isDevicesActive?: boolean;
   onOpenKnowledge?: () => void;
   /** 项目管理: Gantt / Kanban board & reminder workspace. */
   onOpenProjectManagement?: () => void;
@@ -607,6 +611,9 @@ export default memo(function GlobalSidebar({
   onOpenTaskCenter,
   onOpenMeeting,
   onSwitchToChatMode,
+  onOpenDevices,
+  onlineDevices = 0,
+  isDevicesActive = false,
   onOpenKnowledge,
   onOpenProjectManagement,
   projectManagementAlertCount = 0,
@@ -1974,7 +1981,7 @@ export default memo(function GlobalSidebar({
 
               <div
                 aria-label={t('globalSidebar.primaryNavLabel')}
-                className="global-sidebar-nav-stream mt-[11px]"
+                className="global-sidebar-nav-stream pt-2.5 pb-2"
                 data-global-sidebar-nav-cards
               >
                 <button
@@ -2103,6 +2110,22 @@ export default memo(function GlobalSidebar({
                     </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  data-devices-nav
+                  data-global-sidebar-nav-card="devices"
+                  data-global-sidebar-nav-button
+                  className="global-sidebar-nav-row"
+                  onClick={onOpenDevices}
+                  disabled={!onOpenDevices}
+                  aria-current={isDevicesActive ? 'page' : undefined}
+                >
+                  <DevicesIcon className="global-sidebar-nav-row-icon shrink-0" />
+                  <span className="min-w-0 truncate">{t('globalSidebar.devices')}</span>
+                  {onlineDevices > 0 && (
+                    <span className="global-sidebar-nav-meta">{onlineDevices}</span>
+                  )}
+                </button>
               </div>
             </div>
           ) : (
@@ -2151,11 +2174,19 @@ export default memo(function GlobalSidebar({
                 label={t('globalSidebar.knowledge')}
                 onClick={() => onOpenKnowledge?.()}
               />
+              <SidebarNavButton
+                expanded={false}
+                active={isDevicesActive}
+                disabled={!onOpenDevices}
+                icon={<DevicesIcon className="h-4 w-4" />}
+                label={t('globalSidebar.devices')}
+                onClick={() => onOpenDevices?.()}
+              />
             </>
           )}
         </nav>
 
-        {expanded && <div className="mx-3 mb-3 mt-2 h-px shrink-0 bg-[var(--line)]" aria-hidden="true" data-global-sidebar-divider />}
+        {expanded && <div className="mx-3 mb-[9px] h-px shrink-0 bg-[var(--line)]" aria-hidden="true" data-global-sidebar-divider />}
         <div className="relative min-h-0 flex-1" data-global-sidebar-workspace-shell>
           {expandedWorkspaceMounted && (
             <div
@@ -3114,7 +3145,7 @@ function WorkspaceTree({
 
   return (
     <section className="relative flex h-full min-h-0 flex-col" aria-label={t('globalSidebar.workspaces')}>
-      <div className="flex h-8 shrink-0 items-center gap-0.5 pl-6 pr-2" data-global-sidebar-workspace-header>
+      <div className="flex h-7 shrink-0 items-center gap-0.5 pl-6 pr-2" data-global-sidebar-workspace-header>
         <h2 className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--ink)]">
           {t('globalSidebar.workspaceSection')}
         </h2>
@@ -3130,7 +3161,7 @@ function WorkspaceTree({
               aria-label={t('globalSidebar.search')}
               aria-haspopup="dialog"
               aria-expanded={searchOpen}
-              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50 ${
+              className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50 ${
                 searchOpen
                   ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
                   : 'text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]'
@@ -3162,7 +3193,7 @@ function WorkspaceTree({
             aria-expanded={viewMenuOpen}
             aria-controls={viewMenuOpen ? GLOBAL_SIDEBAR_VIEW_MENU_ID : undefined}
             data-global-sidebar-filter-trigger
-            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
               viewMenuOpen
                 ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
                 : 'text-[var(--ink-muted)] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]'
@@ -3209,7 +3240,7 @@ function WorkspaceTree({
           <button
             type="button"
             onClick={(event) => onCreateAgent(event.currentTarget)}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
             aria-label={tLauncher('newAgentPanel.title')}
           >
             <PlusIcon className="h-3.5 w-3.5" />
@@ -3219,7 +3250,7 @@ function WorkspaceTree({
 
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-8 z-10 h-2"
+        className="pointer-events-none absolute inset-x-0 top-7 z-10 h-2"
         style={{
           background: 'linear-gradient(to bottom, var(--global-sidebar-bg), var(--global-sidebar-bg-a0))',
         }}
@@ -3228,7 +3259,7 @@ function WorkspaceTree({
 
       {showPlaceholderState ? (
         <div
-          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pt-2 ${fadeBottom ? 'pb-6' : 'pb-3'}`}
+          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pt-1 ${fadeBottom ? 'pb-6' : 'pb-3'}`}
           role="tree"
           style={{ scrollbarGutter: 'stable' }}
         >
@@ -3289,7 +3320,7 @@ function WorkspaceTree({
                   aria-hidden={!isActiveFace}
                   inert={!isActiveFace}
                   role={isActiveFace ? 'tree' : undefined}
-                  className={`global-sidebar-mode-face global-sidebar-mode-face-${faceMode} overscroll-contain px-2 pt-2 ${fadeBottom ? 'pb-6' : 'pb-3'} ${isActiveFace && isModeFlipping ? 'is-entering' : ''}`}
+                  className={`global-sidebar-mode-face global-sidebar-mode-face-${faceMode} overscroll-contain px-2 pt-1 ${fadeBottom ? 'pb-6' : 'pb-3'} ${isActiveFace && isModeFlipping ? 'is-entering' : ''}`}
                   style={{ scrollbarGutter: 'stable' }}
                 >
                   {shouldMountContent && renderWorkspaceFaceContent(faceMode, faceExpandedSet, isActiveFace)}

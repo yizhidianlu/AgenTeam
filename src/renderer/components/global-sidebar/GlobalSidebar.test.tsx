@@ -270,6 +270,16 @@ function expandAllTeamCards() {
 }
 
 describe('GlobalSidebar rail flyout', () => {
+  it('opens My Devices with the online count', () => {
+    mocks.forcedRail = false;
+    const onOpenDevices = vi.fn();
+    const { container } = renderSidebar({ onOpenDevices, onlineDevices: 3, isDevicesActive: true });
+    const row = container.querySelector('[data-devices-nav][aria-current="page"]');
+    expect(row).toBeTruthy();
+    expect(row).toHaveTextContent('3');
+    fireEvent.click(row!);
+    expect(onOpenDevices).toHaveBeenCalledOnce();
+  });
   it.each(['active', 'offline', 'browser'])('projects peer review activity (%s)', async mode => {
     mocks.forcedRail = false;
     mocks.isTauri = mode !== 'browser';
@@ -990,9 +1000,9 @@ describe('GlobalSidebar rail flyout', () => {
     expect(onOpenMeeting).toHaveBeenCalledTimes(1);
 
     const cardsStream = primaryNav.querySelector<HTMLElement>('[data-global-sidebar-nav-cards]')!;
-    expect(cardsStream).toHaveClass('global-sidebar-nav-stream', 'mt-[11px]');
+    expect(cardsStream).toHaveClass('global-sidebar-nav-stream', 'pt-2.5', 'pb-2');
     const rows = cardsStream.querySelectorAll(':scope > .global-sidebar-nav-row');
-    expect(rows).toHaveLength(4);
+    expect(rows).toHaveLength(5);
     rows.forEach((row) => {
       expect(row).not.toHaveClass('text-sm');
       const icon = row.querySelector('.global-sidebar-nav-row-icon');
@@ -1009,7 +1019,7 @@ describe('GlobalSidebar rail flyout', () => {
       Array.from(cardsStream.querySelectorAll<HTMLElement>('[data-global-sidebar-nav-card]')).map(
         (el) => el.getAttribute('data-global-sidebar-nav-card'),
       ),
-    ).toEqual(['create-session', 'project-management', 'tasks', 'knowledge']);
+    ).toEqual(['create-session', 'project-management', 'tasks', 'knowledge', 'devices']);
 
     const createSessionRow = within(cardsStream).getByRole('button', { name: String(i18n.t('app:globalSidebar.createSession')) });
     expect(createSessionRow).toHaveClass('global-sidebar-nav-row', 'is-create');
@@ -1097,6 +1107,7 @@ describe('GlobalSidebar rail flyout', () => {
       String(i18n.t('app:globalSidebar.projectManagement')),
       String(i18n.t('app:globalSidebar.tasks')),
       String(i18n.t('app:globalSidebar.knowledge')),
+      String(i18n.t('app:globalSidebar.devices')),
     ]);
     expect(railButtons[4]).toHaveClass('h-10', 'w-10');
     expect(railButtons[4].querySelector('svg.app-icon-memory-brain')).toHaveClass('h-4', 'w-4');
@@ -2024,7 +2035,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(navigation.querySelector('[data-global-sidebar-primary-nav]')).not.toHaveClass('global-sidebar-rail-stack');
     expect(navigation.querySelector('[data-global-sidebar-primary-nav]')).toHaveClass('px-3', 'pb-0', 'pt-0');
     expect(navigation.querySelector('[data-global-sidebar-nav-tray]')).toHaveClass('flex-col');
-    expect(navigation.querySelector('[data-global-sidebar-divider]')).toHaveClass('mt-2');
+    expect(navigation.querySelector('[data-global-sidebar-divider]')).toHaveClass('mb-[9px]');
     expect(navigation.querySelector('[data-global-sidebar-workspace-rail]')).not.toBeInTheDocument();
     expect(navigation.querySelector('[data-global-sidebar-workspace-region]')).not.toHaveClass('border-t', 'border-[var(--line-subtle)]');
     expect(navigation.querySelector('[data-global-sidebar-footer-actions]')).not.toHaveClass('global-sidebar-rail-stack');
@@ -2118,9 +2129,9 @@ describe('GlobalSidebar rail flyout', () => {
     expect(workspaceFade?.style.background).toContain('linear-gradient(to bottom');
     expect(workspaceFade?.style.background).toContain('var(--global-sidebar-bg-a0)');
     expect(workspaceFade?.style.background).toContain('var(--global-sidebar-bg)');
-    expect(document.querySelector('[role="tree"]')).toHaveClass('pt-2', 'pb-6');
+    expect(document.querySelector('[role="tree"]')).toHaveClass('pt-1', 'pb-6');
     const workspaceFadeTop = document.querySelector<HTMLElement>('[data-global-sidebar-workspace-fade-top]');
-    expect(workspaceFadeTop).toHaveClass('pointer-events-none', 'absolute', 'inset-x-0', 'top-8', 'h-2');
+    expect(workspaceFadeTop).toHaveClass('pointer-events-none', 'absolute', 'inset-x-0', 'top-7', 'h-2');
     expect(workspaceFadeTop?.style.background).toContain('linear-gradient(to bottom');
     expect(workspaceFadeTop?.style.background).toContain('var(--global-sidebar-bg)');
     expect(workspaceFadeTop?.style.background).toContain('var(--global-sidebar-bg-a0)');
@@ -2128,7 +2139,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(workspaceSectionTitle).toHaveClass('text-sm', 'font-semibold', 'text-[var(--ink)]');
     expect(workspaceSectionTitle).not.toHaveClass('text-xs');
     const workspaceSectionHeader = workspaceSectionTitle.closest('div');
-    expect(workspaceSectionHeader).toHaveClass('h-8', 'pl-6', 'pr-2');
+    expect(workspaceSectionHeader).toHaveClass('h-7', 'pl-6', 'pr-2');
     const footerActions = document.querySelector<HTMLElement>('[data-global-sidebar-footer-actions]');
     expect(footerActions).toHaveClass('px-3', 'pt-2', 'pb-2.5');
     const workspaceToggle = inactiveRow.querySelector<HTMLElement>('[data-global-sidebar-team-toggle]');
@@ -2273,7 +2284,7 @@ describe('GlobalSidebar rail flyout', () => {
       String(i18n.t('launcher:newAgentPanel.title')),
     ]);
     for (const button of headerButtons) {
-      expect(button).toHaveClass('h-6', 'w-6');
+      expect(button).toHaveClass('h-7', 'w-7');
     }
   });
 
@@ -4611,7 +4622,7 @@ describe('Symmetric footer toolbar (Plan D, #57) and retired primary nav entries
     expect(row).toContain('font-size: var(--text-sm);');
     expect(row).not.toContain('0.9375rem');
     expect(row).not.toContain('15px');
-    expect(row).toContain('height: 34px;');
+    expect(row).toContain('height: 32px;');
     const icon = css.match(/\.global-sidebar-nav-row-icon\s*\{([^}]*)\}/)?.[1];
     expect(icon).toContain('width: 17px;');
     expect(icon).toContain('height: 17px;');

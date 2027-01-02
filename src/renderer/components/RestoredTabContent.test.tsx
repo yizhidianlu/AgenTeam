@@ -109,6 +109,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     },
     agentnetwork: { onOpenSettings: vi.fn() },
     meeting: { onOpenSession: vi.fn() },
+    devices: null,
     projectmanagement: { onOpenSession: vi.fn(), onOpenWorkspace: vi.fn() },
     bots: null,
     record: {

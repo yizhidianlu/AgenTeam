@@ -26,13 +26,14 @@ import {
 const iconEntries = Object.entries(Icons).filter(([name]) => name.endsWith('Icon'));
 
 describe('AppIcons', () => {
+  it('exports DevicesIcon', () => expect(Icons.DevicesIcon).toBeDefined());
   it('renders every exported glyph on the shared grid with a stable class', () => {
     expect(iconEntries.length).toBeGreaterThan(140);
     for (const [name, Icon] of iconEntries) {
       const Component = Icon as Icons.AppIconComponent;
       const { container, unmount } = render(<Component />);
       const svg = container.querySelector('svg')!;
-      const expectedViewBox = name === 'PluginIcon'
+      const expectedViewBox = name === 'DevicesIcon' ? '0 0 20 20' : name === 'PluginIcon'
         ? '0 0 256 256'
         : ['SettingsIcon', 'ScaleIcon', 'SlidersHorizontalIcon', 'InfinityIcon', 'TablerBoltIcon', 'MemoryBrainIcon', 'ComposerChevronUpIcon'].includes(name) ? '0 0 24 24' : '1.75 1.75 16.5 16.5';
       expect(svg, name).toHaveAttribute('viewBox', expectedViewBox);
