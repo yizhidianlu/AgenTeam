@@ -220,6 +220,11 @@ export interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string | ContentBlock[];
+  // Renderer-only placement for failed sends. Never part of transcript data.
+  localSendOrder?: number;
+  localAnchorAfterMessageId?: string;
+  localAnchorBeforeMessageId?: string;
+  localAnchorAtConversationStart?: boolean;
   timestamp: Date;
   sdkUuid?: string;  // SDK 分配的 UUID，用于 resumeSessionAt / rewindFiles
   runtimeTurnAnchor?: {
