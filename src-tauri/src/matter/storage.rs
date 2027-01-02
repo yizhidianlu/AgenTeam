@@ -163,7 +163,13 @@ impl State {
             .collect();
         let mut cold = BTreeMap::new();
         for id in &snapshot.archived {
-            cold.insert(id.clone(), index_row(read_archive(&dir, id)?));
+            // archived minus cold is the quarantine set. Never republish an unreadable row.
+            match read_archive(&dir, id) {
+                Ok(row) => {
+                    cold.insert(id.clone(), index_row(row));
+                }
+                Err(_) => crate::ulog_warn!("[matter] isolated unreadable archive"),
+            }
         }
         let journal = DurableRecordJournal::open(wal, ID, 1, LIMIT)?;
         let mode = trace::MatterEngineMode::read(root);
@@ -179,7 +185,8 @@ impl State {
                     l.sync(r, true)?;
                 }
                 for id in &snapshot.archived {
-                    if !l.has_archive(id, legacy_history_ids.contains(id)) {
+                    if cold.contains_key(id) && !l.has_archive(id, legacy_history_ids.contains(id))
+                    {
                         l.sync(&read_archive(&dir, id)?, legacy_history_ids.contains(id))?;
                     }
                 }

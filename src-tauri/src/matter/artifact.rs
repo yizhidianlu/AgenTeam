@@ -24,11 +24,68 @@ fn protected(path: &Path) -> Result<fs::File, String> {
         .map_err(|_| "Unavailable evidence".into())
 }
 
+pub(super) struct ProtectedFile {
+    _handle: fs::File,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    stamp: FileStamp,
+}
+
+#[cfg(unix)]
+type FileStamp = (u64, u64, u64, i64, i64, [u8; 32]);
+
+#[cfg(unix)]
+fn stamp(file: &fs::File, path: &Path) -> Result<FileStamp, String> {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let identity = |m: fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    let before = identity(file.metadata().map_err(err)?);
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0)).map_err(err)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut reader, &mut hash).map_err(err)?;
+    if before != identity(file.metadata().map_err(err)?)
+        || before != identity(fs::symlink_metadata(path).map_err(err)?)
+    {
+        return Err("Evidence changed".into());
+    }
+    Ok((
+        before.0,
+        before.1,
+        before.2,
+        before.3,
+        before.4,
+        hash.finalize().into(),
+    ))
+}
+
+fn hold(path: &Path) -> Result<ProtectedFile, String> {
+    let file = protected(path)?;
+    Ok(ProtectedFile {
+        #[cfg(unix)]
+        stamp: stamp(&file, path)?,
+        #[cfg(unix)]
+        path: path.to_owned(),
+        _handle: file,
+    })
+}
+
+pub(super) fn validate(_files: &[ProtectedFile]) -> Result<(), String> {
+    #[cfg(unix)]
+    for f in _files {
+        if stamp(&f._handle, &f.path)? != f.stamp {
+            return Err("Evidence changed".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn protect(
     row: &MatterRecord,
     action: &str,
     input: &Value,
-) -> Result<Vec<fs::File>, String> {
+) -> Result<Vec<ProtectedFile>, String> {
     let mut files = Vec::new();
     if action == "add-deliverable"
         && matches!(
@@ -36,7 +93,7 @@ pub(super) fn protect(
             Some("local_file" | "image")
         )
     {
-        files.push(protected(Path::new(required(
+        files.push(hold(Path::new(required(
             &input["deliverable"],
             "pathOrUrl",
         )?))?);
@@ -44,7 +101,7 @@ pub(super) fn protect(
     if action == "get" {
         for d in &row.deliverables {
             if matches!(d.input.kind, Kind::Image | Kind::LocalFile) {
-                if let Ok(f) = protected(Path::new(&d.input.path_or_url)) {
+                if let Ok(f) = hold(Path::new(&d.input.path_or_url)) {
                     files.push(f);
                 }
             }
@@ -53,7 +110,7 @@ pub(super) fn protect(
     if matches!(action, "deliver" | "accept") || input.get("artifact").is_some() {
         for d in &row.deliverables {
             if matches!(d.input.kind, Kind::Image | Kind::LocalFile) {
-                files.push(protected(Path::new(&d.input.path_or_url))?);
+                files.push(hold(Path::new(&d.input.path_or_url))?);
             }
         }
     }
@@ -368,8 +425,9 @@ impl MatterStore {
         seq: u64,
         mut row: MatterRecord,
         a: &Value,
-        actor: Option<&Caller>,
+        checked: &CheckedWrite<'_>,
     ) -> Result<Value, String> {
+        let actor = checked.actor;
         let op = required(a, "op")?;
         if actor.is_some() {
             if !matches!(op, "comment" | "resolve" | "diff")
@@ -390,7 +448,17 @@ impl MatterStore {
                 let raw = evidence::authenticated(&self.root, &row.source_anchor, true)?;
                 evidence::bind(&self.root, &mut draft, &raw)?;
             }
-            self.cas(seq)?.save(&draft)?;
+            let mut guard = match checked.commit(self, seq, &row) {
+                Ok(g) => g,
+                Err(e) => {
+                    if row.source_anchor.source_kind == SourceKind::Chat {
+                        evidence::discard(&self.root, &draft);
+                    }
+                    return Err(e);
+                }
+            };
+            guard.save(&draft)?;
+            drop(guard);
             return draft.projection(&self.root);
         }
         let sealed = matches!(row.status, Status::Archived | Status::Delivered);
@@ -494,7 +562,7 @@ impl MatterStore {
                             return Err("No open comments".into());
                         }
                         send = Some(
-                            json!({"toSessionId":session,"messageId":uuid::Uuid::new_v4(),"payload":{"matterId":row.id,"deliverableId":id,"path":d.input.path_or_url,"version":d.input.version,"sha256":d.sha256,"comments":comments}}),
+                            json!({"toSessionId":session,"messageId":uuid::Uuid::new_v4(),"payload":{"matterId":row.id,"deliverableId":id,"path":crate::privacy::locator(&d.input.path_or_url),"version":d.input.version,"sha256":d.sha256,"comments":comments}}),
                         );
                         d.pending_review = None;
                         for r in &mut d.reviews {
@@ -514,7 +582,7 @@ impl MatterStore {
                         }
                         let request = json!({"requestId":uuid::Uuid::new_v4(),"reviewerSessionId":session,"employeeId":employee,"deliverableId":id,"version":d.input.version,"sha256":d.sha256,"requestedAt":now()});
                         send = Some(
-                            json!({"toSessionId":session,"messageId":request["requestId"],"payload":{"path":d.input.path_or_url,"requestId":request["requestId"],"deliverableId":id,"version":d.input.version,"sha256":d.sha256}}),
+                            json!({"toSessionId":session,"messageId":request["requestId"],"payload":{"path":crate::privacy::locator(&d.input.path_or_url),"requestId":request["requestId"],"deliverableId":id,"version":d.input.version,"sha256":d.sha256}}),
                         );
                         d.pending_review = Some(request);
                     }
@@ -539,7 +607,7 @@ impl MatterStore {
         }
         row.accepted_at_ms = None;
         row.bump();
-        self.cas(seq)?.save(&row)?;
+        checked.commit(self, seq, &row)?.save(&row)?;
         let mut result = if actor.is_some() {
             row.dto(false)
         } else {

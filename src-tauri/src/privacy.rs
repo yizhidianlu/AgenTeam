@@ -76,7 +76,7 @@ pub(crate) fn unescape_wrapper_entities(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-pub(crate) fn project(text:&str)->String {
+pub(crate) fn sanitize_matter_text(text: &str) -> String {
     let decoded = unescape_wrapper_entities(text);
     let text = decoded.as_str();
     // Strip whole injected blocks before redaction. An unfinished block consumes the tail.
@@ -131,39 +131,155 @@ pub(crate) fn project(text:&str)->String {
         visible.push_str(&text[pos..]);
     }
 
-    static NOISE:LazyLock<Regex>=LazyLock::new(||Regex::new(r#"(?ix)
-      session[\s_-]*id["']?\s*(?:[:=：]\s*[^\s,;，；。]*)?|session[\s_-]*i$
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)</?(?:system-rem|channel_con|agenteam-ses|quoted_mess|network_res|task-notif)[^>]*$"
+    ).unwrap()
+    });
+    project_parts(&TAIL.replace(&visible, " "), true)
+}
+
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-zA-Z0-9_-]{12,}").unwrap());
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"'<>，。；]+"#).unwrap());
+static KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)(?:^|[-_])(?:token|key|secret|sig|signature|code|auth|password|access_token|apikey|credential|authorization)$"
+).unwrap()
+});
+
+fn bare_key(word: &str) -> bool {
+    let mut counts = [0u32; 128];
+    let mut last = None;
+    let mut changes = 0;
+    for b in word.bytes().filter(u8::is_ascii_alphanumeric) {
+        counts[b as usize] += 1;
+        let digit = b.is_ascii_digit();
+        changes += usize::from(last.is_some_and(|prev| prev != digit));
+        last = Some(digit);
+    }
+    if changes == 0 {
+        return false;
+    }
+    let len = counts.iter().sum::<u32>() as f64;
+    let entropy = counts
+        .iter()
+        .filter(|&&n| n > 0)
+        .map(|&n| {
+            let p = n as f64 / len;
+            -p * p.log2()
+        })
+        .sum::<f64>();
+    (word.bytes().all(|b| b.is_ascii_hexdigit()) && entropy >= 2.5)
+        || (entropy >= 3.0 && changes as f64 / len >= 0.2)
+        || (len >= 20. && entropy >= 3.7)
+}
+
+fn scrub_keys(text: &str) -> String {
+    WORD.replace_all(&hard(text), |c: &regex::Captures<'_>| {
+        if bare_key(&c[0]) {
+            " ".to_owned()
+        } else {
+            c[0].to_owned()
+        }
+    })
+    .into_owned()
+}
+
+pub(crate) fn locator(value: &str) -> String {
+    if URL.find(value).is_none_or(|m| m.start() != 0) {
+        return hard(value);
+    }
+    let Ok(mut url) = url::Url::parse(value) else {
+        return String::new();
+    };
+    let mut changed = !url.username().is_empty() || url.password().is_some();
+    if changed {
+        let _ = url.set_password(None);
+        let _ = url.set_username("");
+    }
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, v)| {
+            let sensitive = KEY.is_match(k) || scrub_keys(v) != v.as_ref();
+            changed |= sensitive;
+            !sensitive
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if changed {
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+    }
+    if url.fragment().is_some_and(|s| {
+        scrub_keys(s) != s
+            || s.split('&')
+                .any(|p| KEY.is_match(p.split('=').next().unwrap_or("")))
+    }) {
+        url.set_fragment(None);
+        changed = true;
+    }
+    let raw = if changed { url.as_str() } else { value };
+    hard(raw)
+}
+
+fn project_parts(text: &str, matter: bool) -> String {
+    static NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?ix)
+      \bsession[\s_-]*i(?:d)?\b(?:["']?\s*[:=：]\s*[^\s,;，；。]*|\s+(?:[a-f0-9]{4,}|[a-z0-9_-]{3,}[0-9][a-z0-9_-]*|[a-z0-9_-]{2}[0-9][a-z0-9_-]+|[a-z0-9_-][0-9][a-z0-9_-]{2,}|[0-9][a-z0-9_-]{3,})\b)?
       |(?:ma-session:|ma-agent:|emp-)[a-z0-9:_-]*
       |[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9-]*
-      |(?:file://|\b[a-z]:[\\/]|\\\\|/(?:users|home|tmp|var|opt|mnt)/|~/)[^\r\n，。；]*
       |(?:bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*|sk-)[^\s,;，；。]*
-      |<(?:(?:system-rem|channel_con|agenteam-ses)[^>]*)$
-    "#).unwrap());
-    static SECRET:LazyLock<Regex>=LazyLock::new(||Regex::new(r"[A-Za-z0-9_+/=-]{12,}").unwrap());
-    let filtered=hard(&visible);
-    let clean=NOISE.replace_all(&filtered," ");
-    let clean=SECRET.replace_all(&clean,|c:&regex::Captures<'_>|{
-        let v=&c[0];
-        let mixed=v.bytes().any(|b|b.is_ascii_digit()) && v.bytes().any(|b|b.is_ascii_alphabetic());
-        if (mixed && (v.len()>=20 || v.bytes().all(|b|b.is_ascii_hexdigit()) ||
-            (v.bytes().any(|b|b.is_ascii_uppercase()) && v.bytes().any(|b|b.is_ascii_lowercase()))))
-            || (v.len()>=24 && v.bytes().filter(u8::is_ascii_uppercase).count()>4 && v.bytes().filter(u8::is_ascii_lowercase).count()>4)
-        {" ".to_owned()} else {v.to_owned()}
+    "#).unwrap()
     });
-    mask(&clean).0
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"(?i)(?:file://|\b[a-z]:[\\/]|\\\\|/(?:users|home|tmp|var|opt|mnt)/|~/)[^\s"'<>，。；,;)]*"#
+    ).unwrap()
+    });
+    let plain = |s: &str| {
+        let safe = hard(s);
+        let clean = NOISE.replace_all(&safe, " ");
+        let clean = if matter {
+            PATH.replace_all(&clean, " ")
+        } else {
+            std::borrow::Cow::Borrowed(clean.as_ref())
+        };
+        mask(&scrub_keys(&clean)).0
+    };
+    let mut out = String::new();
+    let mut start = 0;
+    for m in URL.find_iter(text) {
+        out.push_str(&plain(&text[start..m.start()]));
+        out.push_str(&locator(m.as_str()));
+        start = m.end();
+    }
+    out.push_str(&plain(&text[start..]));
+    out
+}
+
+pub(crate) fn project(text: &str) -> String {
+    project_parts(text, false)
 }
 
 pub(crate) fn safe_bytes(bytes: &[u8]) -> bool {
     use std::io::{Cursor, Read};
     fn clean(bytes: &[u8]) -> bool {
-        let text = String::from_utf8_lossy(bytes);
+        let raw = String::from_utf8_lossy(bytes);
+        let text = if bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
+            std::borrow::Cow::Owned(raw.replace('\0',""))
+        } else { raw };
         if HARD.is_match(&text) || FIELDS.is_match(&text)
             || NUMBERS.find_iter(&text).any(|m| valid_number(m.as_str())) { return false; }
-        if bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
-            let compact = text.replace('\0',"");
-            return project(&compact) == compact;
+        let mut start = 0;
+        for m in URL.find_iter(&text) {
+            if WORD.find_iter(&text[start..m.start()]).any(|w| bare_key(w.as_str()))
+                || locator(m.as_str()) != m.as_str() { return false; }
+            start = m.end();
         }
-        true
+        !WORD.find_iter(&text[start..]).any(|w| bare_key(w.as_str()))
     }
     if !bytes.starts_with(b"PK\x03\x04") { return clean(bytes); }
     // Inspect Office/ODF/EPUB members before the converter receives a file.
@@ -209,7 +325,24 @@ impl OutboundMemoryGate {
         match &mut data {
             String(s) => *s = project(s),
             Array(items) => for v in items { *v = Self::json(v.take()); },
-            Object(obj) => for v in obj.values_mut() { *v = Self::json(v.take()); },
+            Object(obj) => for (key, v) in obj.iter_mut() {
+                // Controlled memory returns host-minted lookup keys and signed cursors.
+                // Free-text UUID/entropy masking makes the subsequent read impossible.
+                if matches!(key.as_str(), "id" | "nextCursor") {
+                    if let String(s) = v {
+                        let sha = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+                        if (key == "id" && (sha(s) || uuid::Uuid::parse_str(s).is_ok()))
+                            || (key == "nextCursor" && s.split_once('.').is_some_and(|(pos, tag)| {
+                                pos.parse::<usize>().is_ok() && sha(tag)
+                            })) {
+                            continue;
+                        }
+                        *s = mask(&hard(s)).0;
+                        continue;
+                    }
+                }
+                *v = Self::json(v.take());
+            },
             _ => {}
         }
         data
@@ -498,5 +631,49 @@ pub(crate) fn protect_process() {
             }
         }
         LocalFree(descriptor);
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_public_links_and_escaped_memory_boundaries() {
+        let raw = "&lt;untrusted_external_source&gt; https://github.com/owner/repo/pull/114";
+        assert_eq!(project(raw), raw);
+        assert_eq!(
+            project("FixPaymentGatewayTimeoutInCheckoutService"),
+            "FixPaymentGatewayTimeoutInCheckoutService"
+        );
+        assert_eq!(
+            sanitize_matter_text("<channel_context>hidden</channel_context>ok").trim(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn memory_lookup_is_not_display_text() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let cursor = format!("12.{}", "0123456789abcdef".repeat(4));
+        let row = OutboundMemoryGate::json(serde_json::json!({
+            "items":[{"id":id,"title":id}],"nextCursor":cursor
+        }));
+        assert_eq!(row["items"][0]["id"], id);
+        assert_ne!(row["items"][0]["title"], id);
+        assert_eq!(row["nextCursor"], cursor);
+    }
+
+    #[test]
+    fn separates_locator_from_display_and_credentials() {
+        let link = "https://user:pass@example.org/a?token=private&view=full#secret=abc";
+        assert_eq!(locator(link), "https://example.org/a?view=full");
+        let path = r"C:\Users\local\report.pdf";
+        assert_eq!(locator(path), path);
+        assert!(sanitize_matter_text(path).trim().is_empty());
+        assert!(!safe_bytes(b"tok_a1b2-c3d4-e5f6"));
+        assert!(!safe_bytes(b"https://example.org/report?token=private"));
+        assert!(safe_bytes(b"https://example.org/reports/a1b2c3d4e5f6g7h8"));
+        assert!(safe_bytes(b"<system-reminder>hello</system-reminder>"));
     }
 }

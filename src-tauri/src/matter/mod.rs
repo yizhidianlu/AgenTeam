@@ -3,6 +3,41 @@ mod artifact;
 mod collector;
 pub(crate) mod decision;
 mod evidence;
+
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+static AUTH_EPOCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn invalidate_authorizations() {
+    AUTH_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+}
+fn auth_epoch() -> u64 {
+    AUTH_EPOCH.load(AtomicOrdering::SeqCst)
+}
+
+struct CheckedWrite<'a> {
+    actor: Option<&'a Caller>,
+    token: Option<evidence::AuthCheckToken>,
+    files: Vec<artifact::ProtectedFile>,
+}
+impl CheckedWrite<'_> {
+    fn commit<'a>(
+        &self,
+        store: &'a MatterStore,
+        seq: u64,
+        row: &MatterRecord,
+    ) -> Result<Guard<'a>, String> {
+        artifact::validate(&self.files)?;
+        if let Some(token) = &self.token {
+            if *token != evidence::capture(&store.root, row, self.actor)? {
+                return Err("Authorization changed".into());
+            }
+        }
+        let state = store.cas(seq)?;
+        if self.token.as_ref().is_some_and(|t| t.epoch != auth_epoch()) {
+            return Err("Authorization changed".into());
+        }
+        Ok(state)
+    }
+}
 mod interaction;
 pub(crate) mod ipc;
 pub(crate) mod lifecycle;
@@ -29,7 +64,7 @@ pub(crate) use types::{Caller, WatcherGrant};
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
-use crate::privacy::project as clean;
+use crate::privacy::sanitize_matter_text as clean;
 fn details(items: &[Value], keys: &[&str]) -> Value {
     Value::Array(
         items
@@ -257,7 +292,7 @@ impl MatterRecord {
             "deliverables":self.deliverables.iter().map(|d|{
                 let mut item=json!({"id":d.input.id,"kind":d.input.kind,"label":clean(&d.input.label),"version":d.input.version,"required":d.input.required,"verificationStatus":d.verification_status,"verifiedSizeBytes":d.verified_size_bytes,"stale":d.stale,"sha256":d.sha256});
                 if desktop {
-                    item["pathOrUrl"]=json!(clean(&d.input.path_or_url));
+                    item["pathOrUrl"]=json!(crate::privacy::locator(&d.input.path_or_url));
                     item["versions"]=details(&d.versions,&["version","sha256","bytes","hasText","registeredAt"]);
                     item["comments"]=details(&d.comments,&["id","version","sha256","body","excerpt","author","status","startLine","endLine","createdAt"]);
                     item["reviews"]=details(&d.reviews,&["version","sha256","verdict","summary","reviewerModel","stale","requestedAt","isolationMode"]);
@@ -278,24 +313,44 @@ impl MatterRecord {
                     .count());
             }
 
-            let a = &self.source_anchor;
-            out["sourceAnchor"] = json!({"sourceKind":a.source_kind,"sessionId":a.session_id,"messageId":a.message_id,"turnId":a.turn_id,"channelKind":a.channel_kind,"goalId":a.goal_id,"quote":clean(&a.quote)});
-            out["teamId"] = json!(self.team_id);
-            out["workspaceId"] = json!(self.workspace_id);
-            out["ownerEmployeeId"] = json!(self.owner_employee_id);
             out["participantEmployeeIds"] = json!(self.participant_employee_ids);
-            out["createdAtMs"] = json!(self.created_at_ms);
-            out["updatedAtMs"] = json!(self.updated_at_ms);
-            out["directBypassCount"] = json!(self.direct_bypasses.len());
-            if let Some(stats) = &self.dispatch_stats {
-                out["dispatchStats"] = json!({"workItems":stats.work_items,"roundTrips":stats.round_trips,"distinctWorkers":stats.distinct_workers});
-            }
             out["expiresAtMs"] = json!(self.expires_at_ms);
             out["snoozedUntilMs"] = json!(self.snoozed_until_ms);
             out["acceptedAtMs"] = json!(self.accepted_at_ms);
             out["requireHumanAcceptance"] = json!(self.require_human_acceptance);
-            out["revisionOfMatterId"] = json!(self.revision_of_matter_id);
+
             out["reviewGate"] = json!(self.review_gate);
+        }
+        let a = &self.source_anchor;
+        out["sourceAnchor"] = json!({"sourceKind":a.source_kind,"sessionId":a.session_id,"turnId":a.turn_id,"channelKind":a.channel_kind,"goalId":a.goal_id,"legacyId":a.legacy_id,"createdAtMs":self.created_at_ms,"quote":clean(&a.quote)});
+        if desktop {
+            out["sourceAnchor"]["messageId"] = json!(a.message_id);
+        }
+        out["teamId"] = json!(self.team_id);
+        out["workspaceId"] = json!(self.workspace_id);
+        out["ownerEmployeeId"] = json!(self.owner_employee_id);
+        out["agentId"] = Value::Null;
+        out["manual"] = json!(
+            a.source_kind == SourceKind::Manual
+                || self
+                    .undo_history
+                    .first()
+                    .is_some_and(|u| u.revision == 1 && u.manual)
+        );
+        out["candidate"] = json!(self.confidence_tier == Confidence::Candidate);
+        out["revisionOfMatterId"] = json!(self.revision_of_matter_id);
+        out["createdAtMs"] = json!(self.created_at_ms);
+        out["updatedAtMs"] = json!(self.updated_at_ms);
+        out["lastActivityAtMs"] = json!(self.updated_at_ms);
+        out["archivedAtMs"] =
+            json!((self.status == Status::Archived).then_some(self.updated_at_ms));
+        out["deliveredAtMs"] =
+            json!((self.status == Status::Delivered).then_some(self.updated_at_ms));
+        out["directBypassCount"] = json!(self.direct_bypasses.len());
+        if let Some(s) = &self.dispatch_stats {
+            out["dispatchStats"] = json!({"workItems":s.work_items,"roundTrips":s.round_trips,"distinctWorkers":s.distinct_workers});
+        } else if !desktop {
+            out["dispatchStats"] = Value::Null;
         }
         out
     }
@@ -454,7 +509,7 @@ pub(crate) struct MatterStore {
 #[cfg(test)]
 thread_local! {
     static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LOCK_IO: std::cell::Cell<[usize;3]> = const { std::cell::Cell::new([0;3]) };
+    static LOCK_IO: std::cell::Cell<[usize;5]> = const { std::cell::Cell::new([0;5]) };
 }
 #[cfg(test)]
 pub(crate) fn io_probe(i: usize) {
@@ -498,13 +553,15 @@ impl MatterStore {
         Ok(Guard(guard))
     }
 
-    fn create(
-        &self,
-        state: &mut State,
+    fn create<'a>(
+        &'a self,
+        mut state: Guard<'a>,
         mut input: Create,
         caller: Option<&Caller>,
         mut host: Option<(&str, &str, &mut ownership::Evidence<'_>)>,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, Guard<'a>), String> {
+        let seq = state.snapshot.sequence;
+        let epoch = auth_epoch();
         let mut original = None;
         let a = &mut input.source_anchor;
         if a.source_kind != SourceKind::Chat {
@@ -542,7 +599,12 @@ impl MatterStore {
             {
                 return Err("Source suppressed by undo".into());
             }
+            drop(state);
             original = Some(evidence::check_anchor(&self.root, a, true)?);
+            state = self.cas(seq)?;
+            if epoch != auth_epoch() {
+                return Err("Authorization changed".into());
+            }
         }
         let a = &input.source_anchor;
         if a.goal_id.as_ref().is_some_and(|id| {
@@ -595,7 +657,7 @@ impl MatterStore {
                 })
                 .cloned()
         } else {
-            lifecycle::find(state, &input)?.or_else(|| host.as_mut()?.2.resolve(state, &input))
+            lifecycle::find(&state, &input)?.or_else(|| host.as_mut()?.2.resolve(&state, &input))
         };
         if let Some(mut existing) = existing {
             if !existing.visible(caller) || existing.status == Status::Archived {
@@ -613,7 +675,7 @@ impl MatterStore {
                     state.save(&existing)?;
                 }
             }
-            return Ok(existing.dto(caller.is_none()));
+            return Ok((existing.dto(caller.is_none()), state));
         }
         let automated = caller.is_some() || host.is_some();
         if automated && a.goal_id.is_none() {
@@ -658,9 +720,6 @@ impl MatterStore {
                 after: BTreeMap::new(),
             }],
         };
-        if let Some(raw) = original {
-            evidence::bind(&self.root, &mut row, &raw)?;
-        }
         if let Some((key, target, proof)) = host {
             row.track(key, target, true)?;
             if let Some(t) = row.host_trace.as_mut() {
@@ -668,8 +727,29 @@ impl MatterStore {
                 t.suggested_merge_matter_ids = proof.suggestions.clone();
             }
         }
+        if let Some(raw) = original {
+            drop(state);
+            evidence::bind(&self.root, &mut row, &raw)?;
+            let prepared = evidence::recheck(&self.root, &row)
+                .and_then(|_| self.cas(seq))
+                .and_then(|guard| {
+                    if epoch != auth_epoch() {
+                        Err("Authorization changed".into())
+                    } else {
+                        Ok(guard)
+                    }
+                });
+            state = match prepared {
+                Ok(g) => g,
+                Err(e) => {
+                    evidence::discard(&self.root, &row);
+                    return Err(e);
+                }
+            };
+        }
+        // A save error may follow a durable WAL append. Keep evidence on ambiguous failure.
         state.save(&row)?;
-        Ok(row.dto(caller.is_none()))
+        Ok((row.dto(caller.is_none()), state))
     }
 
     #[cfg(test)]
@@ -720,6 +800,23 @@ impl MatterStore {
     fn execute_live(
         &self,
         action: &str,
+        input: Value,
+        caller: Option<&Caller>,
+        live: &LiveActivityEvidence,
+    ) -> Result<Value, String> {
+        if matches!(action, "list" | "get") {
+            for _ in 0..2 {
+                match self.execute_once(action, input.clone(), caller, live) {
+                    Err(e) if e == "Revision conflict" => continue,
+                    result => return result,
+                }
+            }
+        }
+        self.execute_once(action, input, caller, live)
+    }
+    fn execute_once(
+        &self,
+        action: &str,
         mut input: Value,
         caller: Option<&Caller>,
         live: &LiveActivityEvidence,
@@ -734,7 +831,7 @@ impl MatterStore {
         if let Some(actor) = caller {
             evidence::bind_input(&self.root, action, &mut input, actor)?;
         }
-        let mut state = self.lock()?;
+        let state = self.lock()?;
         let manual = caller.is_none();
         if action == "create" && caller.is_some_and(|c| c.bound_only) {
             return Err("Matter not found".into());
@@ -770,12 +867,13 @@ impl MatterStore {
                     rows.push(value);
                 }
             }
+            artifact::validate(&handles)?;
             self.cas(seq)?;
             return Ok(Value::Array(rows));
         }
         if action == "create" {
-            let created = self.create(
-                &mut state,
+            let (created, state) = self.create(
+                state,
                 serde_json::from_value(input).map_err(err)?,
                 caller,
                 None,
@@ -790,10 +888,16 @@ impl MatterStore {
         drop(state);
         let (mut row, legacy) = self.load_row(required(&input, "id")?, seq, caller)?;
         let mut seq = seq;
-        if matches!(action, "confirm" | "accept" | "deliver") || (!manual && action != "get") {
-            evidence::recheck(&self.root, &row)?;
-        }
-        let _files = artifact::protect(&row, action, &input)?;
+        let needs_auth = matches!(action, "confirm" | "accept" | "deliver" | "add-deliverable")
+            || (!manual && action != "get")
+            || input.get("artifact").is_some();
+        let checked = CheckedWrite {
+            actor: caller,
+            token: needs_auth
+                .then(|| evidence::capture(&self.root, &row, caller))
+                .transpose()?,
+            files: artifact::protect(&row, action, &input)?,
+        };
         if legacy && action != "get" {
             return Err("Read-only matter".into());
         }
@@ -803,13 +907,13 @@ impl MatterStore {
             && row.invalidate()
         {
             row.bump();
-            let mut state = self.cas(seq)?;
+            let mut state = checked.commit(self, seq, &row)?;
             state.save(&row)?;
             seq = state.snapshot.sequence;
         }
         if action == "update" && input.get("artifact").is_some() {
             row.check_revision(expected(&input)?)?;
-            return self.artifact(seq, row, &input["artifact"], caller);
+            return self.artifact(seq, row, &input["artifact"], &checked);
         }
         if action == "get" {
             // Report drift without modifying sealed evidence or reviving any watchers.
@@ -827,13 +931,13 @@ impl MatterStore {
                     out["deliverables"][i]["stale"] = json!(true);
                 }
             }
-            self.cas(seq)?;
+            checked.commit(self, seq, &row)?;
             return Ok(out);
         }
         if matches!(action, "wait-set" | "wait-clear" | "snooze") {
             if row.mutate_wait(action, input, caller, &self.root)? {
                 row.bump();
-                self.cas(seq)?.save(&row)?;
+                checked.commit(self, seq, &row)?.save(&row)?;
             }
             return if manual {
                 row.projection(&self.root)
@@ -974,11 +1078,13 @@ impl MatterStore {
                     if row.revision != 1 || (!manual && row.undo_history[0].manual) {
                         return Err("Undo conflict: matter has changed or is manually owned".into());
                     }
-                    self.cas(seq)?.commit(vec![Change::Suppress(
-                        row.id.clone(),
-                        row.source_anchor.session_id,
-                        row.source_anchor.turn_id,
-                    )])?;
+                    checked
+                        .commit(self, seq, &row)?
+                        .commit(vec![Change::Suppress(
+                            row.id.clone(),
+                            row.source_anchor.session_id,
+                            row.source_anchor.turn_id,
+                        )])?;
                     return Ok(json!({"removed":row.id}));
                 }
                 row.compensate(target, manual)?;
@@ -1013,7 +1119,7 @@ impl MatterStore {
         {
             row.remember(&prior, manual)?;
         }
-        self.cas(seq)?.save(&row)?;
+        checked.commit(self, seq, &row)?.save(&row)?;
         if manual {
             row.projection(&self.root)
         } else {

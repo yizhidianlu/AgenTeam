@@ -493,6 +493,7 @@ impl SessionActivityRegistry {
     }
 
     pub(crate) fn retire(&self, session_id: &str, generation: u64) {
+        crate::matter::invalidate_authorizations();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.snapshots.get(session_id).is_some_and(|s| s.generation == generation) {
             state.snapshots.remove(session_id);
@@ -510,6 +511,7 @@ impl SessionActivityRegistry {
     }
 
     pub(crate) fn rekey(&self, from: &str, to: &str, generation: u64) {
+        crate::matter::invalidate_authorizations();
         let pending_persist = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.snapshots.get(from).is_some_and(|s| s.generation == generation) {
@@ -567,6 +569,7 @@ impl SessionActivityRegistry {
     /// Remove any tracked state (including persisted result states) when a
     /// session is deleted.
     pub(crate) fn remove(&self, session_id: &str) {
+        crate::matter::invalidate_authorizations();
         let pending_persist = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(removed) = state.entries.remove(session_id) {

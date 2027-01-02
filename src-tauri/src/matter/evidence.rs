@@ -2,6 +2,8 @@ use super::*;
 use std::path::Path;
 
 fn message(data_dir: &Path, session: &str, id: &str) -> Result<Value, String> {
+    #[cfg(test)]
+    io_probe(3);
     if !crate::session_transcript::is_valid_session_id(session) || id.trim().is_empty() {
         return Err("Invalid message identity".into());
     }
@@ -101,7 +103,7 @@ pub(super) fn bind_input(
 }
 
 pub(super) fn safe_excerpt(text: &str) -> Option<String> {
-    let clean = crate::privacy::project(text);
+    let clean = crate::privacy::sanitize_matter_text(text);
     clean
         .lines()
         .map(|s| {
@@ -279,23 +281,81 @@ fn anchor_path(root: &Path, id: &str) -> PathBuf {
     root.join("matters/evidence-anchors.v1")
         .join(format!("{id}.sha256"))
 }
+pub(super) fn discard(root: &Path, row: &MatterRecord) {
+    let _ = std::fs::remove_file(anchor_path(root, &row.id));
+}
 pub(super) fn bind(root: &Path, row: &mut MatterRecord, raw: &str) -> Result<(), String> {
     let mut bytes = *uuid::Uuid::new_v4().as_bytes();
     bytes[6] = (bytes[6] & 15) | 128;
     row.id = uuid::Uuid::from_bytes(bytes).to_string();
+    #[cfg(test)]
+    io_probe(4);
     let path = anchor_path(root, &row.id);
     std::fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
     crate::task::write_atomic_text(&path, &fingerprint(row, raw)?)?;
-    row.source_anchor.quote = crate::privacy::project(&row.source_anchor.quote)
+    row.source_anchor.quote = crate::privacy::sanitize_matter_text(&row.source_anchor.quote)
         .chars()
         .take(160)
         .collect();
     Ok(())
 }
+#[derive(PartialEq)]
+struct AnchorIdentity {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(windows)]
+    file_id: (u32, u32, u32),
+}
+
+#[derive(PartialEq)]
+pub(super) struct AuthCheckToken {
+    pub(super) epoch: u64,
+    actor: Option<Value>,
+    admission: Value,
+    digest: String,
+    anchor: Option<AnchorIdentity>,
+}
+
 pub(super) fn recheck(root: &Path, row: &MatterRecord) -> Result<(), String> {
+    capture(root, row, None).map(|_| ())
+}
+
+pub(super) fn capture(
+    root: &Path,
+    row: &MatterRecord,
+    caller: Option<&Caller>,
+) -> Result<AuthCheckToken, String> {
+    let mut token = AuthCheckToken {
+        epoch: auth_epoch(),
+        actor: caller.map(|c| {
+            json!([
+                c.actor_session_id,
+                c.actor_turn_id,
+                c.session_id,
+                c.turn_id,
+                c.team_id,
+                c.channel_kind,
+                c.generation,
+                c.delegated,
+                c.bound_only,
+                c.employee_ids,
+                c.watcher.as_ref().map(|w| json!([
+                    w.task_id,
+                    w.workspace,
+                    w.generation,
+                    w.parents
+                ]))
+            ])
+        }),
+        admission: Value::Null,
+        digest: String::new(),
+        anchor: None,
+    };
     let a = &row.source_anchor;
     if a.source_kind != SourceKind::Chat {
-        return Ok(());
+        return Ok(token);
     }
     if !cfg!(test) || root.join("projects.json").exists() {
         let current = crate::management_api::matter::evaluate_sessions(
@@ -310,18 +370,41 @@ pub(super) fn recheck(root: &Path, row: &MatterRecord) -> Result<(), String> {
         {
             return Err("Unverified session".into());
         }
+        token.admission = current;
     }
     if uuid::Uuid::parse_str(&row.id).is_ok_and(|id| id.get_version_num() == 8) {
         let raw = authenticated(root, a, true)?;
-        if std::fs::read_to_string(anchor_path(root, &row.id)).map_err(|_| "Missing evidence")?
-            != fingerprint(row, &raw)?
-        {
+        token.digest = fingerprint(row, &raw)?;
+        let path = anchor_path(root, &row.id);
+        use std::io::Read;
+        let file = crate::workspace_files::path_safety::open_workspace_file_strict(
+            root,
+            path.to_str().ok_or("Invalid evidence path")?,
+            "matter",
+        )
+        .map_err(|_| "Missing evidence")?;
+        let meta = file.metadata().map_err(err)?;
+        let mut saved = String::new();
+        (&file).take(65).read_to_string(&mut saved).map_err(err)?;
+        if !meta.is_file() || saved != token.digest {
             return Err("Message anchor changed".into());
         }
+        token.anchor = Some(AnchorIdentity {
+            len: meta.len(),
+            modified: meta.modified().map_err(err)?,
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+            #[cfg(windows)]
+            file_id: crate::workspace_files::path_safety::windows_handle_identity(&file)
+                .map_err(err)?,
+        });
     } else {
-        check_anchor(root, a, true)?;
+        token.digest = fingerprint(row, &check_anchor(root, a, true)?)?;
     }
-    Ok(())
+    Ok(token)
 }
 
 impl MatterDeliverable {

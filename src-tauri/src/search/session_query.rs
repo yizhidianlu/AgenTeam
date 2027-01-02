@@ -509,8 +509,8 @@ impl SessionIndexState {
                 .doc::<tantivy::TantivyDocument>(*address)
                 .map_err(|e| tantivy_error("Doc retrieval error", e))?;
             let role = get_text_field(&doc, self.fields.role);
-            let title = crate::privacy::project(metadata_text(session, "title"));
-            let content = crate::privacy::project(&get_text_field(&doc, self.fields.content));
+            let title = crate::privacy::sanitize_matter_text(metadata_text(session, "title"));
+            let content = crate::privacy::sanitize_matter_text(&get_text_field(&doc, self.fields.content));
             let content_lower = content.to_lowercase();
             let anchor = snapshot
                 .highlight_terms

@@ -402,7 +402,7 @@ pub(crate) fn metadata_is_link_like(metadata: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     false
@@ -448,7 +448,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
     // in the stem are caught earlier by `validate_item_name`.)
     let stem_raw = name.split_once('.').map(|(s, _)| s).unwrap_or(name);
     let stem = stem_raw
-        .trim_end_matches(|c: char| c == ' ' || c == '.')
+        .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
     matches!(
         stem.as_str(),
@@ -1736,7 +1736,7 @@ fn resolve_windows_workspace_parent(
 }
 
 #[cfg(windows)]
-fn windows_handle_identity(file: &fs::File) -> WfResult<(u32, u32, u32)> {
+pub(crate) fn windows_handle_identity(file: &fs::File) -> WfResult<(u32, u32, u32)> {
     let info = windows_handle_information(file)?;
     Ok((
         info.dwVolumeSerialNumber,
@@ -2116,9 +2116,9 @@ pub fn sanitize_filename(name: &str) -> String {
     trimmed
         .chars()
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else if (c as u32) < 0x20 || c == '\x7f' {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || c.is_ascii_control()
+            {
                 '_'
             } else {
                 c
@@ -3641,7 +3641,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let canonical_root = fs::canonicalize(&root).unwrap();
         let child = canonical_root.join("baoyu-imagine").join("SKILL.md");
-        assert!(is_trusted_managed_target(&child, &[canonical_root.clone()]));
+        assert!(is_trusted_managed_target(&child, std::slice::from_ref(&canonical_root)));
         // Sibling-of-prefix must NOT match — `starts_with` works on path
         // components, so `/tmp/trusted` does not pretend to contain
         // `/tmp/trusted_evil` even though the string starts the same.

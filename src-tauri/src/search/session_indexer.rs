@@ -70,7 +70,7 @@ fn truncate_utf8_string(mut text: String, max_bytes: usize) -> String {
 fn join_text_blocks_bounded(blocks: &[serde_json::Value], max_bytes: usize) -> String {
     let raw = blocks.iter().filter(|b| b["type"]=="text")
         .filter_map(|b|b["text"].as_str()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ");
-    truncate_utf8_string(crate::privacy::project(&raw), max_bytes)
+    truncate_utf8_string(crate::privacy::sanitize_matter_text(&raw), max_bytes)
 }
 
 /// Counts documents and text bytes queued into `IndexWriter` since the last
@@ -937,7 +937,7 @@ impl SessionIndexState {
         let (staging,tracker)=batch;
         let started = trace_start();
         let title = meta["title"].as_str().unwrap_or("New Chat");
-        let safe_title = crate::privacy::project(title);
+        let safe_title = crate::privacy::sanitize_matter_text(title);
         let title = safe_title.as_str();
         let title_hash = sha256_hex(title.as_bytes());
         let cached = take_cached_transcript(cursors, session_id);
@@ -1171,7 +1171,7 @@ impl SessionIndexState {
             .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or("(无标题)");
-        let safe_title = crate::privacy::project(title);
+        let safe_title = crate::privacy::sanitize_matter_text(title);
         let title = safe_title.as_str();
         let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
         let last_active_at = meta
@@ -1319,7 +1319,7 @@ impl SessionIndexState {
             .get("title")
             .and_then(|v| v.as_str())
             .unwrap_or("(无标题)");
-        let safe_title = crate::privacy::project(title);
+        let safe_title = crate::privacy::sanitize_matter_text(title);
         let title = safe_title.as_str();
         let agent_dir = meta.get("agentDir").and_then(|v| v.as_str()).unwrap_or("");
         let last_active_at = meta
@@ -1499,7 +1499,7 @@ fn index_v2_message(
 ) -> Result<(), String> {
     let session_id = meta["id"].as_str().ok_or("Missing session ID")?;
     let title = meta["title"].as_str().unwrap_or("New Chat");
-    let safe_title = crate::privacy::project(title);
+    let safe_title = crate::privacy::sanitize_matter_text(title);
     let title = safe_title.as_str();
     let text = message
         .map(extract_text_content)
@@ -1607,7 +1607,7 @@ fn index_single_session(
         .get("title")
         .and_then(|v| v.as_str())
         .unwrap_or("New Chat");
-    let safe_title = crate::privacy::project(title);
+    let safe_title = crate::privacy::sanitize_matter_text(title);
     let title = safe_title.as_str();
     let agent_dir = session_meta
         .get("agentDir")
@@ -1712,7 +1712,7 @@ fn extract_text_content(msg: &serde_json::Value) -> String {
         // Plain user message string. Hidden system-reminder payload is model
         // context, not user-visible/searchable history.
         return truncate_utf8_string(
-            crate::privacy::project(&strip_leading_system_reminder(s)),
+            crate::privacy::sanitize_matter_text(&strip_leading_system_reminder(s)),
             MAX_SESSION_MESSAGE_CONTENT_BYTES,
         );
     }
