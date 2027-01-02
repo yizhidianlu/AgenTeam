@@ -2188,6 +2188,14 @@ pub fn validate_share_source_root(root: &Path) -> Result<ShareSourceRoot, Exclus
     )
 }
 
+fn legacy_profile_dir() -> Result<String, Exclusion> {
+    let id = super::LEGACY_WORKSPACE_FILES_DIR
+        .strip_suffix("_files")
+        .filter(|id| !id.is_empty())
+        .ok_or(Exclusion::UnsafeRoot)?;
+    Ok(format!(".{id}"))
+}
+
 fn validate_share_source_root_with_context(
     root: &Path,
     home: &Path,
@@ -2234,9 +2242,11 @@ fn validate_share_source_root_with_context(
         system_blacklist_check(p.to_str().ok_or(Exclusion::UnsafeRoot)?)
             .map_err(|_| Exclusion::UnsafeRoot)?;
     }
+    // Legacy workspace and profile directories share the pre-rename product ID.
+    let legacy = legacy_profile_dir()?;
     let protected = [
         ".agenteam",
-        ".myagents",
+        &legacy,
         ".ssh",
         ".aws",
         ".gnupg",
@@ -2681,9 +2691,10 @@ mod share_tests {
         let t = temporary_home();
         let home = t.path().join("user");
         let app = t.path().join("custom/data");
+        let legacy = legacy_profile_dir().unwrap();
         for p in [
             ".agenteam/logs",
-            ".myagents",
+            &legacy,
             ".ssh",
             ".gnupg",
             ".aws",
@@ -2705,7 +2716,7 @@ mod share_tests {
             t.path().into(),
             home.join(".agenteam"),
             home.join(".agenteam/logs"),
-            home.join(".myagents"),
+            home.join(&legacy),
             home.join(".ssh"),
             home.join(".config"),
             home.join("AppData"),
