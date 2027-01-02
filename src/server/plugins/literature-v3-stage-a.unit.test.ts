@@ -24,6 +24,25 @@ function buildSyntheticPdfBuffer(bodyText: string, pageCount = 3): Buffer {
   return Buffer.from(`${content}${padding}\n%%EOF\n`, 'latin1');
 }
 
+function claimPdf(text: string): Buffer {
+  const stream = 'BT /F 12 Tf 50 700 Td (' + text + ') Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>',
+    ...Array(2).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F 5 0 R >> >> /Contents 6 0 R >>'),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
+  ];
+  let pdf = '%PDF-1.7\n';
+  let xref = 'xref\n0 7\n0000000000 65535 f \n';
+  objects.forEach((obj, i) => {
+    xref += String(pdf.length).padStart(10,'0') + ' 00000 n \n';
+    pdf += (i+1) + ' 0 obj\n' + obj + '\nendobj\n';
+  });
+  pdf += ' '.repeat(9000) + '\n';
+  return Buffer.from(pdf + xref + 'trailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n' + pdf.length + '\n%%EOF\n');
+}
+
 describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
   describe('1. Global Sidecar exclusivity & Session Sidecar loopback forwarding', () => {
     it('forwards /api/plugins/literature/* from Session Sidecar to Global Sidecar without local DB/config writes', async () => {
@@ -779,7 +798,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         const wrongFile = join(downloadDir, 'wrong.pdf');
         writeFileSync(
           wrongFile,
-          buildSyntheticPdfBuffer('Totally Different Study DOI: 10.1016/j.other.2025.999'),
+          claimPdf('Totally Different Study DOI: 10.1016/j.other.2025.999'),
         );
         const badReq = new Request(
           `http://127.0.0.1:45678/api/plugins/literature/jobs/${created.job.jobId}/claim-file`,
@@ -805,7 +824,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
         const rightFile = join(downloadDir, 'right.pdf');
         writeFileSync(
           rightFile,
-          buildSyntheticPdfBuffer('Quantum Catalysis in Organometallics DOI: 10.1038/target.2025.001'),
+          claimPdf('Quantum Catalysis in Organometallics DOI: 10.1038/target.2025.001'),
         );
         const okReq = new Request(
           `http://127.0.0.1:45678/api/plugins/literature/jobs/${created.job.jobId}/claim-file`,
@@ -1182,7 +1201,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           status: 'downloading',
           updatedAt: new Date().toISOString(),
         });
-        expect(resA1.failureCode).toBe('institution_login_needed');
+        expect(resA1.failureCode).toBe('institution_manual_required');
         expect(paperAProbeCount).toBe(1);
 
         // 2. No browser evidence, so retry upstream
@@ -1193,7 +1212,7 @@ describe('Literature v3 Stage A (#137-A) core behavioral contracts', () => {
           status: 'downloading',
           updatedAt: new Date().toISOString(),
         });
-        expect(resA2.failureCode).toBe('institution_login_needed');
+        expect(resA2.failureCode).toBe('institution_manual_required');
         expect(paperAProbeCount).toBe(2);
 
         // 3. Same publisher Elsevier, different Journal B succeeds cleanly!
