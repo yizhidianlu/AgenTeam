@@ -842,29 +842,32 @@ export class LiteratureJobQueueService {
           const nextItem = job.items.find((it) => it.status === 'queued');
           if (!nextItem) break;
 
+          let cached: Awaited<ReturnType<LiteratureLedgerService['findCachedEntry']>>;
           try {
             resolveJobScope(job.workspaceDir, job.workspaceRoot);
+            cached = await this.ledger.findCachedEntry(job.papersDir, {
+              doi: nextItem.doi,
+              pmid: nextItem.pmid,
+              pmcid: nextItem.pmcid,
+              arxivId: nextItem.arxivId,
+            });
           } catch (error) {
-            if (!(error instanceof LiteratureInputError)) throw error;
+            if (isCancelled()) break;
             const now = new Date().toISOString();
             const failure = getLiteratureFailureDisplay('workspace_unavailable');
+            const message = error instanceof LiteratureInputError
+              ? failure.message
+              : '无法读取本地论文索引，请检查 papers/index.json 和目录读写权限后重试';
             for (const item of job.items) {
               if (item.status !== 'queued') continue;
               item.status = 'failed';
               item.failureCode = failure.code;
-              item.failureMessage = failure.message;
+              item.failureMessage = message;
               item.updatedAt = now;
             }
             // The common finalization below recomputes status, persists and broadcasts.
             break;
           }
-          // 1. Local cache hit check (guarantees restart/resume never re-downloads completed papers)
-          const cached = await this.ledger.findCachedEntry(job.papersDir, {
-            doi: nextItem.doi,
-            pmid: nextItem.pmid,
-            pmcid: nextItem.pmcid,
-            arxivId: nextItem.arxivId,
-          });
           if (isCancelled()) break;
           const needsMissingSupplements =
             Boolean(nextItem.includeSource || nextItem.includeSupplements) &&

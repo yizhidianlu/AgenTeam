@@ -975,3 +975,53 @@ describe('227 scope-loss', () => {
     }
   });
 });
+
+describe('227 ledger-unavailable', () => {
+  it.each([false, true])('settles queued papers after index backup fails (mixed=%s)', async mixed => {
+    const userDir = mkdtempSync(join(tmpdir(), 'lit-ledger-failure-'));
+    const workspaceDir = join(userDir, 'work');
+    const index = resolveLedgerIndexPath(resolvePapersDir(workspaceDir));
+    mkdirSync(workspaceDir);
+    if (!mixed) mkdirSync(index, { recursive: true });
+    const updates: LiteratureJobRecord[] = [];
+    const executor = vi.fn(async (_job: LiteratureJobRecord, item: LiteratureJobRecord['items'][number]) => {
+      if (item.rawQuery === 'manual') {
+        mkdirSync(index, { recursive: true });
+        return { status: 'login_needed', failureCode: 'challenge_required' } as const;
+      }
+      return { status: 'completed', bibKey: 'saved' } as const;
+    });
+    const queue = new LiteratureJobQueueService({
+      userDir, executor, onBroadcast: (_, { job }) => updates.push(job),
+    });
+    try {
+      const { job } = await queue.createJob({
+        kind: 'batch', workspaceDir,
+        items: (mixed ? ['done', 'manual', 'a', 'b'] : ['a', 'b']).map(rawQuery => ({ rawQuery })),
+      });
+      const rejection = await queue.waitForIdle(job.jobId).catch(error => error);
+      const settled = queue.getJob(job.jobId)!.job;
+      expect(settled.status).toBe(mixed ? 'waiting_user' : 'completed');
+      expect(rejection).toBeUndefined();
+      expect(executor).toHaveBeenCalledTimes(mixed ? 2 : 0);
+      if (mixed) {
+        expect(settled.items[0]).toMatchObject({ status: 'completed', bibKey: 'saved' });
+        expect(settled.items[1]).toMatchObject({ phase: 'waiting_user', failureCode: 'challenge_required' });
+      } else {
+        expect(settled.phase).toBe('failed');
+      }
+      for (const item of settled.items.slice(-2)) {
+        expect(item).toMatchObject({ status: 'failed', failureCode: 'workspace_unavailable' });
+        expect(item.failureMessage).toContain('索引');
+      }
+      expect(updates.at(-1)).toEqual(settled);
+      const restored = new LiteratureJobQueueService({ userDir }).getJob(job.jobId)!.job;
+      expect(restored.status).toBe(settled.status);
+      expect(restored.items.map(i => [i.status, i.failureCode, i.failureMessage]))
+        .toEqual(settled.items.map(i => [i.status, i.failureCode, i.failureMessage]));
+    } finally {
+      await queue.flushPersistence();
+      rmSync(userDir, { recursive: true, force: true });
+    }
+  });
+});
