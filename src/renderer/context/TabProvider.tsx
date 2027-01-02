@@ -1193,6 +1193,22 @@ export default function TabProvider({
 
   // ── Split message state: history (stable during streaming) + streaming (updates on every SSE event)
   const [pendingDesktopMessages, rawSetPendingDesktopMessages] = useState<Message[]>([]);
+  type SendOrigin = {
+    sentAt: Date;
+    localSendOrder: number;
+    localAnchorAfterMessageId?: string;
+    localAnchorAtConversationStart: boolean;
+  };
+  const localSendOrderRef = useRef(0);
+  const sendOrderByClientIdRef = useRef(new Map<string, number>());
+  const pendingSendOriginByClientIdRef = useRef(new Map<string, SendOrigin>());
+  const sendOrderByQueueIdRef = useRef(new Map<string, SendOrigin>());
+  const resetSendOrigins = useCallback(() => {
+    localSendOrderRef.current = 0;
+    sendOrderByClientIdRef.current.clear();
+    pendingSendOriginByClientIdRef.current.clear();
+    sendOrderByQueueIdRef.current.clear();
+  }, []);
   const pendingDesktopMessagesRef = useRef<Message[]>([]);
   // Track server echo messageId -> clientRequestId (V2 live-user-echo skips historyMessages
   // until canonical creation), retracted/stopped request IDs, and HTTP-in-flight /chat/send IDs
@@ -1275,11 +1291,11 @@ export default function TabProvider({
         });
         const remaining = pending.filter(preview => {
           const previewReqId = preview.metadata?.clientRequestId;
+          if (!previewReqId) return true;
           // Preserve locally failed rows from dispatch_failed retraction against
           // late echoes carrying the same retracted clientRequestId.
           if (
             preview.deliveryStatus === 'failed' &&
-            previewReqId &&
             retractedClientRequestIdsRef.current.has(previewReqId)
           ) {
             return true;
@@ -1355,7 +1371,7 @@ export default function TabProvider({
   // Mid-turn injected user messages are inserted into historyMessages via the mid-turn break
   // mechanism (queue:started with midTurnBreak=true splits the streaming message).
   const displayedHistoryMessages = useMemo(
-    () => projectOptimisticUserMessages(historyMessages, pendingDesktopMessages),
+    () => projectOptimisticUserMessages(historyMessages, pendingDesktopMessages, sendOrderByClientIdRef.current),
     [historyMessages, pendingDesktopMessages],
   );
   const displayedHistoryMessagesRef = useRef(displayedHistoryMessages);
@@ -1474,8 +1490,8 @@ export default function TabProvider({
   const OLDER_PAGE_SIZE = 80;
   const [firstItemIndex, setFirstItemIndex] = useState(PAGINATION_START_INDEX);
   const [hasMoreBefore, setHasMoreBefore] = useState(false);
-  const hasMoreBeforeRef = useRef(false);
-  hasMoreBeforeRef.current = hasMoreBefore;
+  const hasMoreOlderMessagesRef = useRef(false);
+  hasMoreOlderMessagesRef.current = hasMoreBefore;
   const [olderPageFailed, setOlderPageFailed] = useState(false);
   const olderRequest = useRef<{
     before: string;
@@ -1790,6 +1806,7 @@ export default function TabProvider({
         settledQueueIdsRef.current.clear();
         setLastDispatchFailedDraft(null);
         echoedMessageIdToClientRequestIdRef.current.clear();
+        resetSendOrigins();
         inFlightDesktopSendIdsRef.current.clear();
         retractedClientRequestIdsRef.current.clear();
         stopPendingClientIdsRef.current.clear();
@@ -1799,7 +1816,7 @@ export default function TabProvider({
       setSystemInitInfo(null);
       setMcpEffectiveSnapshot(null);
     }
-  }, [sessionId, setPendingDesktopMessages]);
+  }, [sessionId, setPendingDesktopMessages, resetSendOrigins]);
 
   // Store callbacks in refs to avoid triggering effects on every render
   const onGeneratingChangeRef = useRef(onGeneratingChange);
@@ -2036,7 +2053,7 @@ export default function TabProvider({
   const resetPaginationState = useCallback(() => {
     setFirstItemIndex(PAGINATION_START_INDEX);
     setHasMoreBefore(false);
-    hasMoreBeforeRef.current = false;
+    hasMoreOlderMessagesRef.current = false;
     discardOlderRequest();
   }, [discardOlderRequest]);
 
@@ -2054,6 +2071,7 @@ export default function TabProvider({
     setPendingDesktopMessages([]);
     setLastDispatchFailedDraft(null);
     echoedMessageIdToClientRequestIdRef.current.clear();
+    resetSendOrigins();
     inFlightDesktopSendIdsRef.current.clear();
     retractedClientRequestIdsRef.current.clear();
     stopPendingClientIdsRef.current.clear();
@@ -2117,7 +2135,7 @@ export default function TabProvider({
     currentSessionTitleRef.current = 'New Chat';
     onTitleChangeRef.current?.('New Chat');
   }, [
-    abortActiveRestoreRequest, setPendingDesktopMessages, setHistoryMessages,
+    abortActiveRestoreRequest, setPendingDesktopMessages, setHistoryMessages, resetSendOrigins,
     resetPaginationState, setStreamingMessage, publishPersistedRestoreLifecycle,
     clearSessionActive, setAgentError, clearInteractiveState,
     resetPendingThinkingDeltas,
@@ -3611,6 +3629,26 @@ export default function TabProvider({
           if (idSet.size > 0 || retractedClientIds.size > 0) {
             const currentPending = pendingDesktopMessagesRef.current;
             if (isDispatchFailed) {
+              // Only IDs actually removed from history open a slot.
+              const anchors = new Map<string, Partial<Message>>();
+              let prevKeptId: string | undefined;
+              const history = historyMessagesRef.current;
+              for (let i = 0; i < history.length;) {
+                if (!idSet.has(history[i].id)) {
+                  prevKeptId = history[i++].id;
+                  continue;
+                }
+                const start = i;
+                while (i < history.length && idSet.has(history[i].id)) i++;
+                const nextKeptId = history[i]?.id;
+                for (let j = start; j < i; j++) {
+                  anchors.set(history[j].id, {
+                    localAnchorAfterMessageId: prevKeptId,
+                    localAnchorBeforeMessageId: nextKeptId,
+                    localAnchorAtConversationStart: !prevKeptId && !nextKeptId && !hasMoreOlderMessagesRef.current,
+                  });
+                }
+              }
               const preservedByClientId = new Map<string, Message>();
               const nextPending: Message[] = [];
               for (const row of currentPending) {
@@ -3624,7 +3662,8 @@ export default function TabProvider({
                   );
                   const failedRow: Message = {
                     ...row,
-                    ...(historyMatch ? { id: historyMatch.id } : {}),
+                    ...(historyMatch ? { id: historyMatch.id, ...anchors.get(historyMatch.id) } : {}),
+                    localSendOrder: row.localSendOrder ?? sendOrderByClientIdRef.current.get(reqId),
                     content:
                       (typeof row.content === 'string' && row.content !== ''
                         ? row.content
@@ -3647,6 +3686,8 @@ export default function TabProvider({
                 if (!reqId || preservedByClientId.has(reqId)) continue;
                 const failedRow: Message = {
                   ...historyRow,
+                  ...anchors.get(historyRow.id),
+                  localSendOrder: sendOrderByClientIdRef.current.get(reqId) ?? historyRow.localSendOrder,
                   deliveryStatus: 'failed',
                   deliveryUnconfirmed: false,
                 };
@@ -6133,8 +6174,13 @@ export default function TabProvider({
               };
               const asyncQuestionReply = input.asyncQuestionReply ?? pending?.asyncQuestionReply ?? local?.asyncQuestionReply;
               const id = pending?.id ?? payload.queueId;
+              const origin = (clientRequestId ? pendingSendOriginByClientIdRef.current.get(clientRequestId) : undefined)
+                ?? sendOrderByQueueIdRef.current.get(payload.queueId);
               const failed: Message = {
-                id, role: 'user', content: input.text, timestamp: pending?.timestamp ?? new Date(),
+                id, role: 'user', content: input.text, timestamp: pending?.timestamp ?? origin?.sentAt ?? new Date(),
+                localSendOrder: pending?.localSendOrder ?? origin?.localSendOrder,
+                localAnchorAfterMessageId: pending?.localAnchorAfterMessageId ?? origin?.localAnchorAfterMessageId,
+                localAnchorAtConversationStart: pending?.localAnchorAtConversationStart ?? origin?.localAnchorAtConversationStart,
                 metadata: { source: 'desktop', clientRequestId }, attachments, desktopQuery, asyncQuestionReply,
                 deliveryStatus: 'failed', deliveryUnconfirmed: false,
               };
@@ -7087,6 +7133,14 @@ export default function TabProvider({
       const imageData = images?.map(imagePayloadForSend);
 
       const clientRequestId = suppliedClientRequestId ?? crypto.randomUUID();
+      const origin: SendOrigin = {
+        sentAt: new Date(),
+        localSendOrder: ++localSendOrderRef.current,
+        localAnchorAfterMessageId: historyMessagesRef.current.at(-1)?.id,
+        localAnchorAtConversationStart: historyMessagesRef.current.length === 0 && !hasMoreOlderMessagesRef.current,
+      };
+      sendOrderByClientIdRef.current.set(clientRequestId, origin.localSendOrder);
+      pendingSendOriginByClientIdRef.current.set(clientRequestId, origin);
       // Optimistic queue: immediately show badge when AI is streaming.
       // We don't know the real queueId yet (backend assigns it), so use a local ID.
       // .then() will reconcile: replace opt- with real queueId, or clean up if already started.
@@ -7123,7 +7177,10 @@ export default function TabProvider({
         (!!sessionIdForSend && isPendingSessionId(sessionIdForSend) && liveRevisionFenceRef.current.restoreToken === sendRestoreToken);
       const pendingMessage: Message = {
         id: `pending-send-${clientRequestId}`, role: 'user', content: trimmed,
-        timestamp: new Date(), metadata: { source: 'desktop', clientRequestId },
+        timestamp: origin.sentAt, metadata: { source: 'desktop', clientRequestId },
+        localSendOrder: origin.localSendOrder,
+        localAnchorAfterMessageId: origin.localAnchorAfterMessageId,
+        localAnchorAtConversationStart: origin.localAnchorAtConversationStart,
         desktopQuery: { visibleText: trimmed, primaryContext, agentMentions, requiredSystemSkill },
         asyncQuestionReply,
         attachments: images?.map(img => ({ id: img.id, name: imageAttachmentName(img), size: imageAttachmentSize(img), mimeType: imageAttachmentMimeType(img), previewUrl: img.preview, relativePath: img.relativePath, isImage: true })),
@@ -7198,6 +7255,20 @@ export default function TabProvider({
               );
             }
             return false;
+          }
+          // Cancellation can precede the HTTP receipt and carry only the queue ID.
+          if (response.queued && response.queueId) {
+            const queueId = response.queueId;
+            sendOrderByQueueIdRef.current.set(queueId, origin);
+            if (pendingDesktopMessagesRef.current.some(row => row.id === queueId && row.deliveryStatus === 'failed')) {
+              setPendingDesktopMessages(rows => rows.map(row => row.id === queueId && row.deliveryStatus === 'failed'
+                ? {
+                    ...row, timestamp: origin.sentAt, localSendOrder: origin.localSendOrder,
+                    localAnchorAfterMessageId: origin.localAnchorAfterMessageId,
+                    localAnchorAtConversationStart: origin.localAnchorAtConversationStart,
+                  }
+                : row));
+            }
           }
           if (retractedClientRequestIdsRef.current.has(clientRequestId)) {
             if (localQueueId) {
@@ -7655,7 +7726,7 @@ export default function TabProvider({
           setFirstItemIndex(PAGINATION_START_INDEX);
           const nextHasMore = response.session.hasMoreBefore ?? false;
           setHasMoreBefore(nextHasMore);
-          hasMoreBeforeRef.current = nextHasMore;
+          hasMoreOlderMessagesRef.current = nextHasMore;
           discardOlderRequest();
 
           seenIdsRef.current.clear();
@@ -7939,7 +8010,7 @@ export default function TabProvider({
             setFirstItemIndex(PAGINATION_START_INDEX);
           const hasMoreBefore = response.session.hasMoreBefore ?? false;
           setHasMoreBefore(hasMoreBefore);
-          hasMoreBeforeRef.current = hasMoreBefore;
+          hasMoreOlderMessagesRef.current = hasMoreBefore;
           discardOlderRequest();
         } else if (isLiveRecovery) {
           const reconciled = reconcileLiveRecoveryHistory(
@@ -7951,7 +8022,7 @@ export default function TabProvider({
             setFirstItemIndex(PAGINATION_START_INDEX);
             const hasMoreBefore = response.session.hasMoreBefore ?? false;
             setHasMoreBefore(hasMoreBefore);
-            hasMoreBeforeRef.current = hasMoreBefore;
+            hasMoreOlderMessagesRef.current = hasMoreBefore;
             discardOlderRequest();
           }
         } else {
@@ -7963,7 +8034,7 @@ export default function TabProvider({
           setFirstItemIndex(PAGINATION_START_INDEX);
           const hasMoreBefore = response.session.hasMoreBefore ?? false;
           setHasMoreBefore(hasMoreBefore);
-          hasMoreBeforeRef.current = hasMoreBefore;
+          hasMoreOlderMessagesRef.current = hasMoreBefore;
           discardOlderRequest();
         }
 
@@ -8165,7 +8236,7 @@ export default function TabProvider({
       if (
         !sid ||
         !oldest ||
-        !hasMoreBeforeRef.current ||
+        !hasMoreOlderMessagesRef.current ||
         (liveRevisionFenceRef.current.restoring && !isColdReadOnlyPaging)
       )
         return;
@@ -8254,7 +8325,7 @@ export default function TabProvider({
           if (freshBeforeCommit.length === 0) {
             const nextHasMore = resp.session?.hasMoreBefore ?? false;
             setHasMoreBefore(nextHasMore);
-            hasMoreBeforeRef.current = nextHasMore;
+            hasMoreOlderMessagesRef.current = nextHasMore;
             return;
           }
           options?.beforePrepend?.(
@@ -8276,7 +8347,7 @@ export default function TabProvider({
           });
           const nextHasMore = resp.session?.hasMoreBefore ?? false;
           setHasMoreBefore(nextHasMore);
-          hasMoreBeforeRef.current = nextHasMore;
+          hasMoreOlderMessagesRef.current = nextHasMore;
         };
         if (page) {
           const rows = await page.complete(snapshotRows, resp.session.snapshotRevision ?? 0, async ref => {
@@ -8622,7 +8693,7 @@ export default function TabProvider({
       }
 
       let before = historyMessagesRef.current[0]?.id;
-      let hasOlder = hasMoreBeforeRef.current;
+      let hasOlder = hasMoreOlderMessagesRef.current;
       try {
         while (hasOlder && before) {
           const response = await apiGetJson<{
