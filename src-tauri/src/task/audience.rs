@@ -26,6 +26,29 @@ pub struct TaskLeasePolicy {
     pub parent_ids: Vec<String>,
 }
 
+// Chinese text and punctuation can delimit an ASCII keyword without spaces.
+fn word_contexts<'a>(
+    name: &'a str,
+    word: &'static str,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    name.match_indices(word).filter_map(move |(index, _)| {
+        let before = &name[..index];
+        let after = &name[index + word.len()..];
+        if before
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            || after
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+        Some((before, after))
+    })
+}
+
 pub fn classify_task_audience(task: &Task) -> TaskAudience {
     if task.managed_kind.is_some() {
         return TaskAudience::System;
@@ -36,19 +59,25 @@ pub fn classify_task_audience(task: &Task) -> TaskAudience {
     let detector = task.effective_trigger().is_command();
     let name = task.name.to_ascii_lowercase();
     let contains = |words: &[&str]| words.iter().any(|word| name.contains(*word));
-    let review = contains(&[
-        "pr/ci",
-        "pr巡检",
-        "ci巡检",
-        "pr #",
-        "pr#",
-        "pull request",
-        "ci ",
-        " ci",
-        "github actions",
-    ]) && contains(&[
-        "巡检", "跟进", "检查", "盯", "watch", "poll", "续接", "补跑",
-    ]);
+    let poll = word_contexts(&name, "poll").next().is_some();
+    let watch = word_contexts(&name, "watch").any(|(before, _)| {
+        let previous = before
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next();
+        !matches!(previous, Some("apple" | "smart"))
+    });
+    // Only narrow the existing strong CI markers. A bare token elsewhere
+    // may prevent promotion, but must never silently mute a task.
+    let review_ci = word_contexts(&name, "ci").any(|(before, after)| {
+        before.ends_with("pr/")
+            || before.ends_with(' ')
+            || after.starts_with(' ')
+            || after.starts_with("巡检")
+    });
+    let review = (review_ci
+        || contains(&["pr巡检", "pr #", "pr#", "pull request", "github actions"]))
+        && (watch || poll || contains(&["巡检", "跟进", "检查", "盯", "续接", "补跑"]));
     let continuation = contains(&["续接", "补跑", "resume after", "retry once"])
         && (detector
             || matches!(
@@ -58,13 +87,34 @@ pub fn classify_task_audience(task: &Task) -> TaskAudience {
     if review || continuation || (detector && task.parent_matter_id.is_some()) {
         return TaskAudience::InternalWatcher;
     }
-    if !detector
-        && task.execution_mode == TaskExecutionMode::Recurring
+    let eligible_schedule = match task.execution_mode {
+        TaskExecutionMode::Recurring => {
+            task.cron_expression
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || (!detector && task.interval_minutes.is_some_and(|m| m > 0))
+        }
+        TaskExecutionMode::Scheduled => !detector && task.dispatch_at.is_some_and(|ts| ts > 0),
+        _ => false,
+    };
+    if eligible_schedule
         && task.end_conditions.is_none()
         && task.parent_matter_id.is_none()
-        && (task.cron_expression.is_some() || task.interval_minutes.is_some())
+        && !watch
+        && !poll
+        && word_contexts(&name, "ci").next().is_none()
         && !contains(&[
-            "巡检", "续接", "补跑", "临时", "watch", "poll", "pr #", "ci ",
+            "续接",
+            "补跑",
+            "临时",
+            "pr #",
+            "pr#",
+            "github actions",
+            "release-",
+            "main test",
+            "主干 test",
+            "终态守卫",
+            "盯守",
         ])
     {
         return TaskAudience::UserAutomation;

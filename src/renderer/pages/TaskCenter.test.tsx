@@ -549,6 +549,35 @@ describe('TaskCenter independent automation task card wall', () => {
     expect(onCreateIntentConsumed).toHaveBeenCalledWith(42);
   });
 
+  it('shows only recoverable unclassified tasks in legacy review, including independent agents', async () => {
+    const cap = { maxExecutions: 1, aiCanExit: false };
+    const old = (name: string, patch: Partial<Task>) =>
+      makeTask({ id: name, name, effectiveAudience: 'unclassified', ...patch });
+    mocks.taskList.mockResolvedValueOnce([
+      makeTask({ name: '主区运行规则', status: 'running' }),
+      old('已完成旧规则', { status: 'done' }),
+      old('已归档旧规则', { status: 'archived' }),
+      old('耗尽停止', { status: 'stopped', executionCount: 1, endConditions: cap }),
+      old('耗尽阻塞', { status: 'blocked', executionCount: 1, endConditions: cap }),
+      old('系统停止', { status: 'stopped', statusHistory: [{ from: 'running', to: 'stopped', actor: 'system', at: 1 }] }),
+      old('待协助规则', { status: 'blocked', executionCount: 0, endConditions: cap,
+        statusHistory: [{ from: 'running', to: 'blocked', actor: 'system', at: 1 }] }),
+      old('用户暂停', { status: 'stopped', statusHistory: [{ from: 'running', to: 'stopped', actor: 'user', at: 1 }] }),
+      old('无历史定时', { status: 'stopped', executionMode: 'scheduled' }),
+      old('仍在运行', { status: 'running' }),
+      old('正在核验', { status: 'verifying' }),
+    ]);
+    render(<TaskCenter isActive />);
+    const summary = await screen.findByText(/整理已有规则/);
+    fireEvent.click(summary);
+    expect(summary).toHaveTextContent('5');
+    expect(screen.queryByText(/已完成旧规则|已归档旧规则|耗尽停止|耗尽阻塞|系统停止/)).toBeNull();
+    for (const name of ['待协助规则', '用户暂停', '无历史定时', '仍在运行', '正在核验']) {
+      expect(screen.getByText(name).closest('details')).toBe(summary.closest('details'));
+    }
+    expect(screen.getByText('主区运行规则').closest('details')).toBeNull();
+  });
+
   it('keeps watchers out, separates legacy rules and never reads prompts for summaries', async () => {
     mocks.taskList.mockResolvedValueOnce([
       makeTask({ name: '周报', description: 'workspace/private', status: 'running', nextExecutionAt: 1893456000000,

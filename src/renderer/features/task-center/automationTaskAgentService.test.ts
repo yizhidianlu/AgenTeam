@@ -66,6 +66,7 @@ import {
   GLOBAL_DEFAULT_MODEL_VALUE,
   isIndependentAutomationTask,
   isVisibleInAutomationTaskCenter,
+  isVisibleInLegacyReviewBucket,
   parseTaskScheduleForEditor,
   resolveAutomationModelOptions,
   resolveAutomationTaskSource,
@@ -790,4 +791,38 @@ it('hides upstream routes for tasks whose provider is no longer available', () =
     providers: [],
     config: baseConfig,
   })).toBe('DeepSeek Flash');
+});
+
+describe('legacy review lifecycle', () => {
+  const legacy = (patch: Partial<Task>) => makeTask({ effectiveAudience: 'unclassified', ...patch });
+  const cap = { maxExecutions: 2, aiCanExit: false };
+  it('excludes terminal, exhausted, deleted, managed and already classified rules', () => {
+    const excluded: Partial<Task>[] = [
+      { status: 'done' }, { status: 'archived' }, { deleted: true },
+      { managedKind: 'memory_gardener' }, { effectiveAudience: 'user_automation' },
+      { status: 'blocked', endConditions: cap, executionCount: 3 },
+      { status: 'stopped', endConditions: cap, executionCount: 2 },
+      { status: 'stopped', statusHistory: [
+        { from: 'running', to: 'stopped', actor: 'user', at: 1 },
+        { from: 'running', to: 'stopped', actor: 'agent', at: 2 },
+      ] },
+    ];
+    expect(excluded.map(legacy).filter(isVisibleInLegacyReviewBucket)).toEqual([]);
+  });
+
+  it('keeps recoverable rules and counts only active main-list rules in the sidebar', () => {
+    const recoverable: Partial<Task>[] = [
+      { status: 'running' }, { status: 'verifying' },
+      { status: 'blocked', endConditions: cap, executionCount: 1,
+        statusHistory: [{ from: 'running', to: 'blocked', actor: 'system', at: 3 }] },
+      { status: 'stopped', executionMode: 'scheduled', statusHistory: [] },
+      { status: 'stopped', statusHistory: [{ from: 'running', to: 'stopped', actor: 'user', at: 4 }] },
+    ];
+    const old = recoverable.map(legacy);
+    expect(old.filter(isVisibleInLegacyReviewBucket)).toEqual(old);
+    const tasks = [...old, makeTask({ status: 'running' }), makeTask({ status: 'stopped' })];
+    const active = tasks.filter(task => task.status === 'running' && isVisibleInAutomationTaskCenter(task, []));
+    expect(active).toHaveLength(1);
+    expect(countActiveRules(tasks)).toBe(active.length);
+  });
 });
