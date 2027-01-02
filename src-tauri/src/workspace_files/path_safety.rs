@@ -1759,12 +1759,7 @@ fn verify_windows_workspace_parent(
 }
 
 #[cfg(windows)]
-const WORKSPACE_READ_SHARE: u32 = {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-};
+use crate::utils::windows_fs::WORKSPACE_READ_SHARE;
 
 #[cfg(windows)]
 fn open_windows_workspace_file_no_follow<F: FnOnce()>(
@@ -2149,11 +2144,27 @@ pub struct ShareSourceRoot {
     path: PathBuf,
     handle: fs::File,
 }
+impl ShareSourceRoot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 pub fn inspect_share_source_entry(root: &ShareSourceRoot, relative: &Path) -> Exclusion {
-    open_share_source_regular_file(root, relative)
+    inspect_share_source_entry_with_policy(root, relative, ShareSourceReadPolicy::default())
+}
+
+pub fn inspect_share_source_entry_with_policy(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    policy: ShareSourceReadPolicy,
+) -> Exclusion {
+    open_share_source_regular_file_with_policy(root, relative, policy)
         .map_or_else(|e| e, |_| Exclusion::AllowedRegularFile)
 }
 
+/// Cloud reparse points and macOS dataless entries are always excluded.
+/// The cloud switch applies only to attribute-only hints under NO_RECALL.
 #[derive(Clone, Copy, Debug)]
 pub struct ShareSourceReadPolicy {
     reject_multi_hardlinks: bool,
@@ -2161,13 +2172,24 @@ pub struct ShareSourceReadPolicy {
 }
 impl Default for ShareSourceReadPolicy {
     fn default() -> Self {
-        Self {
-            reject_multi_hardlinks: true,
-            reject_cloud_placeholders: true,
-        }
+        Self::STRICT
     }
 }
 impl ShareSourceReadPolicy {
+    pub const STRICT: Self = Self::new(true, true);
+    pub const fn new(reject_multi_hardlinks: bool, reject_cloud_placeholders: bool) -> Self {
+        Self {
+            reject_multi_hardlinks,
+            reject_cloud_placeholders,
+        }
+    }
+    pub const fn reject_multi_hardlinks(self) -> bool {
+        self.reject_multi_hardlinks
+    }
+    pub const fn reject_cloud_placeholders(self) -> bool {
+        self.reject_cloud_placeholders
+    }
+
     fn check(self, links: u64, cloud: bool) -> Result<(), Exclusion> {
         if self.reject_cloud_placeholders && cloud {
             return Err(Exclusion::CloudPlaceholder);
@@ -2304,6 +2326,14 @@ pub fn open_share_source_regular_file(
     root: &ShareSourceRoot,
     relative: &Path,
 ) -> Result<fs::File, Exclusion> {
+    open_share_source_regular_file_with_policy(root, relative, ShareSourceReadPolicy::default())
+}
+
+pub fn open_share_source_regular_file_with_policy(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    policy: ShareSourceReadPolicy,
+) -> Result<fs::File, Exclusion> {
     if relative.file_name().is_none()
         || relative
             .components()
@@ -2311,7 +2341,7 @@ pub fn open_share_source_regular_file(
     {
         return Err(Exclusion::UnsafeRoot);
     }
-    share_open(root, relative)
+    share_open(root, relative, policy)
 }
 
 #[cfg(any(windows, test))]
@@ -2333,7 +2363,11 @@ fn is_macos_dataless_flags(flags: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclusion> {
+fn share_open(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    policy: ShareSourceReadPolicy,
+) -> Result<fs::File, Exclusion> {
     use crate::utils::windows_fs::{share_child, share_tag};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -2347,10 +2381,10 @@ fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclu
             0
         };
         let exclusion = windows_exclusion(attrs, tag);
-        if exclusion == Some(Exclusion::SymlinkOrReparse) {
-            return Err(Exclusion::SymlinkOrReparse);
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(exclusion.unwrap_or(Exclusion::SymlinkOrReparse));
         }
-        ShareSourceReadPolicy::default().check(
+        policy.check(
             if dir { 1 } else { info.nNumberOfLinks.into() },
             exclusion == Some(Exclusion::CloudPlaceholder),
         )?;
@@ -2465,12 +2499,16 @@ fn share_io(e: std::io::Error) -> Exclusion {
     }
 }
 #[cfg(unix)]
-fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclusion> {
+fn share_open(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    policy: ShareSourceReadPolicy,
+) -> Result<fs::File, Exclusion> {
     let dev = share_stat(&root.handle)?.st_dev;
     #[cfg(target_os = "linux")]
     {
         let path = component_cstring(relative.as_os_str()).map_err(|_| Exclusion::UnsafeRoot)?;
-        linux_open(root, relative, dev, || {
+        linux_open(root, relative, policy, dev, || {
             #[repr(C)]
             struct OpenHow {
                 flags: u64,
@@ -2482,7 +2520,7 @@ fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclu
             const NO_SYMLINKS: u64 = 4;
             const BENEATH: u64 = 8;
             let how = OpenHow {
-                flags: LEAF_FLAGS as u64,
+                flags: (LEAF_FLAGS as u32) as u64,
                 mode: 0,
                 resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
             };
@@ -2502,36 +2540,41 @@ fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclu
         })
     }
     #[cfg(not(target_os = "linux"))]
-    walk_share(root, relative, dev)
+    walk_share(root, relative, policy, dev)
 }
 
 #[cfg(target_os = "linux")]
 fn linux_open(
     root: &ShareSourceRoot,
     relative: &Path,
+    policy: ShareSourceReadPolicy,
     dev: libc::dev_t,
     open: impl FnOnce() -> std::io::Result<fs::File>,
 ) -> Result<fs::File, Exclusion> {
     match open() {
-        Ok(file) => checked_share_leaf(file, dev),
+        Ok(file) => checked_share_leaf(file, dev, policy),
         Err(e)
             if e.raw_os_error()
                 .is_some_and(|n| can_fallback(n, libc::ENOSYS, libc::EPERM)) =>
         {
-            walk_share(root, relative, dev)
+            walk_share(root, relative, policy, dev)
         }
         Err(e) => Err(share_io(e)),
     }
 }
 
 #[cfg(unix)]
-fn checked_share_leaf(file: fs::File, dev: libc::dev_t) -> Result<fs::File, Exclusion> {
+fn checked_share_leaf(
+    file: fs::File,
+    dev: libc::dev_t,
+    policy: ShareSourceReadPolicy,
+) -> Result<fs::File, Exclusion> {
     let (file, st) = finish_leaf(file).map_err(|e| match e {
         RegularFileError::Validation(_) => Exclusion::SpecialFile,
         _ => Exclusion::PermissionDenied,
     })?;
     same_device(dev, st.st_dev)?;
-    ShareSourceReadPolicy::default().check(st.st_nlink as u64, false)?;
+    policy.check(st.st_nlink as u64, false)?;
     Ok(file)
 }
 
@@ -2549,6 +2592,7 @@ fn mount_id(file: &fs::File) -> Result<u64, Exclusion> {
 fn walk_share(
     root: &ShareSourceRoot,
     relative: &Path,
+    policy: ShareSourceReadPolicy,
     dev: libc::dev_t,
 ) -> Result<fs::File, Exclusion> {
     let mut parent = root.handle.try_clone().map_err(share_io)?;
@@ -2620,7 +2664,7 @@ fn walk_share(
                 parent.as_raw_fd(),
             )
             .map_err(|_| Exclusion::UnsafeRoot)?;
-            return checked_share_leaf(child, dev);
+            return checked_share_leaf(child, dev, policy);
         }
     }
     Err(Exclusion::UnsafeRoot)
@@ -2629,6 +2673,34 @@ fn walk_share(
 mod share_tests {
     use super::*;
     use ShareSourceClassification::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn share_while_editor_holds_writer() {
+        let (_t, root) = fixture();
+        let relative = Path::new("document");
+        let path = root.path.join(relative);
+        fs::write(&path, b"draft").unwrap();
+        let editor = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let class = inspect_share_source_entry(&root, relative);
+        let opened = open_share_source_regular_file(&root, relative);
+        assert_eq!(
+            (class, opened.as_ref().err().copied()),
+            (AllowedRegularFile, None)
+        );
+        let mut reader = opened.unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"draft");
+        drop(editor);
+        fs::OpenOptions::new().write(true).open(&path).unwrap();
+        fs::rename(&path, root.path.join("saved")).unwrap();
+        drop(reader);
+    }
 
     #[test]
     fn mode_matrix() {
@@ -2754,6 +2826,30 @@ mod share_tests {
         ));
     }
     #[test]
+    fn explicit_policy_does_not_change_strict_defaults() {
+        let (_t, root) = fixture();
+        let path = Path::new("original");
+        fs::write(root.path().join(path), b"hello").unwrap();
+        fs::hard_link(root.path().join(path), root.path().join("linked")).unwrap();
+        let policy = ShareSourceReadPolicy::new(false, true);
+        assert!(!policy.reject_multi_hardlinks());
+        assert!(policy.reject_cloud_placeholders());
+        assert_eq!(
+            inspect_share_source_entry_with_policy(&root, path, policy),
+            AllowedRegularFile
+        );
+        let mut file = open_share_source_regular_file_with_policy(&root, path, policy).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(inspect_share_source_entry(&root, path), MultiHardLink);
+        assert_eq!(
+            open_share_source_regular_file(&root, path).unwrap_err(),
+            MultiHardLink
+        );
+    }
+
+    #[test]
     fn share_only_hardlink() {
         let (_t, r) = fixture();
         let p = r.path.join("a");
@@ -2860,14 +2956,17 @@ mod share_tests {
         let dev = share_stat(&r.handle).unwrap().st_dev;
         for code in [libc::ENOSYS, libc::EPERM] {
             let fail = || Err(std::io::Error::from_raw_os_error(code));
-            assert!(linux_open(&r, path, dev, fail).is_ok());
-            assert_eq!(linux_open(&r, path, dev ^ 1, fail).unwrap_err(), UnsafeRoot);
+            assert!(linux_open(&r, path, ShareSourceReadPolicy::STRICT, dev, fail).is_ok());
+            assert_eq!(
+                linux_open(&r, path, ShareSourceReadPolicy::STRICT, dev ^ 1, fail).unwrap_err(),
+                UnsafeRoot
+            );
         }
         for code in [libc::EXDEV, libc::ELOOP, libc::EINVAL, libc::EACCES] {
             assert!(
-                linux_open(&r, path, dev, || Err(std::io::Error::from_raw_os_error(
-                    code
-                )))
+                linux_open(&r, path, ShareSourceReadPolicy::STRICT, dev, || Err(
+                    std::io::Error::from_raw_os_error(code)
+                ))
                 .is_err()
             );
         }

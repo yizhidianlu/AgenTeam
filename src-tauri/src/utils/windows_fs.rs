@@ -1,5 +1,12 @@
 use std::fs;
 
+pub(crate) const WORKSPACE_READ_SHARE: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+};
+
 pub(crate) fn windows_ntstatus_error(
     status: windows_sys::Win32::Foundation::NTSTATUS,
 ) -> std::io::Error {
@@ -111,13 +118,13 @@ pub(crate) fn share_child(
         FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, SYNCHRONIZE,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_TRAVERSE, SYNCHRONIZE,
     };
     const FILE_OPEN_NO_RECALL: u32 = 0x0040_0000;
     open_relative_handle(
         (parent, name),
-        FILE_READ_ATTRIBUTES | SYNCHRONIZE | if data { FILE_READ_DATA } else { 0 },
-        FILE_SHARE_READ,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE | if data { FILE_READ_DATA } else { FILE_TRAVERSE },
+        WORKSPACE_READ_SHARE,
         FILE_OPEN,
         FILE_OPEN_REPARSE_POINT
             | FILE_OPEN_NO_RECALL
