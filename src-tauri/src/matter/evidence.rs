@@ -375,11 +375,12 @@ pub(super) fn capture(
     if uuid::Uuid::parse_str(&row.id).is_ok_and(|id| id.get_version_num() == 8) {
         let raw = authenticated(root, a, true)?;
         token.digest = fingerprint(row, &raw)?;
-        let path = anchor_path(root, &row.id);
+        // The workspace opener canonicalizes root. Keep the validated UUID
+        // relative so a Windows short-name alias cannot mismatch that prefix.
         use std::io::Read;
         let file = crate::workspace_files::path_safety::open_workspace_file_strict(
             root,
-            path.to_str().ok_or("Invalid evidence path")?,
+            &format!("matters/evidence-anchors.v1/{}.sha256", row.id),
             "matter",
         )
         .map_err(|_| "Missing evidence")?;

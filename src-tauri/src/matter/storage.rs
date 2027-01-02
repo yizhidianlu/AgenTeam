@@ -191,6 +191,7 @@ impl State {
                     }
                 }
                 l.reconcile_removed(&snapshot, &history)?;
+                l.defer_writes();
                 Ok(l)
             }) {
                 Ok(l) => Some(l),
@@ -266,6 +267,7 @@ impl State {
         let mut writer = self.journal.take().ok_or("Matter journal needs recovery")?;
         let entry = writer.append(now(), 0, event)?;
         self.journal = Some(writer);
+        // Stage only in-memory deltas. Guard::drop flushes after releasing the primary lock.
         if let Some(ledger) = self.ledger.as_mut() {
             let sync = entry
                 .event

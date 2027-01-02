@@ -509,7 +509,7 @@ pub(crate) struct MatterStore {
 #[cfg(test)]
 thread_local! {
     static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LOCK_IO: std::cell::Cell<[usize;5]> = const { std::cell::Cell::new([0;5]) };
+    static LOCK_IO: std::cell::Cell<[usize;6]> = const { std::cell::Cell::new([0;6]) };
 }
 #[cfg(test)]
 pub(crate) fn io_probe(i: usize) {
@@ -519,22 +519,34 @@ pub(crate) fn io_probe(i: usize) {
         LOCK_IO.set(n);
     }
 }
-struct Guard<'a>(std::sync::MutexGuard<'a, State>);
+struct Guard<'a> {
+    shadow_seq: u64,
+    inner: Option<std::sync::MutexGuard<'a, State>>,
+    store: &'a MatterStore,
+}
 impl std::ops::Deref for Guard<'_> {
     type Target = State;
     fn deref(&self) -> &State {
-        &self.0
+        self.inner.as_deref().expect("live matter guard")
     }
 }
 impl std::ops::DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut State {
-        &mut self.0
+        self.inner.as_deref_mut().expect("live matter guard")
     }
 }
-#[cfg(test)]
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        HELD.set(false)
+        let writer = self
+            .ledger
+            .as_ref()
+            .and_then(|l| l.pending_writer(self.shadow_seq));
+        drop(self.inner.take());
+        #[cfg(test)]
+        HELD.set(false);
+        if let Some(writer) = writer {
+            trace::Ledger::flush(self.store, writer);
+        }
     }
 }
 
@@ -550,7 +562,11 @@ impl MatterStore {
         let guard = self.state.lock().map_err(|_| "Matter store unavailable")?;
         #[cfg(test)]
         HELD.set(true);
-        Ok(Guard(guard))
+        Ok(Guard {
+            shadow_seq: guard.ledger.as_ref().map_or(0, trace::Ledger::sequence),
+            inner: Some(guard),
+            store: self,
+        })
     }
 
     fn create<'a>(

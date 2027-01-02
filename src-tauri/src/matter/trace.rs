@@ -142,13 +142,13 @@ fn excerpt(s: &str) -> String {
         .take(80)
         .collect()
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     seq: u64,
     seen: BTreeSet<String>,
     rows: BTreeMap<String, Matter>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Event {
     seq: u64,
     idempotency_key: String,
@@ -167,10 +167,37 @@ impl Snapshot {
         }
     }
 }
-pub(super) struct Ledger {
+pub(super) struct ShadowWriter {
     dir: PathBuf,
+    journal: DurableRecordJournal<Event>,
+}
+
+impl ShadowWriter {
+    fn persist(&mut self, events: Vec<Event>, checkpoint: Option<&Snapshot>) -> Result<(), String> {
+        #[cfg(test)]
+        io_probe(5);
+        for event in events {
+            self.journal.append(now(), 0, event)?;
+        }
+        if let Some(data) = checkpoint {
+            write_atomic_text(
+                &self.dir.join("snapshot.json"),
+                &serde_json::to_string(data).map_err(err)?,
+            )?;
+            let path = self.dir.join("wal.jsonl");
+            write_atomic_text(&path, "")?;
+            self.journal = DurableRecordJournal::open_strict(path, ID, 1, LIMIT)?.0;
+        }
+        Ok(())
+    }
+}
+
+type Sink = std::sync::Arc<Mutex<ShadowWriter>>;
+pub(super) struct Ledger {
     data: Snapshot,
-    writer: Option<DurableRecordJournal<Event>>,
+    writer: Option<Sink>,
+    deferred: bool,
+    pending: Vec<Event>,
     comparisons: std::collections::VecDeque<(String, Value)>,
 }
 impl Ledger {
@@ -194,9 +221,13 @@ impl Ledger {
             data.apply(entry.event);
         }
         Ok(Self {
-            dir,
             data,
-            writer: Some(writer),
+            writer: Some(std::sync::Arc::new(Mutex::new(ShadowWriter {
+                dir,
+                journal: writer,
+            }))),
+            deferred: false,
+            pending: Vec::new(),
             comparisons: Default::default(),
         })
     }
@@ -216,22 +247,68 @@ impl Ledger {
             idempotency_key: key,
             row,
         };
-        let mut w = self.writer.take().ok_or("Trace journal needs recovery")?;
-        let entry = w.append(now(), 0, event)?;
-        self.writer = Some(w);
-        self.data.apply(entry.event);
-        if entry.seq >= 128 {
-            write_atomic_text(
-                &self.dir.join("snapshot.json"),
-                &serde_json::to_string(&self.data).map_err(err)?,
-            )?;
-            let path = self.dir.join("wal.jsonl");
-            self.writer = None;
-            write_atomic_text(&path, "")?;
-            self.writer = Some(DurableRecordJournal::open_strict(path, ID, 1, LIMIT)?.0);
+        let writer = self.writer.as_ref().ok_or("Trace journal needs recovery")?;
+        self.data.apply(event.clone());
+        if self.deferred {
+            self.pending.push(event);
+            return Ok(());
         }
-        Ok(())
+        // Startup replay and standalone ledgers have no MatterStore guard.
+        let checkpoint = (event.seq.is_multiple_of(128)).then_some(&self.data);
+        writer.lock().map_err(err)?.persist(vec![event], checkpoint)
     }
+
+    pub(super) fn defer_writes(&mut self) {
+        self.deferred = true;
+    }
+
+    pub(super) fn sequence(&self) -> u64 {
+        self.data.seq
+    }
+    pub(super) fn pending_writer(&self, before: u64) -> Option<Sink> {
+        if self.data.seq == before || self.pending.is_empty() {
+            None
+        } else {
+            self.writer.clone()
+        }
+    }
+
+    // Serialize drains before taking the batch. Concurrent guards may finish in
+    // either order, but the queue always reflects primary commit order.
+    pub(super) fn flush(store: &MatterStore, sink: Sink) {
+        let disable = || {
+            if let Ok(mut state) = store.state.lock() {
+                state.shadow_error = true;
+                state.ledger = None;
+            }
+        };
+        let Ok(mut writer) = sink.lock() else {
+            disable();
+            return;
+        };
+        let (events, checkpoint) = {
+            let Ok(mut state) = store.state.lock() else {
+                return;
+            };
+            let Some(ledger) = state.ledger.as_mut() else {
+                return;
+            };
+            let events = std::mem::take(&mut ledger.pending);
+            if events.is_empty() {
+                return;
+            }
+            let checkpoint = events
+                .iter()
+                .any(|e| e.seq.is_multiple_of(128))
+                .then(|| ledger.data.clone());
+            (events, checkpoint)
+        };
+        // Fence a failed append before allowing another drain.
+        if writer.persist(events, checkpoint.as_ref()).is_err() {
+            disable();
+        }
+    }
+
     pub fn observe(&mut self, r: &MatterRecord) -> Result<(), String> {
         self.sync(r, false)
     }

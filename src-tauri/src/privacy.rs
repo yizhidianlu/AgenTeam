@@ -36,10 +36,34 @@ pub(crate) fn vault_status() -> (bool, bool, u64) {
     (protected, locked, CREDENTIAL_HITS.load(Ordering::Relaxed).saturating_add(VERIFIED_NUMBER_HITS.load(Ordering::Relaxed)))
 }
 
+// Bare alphabetic words are never keys without a declaration. Require a
+// high-diversity value and mixed character classes for whitespace syntax.
+static DECLARED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r"(?i)(?:\b(?:secret|token|password|passwd|api[_-]?key|access[_-]?token)\b|密码|密钥|凭据)(?:\s+(?:(?:is|was)\s+)?|\s*(?:为|是|[:：=])\s*)((?-i:[A-Za-z0-9_+/-]{16,}))"
+).unwrap());
+
+fn declared_key(value: &str) -> bool {
+    let upper = value.bytes().filter(u8::is_ascii_uppercase).count();
+    let lower = value.bytes().filter(u8::is_ascii_lowercase).count();
+    let mixed = (upper > 0 && lower > 0)
+        || (upper + lower > 0 && value.bytes().any(|b| b.is_ascii_digit()));
+    if !mixed { return false; }
+    let mut counts = [0u32; 128];
+    for b in value.bytes() { counts[b as usize] += 1; }
+    let len = value.len() as f64;
+    counts.iter().filter(|&&n| n > 0).count() as f64 / len >= 0.70 && entropy(&counts, len) >= 3.5
+}
+
 pub(crate) fn hard(input: &str) -> String {
     use std::sync::atomic::Ordering;
 
-    let clean = HARD.replace_all(input, |_: &regex::Captures<'_>| {
+    let declared = DECLARED.replace_all(input, |c: &regex::Captures<'_>| {
+        if declared_key(&c[1]) {
+            CREDENTIAL_HITS.fetch_add(1, Ordering::Relaxed);
+            "[凭据]".to_owned()
+        } else { c[0].to_owned() }
+    });
+    let clean = HARD.replace_all(&declared, |_: &regex::Captures<'_>| {
         CREDENTIAL_HITS.fetch_add(1,Ordering::Relaxed);
         "[凭据]"
     });
@@ -148,6 +172,17 @@ static KEY: LazyLock<Regex> = LazyLock::new(|| {
 ).unwrap()
 });
 
+fn entropy(counts: &[u32], len: f64) -> f64 {
+    counts
+        .iter()
+        .filter(|&&n| n > 0)
+        .map(|&n| {
+            let p = n as f64 / len;
+            -p * p.log2()
+        })
+        .sum::<f64>()
+}
+
 fn bare_key(word: &str) -> bool {
     let mut counts = [0u32; 128];
     let mut last = None;
@@ -162,17 +197,9 @@ fn bare_key(word: &str) -> bool {
         return false;
     }
     let len = counts.iter().sum::<u32>() as f64;
-    let entropy = counts
-        .iter()
-        .filter(|&&n| n > 0)
-        .map(|&n| {
-            let p = n as f64 / len;
-            -p * p.log2()
-        })
-        .sum::<f64>();
+    let entropy = entropy(&counts, len);
     (word.bytes().all(|b| b.is_ascii_hexdigit()) && entropy >= 2.5)
-        || (entropy >= 3.0 && changes as f64 / len >= 0.2)
-        || (len >= 20. && entropy >= 3.7)
+        || (changes >= 4 && entropy >= 3.0 && changes as f64 / len >= 0.2)
 }
 
 fn scrub_keys(text: &str) -> String {
@@ -271,7 +298,8 @@ pub(crate) fn safe_bytes(bytes: &[u8]) -> bool {
         let text = if bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
             std::borrow::Cow::Owned(raw.replace('\0',""))
         } else { raw };
-        if HARD.is_match(&text) || FIELDS.is_match(&text)
+        if DECLARED.captures_iter(&text).any(|c| declared_key(&c[1]))
+            || HARD.is_match(&text) || FIELDS.is_match(&text)
             || NUMBERS.find_iter(&text).any(|m| valid_number(m.as_str())) { return false; }
         let mut start = 0;
         for m in URL.find_iter(&text) {

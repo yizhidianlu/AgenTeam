@@ -2196,7 +2196,7 @@ fn w1a_clamp() {
 #[test]
 fn w1a_lock_io() {
     let (d, s) = fixture();
-    LOCK_IO.set([0; 5]);
+    LOCK_IO.set([0; 6]);
     let v = s.execute("create", create(), None).unwrap();
     let id = &v["id"];
     let p = d.path().join("report.txt");
@@ -2209,7 +2209,7 @@ fn w1a_lock_io() {
     s.execute("list", json!({"includeArchived":true}), None)
         .unwrap();
     s.execute("get", json!({"id":id}), None).unwrap();
-    assert_eq!(LOCK_IO.get(), [0; 5]);
+    assert_eq!(LOCK_IO.get(), [0; 6]);
 }
 
 #[test]
@@ -2612,4 +2612,110 @@ fn w1r2_unix_replaced_file() {
     fs::copy(&path, &other).unwrap();
     fs::rename(&other, &path).unwrap();
     assert!(artifact::validate(&held).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn w1r3_alias() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let d = tempfile::Builder::new()
+        .prefix("LongMatterEvidenceRoot")
+        .tempdir()
+        .unwrap();
+    assert!(d.path().starts_with(std::env::temp_dir()));
+    let long: Vec<_> = d.path().as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 32768];
+    let n =
+        unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(n < buf.len());
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    let root = if n > 0 && short != d.path() {
+        short
+    } else {
+        d.path().with_file_name(
+            d.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+        )
+    };
+    assert_ne!(root, d.path());
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        d.path().canonicalize().unwrap()
+    );
+    fs::create_dir(root.join("sessions")).unwrap();
+    fs::write(
+        root.join("sessions/s.jsonl"),
+        r#"{"id":"u","role":"user","turnId":"t","content":"write a report"}"#,
+    )
+    .unwrap();
+    let s = MatterStore::open(&root).unwrap();
+    let v = s.execute("create", create(), None).unwrap();
+    let p = root.join("report.md");
+    fs::write(&p, "data").unwrap();
+    s.execute("add-deliverable",json!({"id":v["id"],"expectedRevision":1,"deliverable":{"id":"d","kind":"local_file","label":"file","pathOrUrl":p,"required":true,"version":1}}),None).unwrap();
+    let got = s.execute("get", json!({"id":v["id"]}), None).unwrap();
+    assert_eq!(got["deliverables"][0]["pathOrUrl"], json!(p));
+}
+
+#[test]
+fn w1r3_business_words() {
+    use std::io::{Cursor, Write};
+    for word in [
+        "iPhone15ProMaxLaunchEvent",
+        "QuarterlyReport2026FinalVersion",
+        "Q4RevenueProjectionsForEnterpriseCustomers",
+        "report2026finalversion",
+    ] {
+        assert_eq!(clean(word), word);
+        let (_d, s) = fixture();
+        let mut c = create();
+        c["title"] = json!(word);
+        assert_eq!(s.execute("create", c, None).unwrap()["title"], word);
+        let b = word
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(crate::privacy::safe_bytes(&b));
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&b).unwrap();
+        assert!(crate::privacy::safe_bytes(
+            &zip.finish().unwrap().into_inner()
+        ));
+        let url = format!("https://example.com/?report={word}");
+        assert_eq!(crate::privacy::locator(&url), url);
+    }
+}
+
+#[test]
+fn w1r3_declared() {
+    for phrase in [
+        "secret AbCdEfGhIjKlMnOpQrStUvWx",
+        "token is QwErTyUiOpAsDfGhJkLzXcVb",
+        "密钥为 AbCdEfGhIjKlMnOpQrStUvWx",
+    ] {
+        for output in [
+            clean(phrase),
+            crate::privacy::project(phrase),
+            crate::privacy::locator(phrase),
+        ] {
+            assert!(!output.contains(phrase.split_whitespace().last().unwrap()));
+        }
+        assert!(!crate::privacy::safe_bytes(phrase.as_bytes()));
+    }
+    for phrase in [
+        "Quarterly Report 2026",
+        "Password Policy Overview",
+        "Token Bucket Algorithm",
+    ] {
+        assert_eq!(clean(phrase), phrase);
+    }
 }

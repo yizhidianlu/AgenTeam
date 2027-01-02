@@ -526,3 +526,45 @@ fn w1a_shadow_append_failure_is_not_a_primary_failure() {
     assert!(state.shadow_error && state.ledger.is_none());
     assert_eq!(state.get("m0").unwrap().revision, 1);
 }
+
+#[test]
+fn w1r3_shadow_io() {
+    let d = tempfile::tempdir().unwrap();
+    let store = open(d.path(), "shadow").unwrap();
+    LOCK_IO.set([0; 6]);
+    store.lock().unwrap().save(&row(0)).unwrap();
+    assert!(
+        fs::metadata(d.path().join("matters-v2/wal.jsonl"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    assert_eq!(LOCK_IO.get(), [0; 6]);
+}
+
+#[test]
+fn w1r3_shadow_order_and_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let store = open(d.path(), "shadow").unwrap();
+    LOCK_IO.set([0; 6]);
+    {
+        let mut state = store.lock().unwrap();
+        state
+            .commit((0..130).map(|i| Change::Save(Box::new(row(i)))).collect())
+            .unwrap();
+        state
+            .commit(vec![Change::Suppress("m1".into(), "s".into(), "t1".into())])
+            .unwrap();
+    }
+    let replay = Ledger::open(d.path()).unwrap();
+    assert_eq!(replay.data.rows.len(), 130);
+    assert!(replay.data.rows["m1"].suppressed);
+    assert_eq!(LOCK_IO.get(), [0; 6]);
+    let path = d.path().join("matters-v2/wal.jsonl");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    store.lock().unwrap().save(&row(131)).unwrap();
+    let state = store.lock().unwrap();
+    assert!(state.shadow_error && state.ledger.is_none());
+    assert_eq!(state.get("m131").unwrap().revision, 1);
+}
