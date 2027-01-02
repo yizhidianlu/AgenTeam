@@ -1,0 +1,203 @@
+[
+  {
+    "id": "grid",
+    "layer": "ipc",
+    "initial": {},
+    "input": {
+      "sasHex": "01e4af98765432100123456789abcdef"
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "rows": [
+          "00000001",
+          "11100100",
+          "10101111",
+          "10011000",
+          "01110110",
+          "01010100",
+          "00110010",
+          "00010000",
+          "00000001",
+          "00100011",
+          "01000101",
+          "01100111",
+          "10001001",
+          "10101011",
+          "11001101",
+          "11101111"
+        ],
+        "gray": [
+          0,
+          0,
+          0,
+          85,
+          255,
+          170,
+          85,
+          0,
+          170
+        ]
+      },
+      "final": {
+        "fullBits": 128
+      }
+    }
+  },
+  {
+    "id": "uppercase",
+    "layer": "ipc",
+    "initial": {},
+    "input": {
+      "sasHex": "01E4AF98765432100123456789ABCDEF"
+    },
+    "expected": {
+      "status": null,
+      "code": "BAD_INPUT",
+      "output": {},
+      "final": {
+        "render": false
+      }
+    }
+  },
+  {
+    "id": "callback",
+    "layer": "http",
+    "initial": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "state": "pending"
+    },
+    "input": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "success": true,
+      "assertion_sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {},
+      "final": {
+        "state": "verified"
+      }
+    }
+  },
+  {
+    "id": "foreign",
+    "layer": "http",
+    "initial": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "state": "pending"
+    },
+    "input": {
+      "session_id": "other",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "success": true,
+      "assertion_sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+    },
+    "expected": {
+      "status": 403,
+      "code": "AUTH",
+      "output": {},
+      "final": {
+        "issued": false
+      }
+    }
+  },
+  {
+    "id": "duplicate",
+    "layer": "http",
+    "initial": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "state": "verified"
+    },
+    "input": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "success": true,
+      "assertion_sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+    },
+    "expected": {
+      "status": 409,
+      "code": "STALE",
+      "output": {},
+      "final": {
+        "state": "verified"
+      }
+    }
+  },
+  {
+    "id": "verified",
+    "layer": "http",
+    "initial": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "state": "verified",
+      "assertion_sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+    },
+    "input": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "reauth_assertion": "A"
+    },
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": {
+        "step_up_token": "test"
+      },
+      "final": {
+        "state": "spent"
+      }
+    }
+  },
+  {
+    "id": "spent",
+    "layer": "http",
+    "initial": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "state": "spent",
+      "assertion_sha256": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+    },
+    "input": {
+      "session_id": "S",
+      "action_scope": "reset",
+      "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "challenge_id": "C",
+      "reauth_assertion": "A"
+    },
+    "expected": {
+      "status": 409,
+      "code": "STALE",
+      "output": {
+        "step_up_token": null
+      },
+      "final": {
+        "state": "spent"
+      }
+    }
+  }
+]

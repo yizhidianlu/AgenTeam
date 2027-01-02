@@ -2,6 +2,7 @@
 // Main entry point with sidecar lifecycle management
 
 mod agent_network;
+mod device_link;
 pub mod app_dirs;
 pub mod app_route;
 pub mod attachment_protocol;
@@ -778,6 +779,8 @@ pub fn run() {
             grok_auth::cmd_grok_logout,
             reach_proxy::cmd_reach_catalog,
             reach_proxy::cmd_reach_toggle,
+            device_link::commands::device_link_call,
+            device_link::commands::preview_claim_image,
             hub_account::cmd_hub_account_status,
             hub_account::cmd_hub_send_code,
             hub_account::cmd_hub_verify_code,
@@ -1267,6 +1270,7 @@ pub fn run() {
         ]))
         .setup(move |app| {
             lock_watchdog::start(app.handle());
+            device_link::commands::install(app);
             egress_shell::monitor(app.handle().clone(), restriction_access, boot_restriction);
             // Initialize logging before acquire_lock() and cleanup_stale_sidecars()
             // because those paths need a logger backend for log::warn!/info! calls.

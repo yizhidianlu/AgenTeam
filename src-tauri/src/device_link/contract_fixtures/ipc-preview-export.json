@@ -1,0 +1,125 @@
+[
+  {
+    "id": "open",
+    "layer": "ipc",
+    "initial": {
+      "width": 1,
+      "height": 1
+    },
+    "input": {
+      "op": "preview_open_image",
+      "deviceId": "A",
+      "shareId": "S",
+      "relPath": "a.png",
+      "accountGeneration": 7
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "previewId": "P",
+        "payload": {
+          "width": 1,
+          "height": 1,
+          "oneTimeClaimToken": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        }
+      },
+      "final": {
+        "claimable": true
+      }
+    }
+  },
+  {
+    "id": "claim",
+    "layer": "ipc",
+    "initial": {
+      "generation": 7,
+      "used": false,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    },
+    "input": {
+      "op": "preview_claim_image",
+      "accountGeneration": 7,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "channel": "main"
+    },
+    "expected": {
+      "status": null,
+      "code": "OK",
+      "output": {
+        "chunks": [
+          {
+            "previewId": "P",
+            "index": 0,
+            "rgba": [
+              0,
+              0,
+              0,
+              255
+            ],
+            "last": true
+          }
+        ]
+      },
+      "final": {
+        "claimable": false
+      }
+    }
+  },
+  {
+    "id": "repeat",
+    "layer": "ipc",
+    "initial": {
+      "generation": 7,
+      "used": true,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    },
+    "input": {
+      "op": "preview_claim_image",
+      "accountGeneration": 7,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "channel": "main"
+    },
+    "expected": {
+      "status": null,
+      "code": "NOT_FOUND",
+      "output": {
+        "chunks": []
+      },
+      "final": {
+        "claimable": false
+      }
+    }
+  },
+  {
+    "id": "switch",
+    "layer": "ipc",
+    "initial": {
+      "generation": 8,
+      "used": true,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    },
+    "input": {
+      "op": "preview_claim_image",
+      "accountGeneration": 7,
+      "previewId": "P",
+      "token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "channel": "main"
+    },
+    "expected": {
+      "status": null,
+      "code": "ACCOUNT_GEN_STALE",
+      "output": {
+        "chunks": []
+      },
+      "final": {
+        "claimable": false
+      }
+    }
+  }
+]

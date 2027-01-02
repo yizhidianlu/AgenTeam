@@ -1,0 +1,87 @@
+[
+  {
+    "id": "past60",
+    "layer": "http",
+    "initial": {
+      "deadline_ms": 60000,
+      "tickets_used": 2,
+      "endpoint_expiry_ms": 59000
+    },
+    "input": [
+      {
+        "ms": 50000,
+        "op": "ready-check"
+      },
+      {
+        "ms": 50001,
+        "op": "lease",
+        "roles": [
+          "sender",
+          "receiver"
+        ]
+      },
+      {
+        "ms": 55000,
+        "op": "lease",
+        "roles": [
+          "relay"
+        ]
+      },
+      {
+        "ms": 60000,
+        "op": "lease",
+        "roles": [
+          "relay"
+        ]
+      }
+    ],
+    "expected": {
+      "status": 200,
+      "code": "OK",
+      "output": [
+        {
+          "state": "active",
+          "transfer_deadline_ms": 1850000,
+          "effective_lease_until": 59000
+        },
+        {
+          "state": "active",
+          "transfer_deadline_ms": 1850000,
+          "effective_lease_until": 79001
+        },
+        {
+          "state": "active",
+          "transfer_deadline_ms": 1850000,
+          "effective_lease_until": 79001
+        },
+        {
+          "state": "active",
+          "transfer_deadline_ms": 1850000,
+          "effective_lease_until": 79001
+        }
+      ],
+      "final": {
+        "ms": 60001,
+        "streaming": true
+      }
+    }
+  },
+  {
+    "id": "one-ticket",
+    "layer": "http",
+    "initial": {
+      "tickets_used": 1
+    },
+    "input": [
+      "ready-check"
+    ],
+    "expected": {
+      "status": 409,
+      "code": "NOT_READY",
+      "output": {},
+      "final": {
+        "streaming": false
+      }
+    }
+  }
+]

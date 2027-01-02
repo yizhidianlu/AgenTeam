@@ -1,0 +1,248 @@
+[
+  {
+    "id": "late",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "expired_settled",
+      "cap": 10,
+      "settlement_source": "reaper_timeout",
+      "activated_at": null,
+      "relay_stopped_at": null,
+      "charged_bytes": 0,
+      "cap_fallback": false,
+      "reported_bytes": null,
+      "stop_reason": null
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 0,
+      "outcome": "abort",
+      "stopped": true
+    },
+    "expected": {
+      "status": 410,
+      "code": "ALREADY_REAPED",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "expired_settled",
+        "cap": 10,
+        "settlement_source": "reaper_timeout",
+        "activated_at": null,
+        "relay_stopped_at": null,
+        "charged_bytes": 0,
+        "cap_fallback": false,
+        "reported_bytes": null,
+        "stop_reason": null
+      }
+    }
+  },
+  {
+    "id": "zero",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "expired_settled",
+      "cap": 10,
+      "settlement_source": "relay_report",
+      "activated_at": null,
+      "relay_stopped_at": 12,
+      "charged_bytes": 0,
+      "cap_fallback": false,
+      "reported_bytes": 0,
+      "stop_reason": "abort"
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 0,
+      "outcome": "abort",
+      "stopped": true
+    },
+    "expected": {
+      "status": 200,
+      "code": "idempotent_replay",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "expired_settled",
+        "cap": 10,
+        "settlement_source": "relay_report",
+        "activated_at": null,
+        "relay_stopped_at": 12,
+        "charged_bytes": 0,
+        "cap_fallback": false,
+        "reported_bytes": 0,
+        "stop_reason": "abort"
+      }
+    }
+  },
+  {
+    "id": "amount",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "expired_settled",
+      "cap": 10,
+      "settlement_source": "relay_report",
+      "activated_at": null,
+      "relay_stopped_at": 12,
+      "charged_bytes": 0,
+      "cap_fallback": false,
+      "reported_bytes": 0,
+      "stop_reason": "abort"
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 1,
+      "outcome": "abort",
+      "stopped": true
+    },
+    "expected": {
+      "status": 409,
+      "code": "SETTLEMENT_MISMATCH",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "expired_settled",
+        "cap": 10,
+        "settlement_source": "relay_report",
+        "activated_at": null,
+        "relay_stopped_at": 12,
+        "charged_bytes": 0,
+        "cap_fallback": false,
+        "reported_bytes": 0,
+        "stop_reason": "abort"
+      }
+    }
+  },
+  {
+    "id": "reason",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "expired_settled",
+      "cap": 10,
+      "settlement_source": "relay_report",
+      "activated_at": null,
+      "relay_stopped_at": 12,
+      "charged_bytes": 0,
+      "cap_fallback": false,
+      "reported_bytes": 0,
+      "stop_reason": "abort"
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 0,
+      "outcome": "done",
+      "stopped": true
+    },
+    "expected": {
+      "status": 409,
+      "code": "SETTLEMENT_MISMATCH",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "expired_settled",
+        "cap": 10,
+        "settlement_source": "relay_report",
+        "activated_at": null,
+        "relay_stopped_at": 12,
+        "charged_bytes": 0,
+        "cap_fallback": false,
+        "reported_bytes": 0,
+        "stop_reason": "abort"
+      }
+    }
+  },
+  {
+    "id": "invalid",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "reserved",
+      "cap": 10,
+      "settlement_source": null,
+      "activated_at": null,
+      "relay_stopped_at": null,
+      "charged_bytes": null,
+      "cap_fallback": false,
+      "reported_bytes": null,
+      "stop_reason": null
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 1,
+      "outcome": "abort",
+      "stopped": true
+    },
+    "expected": {
+      "status": 409,
+      "code": "INVALID_SETTLEMENT_BYTES",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "reserved",
+        "cap": 10,
+        "settlement_source": null,
+        "activated_at": null,
+        "relay_stopped_at": null,
+        "charged_bytes": null,
+        "cap_fallback": false,
+        "reported_bytes": null,
+        "stop_reason": null
+      }
+    }
+  },
+  {
+    "id": "cancelled",
+    "layer": "http",
+    "initial": {
+      "transfer_id": "T",
+      "status": "aborted_settled",
+      "cap": 10,
+      "settlement_source": "client_abort",
+      "activated_at": null,
+      "relay_stopped_at": null,
+      "charged_bytes": 0,
+      "cap_fallback": false,
+      "reported_bytes": null,
+      "stop_reason": null
+    },
+    "input": {
+      "transfer_id": "T",
+      "bytes": 0,
+      "outcome": "abort",
+      "stopped": true
+    },
+    "expected": {
+      "status": 410,
+      "code": "CLOSED",
+      "output": {
+        "releases": 0
+      },
+      "final": {
+        "transfer_id": "T",
+        "status": "aborted_settled",
+        "cap": 10,
+        "settlement_source": "client_abort",
+        "activated_at": null,
+        "relay_stopped_at": null,
+        "charged_bytes": 0,
+        "cap_fallback": false,
+        "reported_bytes": null,
+        "stop_reason": null
+      }
+    }
+  }
+]
