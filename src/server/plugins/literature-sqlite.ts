@@ -107,6 +107,10 @@ export class LiteratureSqliteStore {
         value TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS literature_scope (
+        job_id TEXT PRIMARY KEY REFERENCES literature_jobs(job_id) ON DELETE CASCADE,
+        root TEXT NOT NULL, subpath TEXT NOT NULL, school TEXT
+      );
       CREATE TABLE IF NOT EXISTS literature_jobs (
         job_id TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
@@ -458,6 +462,8 @@ export class LiteratureSqliteStore {
           job.updatedAt,
         );
 
+        if (job.workspaceRoot) db.prepare('INSERT OR REPLACE INTO literature_scope VALUES (?, ?, ?, ?)')
+          .run(job.jobId, job.workspaceRoot, job.subpath ?? '', job.schoolId ?? null);
         db.prepare('DELETE FROM literature_job_items WHERE job_id = ?').run(job.jobId);
         const insertItem = db.prepare(
           `INSERT INTO literature_job_items (
@@ -517,9 +523,9 @@ export class LiteratureSqliteStore {
     return this.withDb((db) => {
       const jobRows = db
         .prepare(
-          `SELECT job_id, kind, origin, workspace_dir, papers_dir, session_id,
+          `SELECT job_id, kind, origin, workspace_dir, papers_dir, session_id, root, subpath, school,
                   status, requires_confirmation, created_at, updated_at
-           FROM literature_jobs
+           FROM literature_jobs LEFT JOIN literature_scope USING(job_id)
            ORDER BY created_at DESC
            LIMIT ?`,
         )
@@ -527,6 +533,7 @@ export class LiteratureSqliteStore {
         job_id: string;
         kind: LiteratureJobRecord['kind'];
         origin: LiteratureJobRecord['origin'];
+        root: string | null; subpath: string; school: string | null;
         workspace_dir: string;
         papers_dir: string;
         session_id: string | null;
@@ -615,6 +622,7 @@ export class LiteratureSqliteStore {
           jobId: jr.job_id,
           kind: jr.kind,
           origin: jr.origin,
+          workspaceRoot: jr.root ?? jr.workspace_dir, subpath: jr.subpath ?? "", schoolId: jr.school ?? undefined, batchId: jr.job_id,
           workspaceDir: jr.workspace_dir,
           papersDir: jr.papers_dir,
           ...(jr.session_id ? { sessionId: jr.session_id } : {}),

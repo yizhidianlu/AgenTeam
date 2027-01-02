@@ -122,7 +122,10 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
             best_oa_location: { pdf_url: 'https://example.org/pdfs/oa-valid-1.pdf' },
           }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
-        if (url === 'https://example.org/pdfs/oa-valid-1.pdf') {
+        if (url === 'https://example.org/pdfs/oa-valid-1.pdf') return new Response('', {status:404});
+        if (url.includes('api.unpaywall.org') && decodeURIComponent(url).includes('oa.valid.1'))
+          return Response.json({oa_locations:[{url_for_pdf:'https://example.org/fallback.pdf'}]});
+        if (url === 'https://example.org/fallback.pdf') {
           return new Response(new Uint8Array(validOaPdf), {
             status: 200,
             headers: { 'Content-Type': 'application/pdf' },
@@ -191,6 +194,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
         },
       };
 
+      writeLiteratureConfig({email:'reader@university.edu'},userDir);
       const created = await callRoute('POST', '/api/plugins/literature/jobs', deps, {
         kind: 'batch',
         origin: 'user_specified',
@@ -234,7 +238,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
 
       const paywallItem = settled.job.items.find((i) => i.itemId === 'paywall-4')!;
       expect(paywallItem.status).toBe('login_needed');
-      expect(paywallItem.failureCode).toBe('institution_login_needed');
+      expect(paywallItem.failureCode).toBe('institution_manual_required');
 
       // Verify ledger persisted on disk and via GET /ledger (and mismatch is NOT in ledger)
       const papersDir = resolvePapersDir(workspaceDir);
@@ -507,7 +511,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
       const sB = await waitForJobSettled((cB.json.job as LiteratureJobRecord).jobId, depsInst);
       expect(sB.job.status).toBe('waiting_user');
       expect(sB.job.items[0].status).toBe('login_needed');
-      expect(sB.job.items[0].failureCode).toBe('institution_login_needed');
+      expect(sB.job.items[0].failureCode).toBe('institution_manual_required');
 
       // C. Configured institution + cookie artifacts + bare 403 still require browser verification
       const depsLogged: LiteratureRouteDeps = {
@@ -525,7 +529,7 @@ describe('ISS-042 PR-C-backend: Production LiteratureItemExecutor & skip-login E
       const sC = await waitForJobSettled((cC.json.job as LiteratureJobRecord).jobId, depsLogged);
       expect(sC.job.status).toBe('waiting_user');
       expect(sC.job.items[0].status).toBe('login_needed');
-      expect(sC.job.items[0].failureCode).toBe('institution_login_needed');
+      expect(sC.job.items[0].failureCode).toBe('institution_manual_required');
     } finally {
       rmSync(userDirZero, { recursive: true, force: true });
       rmSync(userDirInst, { recursive: true, force: true });
@@ -761,16 +765,33 @@ describe('W2 institutional capture', () => {
       await manager.shutdown();
       rmSync(userDir, { recursive: true, force: true });
     });
-    return { manager, page, userDir, negative, run, cookies, deps, profile: () => profile };
+    const capture = (persistence: 'shared'|'ephemeral' = 'shared') => manager.captureInstitutionPdf({
+      schoolId:'Campus',persistence,batchSessionId:'test',url,stagingDir:userDir,expected:{doi},requiresHumanClick:true,timeoutMs:500,
+    });
+    return { manager, page, userDir, negative, run, capture, cookies, deps, profile: () => profile };
   }
 
-  it.each(['shared', 'ephemeral'] as const)('archives a campus PDF with %s scope', async mode => {
+  it.each([
+    [403,'Cloudflare Turnstile','challenge_required','open_browser_verify'],
+    [404,'missing','link_unavailable','claim_local_pdf'],
+    [504,'timeout','capture_timeout','claim_local_pdf'],
+    [403,'Sign in via your institution','institution_manual_required','open_school_portal'],
+  ] as const)('227 manual %s %s',async (status,body,failureCode,recommendedAction) => {
+    const fx = fixture();
+    fx.deps.fetchImpl = async () => new Response(body,{status});
+    expect(await fx.run()).toMatchObject({phase:'waiting_user',failureCode,recommendedAction});
+    expect(fx.page.goto).not.toHaveBeenCalled();
+  });
+  it('227 manual avoids campus navigation', async () => {
+    const fx = fixture('Cloudflare');
+    await fx.run();
+    expect(fx.page.goto).not.toHaveBeenCalled();
+  });
+
+  it.each(['shared', 'ephemeral'] as const)('isolates manual capture with %s scope', async mode => {
     const fx = fixture('', makeSyntheticPdf({ text: doi }));
-    if (mode === 'ephemeral') writeLiteratureConfig({ institution: { schoolName: 'Campus', sessionPersistence: mode } }, fx.userDir);
-    const item = await fx.run();
-    expect(item.status).toBe('completed');
-    expect(existsSync(item.localPdfPath!)).toBe(true);
-    expect(readFileSync(resolveLedgerIndexPath(resolvePapersDir(fx.userDir)), 'utf8')).toContain('institution_access');
+    expect((await fx.capture(mode)).buffer).toBeTruthy();
+    await fx.manager.closeBatch('test');
     expect(fx.profile()).toContain(mode === 'shared' ? 'profiles' : 'ephemeral-profiles');
     await vi.waitFor(() => expect(existsSync(fx.profile())).toBe(mode === 'shared'));
     expect(fx.page.close).toHaveBeenCalled();
@@ -779,7 +800,7 @@ describe('W2 institutional capture', () => {
 
   it.each(['Cloudflare Turnstile', 'SSO login'])('stops at %s', async body => {
     const fx = fixture(body);
-    expect(await fx.run()).toMatchObject({ status: 'login_needed', accessState: body.startsWith('Cloud') ? 'CHALLENGE_REQUIRED' : 'AUTH_REQUIRED' });
+    expect(await fx.capture()).toMatchObject({ accessState: body.startsWith('Cloud') ? 'CHALLENGE_REQUIRED' : 'AUTH_REQUIRED' });
     expect(fx.page.goto).toHaveBeenCalledTimes(1);
     expect(fx.negative).not.toHaveBeenCalled();
   });
@@ -805,7 +826,7 @@ describe('W2 institutional capture', () => {
       busy--;
       return goto();
     });
-    await Promise.all([fx.run(), fx.run()]);
+    await Promise.all([fx.capture(), fx.capture()]);
     expect(peak).toBe(1);
     expect(fx.page.goto).toHaveBeenCalledTimes(2);
   });
@@ -825,13 +846,13 @@ describe('W2 institutional capture', () => {
     expect((await confirm()).status).toBe(409);
     expect(resume).not.toHaveBeenCalled();
     expect((await confirm()).status).toBe(200);
-    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume).not.toHaveBeenCalled();
   });
 
-  it('only caches explicit denial for a verified session', async () => {
+  it('manual capture reports explicit denial without automatic access', async () => {
     const fx = fixture('Signed in as reader. Your institution is not subscribed.');
-    expect(await fx.run()).toMatchObject({ status: 'failed', accessState: 'NOT_ENTITLED' });
-    expect(fx.negative).toHaveBeenCalledWith(expect.objectContaining({ accessState: 'NOT_ENTITLED', authEpoch: expect.any(Number) }));
+    expect(await fx.capture()).toMatchObject({accessState: 'NOT_ENTITLED' });
+    expect(fx.negative).not.toHaveBeenCalled();
   });
 
   it('captures an attachment even if navigation aborts and cleans up listeners', async () => {
@@ -857,5 +878,45 @@ describe('W2 institutional capture', () => {
       else expect(res.status).toBe(400);
     }
     expect(launch).toHaveBeenCalledTimes(1);
+  });
+});
+describe('227 manual boundaries', () => {
+  const make = () => {
+    const userDir = mkdtempSync(join(tmpdir(), 'lit-227-'));
+    const workspaceDir = join(userDir, 'sub');
+    mkdirSync(workspaceDir);
+    const jobQueue = new LiteratureJobQueueService({userDir});
+    const post = (items: unknown[], root = userDir) => callRoute('POST','/api/plugins/literature/jobs',{userDir,jobQueue},{kind:'batch',workspaceDir,workspaceRoot:root,items});
+    return {userDir, workspaceDir, post, jobQueue};
+  };
+  it('rejects an unrelated root', async () => {
+    expect((await make().post([{rawQuery:'paper'}],make().workspaceDir)).status).toBe(400);
+  });
+  it.each([{}, {doi:42}, {rawQuery:' '}])('rejects bad item %j', async bad => {
+    const r = await make().post([{rawQuery:'paper'}, bad]);
+    expect([r.status,r.json.index]).toEqual([400,1]);
+  });
+  it('tracks CLI scope', async () => {
+    const f = make();
+    const r = await f.post([{doi:'10.1234/test'}]);
+    expect(r.json.job).toMatchObject({workspaceRoot:f.userDir,subpath:'sub',batchId:expect.any(String)});
+  });
+  it('exposes phase', async () => {
+    expect((await make().post([{rawQuery:'paper'}])).json.job).toMatchObject({phase:'searching'});
+  });
+  it('rejects fake structures', async () => {
+    const {userDir} = make();
+    const sourceFilePath = join(userDir,'fake.pdf');
+    writeFileSync(sourceFilePath,makeSyntheticPdf({text:'10.1234/test'}));
+    expect((await browser.claimLocalDownloadedFile({sourceFilePath,papersDir:userDir,safeStem:'test',expected:{doi:'10.1234/test'}})).ok).toBe(false);
+  });
+  it('never wakes other schools', async () => {
+    const {userDir,workspaceDir} = make();
+    const executor = vi.fn(async () => ({status:'login_needed' as const}));
+    const queue = new LiteratureJobQueueService({userDir, executor});
+    const {job} = await queue.createJob({kind:'single',workspaceDir,items:[{rawQuery:'test'}]});
+    await vi.waitFor(()=>expect(queue.getJob(job.jobId)?.job.status).toBe('waiting_user'));
+    await queue.notifyInstitutionLoginReady();
+    expect(executor).toHaveBeenCalledTimes(1);
   });
 });

@@ -95,8 +95,8 @@ describe('literatureV2 Sidecar API client contract', () => {
       '/api/plugins/literature/ledger?workspace=C%3A%2Fws%2Fpapers',
     );
 
-    await fetchLiteratureJobs();
-    expect(mocks.apiGetJson).toHaveBeenCalledWith('/api/plugins/literature/jobs');
+    await fetchLiteratureJobs('/work');
+    expect(mocks.apiGetJson).toHaveBeenCalledWith('/api/plugins/literature/jobs?workspace=%2Fwork');
 
     await createLiteratureJob({
       kind: 'single',

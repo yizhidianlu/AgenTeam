@@ -612,12 +612,12 @@ export interface ClaimLocalFileResult {
   pdfVerdict?: PdfVerificationResult;
 }
 
-export function claimLocalDownloadedFile(options: {
+export async function claimLocalDownloadedFile(options: {
   sourceFilePath: string;
   papersDir: string;
   safeStem: string;
   expected: ExpectedPaperIdentity;
-}): ClaimLocalFileResult {
+}): Promise<ClaimLocalFileResult> {
   const srcPath = path.resolve(options.sourceFilePath);
   if (!fs.existsSync(srcPath)) {
     return {
@@ -675,6 +675,23 @@ export function claimLocalDownloadedFile(options: {
       reason: `Verified ${cajVerdict.format} container header; copied without modifying original file`,
     };
   }
+
+  // Parse the exact bytes we will archive. Never execute embedded code or load external resources.
+  try {
+    const {getDocument} = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const task = getDocument({data:new Uint8Array(buffer), stopAtErrors:true, useSystemFonts:false});
+    try {
+      const pdf = await task.promise;
+      if (pdf.numPages < 1) throw Error();
+      const page = await pdf.getPage(1);
+      const content = await page.getTextContent();
+      const normalize = (s:string) => s.toLowerCase().replace(/\s+/g,'');
+      const text = normalize(content.items.map(i => 'str' in i ? i.str : '').join(' '));
+      const {doi,title,authors} = options.expected;
+      const matches = [doi,title,...(authors ?? [])].some(value => value && normalize(value).length >= 4 && text.includes(normalize(value)));
+      if (!matches) return {ok:false,failureCode:'content_mismatch',reason:'首页无法核实论文身份，请核对标题、DOI 或作者'};
+    } finally { await task.destroy(); }
+  } catch { return {ok:false,failureCode:'content_mismatch',reason:'PDF 无法解析或没有有效页面'}; }
 
   // Default: PDF tiered verification
   const verdict = verifyPdfContent(buffer, options.expected, {

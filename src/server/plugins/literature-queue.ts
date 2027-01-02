@@ -31,6 +31,7 @@ import {
 import { getAgenTeamUserDir } from '../utils/project-user-config-sync';
 import {
   collectLiteratureSecrets,
+  resolveStableSchoolEntityId,
   readLiteratureConfigInternal,
 } from './literature-config';
 import {
@@ -73,6 +74,7 @@ export interface CreateLiteratureJobItemInput {
   journal?: string;
   publisher?: string;
   landingUrl?: string;
+  url?: string;
   /** Pre-classified ambiguous candidates (if >1, item starts in `disambiguation_needed`). */
   candidates?: LiteratureDisambiguationCandidate[];
   /** Explicit initial lane override (e.g. `login_needed` when known paywall requires school SSO). */
@@ -83,10 +85,43 @@ export interface CreateLiteratureJobItemInput {
   includeSupplements?: boolean;
 }
 
+export class LiteratureInputError extends Error {
+  constructor(message: string, readonly index?: number) { super(message); }
+}
+
+export function resolveJobScope(dir: string, root = dir) {
+  try {
+    if (![dir, root].every(x => typeof x === 'string' && path.isAbsolute(x) && !x.split(/[\\/]/).includes('..'))) throw Error();
+    const workspaceRoot = fs.realpathSync.native(root);
+    const workspaceDir = fs.realpathSync.native(dir);
+    const subpath = path.relative(workspaceRoot, workspaceDir);
+    if (path.isAbsolute(subpath) || subpath.split(path.sep)[0] === '..' || !fs.statSync(workspaceDir).isDirectory()) throw Error();
+    const papers = resolvePapersDir(workspaceDir);
+    try {
+      if (fs.lstatSync(papers).isSymbolicLink()) throw Error();
+    } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
+    return {workspaceRoot, workspaceDir, subpath};
+  } catch { throw new LiteratureInputError('工作目录无效或超出当前工作区'); }
+}
+
+function itemProgress(item: LiteratureJobItem): import('../../shared/literatureV2').LiteratureProgress {
+  switch(item.status) {
+    case 'queued': return {phase:'searching'};
+    case 'downloading': return {phase:'downloading'};
+    case 'completed': case 'skipped': return {phase:'completed'};
+    case 'failed': return {phase:'failed'};
+    case 'login_needed': return {phase:'waiting_user', recommendedAction:
+      item.failureCode === 'challenge_required' ? 'open_browser_verify' :
+      item.failureCode === 'institution_manual_required' || item.failureCode === 'institution_login_needed' ? 'open_school_portal' : 'claim_local_pdf'};
+    default: return {phase:'waiting_user'};
+  }
+}
+
 export interface CreateLiteratureJobInput {
   kind: LiteratureJobKind;
   origin?: 'user_specified' | 'agent_selected';
   workspaceDir: string;
+  workspaceRoot?: string;
   sessionId?: string;
   items: CreateLiteratureJobItemInput[];
   /** For `search` candidate confirmation flows, caller can explicitly approve execution. */
@@ -304,9 +339,15 @@ export class LiteratureJobQueueService {
   }
 
   private cloneJob(job: LiteratureJobRecord): LiteratureJobRecord {
+    const blocked = job.items.find(i => i.status === 'login_needed') ?? job.items.find(i => i.status === 'failed');
     return {
       ...job,
+      phase: job.status === 'running' ? (job.items.some(i => i.status === 'downloading') ? 'downloading' : 'searching')
+        : job.status === 'waiting_user' ? 'waiting_user' : blocked || job.status === 'cancelled' ? 'failed' : 'completed',
+      failureCode: blocked?.failureCode,
+      recommendedAction: blocked && itemProgress(blocked).recommendedAction,
       items: job.items.map((item) => ({
+        ...itemProgress(item),
         ...item,
         ...(item.authors ? { authors: [...item.authors] } : {}),
         ...(item.candidates ? { candidates: item.candidates.map((c) => ({ ...c, authors: [...c.authors] })) } : {}),
@@ -345,7 +386,9 @@ export class LiteratureJobQueueService {
     const nowIso = new Date().toISOString();
     const jobId = `litjob_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const origin = input.origin ?? 'user_specified';
-    const workspaceDir = path.resolve(input.workspaceDir);
+    const {workspaceDir, workspaceRoot, subpath} = resolveJobScope(input.workspaceDir, input.workspaceRoot);
+    const inst = readLiteratureConfigInternal(this.userDir).config.institution;
+    const schoolId = resolveStableSchoolEntityId(inst?.schoolId || inst?.schoolName);
     const papersDir = resolvePapersDir(workspaceDir);
 
     const needsConfirm =
@@ -354,7 +397,18 @@ export class LiteratureJobQueueService {
     const items: LiteratureJobItem[] = [];
     for (let idx = 0; idx < input.items.length; idx += 1) {
       const raw = input.items[idx];
+      const keys = ['rawQuery','doi','arxivId','pmcid','url'] as const;
+      const values = keys.filter(k => raw && Object.hasOwn(raw,k)).map(k => raw[k]);
+      if (!values.length || values.some(v => typeof v !== 'string' || !v.trim())) {
+        throw new LiteratureInputError('第' + (idx+1) + '项缺少有效标识或标识格式错误', idx);
+      }
+      if (raw.authors !== undefined && (!Array.isArray(raw.authors) || raw.authors.some(a => typeof a !== 'string')) ||
+          raw.publisher !== undefined && typeof raw.publisher !== 'string' ||
+          raw.itemId !== undefined && (typeof raw.itemId !== 'string' || !raw.itemId.trim())) {
+        throw new LiteratureInputError('第' + (idx+1) + '项的论文信息格式错误', idx);
+      }
       const itemId = raw.itemId || `item_${idx + 1}`;
+      if (items.some(item => item.itemId === itemId)) throw new LiteratureInputError('论文编号重复',idx);
       const isAmbiguous = Array.isArray(raw.candidates) && raw.candidates.length > 1;
       const initialStatus = isAmbiguous
         ? 'disambiguation_needed'
@@ -362,7 +416,7 @@ export class LiteratureJobQueueService {
 
       items.push({
         itemId,
-        rawQuery: raw.rawQuery,
+        rawQuery: String(values[0]).trim(),
         ...(raw.doi ? { doi: raw.doi } : {}),
         ...(raw.pmid ? { pmid: raw.pmid } : {}),
         ...(raw.pmcid ? { pmcid: raw.pmcid } : {}),
@@ -372,7 +426,7 @@ export class LiteratureJobQueueService {
         ...(raw.year !== undefined ? { year: raw.year } : {}),
         ...(raw.journal ? { journal: raw.journal } : {}),
         ...(raw.publisher ? { publisher: normalizePublisherKey(raw.publisher) } : {}),
-        ...(raw.landingUrl ? { landingUrl: raw.landingUrl } : {}),
+        landingUrl: raw.url ?? raw.landingUrl,
         ...(raw.candidates ? { candidates: raw.candidates } : {}),
         ...(raw.includeSource ?? input.includeSource ? { includeSource: true } : {}),
         ...(raw.includeSupplements ?? input.includeSupplements ? { includeSupplements: true } : {}),
@@ -385,7 +439,7 @@ export class LiteratureJobQueueService {
       jobId,
       kind: input.kind,
       origin,
-      workspaceDir,
+      workspaceDir, workspaceRoot, subpath, schoolId, batchId: jobId,
       papersDir,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       status: computeJobStatus(items, false, needsConfirm),
@@ -565,7 +619,7 @@ export class LiteratureJobQueueService {
         item.failureCode = undefined;
         item.failureMessage = undefined;
         item.updatedAt = nowIso;
-      } else if (includeLogin && item.status === 'login_needed') {
+      } else if (includeLogin && item.status === 'login_needed' && item.failureCode === 'institution_login_needed') {
         item.status = 'queued';
         item.failureCode = undefined;
         item.failureMessage = undefined;
@@ -599,24 +653,17 @@ export class LiteratureJobQueueService {
     };
   }
 
-  /**
-   * Notify all active jobs that an institutional login succeeded for a publisher
-   * (or any publisher) so waiting items automatically continue.
-   */
-  async notifyInstitutionLoginReady(publisher?: string): Promise<string[]> {
-    const resumedJobIds: string[] = [];
-    for (const job of this.jobs.values()) {
-      if (job.status === 'cancelled') continue;
-      const hasWaitingLogin = job.items.some((it) => it.status === 'login_needed');
-      if (!hasWaitingLogin) continue;
-      await this.resumeJob(job.jobId, {
-        publisher,
-        includeLoginNeeded: true,
-        includeRateLimited: false,
-      });
-      resumedJobIds.push(job.jobId);
-    }
-    return resumedJobIds;
+  async notifyInstitutionLoginReady(scope?: {
+    schoolId: string; workspaceRoot: string; sessionId?: string; jobId: string;
+  }): Promise<string[]> {
+    if (!scope) return [];
+    const job = this.jobs.get(scope.jobId);
+    if (!job || job.status === 'cancelled' || job.schoolId !== scope.schoolId ||
+        job.workspaceRoot !== scope.workspaceRoot || job.sessionId !== scope.sessionId ||
+        !job.items.some(i => i.status === 'login_needed')) return [];
+    // Authentication never grants permission to fetch subscribed papers.
+    this.emitUpdate(job);
+    return [job.jobId];
   }
 
   cancelJob(jobId: string): { job: LiteratureJobRecord; counts: LiteratureJobCounts } | null {
@@ -663,6 +710,7 @@ export class LiteratureJobQueueService {
     if (!job || job.status === 'cancelled') return null;
     const item = job.items.find((it) => it.itemId === itemId);
     if (!item) return null;
+    resolveJobScope(job.workspaceDir, job.workspaceRoot);
 
     const safeStem = [
       item.year ? String(item.year).replace(/[^0-9]/g, '').slice(0, 4) : '',
@@ -673,7 +721,7 @@ export class LiteratureJobQueueService {
       .filter(Boolean)
       .join('_');
 
-    const claim = claimLocalDownloadedFile({
+    const claim = await claimLocalDownloadedFile({
       sourceFilePath,
       papersDir: job.papersDir,
       safeStem,
@@ -784,6 +832,7 @@ export class LiteratureJobQueueService {
           const nextItem = job.items.find((it) => it.status === 'queued');
           if (!nextItem) break;
 
+          resolveJobScope(job.workspaceDir, job.workspaceRoot);
           // 1. Local cache hit check (guarantees restart/resume never re-downloads completed papers)
           const cached = await this.ledger.findCachedEntry(job.papersDir, {
             doi: nextItem.doi,

@@ -659,14 +659,14 @@ describe('ISS-042 Wave 1: Literature v2.0 server foundation', () => {
           },
         });
 
-        // School login finishes -> waiting item p3 resumes; p1 and p2 are NOT re-downloaded!
-        await queue2.notifyInstitutionLoginReady('elsevier');
+        // Login alone cannot authorize an institutional download.
+        await queue2.notifyInstitutionLoginReady();
         await queue2.flushPersistence();
 
         const done = queue2.getJob(created.job.jobId)!;
-        expect(done.job.status).toBe('completed');
-        expect(done.counts.completed).toBe(3);
-        expect(executedAfterRestart).toEqual(['10.1016/school-1']);
+        expect(done.job.status).toBe('waiting_user');
+        expect(done.counts.completed).toBe(2);
+        expect(executedAfterRestart).toEqual([]);
 
         // Creating a new job referencing already-cached p1 reuses ledger cache without executing!
         const cachedJob = await queue2.createJob({
@@ -677,7 +677,7 @@ describe('ISS-042 Wave 1: Literature v2.0 server foundation', () => {
         });
         await queue2.processJob(cachedJob.job.jobId);
         expect(queue2.getJob(cachedJob.job.jobId)!.job.items[0].reusedCache).toBe(true);
-        expect(executedAfterRestart).toEqual(['10.1016/school-1']);
+        expect(executedAfterRestart).toEqual([]);
         expect(readdirSync(papersDir).some((f) => f === 'index.json')).toBe(true);
 
         // N1 trigger gate: user_specified starts directly regardless of count; agent_selected > 3 requires confirmation
