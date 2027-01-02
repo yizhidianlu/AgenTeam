@@ -642,10 +642,11 @@ fn open_regular_file_no_follow_platform(
     let mut options = fs::OpenOptions::new();
     options
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    options
+        .custom_flags(LEAF_FLAGS);
+    let file = options
         .open(path)
-        .map_err(|e| RegularFileError::io(format!("Failed to open {label}"), e))
+        .map_err(|e| RegularFileError::io(format!("Failed to open {label}"), e))?;
+    finish_leaf(file).map(|(file, _)| file)
 }
 
 #[cfg(windows)]
@@ -1202,7 +1203,7 @@ fn open_relative_file_no_follow(
                 .expect("workspace parent handle exists")
                 .as_raw_fd(),
             file_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            LEAF_FLAGS,
         )
     };
     if fd < 0 {
@@ -1211,7 +1212,7 @@ fn open_relative_file_no_follow(
             std::io::Error::last_os_error(),
         ));
     }
-    Ok(unsafe { fs::File::from_raw_fd(fd) })
+    finish_leaf(unsafe { fs::File::from_raw_fd(fd) }).map(|(file, _)| file)
 }
 
 #[cfg(unix)]
@@ -2129,6 +2130,737 @@ pub fn sanitize_filename(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareSourceClassification {
+    AllowedRegularFile,
+    SymlinkOrReparse,
+    MultiHardLink,
+    CloudPlaceholder,
+    PermissionDenied,
+    SpecialFile,
+    UnsafeRoot,
+}
+use ShareSourceClassification as Exclusion;
+/// Only root validation constructs this capability. Keep the directory open
+/// for every relative lookup, even if its original name is replaced.
+pub struct ShareSourceRoot {
+    path: PathBuf,
+    handle: fs::File,
+}
+pub fn inspect_share_source_entry(root: &ShareSourceRoot, relative: &Path) -> Exclusion {
+    open_share_source_regular_file(root, relative)
+        .map_or_else(|e| e, |_| Exclusion::AllowedRegularFile)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShareSourceReadPolicy {
+    reject_multi_hardlinks: bool,
+    reject_cloud_placeholders: bool,
+}
+impl Default for ShareSourceReadPolicy {
+    fn default() -> Self {
+        Self {
+            reject_multi_hardlinks: true,
+            reject_cloud_placeholders: true,
+        }
+    }
+}
+impl ShareSourceReadPolicy {
+    fn check(self, links: u64, cloud: bool) -> Result<(), Exclusion> {
+        if self.reject_cloud_placeholders && cloud {
+            return Err(Exclusion::CloudPlaceholder);
+        }
+        if self.reject_multi_hardlinks && links > 1 {
+            return Err(Exclusion::MultiHardLink);
+        }
+        Ok(())
+    }
+}
+
+/// Invalid, redirected and protected roots all map to UnsafeRoot.
+pub fn validate_share_source_root(root: &Path) -> Result<ShareSourceRoot, Exclusion> {
+    validate_share_source_root_with_context(
+        root,
+        &dirs::home_dir().ok_or(Exclusion::UnsafeRoot)?,
+        &crate::app_dirs::agenteam_data_dir().ok_or(Exclusion::UnsafeRoot)?,
+    )
+}
+
+fn validate_share_source_root_with_context(
+    root: &Path,
+    home: &Path,
+    app: &Path,
+) -> Result<ShareSourceRoot, Exclusion> {
+    use crate::commands::{
+        normalize_lexical_security_path as normalize, path_starts_with_identity as under,
+    };
+    if !root.is_absolute()
+        || !home.is_absolute()
+        || !app.is_absolute()
+        || root.components().any(|p| p == Component::ParentDir)
+    {
+        return Err(Exclusion::UnsafeRoot);
+    }
+    let lexical = normalize(root.into());
+    if lexical.file_name().is_none() {
+        return Err(Exclusion::UnsafeRoot);
+    }
+    let meta = fs::symlink_metadata(&lexical).map_err(|_| Exclusion::UnsafeRoot)?;
+    if !meta.is_dir() || metadata_is_link_like(&meta) {
+        return Err(Exclusion::UnsafeRoot);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if windows_exclusion(meta.file_attributes(), 0).is_some() {
+            return Err(Exclusion::UnsafeRoot);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if is_macos_dataless_flags(meta.st_flags()) {
+            return Err(Exclusion::UnsafeRoot);
+        }
+    }
+    let path = fs::canonicalize(root).map_err(|_| Exclusion::UnsafeRoot)?;
+    let real = normalize(path.clone());
+    for p in [&lexical, &real] {
+        if p.file_name().is_none() {
+            return Err(Exclusion::UnsafeRoot);
+        }
+        system_blacklist_check(p.to_str().ok_or(Exclusion::UnsafeRoot)?)
+            .map_err(|_| Exclusion::UnsafeRoot)?;
+    }
+    let protected = [
+        ".agenteam",
+        ".myagents",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".config/op",
+        "AppData/Local",
+        "AppData/Roaming",
+        "Library",
+        "Library/Keychains",
+        "Library/Cookies",
+        "Library/Mail",
+        "Library/Messages",
+        "Library/Safari",
+    ];
+    for p in protected
+        .into_iter()
+        .map(|s| home.join(s))
+        .chain(std::iter::once(app.to_owned()))
+    {
+        for identity in std::iter::once(p.clone()).chain(fs::canonicalize(&p).ok()) {
+            let guard = normalize(identity);
+            if [&lexical, &real]
+                .into_iter()
+                .any(|r| under(r, &guard) || under(&guard, r))
+            {
+                return Err(Exclusion::UnsafeRoot);
+            }
+        }
+    }
+    #[cfg(windows)]
+    let handle = open_windows_root_directory(&path).map_err(|_| Exclusion::UnsafeRoot)?;
+    #[cfg(unix)]
+    let handle = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|_| Exclusion::UnsafeRoot)?
+    };
+    if fs::canonicalize(root).map_err(|_| Exclusion::UnsafeRoot)? != path {
+        return Err(Exclusion::UnsafeRoot);
+    }
+    #[cfg(unix)]
+    verify_opened_workspace_parent(&path, Path::new(""), handle.as_raw_fd())
+        .map_err(|_| Exclusion::UnsafeRoot)?;
+    #[cfg(windows)]
+    verify_windows_workspace_parent(&path, Path::new(""), &handle)
+        .map_err(|_| Exclusion::UnsafeRoot)?;
+    Ok(ShareSourceRoot { path, handle })
+}
+
+pub fn open_share_source_regular_file(
+    root: &ShareSourceRoot,
+    relative: &Path,
+) -> Result<fs::File, Exclusion> {
+    if relative.file_name().is_none()
+        || relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(Exclusion::UnsafeRoot);
+    }
+    share_open(root, relative)
+}
+
+#[cfg(any(windows, test))]
+fn windows_exclusion(attrs: u32, tag: u32) -> Option<Exclusion> {
+    // Reject even pinned Cloud Files reparse points. Never retry following a tag.
+    if attrs & (0x0040_0000 | 0x0004_0000 | 0x1000) != 0
+        || (attrs & 0x400 != 0 && tag & !0xf000 == 0x9000_001a)
+    {
+        Some(Exclusion::CloudPlaceholder)
+    } else if attrs & 0x400 != 0 {
+        Some(Exclusion::SymlinkOrReparse)
+    } else {
+        None
+    }
+}
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_dataless_flags(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
+#[cfg(windows)]
+fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclusion> {
+    use crate::utils::windows_fs::{share_child, share_tag};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    let check = |file: &fs::File, dir: bool| {
+        let info = windows_handle_information(file).map_err(|_| Exclusion::PermissionDenied)?;
+        let attrs = info.dwFileAttributes;
+        let tag = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            share_tag(file).map_err(|_| Exclusion::SymlinkOrReparse)?
+        } else {
+            0
+        };
+        let exclusion = windows_exclusion(attrs, tag);
+        if exclusion == Some(Exclusion::SymlinkOrReparse) {
+            return Err(Exclusion::SymlinkOrReparse);
+        }
+        ShareSourceReadPolicy::default().check(
+            if dir { 1 } else { info.nNumberOfLinks.into() },
+            exclusion == Some(Exclusion::CloudPlaceholder),
+        )?;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY != 0) != dir {
+            return Err(Exclusion::SpecialFile);
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    };
+    let mut parent = root
+        .handle
+        .try_clone()
+        .map_err(|_| Exclusion::PermissionDenied)?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let name = part.as_os_str();
+        validate_windows_handle_component(name).map_err(|_| Exclusion::UnsafeRoot)?;
+        let probe = share_child(&parent, name, false).map_err(share_windows_error)?;
+        let dir = parts.peek().is_some();
+        let identity = check(&probe, dir)?;
+        if dir {
+            parent = probe;
+            continue;
+        }
+        let data = share_child(&parent, name, true).map_err(share_windows_error)?;
+        if check(&data, false)? != identity {
+            return Err(Exclusion::UnsafeRoot);
+        }
+        verify_windows_workspace_parent(
+            &root.path,
+            relative.parent().ok_or(Exclusion::UnsafeRoot)?,
+            &parent,
+        )
+        .map_err(|_| Exclusion::UnsafeRoot)?;
+        return Ok(data);
+    }
+    Err(Exclusion::UnsafeRoot)
+}
+#[cfg(windows)]
+fn share_windows_error(e: std::io::Error) -> Exclusion {
+    match e.raw_os_error() {
+        Some(358 | 362..=366 | 374..=383 | 386..=398 | 404 | 426 | 434 | 475 | 4350 | 1920) => {
+            Exclusion::CloudPlaceholder
+        }
+        _ => Exclusion::PermissionDenied,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn regular_mode(mode: u32) -> bool {
+    mode & 0o170000 == 0o100000
+}
+#[cfg(any(unix, test))]
+fn same_device<T: Eq>(root: T, child: T) -> Result<(), Exclusion> {
+    if root != child {
+        Err(Exclusion::UnsafeRoot)
+    } else {
+        Ok(())
+    }
+}
+#[cfg(any(target_os = "linux", test))]
+fn can_fallback(errno: i32, enosys: i32, eperm: i32) -> bool {
+    errno == enosys || errno == eperm
+}
+#[cfg(unix)]
+const LEAF_FLAGS: i32 = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+#[cfg(unix)]
+fn file_stat(file: &fs::File) -> std::io::Result<libc::stat> {
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+#[cfg(unix)]
+fn finish_leaf(file: fs::File) -> Result<(fs::File, libc::stat), RegularFileError> {
+    let stat = file_stat(&file).map_err(|e| RegularFileError::io("Failed to inspect file", e))?;
+    #[cfg(target_os = "linux")]
+    let mode = stat.st_mode;
+    #[cfg(not(target_os = "linux"))]
+    let mode = u32::from(stat.st_mode);
+    if !regular_mode(mode) {
+        return Err(RegularFileError::Validation(
+            "Expected a regular file".into(),
+        ));
+    }
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(RegularFileError::io(
+            "Failed to restore file flags",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok((file, stat))
+}
+
+#[cfg(unix)]
+fn share_stat(file: &fs::File) -> Result<libc::stat, Exclusion> {
+    file_stat(file).map_err(|_| Exclusion::PermissionDenied)
+}
+#[cfg(unix)]
+fn share_io(e: std::io::Error) -> Exclusion {
+    match e.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR) => Exclusion::SymlinkOrReparse,
+        Some(libc::EXDEV) => Exclusion::UnsafeRoot,
+        Some(libc::ENXIO | libc::ENODEV | libc::EISDIR) => Exclusion::SpecialFile,
+        _ => Exclusion::PermissionDenied,
+    }
+}
+#[cfg(unix)]
+fn share_open(root: &ShareSourceRoot, relative: &Path) -> Result<fs::File, Exclusion> {
+    let dev = share_stat(&root.handle)?.st_dev;
+    #[cfg(target_os = "linux")]
+    {
+        let path = component_cstring(relative.as_os_str()).map_err(|_| Exclusion::UnsafeRoot)?;
+        linux_open(root, relative, dev, || {
+            #[repr(C)]
+            struct OpenHow {
+                flags: u64,
+                mode: u64,
+                resolve: u64,
+            }
+            const NO_XDEV: u64 = 1;
+            const NO_MAGICLINKS: u64 = 2;
+            const NO_SYMLINKS: u64 = 4;
+            const BENEATH: u64 = 8;
+            let how = OpenHow {
+                flags: LEAF_FLAGS as u64,
+                mode: 0,
+                resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+            };
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    root.handle.as_raw_fd(),
+                    path.as_ptr(),
+                    &how,
+                    std::mem::size_of_val(&how),
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { fs::File::from_raw_fd(fd as i32) })
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    walk_share(root, relative, dev)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_open(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    dev: libc::dev_t,
+    open: impl FnOnce() -> std::io::Result<fs::File>,
+) -> Result<fs::File, Exclusion> {
+    match open() {
+        Ok(file) => checked_share_leaf(file, dev),
+        Err(e)
+            if e.raw_os_error()
+                .is_some_and(|n| can_fallback(n, libc::ENOSYS, libc::EPERM)) =>
+        {
+            walk_share(root, relative, dev)
+        }
+        Err(e) => Err(share_io(e)),
+    }
+}
+
+#[cfg(unix)]
+fn checked_share_leaf(file: fs::File, dev: libc::dev_t) -> Result<fs::File, Exclusion> {
+    let (file, st) = finish_leaf(file).map_err(|e| match e {
+        RegularFileError::Validation(_) => Exclusion::SpecialFile,
+        _ => Exclusion::PermissionDenied,
+    })?;
+    same_device(dev, st.st_dev)?;
+    ShareSourceReadPolicy::default().check(st.st_nlink as u64, false)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id(file: &fs::File) -> Result<u64, Exclusion> {
+    // st_dev alone misses bind mounts. Fail closed without kernel fdinfo.
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .map_err(|_| Exclusion::UnsafeRoot)?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or(Exclusion::UnsafeRoot)
+}
+
+#[cfg(unix)]
+fn walk_share(
+    root: &ShareSourceRoot,
+    relative: &Path,
+    dev: libc::dev_t,
+) -> Result<fs::File, Exclusion> {
+    let mut parent = root.handle.try_clone().map_err(share_io)?;
+    #[cfg(target_os = "linux")]
+    let mount = mount_id(&parent)?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let name = component_cstring(part.as_os_str()).map_err(|_| Exclusion::UnsafeRoot)?;
+        let dir = parts.peek().is_some();
+        #[cfg(target_os = "macos")]
+        let pre = {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } < 0
+            {
+                return Err(share_io(std::io::Error::last_os_error()));
+            }
+            if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(Exclusion::SymlinkOrReparse);
+            }
+            if is_macos_dataless_flags(st.st_flags) {
+                return Err(Exclusion::CloudPlaceholder);
+            }
+            if (dir && st.st_mode & libc::S_IFMT != libc::S_IFDIR)
+                || (!dir && !regular_mode(st.st_mode.into()))
+            {
+                return Err(Exclusion::SpecialFile);
+            }
+            st
+        };
+        let flags = if dir {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            LEAF_FLAGS
+        };
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(share_io(std::io::Error::last_os_error()));
+        }
+        let child = unsafe { fs::File::from_raw_fd(fd) };
+        let st = share_stat(&child)?;
+        same_device(dev, st.st_dev)?;
+        #[cfg(target_os = "linux")]
+        same_device(mount, mount_id(&child)?)?;
+        #[cfg(target_os = "macos")]
+        {
+            if is_macos_dataless_flags(st.st_flags) {
+                return Err(Exclusion::CloudPlaceholder);
+            }
+            if (pre.st_dev, pre.st_ino) != (st.st_dev, st.st_ino) {
+                return Err(Exclusion::UnsafeRoot);
+            }
+        }
+        if dir {
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Err(Exclusion::SpecialFile);
+            }
+            parent = child;
+        } else {
+            verify_opened_workspace_parent(
+                &root.path,
+                relative.parent().ok_or(Exclusion::UnsafeRoot)?,
+                parent.as_raw_fd(),
+            )
+            .map_err(|_| Exclusion::UnsafeRoot)?;
+            return checked_share_leaf(child, dev);
+        }
+    }
+    Err(Exclusion::UnsafeRoot)
+}
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+    use ShareSourceClassification::*;
+
+    #[test]
+    fn mode_matrix() {
+        assert!(regular_mode(0o100644));
+        for m in [0o010000, 0o020000, 0o040000, 0o060000, 0o120000, 0o140000] {
+            assert!(!regular_mode(m));
+        }
+    }
+    #[test]
+    fn linux_fallback_matrix() {
+        for n in [38, 1] {
+            assert!(can_fallback(n, 38, 1));
+        }
+        for n in [18, 40, 22, 13] {
+            assert!(!can_fallback(n, 38, 1));
+        }
+        assert_eq!(same_device(1, 2), Err(UnsafeRoot));
+    }
+    #[test]
+    fn cloud_matrix() {
+        assert!(is_macos_dataless_flags(0x40000001));
+        assert!(!is_macos_dataless_flags(1));
+        for attr in [0x400000, 0x40000, 0x1000] {
+            assert_eq!(windows_exclusion(attr, 0), Some(CloudPlaceholder));
+        }
+        for i in 0..16 {
+            for attr in [0x400, 0x80400, 0x100400] {
+                assert_eq!(
+                    windows_exclusion(attr, 0x9000001a | (i << 12)),
+                    Some(CloudPlaceholder)
+                );
+            }
+        }
+        for tag in [0xa000000c, 0xa0000003, 0x123] {
+            assert_eq!(windows_exclusion(0x400, tag), Some(SymlinkOrReparse));
+        }
+        assert_eq!(windows_exclusion(0x80000, 0), None);
+    }
+
+    fn temporary_home() -> tempfile::TempDir {
+        // macOS defaults to /private/var, which is deliberately blacklisted.
+        #[cfg(target_os = "macos")]
+        let dir = tempfile::tempdir_in("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let dir = tempfile::tempdir();
+        dir.unwrap()
+    }
+
+    fn fixture() -> (tempfile::TempDir, ShareSourceRoot) {
+        let t = temporary_home();
+        let root = t.path().join("Documents/论文资料");
+        fs::create_dir_all(&root).unwrap();
+        let r =
+            validate_share_source_root_with_context(&root, t.path(), &t.path().join(".agenteam"))
+                .unwrap();
+        (t, r)
+    }
+    #[test]
+    fn protected_envelopes() {
+        let t = temporary_home();
+        let home = t.path().join("user");
+        let app = t.path().join("custom/data");
+        for p in [
+            ".agenteam/logs",
+            ".myagents",
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".config/op",
+            "AppData/Local",
+            "AppData/Roaming",
+            "Library/Keychains",
+        ] {
+            fs::create_dir_all(home.join(p)).unwrap();
+        }
+        fs::create_dir_all(&app).unwrap();
+        for p in [
+            home.clone(),
+            t.path().ancestors().last().unwrap().to_owned(),
+            home.join(".gnupg"),
+            home.join(".aws"),
+            home.join("AppData/Roaming"),
+            home.join("Library/Keychains"),
+            t.path().into(),
+            home.join(".agenteam"),
+            home.join(".agenteam/logs"),
+            home.join(".myagents"),
+            home.join(".ssh"),
+            home.join(".config"),
+            home.join("AppData"),
+            home.join("Library"),
+            app.clone(),
+            t.path().join("custom"),
+            home.join("missing"),
+            PathBuf::from("."),
+        ] {
+            assert!(
+                matches!(
+                    validate_share_source_root_with_context(&p, &home, &app),
+                    Err(UnsafeRoot)
+                ),
+                "{p:?}"
+            );
+        }
+        let good = home.join("Desktop/ProjectA");
+        fs::create_dir_all(&good).unwrap();
+        assert!(validate_share_source_root_with_context(&good, &home, &app).is_ok());
+        let file = good.join("file");
+        fs::write(&file, b"a").unwrap();
+        assert!(matches!(
+            validate_share_source_root_with_context(&file, &home, &app),
+            Err(UnsafeRoot)
+        ));
+        let alias = t.path().join("alias");
+        #[cfg(windows)]
+        junction::create(&good, &alias).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&good, &alias).unwrap();
+        assert!(matches!(
+            validate_share_source_root_with_context(&alias, &home, &app),
+            Err(UnsafeRoot)
+        ));
+    }
+    #[test]
+    fn share_only_hardlink() {
+        let (_t, r) = fixture();
+        let p = r.path.join("a");
+        fs::write(&p, b"abc").unwrap();
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("a")),
+            AllowedRegularFile
+        );
+        fs::hard_link(&p, r.path.join("b")).unwrap();
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("a")),
+            MultiHardLink
+        );
+        assert_eq!(
+            open_share_source_regular_file(&r, Path::new("b")).unwrap_err(),
+            MultiHardLink
+        );
+        open_regular_file_no_follow(&p, "file").unwrap();
+        assert_eq!(
+            read_workspace_file_no_follow(&r.path, "a", 5).unwrap().1,
+            b"abc"
+        );
+        create_workspace_file_no_follow(&r.path, "c", b"test").unwrap();
+        assert!(create_workspace_file_no_follow(&r.path, "c", b"x").is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn offline() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+        let (_t, r) = fixture();
+        let p = r.path.join("a");
+        fs::write(&p, b"a").unwrap();
+        let wide: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+            0
+        );
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("a")),
+            CloudPlaceholder
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fifo_bounded() {
+        let (_t, r) = fixture();
+        let p = r.path.join("fifo");
+        let c = component_cstring(p.as_os_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(open_regular_file_no_follow(&p, "fifo").is_err());
+            assert!(read_workspace_file_no_follow(&r.path, "fifo", 10).is_err());
+            assert_eq!(
+                inspect_share_source_entry(&r, Path::new("fifo")),
+                SpecialFile
+            );
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn reject_escape_and_redirected_parents() {
+        let (t, r) = fixture();
+        let dir = r.path.join("nested");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a"), b"a").unwrap();
+        let link = r.path.join("alias");
+        #[cfg(windows)]
+        junction::create(&dir, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("alias/a")),
+            SymlinkOrReparse
+        );
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("../a")),
+            UnsafeRoot
+        );
+        assert_eq!(inspect_share_source_entry(&r, t.path()), UnsafeRoot);
+        let file = open_share_source_regular_file(&r, Path::new("nested/a")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+            0
+        );
+        assert_eq!(file.metadata().unwrap().len(), 1);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_injected_openat2() {
+        let (_t, r) = fixture();
+        let path = Path::new("d/file");
+        fs::create_dir(r.path.join("d")).unwrap();
+        fs::write(r.path.join(path), b"test").unwrap();
+        std::os::unix::fs::symlink("file", r.path.join("d/link")).unwrap();
+        assert_eq!(
+            inspect_share_source_entry(&r, Path::new("d/link")),
+            SymlinkOrReparse
+        );
+        let dev = share_stat(&r.handle).unwrap().st_dev;
+        for code in [libc::ENOSYS, libc::EPERM] {
+            let fail = || Err(std::io::Error::from_raw_os_error(code));
+            assert!(linux_open(&r, path, dev, fail).is_ok());
+            assert_eq!(linux_open(&r, path, dev ^ 1, fail).unwrap_err(), UnsafeRoot);
+        }
+        for code in [libc::EXDEV, libc::ELOOP, libc::EINVAL, libc::EACCES] {
+            assert!(
+                linux_open(&r, path, dev, || Err(std::io::Error::from_raw_os_error(
+                    code
+                )))
+                .is_err()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
