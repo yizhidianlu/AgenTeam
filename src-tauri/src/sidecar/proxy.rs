@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::*;
 
 // ============= Proxy Hot-Reload =============
@@ -133,7 +134,7 @@ pub async fn cmd_propagate_proxy(
 
     // 1. Tab + Global Sidecars
     let ports = sidecarManager
-        .lock()
+        .lock_at(site!("cmd_propagate_proxy"))
         .map_err(|e| e.to_string())?
         .get_all_active_ports();
     for port in &ports {

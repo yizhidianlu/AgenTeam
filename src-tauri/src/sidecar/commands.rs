@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::*;
 
 /// Atomically verify an ensured Tab owner and retire its temporary background
@@ -9,6 +10,6 @@ pub fn cmd_reconcile_session_tab_activation(
     sessionId: String,
     tabId: String,
 ) -> Result<bool, String> {
-    let mut manager = state.lock().map_err(|e| e.to_string())?;
+    let mut manager = state.lock_at(site!("cmd_reconcile_session_tab_activation")).map_err(|e| e.to_string())?;
     Ok(manager.reconcile_session_tab_activation(&sessionId, &tabId))
 }

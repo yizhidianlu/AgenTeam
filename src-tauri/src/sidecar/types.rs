@@ -1,4 +1,5 @@
 use super::*;
+use crate::lock_watchdog::{self, site, Registry, Site, Ticket};
 
 // ============= Session-Centric Sidecar Architecture =============
 // Sidecar is a service process for Sessions, shared by their live owners.
@@ -18,6 +19,7 @@ struct DispatchGateState {
 pub(crate) struct DispatchGate {
     state: Mutex<DispatchGateState>,
     drained: Condvar,
+    diagnostic_id: std::sync::OnceLock<u64>,
 }
 
 impl DispatchGate {
@@ -28,10 +30,25 @@ impl DispatchGate {
                 in_flight: 0,
             }),
             drained: Condvar::new(),
+            diagnostic_id: std::sync::OnceLock::new(),
         })
     }
 
-    pub(crate) fn try_acquire(gate: &Arc<Self>) -> Option<DispatchLease> {
+    fn diagnostic_id(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self.diagnostic_id.get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn try_acquire(gate: &Arc<Self>, site: &'static Site) -> Option<DispatchLease> {
+        Self::acquire_observed(gate, lock_watchdog::global(), site)
+    }
+
+    pub(crate) fn acquire_observed(
+        gate: &Arc<Self>,
+        registry: Option<&Arc<Registry>>,
+        site: &'static Site,
+    ) -> Option<DispatchLease> {
         let mut state = gate
             .state
             .lock()
@@ -40,7 +57,10 @@ impl DispatchGate {
             return None;
         }
         state.in_flight += 1;
-        Some(DispatchLease { gate: gate.clone() })
+        Some(DispatchLease {
+            gate: gate.clone(),
+            observation: registry.map(|r| r.lease(site, gate.diagnostic_id())),
+        })
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -64,7 +84,8 @@ impl DispatchGate {
         DispatchDrain { gate: gate.clone() }
     }
 
-    fn wait_until_in_flight_at_most(&self, maximum: usize) {
+    fn wait_until_in_flight_at_most(&self, maximum: usize, site: &'static Site) {
+        let _draining = lock_watchdog::global().map(|r| r.drain(site, self.diagnostic_id()));
         let mut state = self
             .state
             .lock()
@@ -90,7 +111,7 @@ pub(crate) struct DispatchDrain {
 
 impl DispatchDrain {
     pub(crate) fn wait(&self) {
-        self.gate.wait_until_in_flight_at_most(0);
+        self.gate.wait_until_in_flight_at_most(0, lock_watchdog::site!("dispatch:drain"));
     }
 
     pub(crate) fn matches(&self, gate: &Arc<DispatchGate>) -> bool {
@@ -112,7 +133,7 @@ pub(crate) struct DispatchReplacement {
 
 impl DispatchReplacement {
     pub(crate) fn begin(gate: &Arc<DispatchGate>) -> Option<Self> {
-        let lease = DispatchGate::try_acquire(gate)?;
+        let lease = DispatchGate::try_acquire(gate, site!("begin"))?;
         DispatchGate::close(gate);
         Some(Self {
             gate: gate.clone(),
@@ -123,7 +144,7 @@ impl DispatchReplacement {
     /// Wait for ordinary requests while retaining this replacement's own
     /// lifecycle lease.
     pub(crate) fn wait_for_requests(&self) {
-        self.gate.wait_until_in_flight_at_most(1);
+        self.gate.wait_until_in_flight_at_most(1, lock_watchdog::site!("dispatch:replacement"));
     }
 
     pub(crate) fn matches(&self, gate: &Arc<DispatchGate>) -> bool {
@@ -253,6 +274,7 @@ impl SessionGenerationDrain {
 }
 
 pub(crate) struct DispatchLease {
+    observation: Option<Ticket>,
     gate: Arc<DispatchGate>,
 }
 
@@ -265,6 +287,7 @@ impl Drop for DispatchLease {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         debug_assert!(state.in_flight > 0);
         state.in_flight = state.in_flight.saturating_sub(1);
+        drop(self.observation.take());
         // Ordinary drains wait for zero; replacement drains retain one private
         // lifecycle lease and wait for all other requests to leave. Wake both
         // predicates on every decrement.
@@ -408,7 +431,7 @@ mod lifecycle_contract_tests {
     #[test]
     fn dispatch_gate_drains_admitted_request_before_closing_generation() {
         let gate = DispatchGate::new();
-        let lease = DispatchGate::try_acquire(&gate).expect("first request is admitted");
+        let lease = DispatchGate::try_acquire(&gate, site!("dispatch_gate_drains_admitted_request_before_closing_generation")).expect("first request is admitted");
         let closing_gate = gate.clone();
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
 
@@ -422,7 +445,7 @@ mod lifecycle_contract_tests {
         closed_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("closing waits only for the admitted request");
-        assert!(DispatchGate::try_acquire(&gate).is_none());
+        assert!(DispatchGate::try_acquire(&gate, site!("dispatch_gate_drains_admitted_request_before_closing_generation")).is_none());
     }
 
     fn assert_dispatch_blocks_generation_close<T>(dispatch: T, gate: Arc<DispatchGate>) {
@@ -750,7 +773,7 @@ mod lifecycle_contract_tests {
         manager.request_global_sidecar_running("test-birth");
         let generation = manager.next_instance_generation();
         let gate = DispatchGate::new();
-        let birth_lease = DispatchGate::try_acquire(&gate).expect("birth lease");
+        let birth_lease = DispatchGate::try_acquire(&gate, site!("global_birth_reservation_is_canonical_and_not_monitor_dead_work")).expect("birth lease");
         manager.insert_instance(
             GLOBAL_SIDECAR_ID.to_string(),
             SidecarInstance {

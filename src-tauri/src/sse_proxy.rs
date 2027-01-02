@@ -2,6 +2,8 @@
 // This bypasses WebView CORS restrictions entirely
 // Supports multiple renderer-surface subscriptions (Chat Tabs and Companion)
 
+use crate::lock_watchdog::{site, ManagerLock};
+use crate::lock_watchdog::SseLock;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -141,7 +143,7 @@ impl SseProxyState {
     /// A new main Renderer cannot adopt an old JS listener. Retire only its
     /// transport subscriptions; Session / Companion ownership is unchanged.
     pub(crate) async fn stop_tab_subscriptions(&self) {
-        let mut connections = self.connections.lock().await;
+        let mut connections = self.connections.sse_lock(site!("sse:cleanup")).await;
         connections.retain(|_, connection| {
             if matches!(connection.owner, SidecarOwner::Tab(_)) {
                 connection.stop();
@@ -186,7 +188,7 @@ pub async fn start_sse_proxy(
     }
     let owner = frontend_sidecar_owner(&sidecar_owner_type, sidecar_owner_id)?;
 
-    let mut connections = state.connections.lock().await;
+    let mut connections = state.connections.sse_lock(site!("sse:start_proxy")).await;
 
     // Check if this exact subscription is already running. Pattern 1, audit A: only
     // short-circuit when the previous task is *actually* alive — a finished
@@ -266,7 +268,7 @@ pub async fn start_sse_proxy(
         // (a newer start_sse_proxy may have already replaced us). Without
         // this, audit A would still bite: stale `running=true` → next
         // connect short-circuits and the tab is muted.
-        let mut connections = state_for_task.connections.lock().await;
+        let mut connections = state_for_task.connections.sse_lock(site!("sse:task_exit")).await;
         match connections.get_mut(&connection_key_clone) {
             Some(entry) if entry.generation == my_gen => {
                 entry.running.store(false, Ordering::SeqCst);
@@ -306,7 +308,7 @@ pub async fn start_sse_proxy(
 
 /// Stop one renderer subscription directly from Rust lifecycle hooks.
 pub async fn stop_sse_proxy_by_key(state: &Arc<SseProxyState>, connection_key: &str) {
-    let mut connections = state.connections.lock().await;
+    let mut connections = state.connections.sse_lock(site!("sse:stop_proxy")).await;
 
     if let Some(mut conn) = connections.remove(connection_key) {
         conn.stop();
@@ -331,7 +333,7 @@ pub async fn stop_sse_proxy(
 pub async fn stop_all_sse_proxies(
     state: tauri::State<'_, Arc<SseProxyState>>,
 ) -> Result<(), String> {
-    let mut connections = state.connections.lock().await;
+    let mut connections = state.connections.sse_lock(site!("sse:stop_all")).await;
 
     for (connection_key, mut conn) in connections.drain() {
         conn.stop();
@@ -407,7 +409,7 @@ async fn run_sse_supervisor<R: tauri::Runtime>(
         // Hold the std::sync::Mutex only for the authoritative lookup. Never
         // carry it into an HTTP await or retry sleep.
         let binding = {
-            let mut manager = match sidecar_manager.lock() {
+            let mut manager = match sidecar_manager.lock_at(site!("run_sse_supervisor")) {
                 Ok(manager) => manager,
                 Err(poisoned) => poisoned.into_inner(),
             };
@@ -538,7 +540,7 @@ async fn emit_sse_event_if_current<R: tauri::Runtime>(
     event_name: String,
     data: String,
 ) -> bool {
-    let connections = state.connections.lock().await;
+    let connections = state.connections.sse_lock(site!("sse:emit_event")).await;
     let is_current = connections.get(connection_key).is_some_and(|entry| {
         entry.generation == subscription_generation && entry.running.load(Ordering::SeqCst)
     });
@@ -559,7 +561,7 @@ async fn emit_sse_event_if_current<R: tauri::Runtime>(
         );
         if let Some(terminal) = crate::notification::completion_terminal_from_sse_data(&data) {
             let claim = sidecar_manager
-                .lock()
+                .lock_at(site!("emit_sse_event_if_current"))
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .claim_frontend_session_completion(
                     sidecar_binding,
@@ -971,7 +973,7 @@ async fn acquire_session_dispatch_with_wait(
             tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
         }
         let result = manager
-            .lock()
+            .lock_at(site!("acquire_session_dispatch_with_wait"))
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .acquire_frontend_session_dispatch(session_id_hint, owner);
         match result {
@@ -995,7 +997,7 @@ pub(crate) async fn acquire_global_dispatch_with_wait(
     let mut delay_index = 0_usize;
     loop {
         let result = manager
-            .lock()
+            .lock_at(site!("acquire_global_dispatch_with_wait"))
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .acquire_global_dispatch();
         let last_error = match result {
