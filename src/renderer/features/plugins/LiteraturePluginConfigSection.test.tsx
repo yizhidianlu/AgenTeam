@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -40,6 +40,7 @@ vi.mock('@/api/literatureV3', () => ({
 }));
 
 vi.mock('@/components/Toast', () => ({
+  ToastProvider: ({ children }: { children: React.ReactNode }) => children,
   useToast: () => ({
     success: mocks.toastSuccess,
     error: mocks.toastError,
@@ -93,7 +94,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
       clearedSchools: ['pku'],
       authEpochs: { pku: 2 },
     });
-    mocks.openInstitutionLogin.mockResolvedValue({
+    mocks.openInstitutionLogin.mockReset().mockResolvedValue({
       success: true,
       schoolId: 'default',
       engine: 'system_chrome',
@@ -159,6 +160,162 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     }));
   });
 
+  describe('DEF-059 school login', () => {
+    const invalid = {
+      success: false, status: 400,
+      error: 'INVALID_EXTERNAL_URL: host "127.0.0.1" is not a public domain',
+    };
+    const message = '请填写可公开访问的门户网址';
+    const portal = () => screen.getByTestId('literature-portal-input');
+    const open = () => fireEvent.click(screen.getByTestId('literature-open-login-window-btn'));
+    const edit = (value = '') => fireEvent.change(portal(), { target: { value } });
+    const expectClean = () => expect(screen.queryAllByTestId(/^literature-config-login-error/)).toHaveLength(0);
+    const unset = () => {
+      fireEvent.click(screen.getByText('换学校'));
+      fireEvent.click(screen.getByText('留空（不设学校）'));
+    };
+    async function mount(portalUrl = 'https://127.0.0.1:19839/login') {
+      mocks.fetchLiteratureConfig.mockResolvedValueOnce({
+        success: true, config: { institution: { schoolName: '北京大学', portalUrl } },
+      });
+      const view = render(<LiteraturePluginConfigSection />);
+      fireEvent.click(await screen.findByRole('button', { name: /高级/ }));
+      return view;
+    }
+    async function fail() {
+      mocks.openInstitutionLogin.mockResolvedValueOnce(invalid);
+      open();
+      await screen.findByTestId('literature-config-login-error');
+    }
+
+    it('localizes both boxes and Toast, logs only safe metadata', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await mount();
+        await fail();
+        for (const id of ['literature-config-login-error', 'literature-config-login-error-2b']) {
+          expect(screen.getByTestId(id).textContent).toBe(message);
+        }
+        expect(mocks.toastError).toHaveBeenCalledWith(message);
+        expect(warn).toHaveBeenCalledWith('[literature-institution] open-login failed',
+          { code: 'INVALID_EXTERNAL_URL', status: 400 });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('clears on draft edit before blur and resumes login after correction', async () => {
+      await mount();
+      await fail();
+      const old = Promise.withResolvers<unknown>();
+      mocks.openInstitutionLogin.mockReturnValueOnce(old.promise);
+      edit();
+      expectClean();
+      fireEvent.blur(portal());
+      await waitFor(() => expect(screen.getByText('换学校')).toBeEnabled());
+      expectClean();
+      open();
+      edit('https://lib.pku.edu.cn');
+      fireEvent.blur(portal());
+      fireEvent.click(await screen.findByText('登录学校'));
+      const confirm = await screen.findByTestId('literature-confirm-login-btn');
+      expect(mocks.openInstitutionLogin).toHaveBeenLastCalledWith(expect.objectContaining({ loginUrl: 'https://lib.pku.edu.cn' }));
+      await act(async () => old.resolve(invalid));
+      expectClean();
+      expect(mocks.toastError).toHaveBeenCalledTimes(1);
+      mocks.fetchInstitutionSession.mockClear();
+      mocks.confirm.mockResolvedValueOnce({ success: true });
+      fireEvent.click(confirm);
+      await screen.findByText('已检查会话，正在重试等待登录的下载');
+      expect(mocks.fetchInstitutionSession).toHaveBeenCalled();
+      expect(confirm).not.toBeInTheDocument();
+    });
+
+    it('clears both errors when unsetting the only school', async () => {
+      await mount('');
+      await fail();
+      unset();
+      await waitFor(() => expect(screen.getByTestId('literature-school-status')).toHaveAttribute('data-school-state', 'unset'));
+      expectClean();
+    });
+
+    it.each(['edit', 'retry', 'unmount'])('drops stale open failure after %s', async (action) => {
+      const view = await mount();
+      const old = Promise.withResolvers<unknown>();
+      mocks.openInstitutionLogin.mockReturnValueOnce(old.promise);
+      open();
+      if (action === 'edit') edit();
+      if (action === 'retry') {
+        open();
+        await screen.findByTestId('literature-confirm-login-btn');
+      }
+      if (action === 'unmount') {
+        view.unmount();
+        await mount();
+      }
+      await act(async () => old.resolve(invalid));
+      expectClean();
+      expect(mocks.toastError).not.toHaveBeenCalled();
+    });
+
+    it('ignores late confirmation failure after unsetting school', async () => {
+      await mount('');
+      open();
+      const old = Promise.withResolvers<unknown>();
+      mocks.confirm.mockReturnValueOnce(old.promise);
+      fireEvent.click(await screen.findByTestId('literature-confirm-login-btn'));
+      unset();
+      await act(async () => old.resolve({ success: false }));
+      expectClean();
+      expect(screen.queryByTestId('literature-confirm-login-btn')).toBeNull();
+    });
+
+    it('discards a late success after a newer failure and unmounts rendered errors', async () => {
+      const view = await mount();
+      const old = Promise.withResolvers<unknown>();
+      mocks.openInstitutionLogin.mockReturnValueOnce(old.promise);
+      open();
+      await fail();
+      await act(async () => old.resolve({ success: true }));
+      expect(screen.queryByTestId('literature-confirm-login-btn')).toBeNull();
+      expect(screen.queryByTestId('literature-saved-hint')).toBeNull();
+      expect(screen.getByTestId('literature-config-login-error').textContent).toBe(message);
+      view.unmount();
+      await mount();
+      expectClean();
+      expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears pending confirmation on edit and ignores late rejection during a new login', async () => {
+      await mount();
+      open();
+      const old = Promise.withResolvers<unknown>();
+      mocks.confirm.mockReturnValueOnce(old.promise);
+      fireEvent.click(await screen.findByTestId('literature-confirm-login-btn'));
+      edit('https://lib.pku.edu.cn');
+      expect(screen.queryByTestId('literature-confirm-login-btn')).toBeNull();
+      fireEvent.blur(portal());
+      await waitFor(() => expect(screen.getByText('登录学校')).toBeEnabled());
+      open();
+      const next = await screen.findByTestId('literature-confirm-login-btn');
+      await act(async () => old.reject(new Error('offline')));
+      expect(next).toBeEnabled();
+      expectClean();
+      mocks.confirm.mockResolvedValueOnce({ success: false });
+      fireEvent.click(next);
+      expect(await screen.findByTestId('literature-config-login-error')).toHaveTextContent('暂未核实登录');
+      expect(next).toBeEnabled();
+    });
+
+    it.each(['PROFILE_LOCKED: C:/Users/x PID 123', 'Failed to fetch'])('redacts %s', async (error) => {
+      await mount();
+      if (error.startsWith('PROFILE')) mocks.openInstitutionLogin.mockResolvedValueOnce({ success: false, error });
+      else mocks.openInstitutionLogin.mockRejectedValueOnce(new Error(error));
+      open();
+      expect((await screen.findByTestId('literature-config-login-error')).textContent).toBe('无法打开学校登录窗口，请稍后重试');
+      expect(mocks.toastError).toHaveBeenCalledWith('无法打开学校登录窗口，请稍后重试');
+    });
+  });
   it('renders only the single School row (neutral unset state) and collapsed Advanced toggle with zero V1 bloat', async () => {
     const { container } = render(<LiteraturePluginConfigSection />);
 
@@ -466,7 +623,7 @@ describe('LiteraturePluginConfigSection (Literature v2.0 minimalist drawer)', ()
     // P2-6: non-503 failure MUST NOT fall back to Tauri shell or window.open
     expect(mocks.shellOpen).not.toHaveBeenCalled();
     expect(windowOpenSpy).not.toHaveBeenCalled();
-    expect(screen.getByTestId('literature-config-login-error')).toHaveTextContent('Internal login error');
+    expect(screen.getByTestId('literature-config-login-error')).toHaveTextContent('无法打开学校登录窗口，请稍后重试');
     windowOpenSpy.mockRestore();
 
     // Reject unsafe non-HTTP(S) schemes cleanly without opening shell

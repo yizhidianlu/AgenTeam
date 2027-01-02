@@ -1,10 +1,10 @@
 import { apiPostJson } from '@/api/apiFetch';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { ChevronDownIcon, ChevronRightIcon, LoaderIcon } from '@/components/icons';
 import CustomSelect, { type SelectOption } from '@/components/CustomSelect';
-import { useToast } from '@/components/Toast';
+import { ToastProvider, useToast } from '@/components/Toast';
 import { fetchLiteratureConfig, saveLiteratureConfig } from '@/api/literatureConfig';
 import {
   clearInstitutionSession,
@@ -33,6 +33,22 @@ import type {
   LiteratureSessionPersistenceMode,
   LiteratureZoteroStatus,
 } from '../../../shared/literatureV3';
+
+import { literatureLoginError } from './literatureLoginError';
+
+// The global toast API has no dismiss handle. Scope only login failures to their error lifetime.
+function LoginErrorToast({ message }: { message: string }) {
+  const toast = useToast();
+  useEffect(() => {
+    // Defer until the provider's StrictMode cleanup/replay has finished.
+    let active = true;
+    queueMicrotask(() => {
+      if (active) toast.error(message);
+    });
+    return () => { active = false; };
+  }, [message, toast]);
+  return null;
+}
 
 type SchoolVisualState = 'configured' | 'unset' | 'logged' | 'relogin_needed';
 
@@ -221,6 +237,16 @@ export function LiteraturePluginConfigSection() {
   const [pendingLogin, setPendingLogin] = useState<{ schoolId?: string; batchSessionId?: string }>();
   const [confirming, setConfirming] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const loginSeqRef = useRef(0);
+  useEffect(() => () => { loginSeqRef.current++; }, []);
+
+  const resetLogin = useCallback(() => {
+    setLoginError('');
+    setPendingLogin(undefined);
+    setConfirming(false);
+    setSavedHint('');
+    return ++loginSeqRef.current;
+  }, []);
   const [resolvingAccess, setResolvingAccess] = useState(false);
   const [resolveProbeDraft, setResolveProbeDraft] = useState('');
   const [accessPlanChannels, setAccessPlanChannels] = useState<string[] | null>(null);
@@ -249,9 +275,10 @@ export function LiteraturePluginConfigSection() {
   );
   const [secretDraftValue, setSecretDraftValue] = useState('');
 
-  const refreshInstitutionSession = useCallback(async (schoolId?: string) => {
+  const refreshInstitutionSession = useCallback(async (schoolId?: string, seq = loginSeqRef.current) => {
     try {
       const resp = await fetchInstitutionSession(schoolId);
+      if (seq !== loginSeqRef.current) return;
       if (resp.success && resp.session) {
         setSessionStatus(resp.session);
         setBrowserSessionReady(Boolean(resp.session.sessionReady));
@@ -399,8 +426,14 @@ export function LiteraturePluginConfigSection() {
     [t, toast],
   );
 
+  const editInstitution = (setDraft: (value: string) => void) => (event: React.ChangeEvent<HTMLInputElement>) => {
+    resetLogin();
+    setDraft(event.target.value);
+  };
+
   const updateInstitution = useCallback(
     async (patch: Partial<LiteratureInstitutionConfig>, hintLabel = t('saved')) => {
+      resetLogin();
       const merged: LiteratureInstitutionConfig = {
         ...config.institution,
         ...patch,
@@ -423,7 +456,7 @@ export function LiteraturePluginConfigSection() {
         hintLabel,
       );
     },
-    [config, persistUpdate, t],
+    [config, persistUpdate, resetLogin, t],
   );
 
   const handlePickSchool = useCallback(
@@ -438,50 +471,51 @@ export function LiteraturePluginConfigSection() {
   );
 
   const handleOpenSchoolLogin = useCallback(async () => {
-    setLoginError('');
+    const seq = resetLogin();
     if (!portalLoginUrl && !schoolName) return;
 
+    const reportFailure = (failure: { error?: string; code?: string; status?: number }) => {
+      const { code, messageKey } = literatureLoginError(failure);
+      console.warn('[literature-institution] open-login failed', { code, status: failure.status });
+      setLoginError(t(messageKey));
+    };
     try {
       const resp = await openInstitutionLogin({
         schoolId: currentSchoolId,
         persistence: config.institution?.sessionPersistence ?? 'shared',
         loginUrl: portalLoginUrl ?? undefined,
       });
+      if (seq !== loginSeqRef.current) return;
       if (resp.success) {
         setSavedHint(t('loginWindowOpened'));
         setPendingLogin({ schoolId: currentSchoolId, batchSessionId: (resp as { batchSessionId?: string }).batchSessionId });
         return;
       }
-      if (resp.code === 'BROWSER_KERNEL_UNAVAILABLE' || resp.status === 503) {
-        const msg = t('kernelUnavailable');
-        setLoginError(msg);
-        toast.error(msg);
-        return;
-      }
-      const msg = resp.error || t('openLoginFailed');
-      setLoginError(msg);
-      toast.error(msg);
+      reportFailure(resp);
     } catch (error) {
-      const msg = error instanceof Error && error.message ? error.message : t('openLoginFailed');
-      setLoginError(msg);
-      toast.error(msg);
+      if (seq !== loginSeqRef.current) return;
+      reportFailure({ error: error instanceof Error ? error.message : undefined });
     }
-  }, [config.institution, currentSchoolId, portalLoginUrl, schoolName, t, toast]);
+  }, [config.institution, currentSchoolId, portalLoginUrl, resetLogin, schoolName, t]);
 
   const handleConfirmLogin = async () => {
     if (!pendingLogin || confirming) return;
+    const seq = ++loginSeqRef.current;
     setConfirming(true);
     setLoginError('');
     try {
       const result = await apiPostJson<{ success: boolean }>('/api/plugins/literature/institution/confirm-login', pendingLogin);
+      if (seq !== loginSeqRef.current) return;
       if (!result.success) throw new Error('SESSION_NOT_READY');
-      await refreshInstitutionSession(currentSchoolId);
+      await refreshInstitutionSession(currentSchoolId, seq);
+      if (seq !== loginSeqRef.current) return;
       setPendingLogin(undefined);
       setSavedHint(t('loginResumed'));
     } catch {
+      if (seq !== loginSeqRef.current) return;
       setLoginError(t('loginNotReady'));
     } finally {
-      setConfirming(false);
+      if (seq === loginSeqRef.current) setConfirming(false);
     }
   };
 
@@ -591,6 +625,7 @@ export function LiteraturePluginConfigSection() {
 
   const handleEngineChange = useCallback(
     async (nextEngine: LiteratureBrowserEngineId) => {
+      resetLogin();
       await persistUpdate(
         {
           ...buildTransportSafeConfig(config),
@@ -600,7 +635,7 @@ export function LiteraturePluginConfigSection() {
       );
       void refreshInstitutionSession(currentSchoolId);
     },
-    [config, currentSchoolId, persistUpdate, refreshInstitutionSession, t],
+    [config, currentSchoolId, persistUpdate, refreshInstitutionSession, resetLogin, t],
   );
 
   const handlePersistenceChange = useCallback(
@@ -652,7 +687,7 @@ export function LiteraturePluginConfigSection() {
 
   const handleClearLogin = useCallback(async () => {
     try {
-      setPendingLogin(undefined);
+      resetLogin();
       await clearInstitutionSession(currentSchoolId);
     } catch {
       /* Continue with config-level session clear */
@@ -669,7 +704,7 @@ export function LiteraturePluginConfigSection() {
     );
     setBrowserSessionReady(false);
     await refreshInstitutionSession(currentSchoolId);
-  }, [config, currentSchoolId, persistUpdate, refreshInstitutionSession, t]);
+  }, [config, currentSchoolId, persistUpdate, refreshInstitutionSession, resetLogin, t]);
 
   const formatEngineName = (engine: LiteratureBrowserEngineKind): string => {
     switch (engine) {
@@ -836,6 +871,11 @@ export function LiteraturePluginConfigSection() {
           </button>
         )}
 
+        {loginError && !pendingLogin && (
+          <ToastProvider>
+            <LoginErrorToast message={loginError} />
+          </ToastProvider>
+        )}
         {loginError && (
           <div
             data-testid="literature-config-login-error"
@@ -967,7 +1007,7 @@ export function LiteraturePluginConfigSection() {
                     data-testid="literature-school-id-input"
                     type="text"
                     value={schoolIdDraft}
-                    onChange={(e) => setSchoolIdDraft(e.target.value)}
+                    onChange={editInstitution(setSchoolIdDraft)}
                     onBlur={() => {
                       if (schoolIdDraft.trim() !== (config.institution?.schoolId ?? '')) {
                         void updateInstitution({ schoolId: schoolIdDraft || undefined });
@@ -991,7 +1031,7 @@ export function LiteraturePluginConfigSection() {
                   data-testid="literature-entity-id-input"
                   type="text"
                   value={entityIdDraft}
-                  onChange={(e) => setEntityIdDraft(e.target.value)}
+                  onChange={editInstitution(setEntityIdDraft)}
                   onBlur={() => {
                     if (entityIdDraft.trim() !== (config.institution?.entityId ?? '')) {
                       void updateInstitution({ entityId: entityIdDraft || undefined });
@@ -1014,7 +1054,7 @@ export function LiteraturePluginConfigSection() {
                   id="literature-adv-lib-url"
                   type="text"
                   value={libraryUrlDraft}
-                  onChange={(e) => setLibraryUrlDraft(e.target.value)}
+                  onChange={editInstitution(setLibraryUrlDraft)}
                   onBlur={() => void handleCommitLibraryUrl()}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') void handleCommitLibraryUrl();
@@ -1046,7 +1086,7 @@ export function LiteraturePluginConfigSection() {
                     data-testid="literature-webvpn-input"
                     type="text"
                     value={webvpnUrlDraft}
-                    onChange={(e) => setWebvpnUrlDraft(e.target.value)}
+                    onChange={editInstitution(setWebvpnUrlDraft)}
                     onBlur={() => {
                       if (webvpnUrlDraft.trim() !== (config.institution?.webvpnUrl ?? '')) {
                         void updateInstitution({ webvpnUrl: webvpnUrlDraft || undefined });
@@ -1069,7 +1109,7 @@ export function LiteraturePluginConfigSection() {
                     data-testid="literature-portal-input"
                     type="text"
                     value={portalUrlDraft}
-                    onChange={(e) => setPortalUrlDraft(e.target.value)}
+                    onChange={editInstitution(setPortalUrlDraft)}
                     onBlur={() => {
                       if (portalUrlDraft.trim() !== (config.institution?.portalUrl ?? '')) {
                         void updateInstitution({ portalUrl: portalUrlDraft || undefined });
@@ -1114,7 +1154,7 @@ export function LiteraturePluginConfigSection() {
                       data-testid="literature-ezproxy-prefix-input"
                       type="text"
                       value={ezproxyPrefixDraft}
-                      onChange={(e) => setEzproxyPrefixDraft(e.target.value)}
+                      onChange={editInstitution(setEzproxyPrefixDraft)}
                       onBlur={() => {
                         if (
                           ezproxyPrefixDraft.trim() !== (config.institution?.ezproxyPrefix ?? '')
@@ -1141,7 +1181,7 @@ export function LiteraturePluginConfigSection() {
                       data-testid="literature-ezproxy-host-pattern-input"
                       type="text"
                       value={ezproxyHostPatternDraft}
-                      onChange={(e) => setEzproxyHostPatternDraft(e.target.value)}
+                      onChange={editInstitution(setEzproxyHostPatternDraft)}
                       onBlur={() => {
                         const trimmed = ezproxyHostPatternDraft.trim();
                         const existing = config.institution?.ezproxyHostPattern ?? undefined;
@@ -1187,7 +1227,7 @@ export function LiteraturePluginConfigSection() {
                     data-testid="literature-openurl-input"
                     type="text"
                     value={openUrlDraft}
-                    onChange={(e) => setOpenUrlDraft(e.target.value)}
+                    onChange={editInstitution(setOpenUrlDraft)}
                     onBlur={() => {
                       if (openUrlDraft.trim() !== (config.institution?.openUrlResolver ?? '')) {
                         void updateInstitution({ openUrlResolver: openUrlDraft || undefined });
@@ -1210,7 +1250,7 @@ export function LiteraturePluginConfigSection() {
                     data-testid="literature-campus-proxy-input"
                     type="text"
                     value={campusProxyDraft}
-                    onChange={(e) => setCampusProxyDraft(e.target.value)}
+                    onChange={editInstitution(setCampusProxyDraft)}
                     onBlur={() => {
                       if (campusProxyDraft.trim() !== (config.institution?.campusProxyUrl ?? '')) {
                         void updateInstitution({ campusProxyUrl: campusProxyDraft || undefined });
