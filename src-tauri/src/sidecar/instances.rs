@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::manager::GlobalMonitorSnapshot;
 use super::*;
 
@@ -50,7 +51,7 @@ fn start_tab_sidecar_candidate<R: Runtime>(
 
     if process_role == SidecarProcessRole::Global {
         manager
-            .lock()
+            .lock_at(site!("start_tab_sidecar_candidate"))
             .map_err(|error| error.to_string())?
             .request_global_sidecar_running("start-request");
     }
@@ -79,7 +80,7 @@ fn retire_instance_handoff(
 ) {
     replacement.wait_for_requests();
     let mut retiring_process = manager
-        .lock()
+        .lock_at(site!("retire_instance_handoff"))
         .ok()
         .and_then(|mut guard| guard.take_instance_process_for_replacement(tab_id, &replacement));
     if let Some(process) = retiring_process.as_mut() {
@@ -99,7 +100,7 @@ fn retire_instance_handoff(
         remove_global_port_file();
     }
     let retired = manager
-        .lock()
+        .lock_at(site!("retire_instance_handoff"))
         .ok()
         .and_then(|mut guard| guard.abandon_instance_replacement(tab_id, &replacement));
     // The old instance's Drop waits this same gate. Release the private
@@ -170,7 +171,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     let global_single_flight = if is_global {
         Some(
             manager
-                .lock()
+                .lock_at(site!("start_tab_sidecar_admitted"))
                 .map_err(|error| error.to_string())?
                 .global_start_single_flight(),
         )
@@ -181,7 +182,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     // Port probing is independent from lifecycle authority. Keep even this
     // small OS operation outside the long-lived manager critical section.
     let port_allocator = manager
-        .lock()
+        .lock_at(site!("start_tab_sidecar_admitted"))
         .map_err(|error| error.to_string())?
         .port_allocator();
     let port = allocate_sidecar_port(&port_allocator)?;
@@ -191,7 +192,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     // drain and process creation happen outside the manager mutex. Explicit
     // stop closes/waits the same gate and cannot expose a singleton gap.
     let mut replacement = {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|error| error.to_string())?;
         if is_global && !guard.global_sidecar_is_desired() {
             return Err(
                 "Global Sidecar start canceled because it is no longer desired".to_string(),
@@ -327,7 +328,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     let mut global_start_guard = None;
     let mut retiring_process = None;
     let sidecar_generation = if let Some(current_replacement) = replacement.as_ref() {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|error| error.to_string())?;
         if is_global && !guard.global_sidecar_is_desired() {
             drop(guard);
             retire_instance_handoff(manager, tab_id, replacement.take().unwrap());
@@ -350,7 +351,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
         drop(guard);
         generation
     } else {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|error| error.to_string())?;
         if is_global && !guard.global_sidecar_is_desired() {
             drop(guard);
             cleanup_unowned_global_dir(is_global, effective_agent_dir.as_ref());
@@ -377,7 +378,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
         }
         let generation = guard.next_instance_generation();
         let gate = DispatchGate::new();
-        let birth_lease = DispatchGate::try_acquire(&gate)
+        let birth_lease = DispatchGate::try_acquire(&gate, site!("start_tab_sidecar_admitted"))
             .expect("a newly created instance gate accepts its birth lease");
         if let Some(sf) = global_single_flight.as_ref() {
             global_start_guard = Some(sf.begin_attempt());
@@ -482,7 +483,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
                 cleanup_unowned_global_dir(is_global, effective_agent_dir.as_ref());
             } else {
                 let retired_birth = initial_birth.as_ref().and_then(|(gate, _)| {
-                    manager.lock().ok().and_then(|mut guard| {
+                    manager.lock_at(site!("start_tab_sidecar_admitted")).ok().and_then(|mut guard| {
                         guard.abandon_instance_birth(tab_id, sidecar_generation, gate)
                     })
                 });
@@ -514,7 +515,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
             dispatch_gate: DispatchGate::new(),
             created_at: std::time::Instant::now(),
         };
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|error| error.to_string())?;
         let candidate_is_current = guard.instance_matches_replacement(tab_id, current_replacement)
             && (!is_global || guard.global_sidecar_is_desired());
         if !candidate_is_current {
@@ -549,7 +550,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
         let (gate, birth_lease) = initial_birth
             .take()
             .expect("initial creation retains its canonical birth lease");
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|error| error.to_string())?;
         let desired = !is_global || guard.global_sidecar_is_desired();
         let install_result = if desired {
             guard.finish_instance_birth(tab_id, sidecar_generation, &gate, child)
@@ -629,7 +630,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     let expected_port = port;
     let expected_generation = sidecar_generation;
     let alive_check: Box<dyn Fn() -> bool> = Box::new(move || {
-        if let Ok(mut guard) = liveness_manager.lock() {
+        if let Ok(mut guard) = liveness_manager.lock_at(site!("start_tab_sidecar_admitted")) {
             if let Some(instance) = guard.get_instance_mut(&liveness_tab_id) {
                 if instance.port != expected_port || instance.generation != expected_generation {
                     return false;
@@ -651,7 +652,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
     match health::wait_for_startup(port, Some(alive_check)) {
         Ok(()) => {
             // Mark as healthy
-            let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+            let mut manager_guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|e| e.to_string())?;
             if is_global {
                 let candidate_is_current =
                     manager_guard.get_instance(tab_id).is_some_and(|instance| {
@@ -692,7 +693,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
             ulog_error!("[sidecar] Startup check failed: {}", e);
             let mut diag = e.clone();
 
-            let mut manager_guard = manager.lock().map_err(|_| e.clone())?;
+            let mut manager_guard = manager.lock_at(site!("start_tab_sidecar_admitted")).map_err(|_| e.clone())?;
             let candidate_is_current = manager_guard.get_instance(tab_id).is_some_and(|instance| {
                 !is_global || (instance.generation == sidecar_generation && instance.port == port)
             });
@@ -763,7 +764,7 @@ fn start_tab_sidecar_admitted<R: Runtime>(
 pub fn stop_tab_sidecar(manager: &ManagedSidecarManager, tab_id: &str) -> Result<(), String> {
     let clear_global_port_projection = tab_id == GLOBAL_SIDECAR_ID;
     let retirement = {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("stop_tab_sidecar")).map_err(|error| error.to_string())?;
         if clear_global_port_projection {
             guard.request_global_sidecar_stopped("explicit-tab-stop");
         }
@@ -806,7 +807,7 @@ pub fn stop_tab_sidecar(manager: &ManagedSidecarManager, tab_id: &str) -> Result
 /// Direct legacy instances remain addressable, while Session-centric lookup is
 /// resolved from the authoritative Tab owner token.
 pub fn get_tab_server_url(manager: &ManagedSidecarManager, tab_id: &str) -> Result<String, String> {
-    let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+    let mut manager_guard = manager.lock_at(site!("get_tab_server_url")).map_err(|e| e.to_string())?;
 
     // Priority 1: Check direct Tab sidecar instances (Global Sidecar)
     if let Some(instance) = manager_guard.get_instance_mut(tab_id) {
@@ -826,7 +827,7 @@ pub fn get_tab_sidecar_status(
     manager: &ManagedSidecarManager,
     tab_id: &str,
 ) -> Result<SidecarStatus, String> {
-    let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+    let mut manager_guard = manager.lock_at(site!("get_tab_sidecar_status")).map_err(|e| e.to_string())?;
 
     // Priority 1: Check direct Tab sidecar instances (Global Sidecar)
     if let Some(instance) = manager_guard.get_instance_mut(tab_id) {
@@ -903,7 +904,7 @@ fn publish_global_port_if_current(
     identity: GlobalCandidateIdentity,
 ) -> Result<(), String> {
     let lease = {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("publish_global_port_if_current")).map_err(|error| error.to_string())?;
         if !guard.global_sidecar_is_desired() {
             return Err("Global Sidecar stopped before publishing its CLI port".to_string());
         }
@@ -918,7 +919,7 @@ fn publish_global_port_if_current(
                 "Global Sidecar candidate is not current and healthy for CLI publish".to_string(),
             );
         }
-        DispatchGate::try_acquire(&instance.dispatch_gate)
+        DispatchGate::try_acquire(&instance.dispatch_gate, site!("publish_global_port_if_current"))
             .ok_or_else(|| "Global Sidecar generation is draining before CLI publish".to_string())?
     };
     write_global_port_file(identity.port);
@@ -936,7 +937,7 @@ fn restart_global_sidecar_if_desired<R: Runtime>(
 ) -> Result<Option<u16>, String> {
     let _lifecycle_spawn_permit = begin_lifecycle_spawn_permit()?;
     {
-        let guard = manager.lock().map_err(|error| error.to_string())?;
+        let guard = manager.lock_at(site!("restart_global_sidecar_if_desired")).map_err(|error| error.to_string())?;
         if !guard.global_sidecar_is_desired() {
             return Ok(None);
         }
@@ -958,7 +959,7 @@ fn restart_global_sidecar_if_desired<R: Runtime>(
 fn check_global_sidecar_status(
     manager: &ManagedSidecarManager,
 ) -> Result<GlobalMonitorSnapshot, String> {
-    let mut guard = manager.lock().map_err(|error| error.to_string())?;
+    let mut guard = manager.lock_at(site!("check_global_sidecar_status")).map_err(|error| error.to_string())?;
     Ok(guard.global_monitor_snapshot())
 }
 
@@ -1000,7 +1001,7 @@ pub async fn monitor_turn_wake_lock(
 
         // Snapshot live sidecar ports under the lock; never hold the mutex
         // across the (blocking) HTTP poll below.
-        let ports: Vec<u16> = match manager.lock() {
+        let ports: Vec<u16> = match manager.lock_at(site!("monitor_turn_wake_lock")) {
             Ok(guard) => guard
                 .sidecars
                 .values()
@@ -1429,7 +1430,7 @@ pub async fn monitor_global_sidecar(
         // The probe crossed an await and ports are reusable. Discard its result
         // unless the exact generation observed before the probe still owns the
         // canonical slot; stale work must not affect failure streaks or restart.
-        let probe_is_current = manager.lock().is_ok_and(|guard| {
+        let probe_is_current = manager.lock_at(site!("monitor_global_sidecar")).is_ok_and(|guard| {
             guard.instance_identity_is_current(
                 GLOBAL_SIDECAR_ID,
                 identity.port,
@@ -1478,7 +1479,7 @@ pub async fn monitor_global_sidecar(
         // Mark only the exact unhealthy candidate. The restart request carries
         // its expected port into manager admission, where it atomically owns
         // the existing gate's replacement lease.
-        let marked_current = manager.lock().is_ok_and(|mut guard| {
+        let marked_current = manager.lock_at(site!("monitor_global_sidecar")).is_ok_and(|mut guard| {
             guard.mark_instance_unhealthy_if_current(
                 GLOBAL_SIDECAR_ID,
                 identity.port,
@@ -1770,7 +1771,7 @@ pub async fn forward_terminal_events_to_renderer(
                 // in `handleLaunchProject` jump-to-tab still saves the user
                 // if they do click into a stale binding before our next
                 // event arrives. (Codex review WARN-1.)
-                let live: Option<Vec<String>> = match manager.lock() {
+                let live: Option<Vec<String>> = match manager.lock_at(site!("forward_terminal_events_to_renderer")) {
                     Ok(g) => Some(
                         g.live_sidecar_set()
                             .into_iter()
@@ -1820,7 +1821,7 @@ async fn begin_dead_session_recovery(
     session_id: &str,
 ) -> Result<(), String> {
     let drain = {
-        let mut guard = manager.lock().map_err(|error| error.to_string())?;
+        let mut guard = manager.lock_at(site!("begin_dead_session_recovery")).map_err(|error| error.to_string())?;
         guard.prepare_session_sidecar_replacement(session_id)
     };
     let Some(drain) = drain else {
@@ -1832,7 +1833,7 @@ async fn begin_dead_session_recovery(
     })
     .await
     .map_err(|error| format!("Session recovery drain task failed: {error:?}"))?;
-    let mut guard = manager.lock().map_err(|error| error.to_string())?;
+    let mut guard = manager.lock_at(site!("begin_dead_session_recovery")).map_err(|error| error.to_string())?;
     guard.finish_session_sidecar_replacement(&drain);
     Ok(())
 }
@@ -1903,7 +1904,7 @@ pub async fn monitor_session_sidecars(
             break;
         }
         let update_quiesced = is_update_shutdown_in_progress();
-        let (session_ids, expired_lingering) = match manager.lock() {
+        let (session_ids, expired_lingering) = match manager.lock_at(site!("monitor_session_sidecars")) {
             Ok(mut guard) => {
                 let now = std::time::Instant::now();
                 let expired = if update_quiesced {
@@ -1946,7 +1947,7 @@ pub async fn monitor_session_sidecars(
             }
 
             let restart_identity = {
-                let guard = match manager.lock() {
+                let guard = match manager.lock_at(site!("monitor_session_sidecars")) {
                     Ok(g) => g,
                     Err(_) => continue,
                 };
@@ -1994,7 +1995,7 @@ pub async fn monitor_session_sidecars(
 
             match restart {
                 Ok(Ok(result)) => {
-                    let installed = manager.lock().ok().is_some_and(|guard| {
+                    let installed = manager.lock_at(site!("monitor_session_sidecars")).ok().is_some_and(|guard| {
                         guard.is_live(&session_id, result.generation)
                             && !guard.has_session_recovery(&session_id)
                     });
@@ -2025,7 +2026,7 @@ pub async fn monitor_session_sidecars(
                     );
                 }
                 Err(e) => {
-                    let failure = manager.lock().ok().and_then(|mut guard| {
+                    let failure = manager.lock_at(site!("monitor_session_sidecars")).ok().and_then(|mut guard| {
                         guard.record_session_recovery_failure(
                             &session_id,
                             Some(recovery_epoch),

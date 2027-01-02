@@ -1,3 +1,4 @@
+use crate::lock_watchdog::{site, ManagerLock};
 use super::manager::{
     BackgroundOwnerAttach, BackgroundOwnerRelease, BackgroundPollBinding, BackgroundPollTarget,
     SessionOwnerRelease,
@@ -237,7 +238,7 @@ fn background_response_is_current(
     owner: &SidecarOwner,
     binding: BackgroundPollBinding,
 ) -> bool {
-    manager.lock().ok().is_some_and(|mut manager_guard| {
+    manager.lock_at(site!("background_response_is_current")).ok().is_some_and(|mut manager_guard| {
         manager_guard.background_binding_is_current(session_id, owner, binding)
     })
 }
@@ -253,7 +254,7 @@ pub fn start_background_completion<R: Runtime>(
 ) -> Result<BackgroundCompletionResult, String> {
     // Phase 1: Snapshot the exact process identity (with lock).
     let binding = {
-        let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("start_background_completion")).map_err(|e| e.to_string())?;
         manager_guard.reusable_session_binding(session_id)
     };
 
@@ -294,7 +295,7 @@ pub fn start_background_completion<R: Runtime>(
     // HTTP call was in flight, attach to the logical Session under the manager
     // lock so the current process or recovery epoch retains the work.
     let poll_generation = {
-        let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("start_background_completion")).map_err(|e| e.to_string())?;
         let bg_owner = SidecarOwner::BackgroundCompletion(session_id.to_string());
         match manager_guard.attach_background_owner_if_current(session_id, bg_owner, binding) {
             BackgroundOwnerAttach::AlreadyOwned => {
@@ -359,7 +360,7 @@ pub fn start_headless_background_completion<R: Runtime>(
     session_id: &str,
 ) -> Result<BackgroundCompletionResult, String> {
     let poll_generation = {
-        let mut manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        let mut manager_guard = manager.lock_at(site!("start_headless_background_completion")).map_err(|e| e.to_string())?;
         let bg_owner = SidecarOwner::BackgroundCompletion(session_id.to_string());
         let Some(attach) =
             manager_guard.attach_background_owner_to_logical_session(session_id, bg_owner)
@@ -442,7 +443,7 @@ fn poll_background_completion<R: Runtime>(
     loop {
         let (_woken_by_event, step_elapsed) = waiter.wait_timeout(next_wait);
         let binding = {
-            let mut manager_guard = match manager.lock() {
+            let mut manager_guard = match manager.lock_at(site!("poll_background_completion")) {
                 Ok(g) => g,
                 Err(_) => return,
             };
@@ -543,7 +544,7 @@ fn poll_background_completion<R: Runtime>(
         };
         let completion_identity = completion_terminal
             .map(|terminal| (terminal.session_id.as_str(), terminal.turn_id.as_str()));
-        let release = manager.lock().ok().map(|mut manager_guard| {
+        let release = manager.lock_at(site!("poll_background_completion")).ok().map(|mut manager_guard| {
             manager_guard.release_background_owner_if_current(
                 session_id,
                 &bg_owner,
@@ -996,7 +997,7 @@ pub async fn cancel_background_completion(
     // Holding the lock only for the read keeps release_session_sidecar's
     // own lock acquisition uncontested.
     let has_bg_owner = {
-        let manager_guard = manager.lock().map_err(|e| e.to_string())?;
+        let manager_guard = manager.lock_at(site!("cancel_background_completion")).map_err(|e| e.to_string())?;
         manager_guard.session_has_exact_owner(session_id, &bg_owner)
     };
 
@@ -1051,6 +1052,6 @@ pub async fn cmd_cancel_background_completion(
 pub fn cmd_get_background_sessions(
     state: tauri::State<'_, ManagedSidecarManager>,
 ) -> Result<Vec<String>, String> {
-    let manager = state.lock().map_err(|e| e.to_string())?;
+    let manager = state.lock_at(site!("cmd_get_background_sessions")).map_err(|e| e.to_string())?;
     Ok(manager.get_background_session_ids())
 }

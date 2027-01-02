@@ -1,3 +1,4 @@
+use crate::lock_watchdog::site;
 use super::types::PendingActivityBinding;
 use super::*;
 
@@ -1706,7 +1707,7 @@ impl SidecarManager {
             .sidecars
             .get_mut(session_id)
             .ok_or_else(|| "Resolved Session Sidecar is no longer current".to_string())?;
-        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate)
+        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate, site!("acquire_session_dispatch"))
             .ok_or_else(|| "Resolved Session Sidecar generation is draining".to_string())?;
         Ok(Some(SidecarHttpDispatch {
             base_url: format!("http://127.0.0.1:{port}"),
@@ -1855,7 +1856,7 @@ impl SidecarManager {
             .ok_or_else(|| {
                 "Resolved Session Sidecar generation is no longer current".to_string()
             })?;
-        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate)
+        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate, site!("acquire_frontend_session_dispatch"))
             .ok_or_else(|| "Resolved Session Sidecar generation is draining".to_string())?;
         Ok(SidecarHttpDispatch {
             base_url: binding.base_url(),
@@ -1872,7 +1873,7 @@ impl SidecarManager {
         if !instance.is_running() {
             return Err("Global Sidecar is not ready".to_string());
         }
-        let lease = DispatchGate::try_acquire(&instance.dispatch_gate)
+        let lease = DispatchGate::try_acquire(&instance.dispatch_gate, site!("acquire_global_dispatch"))
             .ok_or_else(|| "Global Sidecar generation is draining".to_string())?;
         Ok(SidecarHttpDispatch {
             base_url: format!("http://127.0.0.1:{}", instance.port),
@@ -1904,7 +1905,7 @@ impl SidecarManager {
             })
             .map(|(_, sidecar)| sidecar)
             .ok_or_else(|| "Sidecar generation is no longer current".to_owned())?;
-        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate)
+        let lease = DispatchGate::try_acquire(&sidecar.dispatch_gate, site!("acquire_process_dispatch"))
             .ok_or_else(|| "Sidecar generation is draining".to_owned())?;
         Ok(SidecarHttpDispatch {
             base_url: format!("http://127.0.0.1:{}", sidecar.port),
