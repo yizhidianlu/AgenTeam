@@ -8,6 +8,16 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  DocumentIcon,
+  ImageIcon,
+  UserIcon,
+  LockIcon,
+  WarningIcon,
+  ClockIcon,
+  CloudIcon,
   DownloadIcon,
   MonitorIcon,
   FolderIcon,
@@ -27,6 +37,41 @@ type Target = { device: Device; share: Share; entry: string; path: string };
 const root = '00000000-0000-0000-0000-000000000000';
 const size = (n: number) =>
   new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(n / 1e9) + ' GB';
+function FileGlyph({ name, folder = false }: { name: string; folder?: boolean }) {
+  const Icon = folder ? FolderIcon : /\.(png|jpe?g|webp)$/i.test(name) ? ImageIcon : DocumentIcon;
+  return <Icon size={18} />;
+}
+function fileSize(bytes: number) {
+  const unit = bytes >= 1e9 ? 3 : bytes >= 1e6 ? 2 : bytes >= 1000 ? 1 : 0;
+  return Number((bytes / 1000 ** unit).toFixed(1)) + ' ' + ['B', 'KB', 'MB', 'GB'][unit];
+}
+function tone(key: string) {
+  if (['ready', 'online', 'on', 'switched', 'stopped'].includes(key)) return 'success';
+  if (['offline', 'choose'].includes(key)) return 'muted';
+  if (['checking', 'reconnect', 'gen', 'transfer'].includes(key)) return 'info';
+  if (
+    [
+      'wait',
+      'verifyHelp',
+      'pending',
+      'expired',
+      'used',
+      'sync',
+      'fail',
+      'cloud',
+      'exe',
+      'limit',
+      'unsup',
+      'conflict',
+      'expiredFactor',
+      'busy',
+      'space',
+      'quota',
+    ].includes(key)
+  )
+    return 'warning';
+  return 'error';
+}
 function Canvas({
   width,
   height,
@@ -73,25 +118,45 @@ function Modal({
     </dialog>
   );
 }
-export default function DevicesPage({ isActive }: { isActive: boolean }) {
-  const frame = useSyncExternalStore(devices.subscribe, devices.snapshot);
+export default function DevicesPage({
+  isActive,
+  client = devices,
+}: {
+  isActive: boolean;
+  client?: Client;
+}) {
+  const frame = useSyncExternalStore(client.subscribe, client.pageSnapshot);
   const { t } = useTranslation('app');
-  useEffect(() => () => devices.close(), [isActive]);
+  useEffect(() => () => client.close(), [isActive, client]);
   if (!isActive) return null;
+  if (frame === 'login')
+    return (
+      <div className="devices" data-scene="S0">
+        <main className="empty">
+          <LockIcon size={40} />
+          <button className="pri" onClick={client.requestLogin}>
+            {t('devices.login')}
+          </button>
+        </main>
+      </div>
+    );
   if (!frame)
     return (
       <div className="devices">
-        <button onClick={() => devices.retry()}>
+        <button onClick={() => client.retry()}>
           {t('devices.failure')} · {t('devices.retry')}
         </button>
       </div>
     );
-  return <Surface key={frame.account_generation} frame={frame} client={devices} />;
+  return <Surface key={frame.account_generation} frame={frame} client={client} />;
 }
 export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const { t } = useTranslation('app');
   const label = (k: string) => t('devices.' + k);
   const { data, detail, code } = frame;
+  const [diagnostics, setDiagnostics] = useState(true);
+  const [excluded, setExcluded] = useState(frame.neg === 'excl');
+  const [locations, setLocations] = useState(frame.neg === 'loc');
   const [selected, select] = useState('');
   const [modal, setModal] = useState('');
   const [local, setLocal] = useState<'S0' | 'S3' | 'S6' | null>(null);
@@ -115,7 +180,9 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const q = data.quota;
   const quota = !!q && q.usedBytes + q.heldBytes < q.limitBytes;
   const device =
-    data.devices.find((d) => d.deviceId === selected) ??
+    (scene === 'S4'
+      ? data.devices.find((d) => d.trustStatus === 'self')
+      : data.devices.find((d) => d.deviceId === selected)) ??
     data.devices.find((d) => d.trustStatus === 'paired') ??
     data.devices[0];
   const edgeFor = (d: Device) =>
@@ -129,9 +196,10 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     code === 'PUBLISH_CONFLICT' ||
     code === 'OFFLINE' ||
     code === 'REVOKED';
-  const pair = data.pairings.find((p) =>
-    code !== 'CODE_INVALID' &&
-    ['offered', 'claimed', 'compare', 'one_confirmed'].includes(p.state),
+  const pair = data.pairings.find(
+    (p) =>
+      code !== 'CODE_INVALID' &&
+      ['offered', 'claimed', 'compare', 'one_confirmed'].includes(p.state),
   );
   const sas = pair?.sasHex ? pattern(pair.sasHex) : null;
   const expired = !!pair && pair.expiresAtMs <= now;
@@ -216,9 +284,9 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     </button>
   );
   const status = (key: string) => (
-    <div role="status">
+    <div role="status" className={tone(key)}>
       <i />
-      {label(key)}
+      <span>{label(key)}</span>
     </div>
   );
   const list = async (next: Target, cursor?: number) => {
@@ -226,6 +294,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     client.close();
     setFile(undefined);
     if (cursor === undefined) setTree(undefined);
+    setLocations(false);
     setTarget(next);
     const response = await run({
       op: 'list',
@@ -311,11 +380,43 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
     setModal('pending');
     await run({ op });
   };
-  const panelOpen = panel || neg === 'loc';
+  const panelOpen = panel;
   const items =
     scene === 'S5' && (!target || available)
       ? (tree ?? (detail?.kind === 'tree' ? detail : null))
       : null;
+  const sharing = scene === 'S4' && ['', 'excl', 'allout', 'space'].includes(neg);
+  const self = scene === 'S4' || device?.trustStatus === 'self';
+  const peer = data.devices.find(
+    (d) => d.deviceId === data.edges.find((e) => e.pairingId === pair?.pairingId)?.peerDeviceId,
+  );
+  const seconds = Math.max(0, Math.ceil(((pair?.expiresAtMs ?? now) - now) / 1000));
+  const shareMeta = (s: Share) =>
+    [
+      s.fileCount === null ? null : s.fileCount + ' ' + label('files'),
+      s.totalBytes === null ? null : fileSize(s.totalBytes),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  const draft = device?.shares.find((s) => s.shareId === share?.id);
+  const counts = Object.entries(share?.counts ?? {}).filter(([, n]) => n > 0);
+  const chosen = data.items.find((x) => x.id === item);
+  const readyCount = data.items.filter((x) => x.state === 'ready').length;
+  const filename = !locked && (file?.name ?? opened?.relPath.split('/').at(-1));
+  const problem =
+    scene === 'S5' &&
+    ['limit', 'unsup', 'cloud', 'offline', 'revoked'].find((k) => k === error || k === neg);
+  const fetchFile = () =>
+    file &&
+    available &&
+    target &&
+    run({
+      op: 'fetch',
+      peer: available.deviceId,
+      share: target.share.shareId,
+      ver: target.share.ver,
+      entry: file.id,
+    });
   const transfer = data.transfers.filter((x) => ['active', 'reserved'].includes(x.state));
   return (
     <div className="devices" data-scene={scene} data-state={neg}>
@@ -330,7 +431,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
           {data.devices.map((d) => (
             <button
               key={d.deviceId}
-              className="dr"
+              className={d.online ? 'dr' : 'dr disconnected'}
               aria-current={scene !== 'S6' && device === d ? 'true' : undefined}
               onClick={() => {
                 back();
@@ -355,21 +456,55 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
             onClick={() => void run({ op: 'inbox' })}
           >
             <DownloadIcon />
-            {label('inbox')}
+            <span>{label('inbox')}</span>
+            {readyCount > 0 && <small>{readyCount}</small>}
           </button>
         </aside>
       )}
       <main>
-        <header>
-          {scene === 'S5' && btn('back', back)}
-          <span>{scene === 'S5' && label('read')}</span>
+        <header className={scene === 'S5' ? 'fh' : ''}>
+          {scene === 'S5' && (
+            <button aria-label={label('back')} onClick={back}>
+              <ArrowLeftIcon />
+            </button>
+          )}
+          {scene === 'S5' && filename && (
+            <>
+              <FileGlyph name={filename} />
+              <b>{filename}</b>
+              <span className="tag">{label('read')}</span>
+            </>
+          )}
+          <span className="spacer" />
+          {scene === 'S5' &&
+            !locked &&
+            problem !== 'cloud' &&
+            (file || problem === 'limit' || problem === 'unsup') && (
+              <button
+                className="pri"
+                data-action="fetch"
+                disabled={!file || !available || pending}
+                onClick={() => void fetchFile()}
+              >
+                <DownloadIcon size={16} />
+                {label('fetch')}
+              </button>
+            )}
           <button aria-label={label('tree')} onClick={() => setPanel(!panel)}>
             <PanelRightIcon />
           </button>
         </header>
-        <div className={scene === 'S0' ? 'empty' : 'col'}>
-          {error && error !== neg && !(scene === 'S1' && error === 'invalidCode') &&
-            !['pending', 'expiredFactor'].includes(error) && status(error)}
+        <div
+          className={
+            scene === 'S0' || (scene === 'S5' && (!opened || problem || locked)) ? 'empty' : 'col'
+          }
+        >
+          {error &&
+            !problem &&
+            error !== neg &&
+            !(scene === 'S1' && error === 'invalidCode') &&
+            !['pending', 'expiredFactor'].includes(error) &&
+            status(error)}
           {['retry', 'broken', 'reconnect', 'version', 'fail'].includes(error) &&
             btn('retry', () => run({ op: 'state' }))}
           {sync && status('sync')}
@@ -381,7 +516,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
               {btn('add', add, false, true)}
             </>
           )}
-          {scene === 'S3' && (
+          {(scene === 'S3' || scene === 'S4') && (
             <>
               <div className="identity">
                 <MonitorIcon size={32} />
@@ -395,7 +530,15 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                         : 'online',
                   )}
                 </div>
-                {device &&
+                {self &&
+                  btn(
+                    'share',
+                    () => run({ op: 'pickShare' }),
+                    sharing || !device?.online,
+                    !sharing,
+                  )}
+                {!self &&
+                  device &&
                   device.trustStatus === 'paired' &&
                   device.shares[0] &&
                   btn(
@@ -405,20 +548,33 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                     true,
                   )}
               </div>
-              <b>{label('on')}</b>
+              <b>{label(self ? 'on' : 'accessible')}</b>
+              {scene === 'S4' && ['gen', 'fail', 'revoked'].includes(neg) && (
+                <div className={'notice ' + tone(neg)}>
+                  {status(neg)}
+                  {neg === 'revoked' && btn('reshare', () => run({ op: 'pickShare' }))}
+                </div>
+              )}
               <div className="card">
                 {device?.shares
-                  .filter((s) => s.status !== 'stopped')
+                  .filter(
+                    (s) =>
+                      s.status !== 'stopped' &&
+                      !(scene === 'S4' && neg === 'stopped' && s.shareId === share?.id),
+                  )
                   .map((s) => (
                     <div className="row" key={s.shareId}>
                       <FolderIcon />
-                      <span>{s.name ?? s.rootLabel}</span>
+                      <span>
+                        {s.name ?? s.rootLabel}
+                        <small>{shareMeta(s)}</small>
+                      </span>
                       {device.trustStatus === 'self' ? (
                         <>
                           {btn(
-                            'update',
+                            neg === 'fail' ? 'again' : 'update',
                             () => run({ op: 'update', id: s.shareId }),
-                            locked || !device.online,
+                            locked || !device.online || neg === 'gen',
                           )}
                           {btn('stop', () => run({ op: 'stop', id: s.shareId }))}
                         </>
@@ -432,22 +588,40 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                     </div>
                   ))}
               </div>
-              <details open>
-                <summary>{label('connection')}</summary>
-                <div className="card">
+              <button
+                className="fold"
+                aria-expanded={diagnostics}
+                onClick={() => setDiagnostics(!diagnostics)}
+              >
+                <b>{label('connection')}</b>
+                {diagnostics ? <ChevronDownIcon /> : <ChevronRightIcon />}
+              </button>
+              {diagnostics && (
+                <div className="card facts">
                   <div className="row">
                     <span>{label('method')}</span>
-                    {label('relay')}
+                    {neg === 'reconnect' ? (
+                      status('reconnect')
+                    ) : (
+                      <small className="quiet">
+                        <LockIcon size={14} />
+                        {label(!device?.online || neg === 'offline' ? 'disconnected' : 'relay')}
+                      </small>
+                    )}
                   </div>
                   <div className="row">
                     <span>{label('system')}</span>
                     {device?.platform}
                   </div>
                 </div>
-              </details>
-              {device?.trustStatus === 'self' ? (
-                btn('share', () => run({ op: 'pickShare' }), disabled || !device.online, true)
-              ) : (
+              )}
+              {scene === 'S4' && neg === 'stopped' && (
+                <div role="status" className="toast success">
+                  <i />
+                  <span>{label('stoppedNote')}</span>
+                </div>
+              )}
+              {!self && (
                 <footer>
                   {btn('unbind', () => askRevoke('unbind'), !edge)}
                   {btn(
@@ -457,7 +631,7 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                   )}
                 </footer>
               )}
-              {q && (
+              {q && !sharing && (
                 <div className="card">
                   {(
                     [
@@ -487,43 +661,31 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
           )}
           {scene === 'S5' && (
             <>
-              <h1>{!locked && (file?.name ?? opened?.relPath.split('/').at(-1))}</h1>
-              {['limit', 'unsup', 'cloud', 'offline', 'revoked'].includes(neg) ? (
-                status(neg)
-              ) : !locked && opened ? (
+              {!problem && !locked && opened ? (
                 opened.kind === 'text' ? (
                   <pre>{opened.payload}</pre>
                 ) : (
                   client.image && <Canvas {...opened.payload} bytes={client.image} />
                 )
               ) : (
-                status('choose')
+                <>
+                  {problem === 'cloud' ? (
+                    <CloudIcon size={40} />
+                  ) : problem === 'revoked' ? (
+                    <LockIcon size={40} />
+                  ) : (
+                    <DocumentIcon size={40} />
+                  )}
+                  <h2>{label(problem ?? 'choose')}</h2>
+                  <small>{label((problem ?? 'choose') + 'Help')}</small>
+                </>
               )}
-              {file &&
-                available &&
-                target &&
-                neg !== 'cloud' &&
-                code !== 'CLOUD_ONLY' &&
-                !locked &&
-                btn(
-                  'fetch',
-                  () =>
-                    run({
-                      op: 'fetch',
-                      peer: available.deviceId,
-                      share: target.share.shareId,
-                      ver: target.share.ver,
-                      entry: file.id,
-                    }),
-                  false,
-                  true,
-                )}
             </>
           )}
           {scene === 'S6' && (
             <>
               <h1>{label('inbox')}</h1>
-              {['checking', 'exe', 'changed', 'export'].includes(neg) && status(neg)}
+
               <div className="card">
                 {data.items.map((x) => {
                   const ready =
@@ -536,33 +698,66 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                     !locked;
                   return (
                     <div className="row" key={x.id}>
+                      <FileGlyph name={x.name} />
                       <span>
                         {x.name}
-                        <small>{label(x.state)}</small>
+                        <small>{fileSize(x.size)}</small>
                       </span>
+                      {status(['changed', 'checking', 'exe'].includes(neg) ? neg : x.state)}
+                      {(x.state === 'changed' || neg === 'changed') &&
+                        btn('broken', () => {
+                          back();
+                          setPanel(true);
+                          setLocations(true);
+                        })}
                       {ready &&
                         x.exportId &&
                         neg !== 'exe' &&
                         code !== 'EXECUTABLE' &&
                         /\.(txt|md|png|jpe?g|webp)$/i.test(x.name) &&
                         btn('show', () => run({ op: 'openLocal', exportId: x.exportId! }))}
-                      {btn(
-                        'export',
-                        () => {
-                          setItem(x.id);
-                          return run({ op: 'export', id: x.id, mode: 'ask' });
-                        },
-                        !ready,
-                      )}
+                      {x.state !== 'changed' &&
+                        neg !== 'changed' &&
+                        btn(
+                          'export',
+                          () => {
+                            setItem(x.id);
+                            return run({ op: 'export', id: x.id, mode: 'ask' });
+                          },
+                          !ready,
+                        )}
                     </div>
                   );
                 })}
               </div>
               {(conflict || permission) && (
                 <Modal
-                  title={label(conflict ? 'conflict' : 'unmarked')}
+                  title={label(conflict ? 'exportFolder' : 'unmarked')}
                   close={() => void exportItem('cancel')}
                 >
+                  {conflict && (
+                    <div className="export-info">
+                      <div className="card">
+                        {chosen && (
+                          <div className="row">
+                            <FileGlyph name={chosen.name} />
+                            <span>
+                              {chosen.name}
+                              <small>{fileSize(chosen.size)}</small>
+                            </span>
+                          </div>
+                        )}
+                        <div className="row">
+                          <FolderIcon />
+                          {label('destination')}
+                        </div>
+                      </div>
+                      <div className="notice warning">
+                        <WarningIcon />
+                        <span>{label('conflict')}</span>
+                      </div>
+                    </div>
+                  )}
                   <footer>
                     {btn('cancel', () => exportItem('cancel'))}
                     {btn(
@@ -576,30 +771,44 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
               )}
             </>
           )}
-          {scene === 'S4' && (
+          {sharing && (
             <Modal title={label('share')} close={back}>
               <div className="card">
                 <div className="row">
                   <FolderIcon />
-                  {data.devices.flatMap((d) => d.shares).find((s) => s.shareId === share?.id)
-                    ?.name ?? label('share')}
+                  <span>
+                    {draft?.name ?? draft?.rootLabel ?? label('share')}
+                    {draft && <small>{shareMeta(draft)}</small>}
+                  </span>
                 </div>
                 <div className="row">
-                  {status(
-                    ['excl', 'on', 'gen', 'space', 'fail', 'revoked', 'allout', 'stopped'].includes(
-                      neg,
-                    )
-                      ? neg
-                      : 'only',
-                  )}
+                  <UserIcon />
+                  {label('only')}
                 </div>
+                {counts.length > 0 && (
+                  <button
+                    className="row"
+                    aria-expanded={excluded}
+                    onClick={() => setExcluded(!excluded)}
+                  >
+                    <WarningIcon />
+                    <span>
+                      {counts.reduce((n, [, v]) => n + v, 0)} {label('excludedCount')}
+                    </span>
+                    <ChevronDownIcon />
+                  </button>
+                )}
+                {excluded &&
+                  counts.map(([key, n]) => (
+                    <div className="row exclusion" key={key}>
+                      <span>
+                        {label(['link', 'private', 'cloud'].includes(key) ? key : 'other')}
+                      </span>
+                      {n} {label('entries')}
+                    </div>
+                  ))}
               </div>
-              {share && (
-                <details open={neg === 'excl'}>
-                  <summary>{label('excl')}</summary>
-                  {Object.values(share.counts).reduce((a, b) => a + b, 0)}
-                </details>
-              )}
+              {['space', 'allout'].includes(neg) && status(neg)}
               <footer>
                 {btn('back', back)}
                 {['', 'excl', 'allout'].includes(neg) &&
@@ -616,20 +825,48 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
             <Modal title={label('add')} close={back}>
               {['expired', 'used', 'mismatch', 'revoked'].includes(pairState) ? (
                 <>
-                  {status(pairState)}
-                  {btn('regenerate', offer, false, true)}
+                  <div className={'big ' + tone(pairState)}>
+                    <WarningIcon size={40} />
+                    {status(pairState)}
+                  </div>
+                  <footer>
+                    {btn(
+                      pairState === 'mismatch'
+                        ? 'repair'
+                        : pairState === 'revoked'
+                          ? 'readd'
+                          : 'regenerate',
+                      offer,
+                      false,
+                      true,
+                    )}
+                  </footer>
                 </>
               ) : (
                 <>
                   {pairState === 'invalidCode' && status('invalidCode')}
-                  {pair?.code && (
-                    <>
+                  {pair?.code && !sas && (
+                    <div className="pair-code">
                       <strong>{pair.code}</strong>
+                      <small>
+                        <ClockIcon size={14} />
+                        {String(Math.floor(seconds / 60)).padStart(2, '0')}:
+                        {String(seconds % 60).padStart(2, '0')} {label('countdown')}
+                      </small>
                       <small>{label('valid')}</small>
-                    </>
+                    </div>
                   )}
                   {sas && pair && (
                     <>
+                      {peer && (
+                        <div className="card row">
+                          <MonitorIcon />
+                          <span>
+                            {peer.name}
+                            <small>{peer.platform}</small>
+                          </span>
+                        </div>
+                      )}
                       <b>{label('compare')}</b>
                       <div className="patterns">
                         <div className="bits">
@@ -678,20 +915,28 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
                       )}
                     </>
                   )}
-                  {!sas && (
+                  {!sas && pair?.code && (
+                    <footer>
+                      {btn('claim', () => setModal('add'))}
+                      {btn('regenerate', offer, false, true)}
+                    </footer>
+                  )}
+                  {!sas && !pair?.code && (
                     <>
                       <label>
                         {label('claim')}
                         <input value={input} onChange={(e) => setInput(e.target.value)} />
                       </label>
-                      {btn('confirm', () => run({ op: 'claim', code: input }), !input, true)}
+                      <footer>
+                        {btn('confirm', () => run({ op: 'claim', code: input }), !input, true)}
+                      </footer>
                     </>
                   )}
                 </>
               )}
             </Modal>
           )}
-          {(scene === 'S0' || scene === 'S3') && (
+          {data.stateEpoch > 0 && (scene === 'S0' || scene === 'S3') && (
             <div className="reset-slot">{btn('reset', () => setModal('reset'))}</div>
           )}
         </div>
@@ -704,29 +949,45 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
               <CloseIcon />
             </button>
           </header>
-          <details open={neg === 'loc'}>
-            <summary>{label('loc')}</summary>
-            {btn('local', back)}
-            {data.devices.filter(usable).map((d) =>
-              d.shares
-                .filter((s) => s.status === 'live')
-                .map((s) => (
-                  <button key={s.shareId} disabled={locked} onClick={() => void browse(d, s)}>
-                    {d.name} · {s.name}
-                  </button>
-                )),
-            )}
-          </details>
+          <button
+            className="location"
+            aria-label={label('loc')}
+            aria-expanded={locations}
+            onClick={() => setLocations(!locations)}
+          >
+            <MonitorIcon />
+            <span>{target?.device.name ?? label('local')}</span>
+            <ChevronDownIcon size={14} />
+          </button>
+          {locations && (
+            <div className="locations">
+              {btn('local', back)}
+              {data.devices.filter(usable).map((d) =>
+                d.shares
+                  .filter((s) => s.status === 'live')
+                  .map((s) => (
+                    <button key={s.shareId} disabled={locked} onClick={() => void browse(d, s)}>
+                      {d.name} · {s.name}
+                    </button>
+                  )),
+              )}
+            </div>
+          )}
+          {target && !locked && <small>{target.share.name ?? target.share.rootLabel}</small>}
           {!locked &&
             items?.items.map((x) => (
               <button
                 className="row"
                 key={x.id}
+                aria-current={file?.id === x.id ? 'true' : undefined}
                 disabled={!!x.excluded || !available}
                 onClick={() => void choose(x)}
               >
-                <FolderIcon />
-                {x.name}
+                <FileGlyph name={x.name} folder={['dir', 'folder', 'directory'].includes(x.kind)} />
+                <span>{x.name}</span>
+                {!['dir', 'folder', 'directory'].includes(x.kind) && (
+                  <small>{fileSize(x.size)}</small>
+                )}
                 {x.excluded && label('cloud')}
               </button>
             ))}
@@ -746,22 +1007,31 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
             </>
           )}
           {['unbind', 'remove'].includes(modal) && <p>{label(modal + 'Body')}</p>}
-          {modal === 'verify' && btn('claim', () => setModal('add'))}
+          {(modal === 'pending' || error === 'pending') && (
+            <div className="big warning">
+              <ClockIcon size={40} />
+              {status('verifyHelp')}
+            </div>
+          )}
+          {error === 'expiredFactor' && status('expiredFactor')}
           {modal === 'add' && (
             <>
               <label>
                 {label('claim')}
                 <input value={input} onChange={(e) => setInput(e.target.value)} />
               </label>
-              {btn('confirm', () => run({ op: 'claim', code: input }), !input)}
-              {btn('code', offer, false, true)}
+              <footer>
+                {btn('confirm', () => run({ op: 'claim', code: input }), !input)}
+                {btn('code', offer, false, true)}
+              </footer>
             </>
           )}
           {modal !== 'pending' && error !== 'pending' && modal !== 'add' && (
             <footer>
+              {modal === 'verify' && btn('claim', () => setModal('add'))}
               {btn('cancel', back)}
               {btn(
-                'confirm',
+                error === 'expiredFactor' ? 'again' : 'confirm',
                 () =>
                   ['unbind', 'remove'].includes(modal)
                     ? confirmRevoke()

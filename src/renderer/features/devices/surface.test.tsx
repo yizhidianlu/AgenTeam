@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { Surface } from './DevicesPage';
+import DevicesPage, { Surface } from './DevicesPage';
 import { Client } from './deviceLinkClient';
 import type { Result } from './contract';
 import sas from './fixtures/factor-sas.json';
@@ -151,7 +151,11 @@ it('requires explicit match for the frozen pair', async () => {
 });
 for (const op of ['init', 'reset'])
   it(op + ' uses native verification only after confirmation', async () => {
-    const { container, button, send } = setup('S0', '');
+    const { container, button, send, frame, client, rerender } = setup('S0', '');
+    if (op === 'reset')
+      rerender(
+        <Surface client={client} frame={{ ...frame, data: { ...frame.data, stateEpoch: 1 } }} />,
+      );
     fireEvent.click(button(op === 'init' ? 'add' : 'reset')!);
     expect(send).not.toHaveBeenCalled();
     expect(container.querySelector('dialog')).toBeTruthy();
@@ -186,7 +190,11 @@ it('never escalates a disappeared pairing to whole device revocation', () => {
 
 it('shows an invalid pairing code in the dialog and accepts a corrected code', async () => {
   const { container, client, frame, rerender, send } = setup('S1', 'code');
-  const rejected: Result = { ...frame, code: 'CODE_INVALID', data: { ...frame.data, pairings: [] } };
+  const rejected: Result = {
+    ...frame,
+    code: 'CODE_INVALID',
+    data: { ...frame.data, pairings: [] },
+  };
   rerender(<Surface client={client} frame={rejected} />);
   const dialog = container.querySelector('dialog')!;
   expect(dialog.querySelector('[role="status"]')).toHaveTextContent('请重新输入配对码');
@@ -196,4 +204,54 @@ it('shows an invalid pairing code in the dialog and accepts a corrected code', a
   expect(submit).toBeEnabled();
   fireEvent.click(submit);
   await waitFor(() => expect(send).toHaveBeenCalledWith({ op: 'claim', code: '654321' }));
+});
+
+it('keeps private scope visible alongside exclusions', () => {
+  const { container } = setup('S4', 'excl');
+  expect(container.querySelector('dialog')).toHaveTextContent('仅我浏览');
+});
+for (const state of ['on', 'gen', 'fail', 'revoked', 'stopped'])
+  it('renders ' + state + ' on the shared overview', () => {
+    const { container } = setup('S4', state);
+    expect(container.querySelector('dialog')).toBeNull();
+    expect(container.querySelector('.identity')).toBeTruthy();
+  });
+for (const state of ['limit', 'unsup'])
+  it('keeps retrieval in the file toolbar for ' + state, () => {
+    const { container } = setup('S5', state);
+    expect(container.querySelector('main header [data-action="fetch"]')).toBeTruthy();
+  });
+it('uses a semantic online indicator', () => {
+  expect(setup('S3', '').container.querySelector('.identity [role=status]')).toHaveClass('success');
+});
+it('does not offer reset before initialization', () =>
+  expect(setup('S0', '').button('reset')).toBeNull());
+it('offers re-pairing after mismatch', () =>
+  expect(setup('S1', 'mismatch').button('repair')).toBeEnabled());
+it('presents the conflict warning in the dialog', () =>
+  expect(setup('S6', 'conflict').container.querySelector('dialog .warning')).toBeTruthy());
+it('offers recovery for a changed item', () =>
+  expect(setup('S6', 'changed').button('broken')).toBeEnabled());
+
+it('clears the previous page and offers login on AUTH', () => {
+  const login = vi.fn();
+  const client = new Client(undefined, undefined, undefined, login);
+  const { frame } = setup('S3', '');
+  client.current = frame;
+  client.generation = frame.account_generation;
+  client.event({ ...frame, seq: 2, code: 'AUTH' });
+  expect(client.snapshot()).toBeNull();
+  const { container } = render(<DevicesPage client={client} isActive />);
+  expect(container).not.toHaveTextContent('Desktop');
+  expect(container).toHaveTextContent(zh.devices.login);
+  fireEvent.click(container.querySelector('button')!);
+  expect(login).toHaveBeenCalledTimes(2);
+});
+it('renders verification progress and offers a retry on expiry', () => {
+  const { frame, client, container, rerender, button, send } = setup('S0', '');
+  rerender(<Surface frame={{ ...frame, code: 'FACTOR_PENDING' }} client={client} />);
+  expect(container.querySelector('dialog [role=status]')).toHaveTextContent(zh.devices.verifyHelp);
+  rerender(<Surface frame={{ ...frame, code: 'FACTOR_EXPIRED' }} client={client} />);
+  fireEvent.click(button('again')!);
+  expect(send).toHaveBeenCalledWith({ op: 'init' });
 });

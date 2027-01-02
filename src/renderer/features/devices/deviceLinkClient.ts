@@ -101,6 +101,9 @@ export class Client {
       this.listeners.delete(fn);
     };
   };
+  private needsLogin = false;
+  pageSnapshot = () => (this.needsLogin ? ('login' as const) : this.current);
+  requestLogin = () => this.login();
   snapshot = () => this.current;
   private emit(frame: Result | null) {
     this.current = frame;
@@ -115,7 +118,8 @@ export class Client {
     clearTimeout(this.lease);
     clearInterval(this.beat);
   }
-  stop() {
+  stop(needsLogin = false) {
+    this.needsLogin = needsLogin;
     this.revision++;
     this.pending.clear();
     this.wipe();
@@ -187,7 +191,7 @@ export class Client {
     )
       return;
     if (f.code === 'AUTH') {
-      this.stop();
+      this.stop(true);
       this.login();
       return;
     }
@@ -364,7 +368,7 @@ export class Client {
         return;
       }
       if (raw === 'AUTH') {
-        this.stop();
+        this.stop(true);
         this.login();
         return;
       }
@@ -375,7 +379,7 @@ export class Client {
         return;
       }
       if (f.code === 'AUTH') {
-        this.stop();
+        this.stop(true);
         this.login();
         return;
       }
@@ -437,7 +441,7 @@ export class Client {
         this.close();
         if (this.current) this.emit({ ...this.current, code: err, detail: null });
       } else if (err === 'AUTH') {
-        this.stop();
+        this.stop(true);
         this.login();
       } else if (!recovery) {
         this.close();
