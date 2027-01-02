@@ -23,6 +23,11 @@ import {
   type ActiveTurnOriginKind,
 } from '../session-core/turn-origin';
 import type { AssistantChannelDelivery } from '../session-core/channel-delivery';
+import type { TurnPresentation } from '../../shared/types/session-message';
+import {
+  mergeJoinedTurnPresentation,
+  normalizeTurnPresentation,
+} from '../turn-presentation';
 
 type ImEmitter = (type: ImEventType, data?: unknown) => void;
 
@@ -72,6 +77,8 @@ export type PendingOutputOwner = {
 const pendingOutputOwners: PendingOutputOwner[] = [];
 let currentTurnImTerminalEmitted = false;
 let currentTurnSourceItem: MessageQueueItem | null = null;
+let currentTurnPresentation: TurnPresentation | undefined = undefined;
+let currentTurnExplicitUserPromotion = false;
 let lastSessionCompletionTerminal: SessionCompletionTerminal | null = null;
 let terminalObserverBarrier: Promise<void> = Promise.resolve();
 
@@ -244,6 +251,8 @@ export function resetTurnUsage(): void {
   currentTurnImTerminalEmitted = false;
   currentTurnTextBlocks.length = 0;
   currentTurnSourceItem = null;
+  currentTurnPresentation = undefined;
+  currentTurnExplicitUserPromotion = false;
   lastSessionCompletionTerminal = null;
 }
 
@@ -496,6 +505,28 @@ export function takeCurrentTurnInboxMetas(sessionId?: string | null): import('..
   return currentTurnInboxMetas.splice(0);
 }
 
+export function setCurrentTurnPresentation(
+  presentation: TurnPresentation | undefined,
+): void {
+  currentTurnPresentation = normalizeTurnPresentation(presentation);
+  currentTurnExplicitUserPromotion = false;
+}
+
+export function getCurrentTurnPresentation(): TurnPresentation | undefined {
+  return currentTurnPresentation;
+}
+
+export function promoteCurrentTurnToUser(): void {
+  currentTurnExplicitUserPromotion = true;
+  if (currentTurnPresentation) {
+    currentTurnPresentation = { ...currentTurnPresentation, audience: 'user' };
+  }
+}
+
+export function isCurrentTurnExplicitlyPromotedToUser(): boolean {
+  return currentTurnExplicitUserPromotion;
+}
+
 /** Only a native consumption receipt can associate a queued Inbox with a turn. */
 export function consumePendingInboxInput(queueId: string, joinsCurrentTurn: boolean): boolean {
   const index = pendingOutputOwners.findIndex(owner => owner.queueId === queueId);
@@ -505,9 +536,18 @@ export function consumePendingInboxInput(queueId: string, joinsCurrentTurn: bool
     // The SDK folded this input into the current turn, so it has no separate result owner.
     pendingOutputOwners.splice(index, 1);
     appendCurrentTurnInboxMeta(item.inboxMeta);
+    const activeIsHumanTurn =
+      (currentTurnSourceItem !== null && currentTurnSourceItem.inputSource !== 'inbox')
+      || currentTurnPresentation === undefined;
+    currentTurnPresentation = mergeJoinedTurnPresentation(
+      currentTurnPresentation,
+      item.turnPresentation,
+      activeIsHumanTurn,
+    );
   } else {
     setCurrentTurnSourceItem(item);
     setCurrentTurnInboxMeta(item.inboxMeta);
+    setCurrentTurnPresentation(item.turnPresentation);
     return true;
   }
   return false;
@@ -819,6 +859,8 @@ export function resetTurnForTest(): void {
   pendingOutputOwners.length = 0;
   currentTurnImTerminalEmitted = false;
   currentTurnSourceItem = null;
+  currentTurnPresentation = undefined;
+  currentTurnExplicitUserPromotion = false;
   lastSessionCompletionTerminal = null;
   terminalObserverBarrier = Promise.resolve();
 }

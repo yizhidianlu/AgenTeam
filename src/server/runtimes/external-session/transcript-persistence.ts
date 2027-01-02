@@ -1,6 +1,6 @@
 import { joinAssistantTextBlocks } from '../../../shared/silentReply';
 import { randomUUID } from 'node:crypto';
-import type { MessageUsage, RuntimeTurnAnchor, SessionMessage } from '../../types/session';
+import type { MessageUsage, RuntimeTurnAnchor, SessionMessage, TurnPresentation } from '../../types/session';
 import {
   appendSessionMessages,
   loadSessionTranscript,
@@ -287,6 +287,7 @@ export interface ExternalAssistantTurnPersistInput {
   runtimeTurnAnchor?: RuntimeTurnAnchor;
   completionState?: 'partial';
   terminalStatus?: 'complete' | 'stopped' | 'error';
+  presentation?: TurnPresentation;
   /** V1 companion row, committed in the same cursor append as the partial answer. */
   legacyDiagnostic?: string;
 }
@@ -311,6 +312,7 @@ export async function appendAndPersistExternalAssistantTurn(
       runtimeTurnAnchor: input.runtimeTurnAnchor,
       completionState: input.completionState,
       terminalStatus: input.terminalStatus === 'complete' ? undefined : input.terminalStatus,
+      ...(input.presentation ? { presentation: input.presentation } : {}),
     }) ?? undefined;
     active.patchMetadata({
       runtimeUsageTotals: lastPersistedRuntimeUsageTotals ?? undefined,
@@ -335,6 +337,7 @@ export async function appendAndPersistExternalAssistantTurn(
       runtimeTurnAnchor: input.runtimeTurnAnchor,
       completionState: input.completionState,
       terminalStatus: input.terminalStatus === 'complete' ? undefined : input.terminalStatus,
+      ...(input.presentation ? { presentation: input.presentation } : {}),
     });
     appendedAssistant = true;
   }

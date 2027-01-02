@@ -629,6 +629,7 @@ export function createExternalSessionEngine(): SessionEngine {
           independentTurn: true,
           inboxInput: true,
           inboxMeta: request.inboxMeta,
+          turnPresentation: request.turnPresentation,
           metadataBirthPending: request.allowLazySessionMaterialization === true,
           analyticsOrigin: request.analyticsOrigin,
           birthOrigin: request.birthOrigin,

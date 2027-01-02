@@ -18,6 +18,8 @@ import { channelHandoffSchema, type ChannelHandoff } from '../../shared/channelH
 import { renderSessionEventPrompt } from './session-event';
 import { buildInReplyToSnippet } from './types';
 import type { PendingInboxMessage, DrainResponse, InboxTurnMeta } from './types';
+import type { TurnPresentation } from '../../shared/types/session-message';
+import { classifyInboxTurnPresentation } from '../turn-presentation';
 import type { SessionEvent } from './session-event';
 import type { DispatchGuard, QueuedWorkAttachment } from '../session-core/turn-queue';
 import { admitRequest } from './request-admission';
@@ -173,6 +175,7 @@ export type InboxInjector = (
     taskNotification?: import('./session-event').TaskResultEvent;
     channelHandoff?: { eventId: string; targetSessionId: string; handoff: ChannelHandoff };
     attachments?: QueuedWorkAttachment[];
+    turnPresentation?: TurnPresentation;
   },
 ) => Promise<InboxAdmissionResult>;
 
@@ -271,6 +274,7 @@ function prepareDrainMessage(msg: PendingInboxMessage): PreparedDrainMessage {
     && msg.sessionEvent.queueId.length > 0
     ? msg.sessionEvent.queueId
     : undefined;
+  const turnPresentation = classifyInboxTurnPresentation(msg);
   return {
     prompt,
     meta,
@@ -284,6 +288,7 @@ function prepareDrainMessage(msg: PendingInboxMessage): PreparedDrainMessage {
       queueId: msg.messageId,
       ...(queuedMessageRecoveryQueueId ? { queuedMessageRecoveryQueueId } : {}),
       ...(queuedAttachments ? { attachments: queuedAttachments } : {}),
+      ...(turnPresentation ? { turnPresentation } : {}),
     },
   };
 }

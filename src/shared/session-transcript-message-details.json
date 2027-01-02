@@ -17,5 +17,6 @@
   "transcriptState": null,
   "messageKind": null,
   "meetingMeta": null,
-  "peerReviewCard": null
+  "peerReviewCard": null,
+  "presentation": null
 }

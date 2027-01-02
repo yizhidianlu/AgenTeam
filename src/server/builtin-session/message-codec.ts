@@ -31,6 +31,9 @@ export function messageWireToSessionMessage(msg: MessageWire): SessionMessage {
     ...(msg.turnId ? { turnId: msg.turnId } : {}),
     ...(msg.transcriptState ? { transcriptState: msg.transcriptState } : {}),
     ...(msg.messageKind ? { messageKind: msg.messageKind } : {}),
+    ...(msg.completionState ? { completionState: msg.completionState } : {}),
+    ...(msg.terminalStatus ? { terminalStatus: msg.terminalStatus } : {}),
+    ...(msg.presentation ? { presentation: msg.presentation } : {}),
     sdkUuid: msg.sdkUuid,
     sdkInputUuid: msg.sdkInputUuid,
     attachments: msg.attachments?.map((att) => ({
@@ -68,6 +71,9 @@ export function sessionMessageToMessageWire(storedMsg: SessionMessage): MessageW
     ...(storedMsg.turnId ? { turnId: storedMsg.turnId } : {}),
     ...(storedMsg.transcriptState ? { transcriptState: storedMsg.transcriptState } : {}),
     ...(storedMsg.messageKind ? { messageKind: storedMsg.messageKind } : {}),
+    ...(storedMsg.completionState ? { completionState: storedMsg.completionState } : {}),
+    ...(storedMsg.terminalStatus ? { terminalStatus: storedMsg.terminalStatus } : {}),
+    ...(storedMsg.presentation ? { presentation: storedMsg.presentation } : {}),
     sdkUuid: storedMsg.sdkUuid,
     sdkInputUuid: storedMsg.sdkInputUuid,
     attachments: storedMsg.attachments?.map((att) => ({

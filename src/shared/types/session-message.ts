@@ -62,6 +62,19 @@ export interface MessageSourceMetadata {
     senderName?: string;
 }
 
+export type TurnPresentationTriggerKind = 'session_request' | 'session_result';
+export type TurnPresentationAudience = 'internal' | 'user';
+
+/**
+ * Host-authored turn presentation contract (#232 A+).
+ * Legacy rows omit this field and preserve their original rendering behavior.
+ */
+export interface TurnPresentation {
+    triggerKind?: TurnPresentationTriggerKind;
+    triggerEventId?: string;
+    audience?: TurnPresentationAudience;
+}
+
 /**
  * Simplified message format for storage
  */
@@ -100,6 +113,8 @@ export interface SessionMessage {
     meetingMeta?: MeetingMessageMeta;
     /** ISS-041 multi-model peer-review decision card payload. */
     peerReviewCard?: PeerReviewCardPayload;
+    /** Optional host-authored turn presentation metadata for desktop folding/promotion (#232). */
+    presentation?: TurnPresentation;
 }
 
 export type RuntimeTurnAnchor =

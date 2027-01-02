@@ -231,6 +231,7 @@ export interface ExternalSendContext {
   metadataBirthPending?: boolean;
   /** PRD 0.2.18 Session Inbox metadata for cross-session messages. */
   inboxMeta?: import('../../inbox/types').InboxTurnMeta;
+  turnPresentation?: import('../../../shared/types/session-message').TurnPresentation;
   turnBoundaryOnly?: boolean;
   queueId?: string;
   turnOwner?: TurnOwner;
