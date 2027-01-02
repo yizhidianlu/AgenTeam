@@ -1,8 +1,7 @@
-import { useLiterature } from '@/features/literature/LiteratureHost';
 import { useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 
-const TABS = ['workspace', 'library', 'team'] as const;
+const TABS = ['workspace', 'team'] as const;
 export type DirectoryPanelTab = (typeof TABS)[number];
 
 export function DirectoryPanelTabs({
@@ -13,8 +12,6 @@ export function DirectoryPanelTabs({
   onChange: (tab: DirectoryPanelTab) => void;
 }) {
   const { t } = useTranslation('chat');
-  const available = useLiterature()?.available;
-  const tabs = TABS.filter(tab => tab !== 'library' || available);
   const listRef = useRef<HTMLDivElement>(null);
 
   return (
@@ -27,12 +24,12 @@ export function DirectoryPanelTabs({
         onKeyDown={(event) => {
           if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
           event.preventDefault();
-          const next = tabs[(tabs.indexOf(value) + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length];
+          const next = TABS[(TABS.indexOf(value) + (event.key === 'ArrowLeft' ? -1 : 1) + TABS.length) % TABS.length];
           onChange(next);
-          listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[tabs.indexOf(next)]?.focus();
+          listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[TABS.indexOf(next)]?.focus();
         }}
       >
-        {tabs.map((tab) => (
+        {TABS.map((tab) => (
           <button
             key={tab}
             type="button"
@@ -46,7 +43,7 @@ export function DirectoryPanelTabs({
                 : 'text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]'
             }`}
           >
-            <span className="truncate">{t(`workspaceFiles.directory.tabs.${available && tab === 'workspace' ? 'files' : tab}`)}</span>
+            <span className="truncate">{t(`workspaceFiles.directory.tabs.${tab}`)}</span>
           </button>
         ))}
       </div>

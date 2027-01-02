@@ -498,6 +498,7 @@
     "browserKernelUnavailable": "未检测到可用浏览器内核，请安装 Chrome 或 Edge，或在插件设置中切换受管内核。"
   },
   "literatureHost": {
+    "closeView": "返回工作区",
     "login": "{{count}} 篇论文等你登录",
     "confirm": "论文等你确认",
     "retry": "文献加载或操作失败，重试",
@@ -570,8 +571,6 @@
     },
     "directory": {
       "tabs": {
-        "files": "文件树",
-        "library": "文献库",
         "label": "项目面板",
         "workspace": "工作区",
         "team": "团队看板"

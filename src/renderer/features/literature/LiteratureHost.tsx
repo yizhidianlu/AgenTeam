@@ -167,6 +167,7 @@ function useHost(props: Props) {
     observer.observe(el);
     return () => observer.disconnect();
   }, [id]);
+  const clearView = useCallback(() => show(undefined), []);
   const select = (view: View) => show({ workspace, session, view });
   const navigate = (view: View) => {
     props.expand();
@@ -203,6 +204,7 @@ function useHost(props: Props) {
     ref,
     view,
     navigate,
+    clearView,
     select,
     results,
     retry,
@@ -732,6 +734,9 @@ export function LiteraturePane() {
       : undefined;
   return (
     <div className="absolute inset-0 flex min-h-0 flex-col overflow-auto bg-[var(--paper)] text-sm">
+      <button type="button" className="shrink-0 p-2 text-left" onClick={h.clearView}>
+        {t('literatureHost.closeView')}
+      </button>
       <Retry />
       {h.loading ? (
         <span className="p-3">{t('literatureHost.loading')}</span>
