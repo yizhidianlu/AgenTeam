@@ -110,7 +110,7 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     expectZeroForbiddenTerms(container);
   });
 
-  it('Slices 2C/3A/3B: runs direct items in parallel with disambiguation and merged school login + browser auto-claim consent', () => {
+  it('Slices 2C/3A/3B: runs direct items in parallel with disambiguation and merged school login + manual browser access', () => {
     const onResolveDisambiguation = vi.fn();
     const onOpenSchoolLogin = vi.fn();
     const onOpenInUserBrowser = vi.fn();

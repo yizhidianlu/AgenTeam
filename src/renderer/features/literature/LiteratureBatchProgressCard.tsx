@@ -77,15 +77,6 @@ function formatCandidateMeta(
   return parts.join(' · ');
 }
 
-function resolveFailureActions(
-  item: LiteratureJobItem,
-): readonly ('retry' | 'login_institution' | 'open_original' | 'view_file')[] {
-  const code = item.failureCode ?? 'no_legal_free_fulltext';
-  return getLiteratureFailureDisplay(code, {
-    retryAfterIso: item.retryAfterIso,
-  }).suggestedActions.slice(0, 2);
-}
-
 export function resolveItemAccessState(item: LiteratureJobItem): LiteratureAccessState | null {
   if (item.accessState) return item.accessState;
   if (
@@ -260,6 +251,7 @@ export function LiteratureBatchProgressCard({
           st === 'CHALLENGE_REQUIRED' ||
           st === 'POLICY_RESTRICTED' ||
           st === 'NEEDS_REVIEW' ||
+          st === 'RATE_LIMITED' ||
           st === 'AUTH_EXPIRED'
         );
       }),
@@ -442,7 +434,8 @@ export function LiteratureBatchProgressCard({
     const isNeedsReview = effectiveState === 'NEEDS_REVIEW' || Boolean(item.reviewRequired);
     const isRateLimited = effectiveState === 'RATE_LIMITED';
 
-    const legacyActions = !effectiveState ? resolveFailureActions(item) : [];
+    const failure = item.failureCode ? getLiteratureFailureDisplay(item.failureCode) : undefined;
+    const legacyActions = failure?.suggestedActions.slice(0, 2) ?? [];
     const canOpenSchoolLogin = Boolean(onOpenSchoolLoginFor || onOpenSchoolLogin);
     const hasViewableFile =
       item.status === 'completed' &&
@@ -470,9 +463,9 @@ export function LiteratureBatchProgressCard({
               )}
             </div>
 
-            {!item.accessState && item.failureCode && (
+            {!item.accessState && (item.failureCode || !effectiveState) && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
-                {t(item.failureCode)}
+                {t(failure?.code ?? 'unknownFailure')}
               </span>
             )}
 
@@ -565,9 +558,9 @@ export function LiteratureBatchProgressCard({
               </button>
             )}
 
-            {isNeedsReview && (
+            {(isNeedsReview || effectiveState === 'AUTH_REQUIRED') && (
               <>
-                {hasViewableFile && onIssueAction && (
+                {isNeedsReview && hasViewableFile && onIssueAction && (
                   <button
                     type="button"
                     onClick={() => onIssueAction(item, 'view_file')}
@@ -1164,11 +1157,15 @@ export function LiteratureBatchProgressCard({
 
               {loginListExpanded && (
                 <ul className="space-y-1 border-t border-[var(--line-subtle)] pt-2 text-xs leading-[1.55] text-[var(--ink-secondary)]">
-                  {loginItems.map((it) => (
-                    <li key={it.itemId} className="truncate">
-                      · {formatItemTitle(it)}
-                    </li>
-                  ))}
+                  {loginItems.map((it) =>
+                    onClaimLocalFile && resolveItemAccessState(it) === 'AUTH_REQUIRED' ? (
+                      <li key={it.itemId}>{renderAttentionItemRow(it)}</li>
+                    ) : (
+                      <li key={it.itemId} className="truncate">
+                        · {formatItemTitle(it)}
+                      </li>
+                    ),
+                  )}
                 </ul>
               )}
             </div>
