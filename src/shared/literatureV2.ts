@@ -38,6 +38,7 @@ export type LiteratureExitCode =
  */
 export type LiteratureFailureCode =
   | 'network_offline'
+  | 'workspace_unavailable'
   | 'challenge_required'
   | 'institution_manual_required'
   | 'link_unavailable'
@@ -66,6 +67,8 @@ export function getLiteratureFailureDisplay(
         message: '网络没连上',
         suggestedActions: ['retry'],
       };
+    case 'workspace_unavailable':
+      return { code, message: '工作区不可用，请恢复工作目录并确认 papers 是普通目录后重试', suggestedActions: ['retry'] };
     case 'challenge_required':
       return {code, message:'请在普通浏览器完成验证并认领文件', suggestedActions:[]};
     case 'institution_manual_required':

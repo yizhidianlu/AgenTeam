@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import * as browser from './literature-browser';
 import * as routes from './literature-routes';
 import { getLiteratureSqliteStore } from './literature-sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { symlinkSync, unlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -918,5 +918,60 @@ describe('227 manual boundaries', () => {
     await vi.waitFor(()=>expect(queue.getJob(job.jobId)?.job.status).toBe('waiting_user'));
     await queue.notifyInstitutionLoginReady();
     expect(executor).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('227 scope-loss', () => {
+  it.each(['deleted', 'junction', 'restored'])('settles queued items when workspace is %s', async mode => {
+    const userDir = mkdtempSync(join(tmpdir(), 'lit-scope-'));
+    const workspaceDir = join(userDir, 'work');
+    const papers = join(workspaceDir, 'papers');
+    const outside = join(userDir, 'outside');
+    mkdirSync(workspaceDir);
+    mkdirSync(outside);
+    const updates: LiteratureJobRecord[] = [];
+    const executor = vi.fn(async () => {
+      if (mode === 'junction' && executor.mock.calls.length === 1) {
+        rmSync(papers, { recursive: true, force: true });
+        symlinkSync(outside, papers, 'junction');
+      }
+      return { status: 'completed' as const };
+    });
+    const queue = new LiteratureJobQueueService({
+      userDir, executor, onBroadcast: (_, {job}) => updates.push(job),
+    });
+    try {
+      const {job} = await queue.createJob({
+        kind: 'search', origin: 'agent_selected', workspaceDir,
+        items: ['a','b','c','d'].map(rawQuery => ({rawQuery})),
+      });
+      expect(job.requiresConfirmation).toBe(true);
+      if (mode !== 'junction') rmSync(workspaceDir, {recursive:true});
+      await queue.confirmCandidateSelection(job.jobId, job.items.map(i => i.itemId));
+      await queue.waitForIdle(job.jobId);
+      const {job: settled, counts} = queue.getJob(job.jobId)!;
+      const completed = mode === 'junction' ? 1 : 0;
+      expect(settled.phase).toBe('failed');
+      expect(counts.failed).toBe(4-completed);
+      expect(executor).toHaveBeenCalledTimes(completed);
+      if (completed) expect(settled.items[0].status).toBe('completed');
+      for (const item of settled.items.slice(completed)) {
+        expect(item.failureCode).toBe('workspace_unavailable');
+        expect(item.failureMessage).toContain('工作区');
+      }
+      expect(updates.at(-1)?.phase).toBe('failed');
+      expect(new LiteratureJobQueueService({userDir}).getJob(job.jobId)?.counts.failed).toBe(4-completed);
+      if (mode === 'restored') {
+        mkdirSync(workspaceDir);
+        await queue.resumeJob(job.jobId);
+        await queue.waitForIdle(job.jobId);
+        expect(queue.getJob(job.jobId)?.counts.completed).toBe(4);
+        expect(executor).toHaveBeenCalledTimes(4);
+      }
+    } finally {
+      await queue.flushPersistence();
+      if (mode === 'junction' && existsSync(papers)) unlinkSync(papers);
+      rmSync(userDir, {recursive:true, force:true});
+    }
   });
 });

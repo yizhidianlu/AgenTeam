@@ -453,7 +453,7 @@ export class LiteratureJobQueueService {
     this.emitUpdate(job);
 
     if (!needsConfirm && this.executor) {
-      void this.processJob(jobId);
+      this.startJob(jobId);
     }
 
     return {
@@ -486,7 +486,7 @@ export class LiteratureJobQueueService {
     this.emitUpdate(job);
 
     if (this.executor) {
-      void this.processJob(jobId);
+      this.startJob(jobId);
     }
     return {
       job: this.cloneJob(job),
@@ -535,7 +535,7 @@ export class LiteratureJobQueueService {
     this.emitUpdate(job);
 
     if (!job.requiresConfirmation && this.executor) {
-      void this.processJob(jobId);
+      this.startJob(jobId);
     }
     return {
       job: this.cloneJob(job),
@@ -619,7 +619,11 @@ export class LiteratureJobQueueService {
         item.failureCode = undefined;
         item.failureMessage = undefined;
         item.updatedAt = nowIso;
-      } else if (includeLogin && item.status === 'login_needed' && item.failureCode === 'institution_login_needed') {
+      } else if (
+        (includeLogin && item.status === 'login_needed' && item.failureCode === 'institution_login_needed') ||
+        (!skipLogin && options?.includeLoginNeeded === undefined && options?.includeRateLimited === undefined &&
+          item.status === 'failed' && item.failureCode === 'workspace_unavailable')
+      ) {
         item.status = 'queued';
         item.failureCode = undefined;
         item.failureMessage = undefined;
@@ -810,6 +814,12 @@ export class LiteratureJobQueueService {
     };
   }
 
+  private startJob(jobId: string): void {
+    void this.processJob(jobId).catch(() => {
+      console.warn('[literature-queue] Background job interrupted:', jobId);
+    });
+  }
+
   /**
    * Process all currently `queued` items for a job.
    * Already-cached papers in `papers/index.json` are reused immediately without
@@ -832,7 +842,22 @@ export class LiteratureJobQueueService {
           const nextItem = job.items.find((it) => it.status === 'queued');
           if (!nextItem) break;
 
-          resolveJobScope(job.workspaceDir, job.workspaceRoot);
+          try {
+            resolveJobScope(job.workspaceDir, job.workspaceRoot);
+          } catch (error) {
+            if (!(error instanceof LiteratureInputError)) throw error;
+            const now = new Date().toISOString();
+            const failure = getLiteratureFailureDisplay('workspace_unavailable');
+            for (const item of job.items) {
+              if (item.status !== 'queued') continue;
+              item.status = 'failed';
+              item.failureCode = failure.code;
+              item.failureMessage = failure.message;
+              item.updatedAt = now;
+            }
+            // The common finalization below recomputes status, persists and broadcasts.
+            break;
+          }
           // 1. Local cache hit check (guarantees restart/resume never re-downloads completed papers)
           const cached = await this.ledger.findCachedEntry(job.papersDir, {
             doi: nextItem.doi,
@@ -964,12 +989,15 @@ export class LiteratureJobQueueService {
         if (!job.items.some(item => item.status === 'login_needed')) {
           await this.browserManager?.closeBatch(jobId);
         }
-        this.runningJobs.delete(jobId);
       }
     })();
 
     this.runningJobs.set(jobId, runPromise);
-    return runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      this.runningJobs.delete(jobId);
+    }
   }
 }
 
