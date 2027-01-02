@@ -1,12 +1,45 @@
 // @vitest-environment jsdom
 import { it, expect, vi, afterEach } from 'vitest';
-import { render, cleanup } from '@testing-library/react';
+import { render, cleanup, renderHook, waitFor } from '@testing-library/react';
 import sas from './fixtures/factor-sas.json';
 import boot from './fixtures/ipc-view.json';
 import events from './fixtures/state-sse.json';
 import images from './fixtures/ipc-preview-export.json';
 import pairs from './fixtures/identity-pair.json';
-afterEach(cleanup);
+import * as browser from '@/utils/browserMock';
+import * as eventsApi from '@/utils/tauriListen';
+import { devices, useOnlineDevices } from './useDevices';
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+for (const label of [undefined, 'companion', 'main']) {
+  it(`only starts device subscriptions in the main runtime (${label ?? 'missing'})`, async () => {
+    vi.spyOn(browser, 'isTauriEnvironment').mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', label ? { metadata: { currentWindow: { label } } } : undefined);
+    const listen = vi.spyOn(eventsApi, 'listenWithCleanup').mockResolvedValue({
+      isRegistered: () => true,
+      unlisten: vi.fn(),
+    });
+    const start = vi.spyOn(devices, 'start').mockResolvedValue(undefined);
+    const hook = renderHook(useOnlineDevices);
+    if (label === 'main') {
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      expect(listen.mock.calls.map(([name]) => name)).toEqual([
+        'device-link://change',
+        'hub-account:changed',
+      ]);
+      hook.unmount();
+      expect(listen.mock.calls.every(([, , signal]) => signal.aborted)).toBe(true);
+    } else {
+      expect(listen).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    }
+  });
+}
 for (const t of sas.slice(0, 2))
   it(t.id, async () => {
     const { pattern } = await import('./sas');

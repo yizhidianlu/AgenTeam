@@ -15,7 +15,13 @@ export const devices = new Client(undefined, undefined, undefined, () =>
 export function useOnlineDevices() {
   const view = useSyncExternalStore(devices.subscribe, devices.snapshot);
   useEffect(() => {
-    if (!isTauriEnvironment() || getCurrentWindow().label !== 'main') return;
+    if (!isTauriEnvironment()) return;
+    // Browser shells can expose the bridge before window metadata is available.
+    try {
+      if (getCurrentWindow().label !== 'main') return;
+    } catch {
+      return;
+    }
     const controller = new AbortController();
     let generation = -1;
     void Promise.all([
