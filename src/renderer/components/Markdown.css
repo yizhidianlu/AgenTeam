@@ -506,3 +506,61 @@
   padding-inline: 0.625rem;
   padding-block: 0.25rem;
 }
+
+/* #234 Chat assistant prose hybrid alignment (Plan A).
+   Strictly scoped to non-compact assistant prose inside `.markdown-wide-surface`.
+   Headings stay left-aligned with balanced line breaks; list items stay
+   left-aligned with pretty wrapping; only classified Chinese narrative and
+   blockquote paragraphs justify once settled and when the container is wide
+   enough for the active font scale (~34em per line, no settling fade). */
+.markdown-wide-surface
+  .ai-message-content
+  > .markdown-content:not(.markdown-content--compact)
+  .markdown-heading {
+  text-wrap: balance;
+}
+
+.markdown-wide-surface
+  .ai-message-content
+  > .markdown-content:not(.markdown-content--compact)
+  .markdown-list-item:not([data-prose-tail]) {
+  text-wrap: pretty;
+}
+
+/* `.markdown-wide-surface` inherits the 16px root font-size while prose uses
+   `--text-base` (sm: 14px, standard: 16px, large: 18px, xl: 20px). Calibrate
+   `markdown-surface` container thresholds per active font scale so narrow panes
+   (including 480px Popout) always stay left-aligned and large/xl font sizes
+   require proportionally wider panes (~34em of actual prose size). */
+@container markdown-surface (min-width: 34em) {
+  :root:not([data-font-size='large']):not([data-font-size='xl'])
+    .markdown-wide-surface
+    .ai-message-content
+    > .markdown-content:not(.markdown-content--compact)
+    [data-prose-align='justify']:not([data-prose-tail]) {
+    text-align: justify;
+    text-align-last: start;
+  }
+}
+
+@container markdown-surface (min-width: 38.25em) {
+  :root[data-font-size='large']
+    .markdown-wide-surface
+    .ai-message-content
+    > .markdown-content:not(.markdown-content--compact)
+    [data-prose-align='justify']:not([data-prose-tail]) {
+    text-align: justify;
+    text-align-last: start;
+  }
+}
+
+@container markdown-surface (min-width: 42.5em) {
+  :root[data-font-size='xl']
+    .markdown-wide-surface
+    .ai-message-content
+    > .markdown-content:not(.markdown-content--compact)
+    [data-prose-align='justify']:not([data-prose-tail]) {
+    text-align: justify;
+    text-align-last: start;
+  }
+}
