@@ -93,8 +93,8 @@ export function getLiteratureFailureDisplay(
       return {
         code,
         message: options?.retryAfterIso
-          ? `出版商暂时限制了下载，预计 ${options.retryAfterIso} 后自动继续`
-          : '出版商暂时限制了下载，请稍后自动继续',
+          ? `出版商暂时限制了下载，请在 ${options.retryAfterIso} 后手动重试`
+          : '出版商暂时限制了下载，请稍后手动重试',
         ...(options?.retryAfterIso ? { retryAfterIso: options.retryAfterIso } : {}),
         suggestedActions: ['retry'],
       };

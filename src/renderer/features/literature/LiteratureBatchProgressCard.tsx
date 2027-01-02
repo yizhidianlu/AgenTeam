@@ -17,8 +17,6 @@ import type {
   LiteratureZoteroStatus,
 } from '../../../shared/literatureV3';
 
-export type LiteratureBrowserClaimPhase = 'idle' | 'ask_consent' | 'watching' | 'manual';
-
 export interface LiteratureBatchProgressCardProps {
   job: LiteratureJobRecord;
   /** Optional ledger entries for retraction/correction alerts, supplements, and arXiv source counts. */
@@ -31,12 +29,6 @@ export interface LiteratureBatchProgressCardProps {
   actionNotice?: string;
   /** True while one-click retry missing is in flight. */
   retryingMissing?: boolean;
-  /** Whether the user has already granted one-time Downloads auto-claim consent. */
-  hasDownloadsClaimConsent?: boolean;
-  /** Count of papers automatically claimed from the Downloads folder so far. */
-  claimedCount?: number;
-  /** Most recently auto-claimed filename (display only). */
-  lastClaimedFileName?: string;
   onResolveDisambiguation?: (itemId: string, candidateId: string | 'none') => void;
   onOpenSchoolLogin?: () => void;
   onOpenSchoolLoginFor?: (item: LiteratureJobItem) => void;
@@ -48,8 +40,6 @@ export interface LiteratureBatchProgressCardProps {
   ) => Promise<ClaimLiteratureJobFileResponse | void> | void;
   onResumeRateLimited?: (item: LiteratureJobItem) => void;
   onRetryMissing?: () => void;
-  onStopClaim?: () => void;
-  onConfirmDownloadsClaim?: (allowAutoClaim: boolean) => void;
   onSkipLoginItems?: () => void;
   onRecheckLogin?: () => void;
   onWriteReview?: () => void;
@@ -171,9 +161,6 @@ export function LiteratureBatchProgressCard({
   loginNotice,
   actionNotice,
   retryingMissing = false,
-  hasDownloadsClaimConsent = false,
-  claimedCount = 0,
-  lastClaimedFileName,
   onResolveDisambiguation,
   onOpenSchoolLogin,
   onOpenSchoolLoginFor,
@@ -182,8 +169,6 @@ export function LiteratureBatchProgressCard({
   onClaimLocalFile,
   onResumeRateLimited,
   onRetryMissing,
-  onStopClaim,
-  onConfirmDownloadsClaim,
   onSkipLoginItems,
   onRecheckLogin,
   onWriteReview,
@@ -199,7 +184,6 @@ export function LiteratureBatchProgressCard({
   const [ambigExpanded, setAmbigExpanded] = useState(false);
   const [loginListExpanded, setLoginListExpanded] = useState(false);
   const [verifiedListExpanded, setVerifiedListExpanded] = useState(false);
-  const [browserClaimPhase, setBrowserClaimPhase] = useState<LiteratureBrowserClaimPhase>('idle');
   const [openMenu, setOpenMenu] = useState<'wait' | 'done' | null>(null);
   const [claimingItemId, setClaimingItemId] = useState<string | null>(null);
   const [claimPathDraft, setClaimPathDraft] = useState('');
@@ -347,16 +331,6 @@ export function LiteratureBatchProgressCard({
   const zoteroAvailable = Boolean(zoteroStatus?.connectorAvailable || zoteroStatus?.running);
   const showZoteroButton = zoteroStatus !== undefined || Boolean(onSaveToZotero);
 
-  const handleUseMyBrowser = () => {
-    onOpenInUserBrowser?.();
-    setBrowserClaimPhase(hasDownloadsClaimConsent ? 'watching' : 'ask_consent');
-  };
-
-  const handleConsentChoice = (allow: boolean) => {
-    onConfirmDownloadsClaim?.(allow);
-    setBrowserClaimPhase(allow ? 'watching' : 'manual');
-  };
-
   const handleSubmitLocalClaim = async (item: LiteratureJobItem) => {
     const trimmed = claimPathDraft.trim();
     if (!trimmed || !onClaimLocalFile || claimSubmitting) return;
@@ -473,9 +447,6 @@ export function LiteratureBatchProgressCard({
     const hasViewableFile =
       item.status === 'completed' &&
       Boolean(matchLedgerEntry(ledgerEntries, item) || item.localPdfPath || item.localMdPath);
-    const legacyLineAppendedRetryAfter = Boolean(
-      !item.accessState && !item.failureMessage?.trim() && item.failureCode && item.retryAfterIso,
-    );
 
     return (
       <div
@@ -499,11 +470,9 @@ export function LiteratureBatchProgressCard({
               )}
             </div>
 
-            {!item.accessState && (item.failureMessage?.trim() || item.failureCode) && (
+            {!item.accessState && item.failureCode && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
-                {item.failureMessage?.trim() ||
-                  t(item.failureCode ?? 'no_legal_free_fulltext') +
-                    (item.retryAfterIso ? ' · ' + item.retryAfterIso : '')}
+                {t(item.failureCode)}
               </span>
             )}
 
@@ -517,7 +486,7 @@ export function LiteratureBatchProgressCard({
                 {t('policyHint')}
               </span>
             )}
-            {isRateLimited && item.retryAfterIso && !legacyLineAppendedRetryAfter && (
+            {isRateLimited && item.retryAfterIso && (
               <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {item.retryAfterIso}
               </span>
@@ -525,11 +494,6 @@ export function LiteratureBatchProgressCard({
             {isNeedsReview && quarantineName && (
               <span className="font-mono text-xs leading-[1.55] text-[var(--ink-muted)]">
                 {t('needsReviewFile', { fileName: quarantineName })}
-              </span>
-            )}
-            {item.accessState && item.failureMessage?.trim() && (
-              <span className="text-xs leading-[1.55] text-[var(--ink-muted)]">
-                {item.failureMessage.trim()}
               </span>
             )}
           </div>
@@ -554,7 +518,7 @@ export function LiteratureBatchProgressCard({
                     onClick={() => onRecheckLogin()}
                     className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
                   >
-                    {t('resumeAfterLogin')}
+                    {t('check')}
                   </button>
                 )}
               </>
@@ -1092,197 +1056,122 @@ export function LiteratureBatchProgressCard({
           </div>
         )}
 
-        {/* School login merged row + browser auto-claim flow */}
+        {/* School login and manual access */}
         {loginItems.length > 0 && (
           <div className="px-4 py-3">
-            {browserClaimPhase === 'ask_consent' ? (
-              <div
-                data-testid="literature-downloads-consent"
-                className="space-y-2.5 rounded-[var(--radius-control)] border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3.5 py-3"
-              >
+            <div
+              className={
+                isWaitingUser
+                  ? 'space-y-2.5 rounded-[var(--radius-control)] border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3.5 py-3'
+                  : 'space-y-2.5'
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-[1.55] text-[var(--ink)]">
                   <span
                     aria-hidden="true"
                     className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-warm)]"
                   />
-                  <span>{t('ask')}</span>
+                  <span className="tabular-nums">{t('login', { n: loginItems.length })}</span>
+                  <button
+                    type="button"
+                    aria-expanded={loginListExpanded}
+                    onClick={() => setLoginListExpanded((prev) => !prev)}
+                    className="rounded-md px-1.5 py-0.5 text-xs font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                  >
+                    {loginListExpanded ? t('hide') : t('show')}
+                  </button>
                 </div>
-                <p className="text-xs leading-[1.55] text-[var(--ink-secondary)]">{t('scope')}</p>
+
                 <div className="flex flex-wrap items-center gap-2">
                   <button
+                    disabled={!onOpenSchoolLogin}
                     type="button"
-                    onClick={() => handleConsentChoice(true)}
-                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)]"
+                    onClick={() => onOpenSchoolLogin?.()}
+                    className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)]"
                   >
-                    {t('allow')}
+                    {t('login_institution')}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleConsentChoice(false)}
-                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
-                  >
-                    {t('drag')}
-                  </button>
-                </div>
-              </div>
-            ) : browserClaimPhase === 'watching' || browserClaimPhase === 'manual' ? (
-              <div
-                data-testid={
-                  browserClaimPhase === 'manual'
-                    ? 'literature-manual'
-                    : 'literature-downloads-watching'
-                }
-                className="space-y-2.5 rounded-[var(--radius-control)] border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3.5 py-3"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-[1.55] text-[var(--ink)]">
-                    <span
-                      aria-hidden="true"
-                      className="h-2 w-2 shrink-0 rounded-full bg-[var(--status-running)]"
-                    />
-                    <span className="tabular-nums">
-                      {browserClaimPhase === 'manual'
-                        ? t('manual')
-                        : t('watch', {
-                            claimedCount,
-                            total: loginItems.length,
-                          })}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onStopClaim?.();
-                      setBrowserClaimPhase('idle');
-                    }}
-                    className="inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
-                  >
-                    {t('back')}
-                  </button>
-                </div>
-                <p className="text-xs leading-[1.55] text-[var(--ink-secondary)]">
-                  {browserClaimPhase === 'manual'
-                    ? null
-                    : lastClaimedFileName
-                      ? t('copied', { lastClaimedFileName })
-                      : t('save')}
-                </p>
-              </div>
-            ) : (
-              <div
-                className={
-                  isWaitingUser
-                    ? 'space-y-2.5 rounded-[var(--radius-control)] border border-[var(--accent-warm-muted)] bg-[var(--accent-warm-subtle)] px-3.5 py-3'
-                    : 'space-y-2.5'
-                }
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-[1.55] text-[var(--ink)]">
-                    <span
-                      aria-hidden="true"
-                      className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-warm)]"
-                    />
-                    <span className="tabular-nums">{t('login', { n: loginItems.length })}</span>
-                    <button
-                      type="button"
-                      aria-expanded={loginListExpanded}
-                      onClick={() => setLoginListExpanded((prev) => !prev)}
-                      className="rounded-md px-1.5 py-0.5 text-xs font-normal text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                    >
-                      {loginListExpanded ? t('hide') : t('show')}
-                    </button>
-                  </div>
+                  {isWaitingUser && (
+                    <>
+                      <button
+                        disabled={!onOpenInUserBrowser}
+                        type="button"
+                        onClick={onOpenInUserBrowser}
+                        className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                      >
+                        {t('browser')}
+                      </button>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      disabled={!onOpenSchoolLogin}
-                      type="button"
-                      onClick={() => onOpenSchoolLogin?.()}
-                      className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] bg-[var(--accent-warm)] px-2.5 text-xs font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-warm-hover)]"
-                    >
-                      {t('login_institution')}
-                    </button>
-                    {isWaitingUser && (
-                      <>
+                      <div
+                        className="relative inline-flex"
+                        onBlur={(event) => {
+                          if (!event.currentTarget.contains(event.relatedTarget))
+                            setOpenMenu(null);
+                        }}
+                        onKeyDown={menuKeys}
+                      >
                         <button
-                          disabled={!onOpenInUserBrowser}
                           type="button"
-                          onClick={handleUseMyBrowser}
-                          className="disabled:cursor-not-allowed disabled:opacity-50 inline-flex h-7 items-center rounded-[var(--radius-control)] border border-[var(--line)] bg-[var(--button-secondary-bg)] px-2.5 text-xs font-medium text-[var(--button-secondary-text)] transition-colors hover:bg-[var(--button-secondary-bg-hover)]"
+                          aria-label={t('options')}
+                          aria-haspopup="menu"
+                          aria-expanded={openMenu === 'wait'}
+                          onClick={() => setOpenMenu((prev) => (prev === 'wait' ? null : 'wait'))}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                         >
-                          {t('browser')}
+                          <MoreIcon className="h-4 w-4" />
                         </button>
-
-                        <div
-                          className="relative inline-flex"
-                          onBlur={(event) => {
-                            if (!event.currentTarget.contains(event.relatedTarget))
-                              setOpenMenu(null);
-                          }}
-                          onKeyDown={menuKeys}
-                        >
-                          <button
-                            type="button"
-                            aria-label={t('options')}
-                            aria-haspopup="menu"
-                            aria-expanded={openMenu === 'wait'}
-                            onClick={() => setOpenMenu((prev) => (prev === 'wait' ? null : 'wait'))}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                        {openMenu === 'wait' && (
+                          <div
+                            role="menu"
+                            className="absolute right-0 top-full z-20 mt-1 flex min-w-[172px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
                           >
-                            <MoreIcon className="h-4 w-4" />
-                          </button>
-                          {openMenu === 'wait' && (
-                            <div
-                              role="menu"
-                              className="absolute right-0 top-full z-20 mt-1 flex min-w-[172px] flex-col gap-0.5 rounded-[var(--radius-card)] border border-[var(--line-strong)] bg-[var(--paper-elevated)] p-1 shadow-md"
+                            <button
+                              type="button"
+                              disabled={!onSkipLoginItems}
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onSkipLoginItems?.();
+                              }}
+                              className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
                             >
-                              <button
-                                type="button"
-                                disabled={!onSkipLoginItems}
-                                role="menuitem"
-                                onClick={() => {
-                                  setOpenMenu(null);
-                                  onSkipLoginItems?.();
-                                }}
-                                className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                              >
-                                {t('skip', { n: loginItems.length })}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!onRecheckLogin}
-                                role="menuitem"
-                                onClick={() => {
-                                  setOpenMenu(null);
-                                  onRecheckLogin?.();
-                                }}
-                                className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
-                              >
-                                {t('check')}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </div>
+                              {t('skip', { n: loginItems.length })}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!onRecheckLogin}
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onRecheckLogin?.();
+                              }}
+                              className="disabled:opacity-50 flex min-h-8 w-full items-center rounded-[var(--radius-control)] px-2.5 py-1.5 text-left text-xs leading-[1.45] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]"
+                            >
+                              {t('check')}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
-
-                {isWaitingUser && (
-                  <p className="text-xs leading-[1.55] text-[var(--ink-secondary)]">{t('after')}</p>
-                )}
-
-                {loginListExpanded && (
-                  <ul className="space-y-1 border-t border-[var(--line-subtle)] pt-2 text-xs leading-[1.55] text-[var(--ink-secondary)]">
-                    {loginItems.map((it) => (
-                      <li key={it.itemId} className="truncate">
-                        · {formatItemTitle(it)}
-                      </li>
-                    ))}
-                  </ul>
-                )}
               </div>
-            )}
+
+              {isWaitingUser && (
+                <p className="text-xs leading-[1.55] text-[var(--ink-secondary)]">{t('after')}</p>
+              )}
+
+              {loginListExpanded && (
+                <ul className="space-y-1 border-t border-[var(--line-subtle)] pt-2 text-xs leading-[1.55] text-[var(--ink-secondary)]">
+                  {loginItems.map((it) => (
+                    <li key={it.itemId} className="truncate">
+                      · {formatItemTitle(it)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
         )}
 

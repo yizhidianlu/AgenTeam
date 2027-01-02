@@ -72,6 +72,7 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
                 ? 'rate_limited'
                 : 'failed',
         accessState,
+        failureMessage: accessState === 'RATE_LIMITED' ? '稍后自动继续' : undefined,
         quarantinePath:
           accessState === 'NEEDS_REVIEW' ? 'C:/ws/papers/_quarantine/scan-uncertain.pdf' : undefined,
         landingUrl: `https://publisher.example/paper-${idx}`,
@@ -97,6 +98,7 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
     expect(screen.getByTestId('literature-access-state-CHALLENGE_REQUIRED')).toHaveTextContent('遇到站点人机验证');
     expect(screen.getByTestId('literature-access-state-POLICY_RESTRICTED')).toHaveTextContent('受平台批量下载政策限制');
     expect(screen.getByTestId('literature-access-state-RATE_LIMITED')).toHaveTextContent('触发限流');
+    expect(container).not.toHaveTextContent('自动继续');
     expect(screen.getByTestId('literature-access-state-NEEDS_REVIEW')).toHaveTextContent('文件校验证据不足');
 
     // NEEDS_REVIEW quarantine basename shown without leaking "_quarantine"

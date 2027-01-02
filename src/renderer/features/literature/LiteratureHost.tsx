@@ -1,4 +1,3 @@
-import { useDownloadClaim } from './useDownloadClaim';
 import { useTranslation } from 'react-i18next';
 import { copyPlainText } from '@/utils/clipboard';
 import {
@@ -415,14 +414,6 @@ function JobCard({ job }: { job: Job }) {
     };
   }, [job.status]);
 
-  const { generation, ...claim } = useDownloadClaim(
-    h.props.workspace,
-    h.props.enabled &&
-      !job.requiresConfirmation &&
-      job.status !== 'completed' &&
-      items.some((i) => i.status === 'login_needed'),
-    h.fail,
-  );
   const entries = items
     .filter((i) => i.status === 'completed')
     .flatMap((i) => itemEntry(h.entries, i) ?? []);
@@ -649,8 +640,6 @@ function JobCard({ job }: { job: Job }) {
     retryableFailedItems.length > 0;
   return (
     <LiteratureBatchProgressCard
-      key={generation}
-      {...claim}
       job={job}
       ledgerEntries={h.entries}
       zoteroStatus={zoteroStatus}

@@ -461,34 +461,14 @@ it('recovers after a failed list request and ignores a different workspace', asy
     ).toBeNull(),
   );
 });
-it('only starts collecting after explicit consent and stops on return', async () => {
+it('opens the paper without requesting Downloads access', async () => {
   jobs({});
-  services.invoke.mockImplementation(async (...args: unknown[]) =>
-    args[0] === 'cmd_literature_claim_poll_once' ? [{fileName: 'Trial.pdf'}] : {});
-  const open = vi.spyOn(window, 'open').mockReturnValue(null);
-  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
-    request: (_name: string, _options: unknown, run: (lock: object) => Promise<void>) => run({}),
-  } });
   render(<LiteratureHost {...props}><LiteratureCards /></LiteratureHost>);
   fireEvent.click(await screen.findByText('用我的浏览器打开'));
-  expect(await screen.findByText('允许')).toBeVisible();
-  expect(services.invoke).not.toHaveBeenCalledWith('cmd_literature_claim_start_wait', expect.anything());
-  fireEvent.click(screen.getByText('我自己拖进来'));
-  expect(screen.queryByText(/已自动认领/)).toBeNull();
-  expect(services.invoke).not.toHaveBeenCalledWith('cmd_literature_claim_start_wait', expect.anything());
-  fireEvent.click(screen.getByText('返回登录选项'));
-  fireEvent.click(screen.getByText('用我的浏览器打开'));
-  fireEvent.click(await screen.findByText('允许'));
-  await waitFor(() => expect(services.invoke).toHaveBeenCalledWith('cmd_literature_claim_start_wait', { targetDir: 'C:/project/papers' }));
-  expect(await screen.findByText(/Trial.pdf/, {}, {timeout: 4000})).toHaveTextContent('已复制');
-  expect(screen.getByTestId('literature-downloads-watching')).toHaveTextContent('已自动认领 1 / 1 篇');
-  fireEvent.click(screen.getByText('返回登录选项'));
-  await waitFor(() => expect(services.invoke).toHaveBeenCalledWith('cmd_literature_claim_stop_wait'));
+  expect(screen.queryByTestId('literature-downloads-consent')).toBeNull();
+  expect(screen.queryByTestId('literature-downloads-watching')).toBeNull();
+  expect(services.invoke).not.toHaveBeenCalled();
   expect(services.openExternal).toHaveBeenCalledWith('https://publisher.example/p');
-  expect(services.invoke).toHaveBeenCalledWith('cmd_literature_claim_set_consent', {consented: false});
-  services.invoke.mockResolvedValue({});
-  open.mockRestore();
-  Reflect.deleteProperty(navigator, 'locks');
 });
 
 it('P1-5: blocks openExternal when open-external returns 400 validation failure, and falls back only when success:true & opened:false', async () => {
