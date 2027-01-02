@@ -233,12 +233,17 @@ it('presents the conflict warning in the dialog', () =>
 it('offers recovery for a changed item', () =>
   expect(setup('S6', 'changed').button('broken')).toBeEnabled());
 
-it('clears the previous page and offers login on AUTH', () => {
+it('clears the previous page and offers login on AUTH', async () => {
   const login = vi.fn();
-  const client = new Client(undefined, undefined, undefined, login);
   const { frame } = setup('S3', '');
-  client.current = frame;
-  client.generation = frame.account_generation;
+  const client = new Client(
+    async (_, { call }) => ({ ...frame, request_id: call.request_id }),
+    undefined,
+    undefined,
+    login,
+  );
+  await client.start();
+  expect(client.snapshot()?.data.devices[0].name).toBe('Desktop');
   client.event({ ...frame, seq: 2, code: 'AUTH' });
   expect(client.snapshot()).toBeNull();
   const { container } = render(<DevicesPage client={client} isActive />);

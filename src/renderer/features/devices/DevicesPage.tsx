@@ -404,8 +404,9 @@ export function Surface({ frame, client }: { frame: Result; client: Client }) {
   const readyCount = data.items.filter((x) => x.state === 'ready').length;
   const filename = !locked && (file?.name ?? opened?.relPath.split('/').at(-1));
   const problem =
-    scene === 'S5' &&
-    ['limit', 'unsup', 'cloud', 'offline', 'revoked'].find((k) => k === error || k === neg);
+    scene === 'S5'
+      ? ['limit', 'unsup', 'cloud', 'offline', 'revoked'].find((k) => k === error || k === neg)
+      : undefined;
   const fetchFile = () =>
     file &&
     available &&
