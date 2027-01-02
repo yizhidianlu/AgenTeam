@@ -217,15 +217,19 @@ it('renders real startup blocks and zero unauthorized sources', async () => {
   expect(await screen.findByText('规则')).toBeTruthy();
   expect(screen.getByText(/Plaud.*未授权.*0/)).toBeTruthy();
 });
-it('defaults to locked edits and allows unlocking', async () => {
+it('allows explicit locking while editing an unlocked memory', async () => {
   render(<MemoryCenter />);
   await click('Alpha');
   await click('长期记录');
   await click('编辑');
-  expect((screen.getByLabelText('锁定') as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByLabelText('锁定')).not.toBeChecked();
+  fireEvent.click(screen.getByLabelText('锁定'));
+  expect(screen.getByLabelText('锁定')).toBeChecked();
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '新内容' } });
   await click('保存');
   await action('edit');
-  await click('我');
+  expect(invoke).toHaveBeenCalledWith('memory_center', { request: expect.objectContaining({ action: 'edit', locked: true }) });
+  await click('用户画像');
   fireEvent.click((await screen.findAllByRole('button', { name: '锁定' }))[0]);
   await action('lock');
 });
@@ -356,11 +360,11 @@ it('uses the same localized Memory Management name for navigation and library se
 
 it('keeps one section editor, and resolves a conflict with the expected revision', async () => {
   render(<MemoryCenter />);
-  await click('我');
+  await click('用户画像');
   expect(document.querySelectorAll('textarea')).toHaveLength(0);
   const edits = screen.getAllByRole('button', { name: '编辑' });
   fireEvent.click(edits[0]);
-  fireEvent.click(edits[1]);
+  fireEvent.click(screen.getByText('背景'));
   expect(document.querySelectorAll('textarea')).toHaveLength(1);
   fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
   expect(document.querySelectorAll('textarea')).toHaveLength(0);
@@ -410,6 +414,7 @@ it('keeps mail direct-only and gates archive search while locked', async () => {
 
 it('allows no team for ungranted sources', async () => {
   render(<MemoryCenter />);
+  await click('待确认');
   await click('来源');
   await screen.findByText('请先授权团队');
   fireEvent.click(screen.getByRole('checkbox'));
@@ -459,8 +464,9 @@ it('renders English memory controls without Chinese fallbacks', async () => {
 });
 it('keeps unlocked profile sections unlocked', async () => {
   render(<MemoryCenter />);
-  await click('我');
-  fireEvent.click(screen.getAllByText('编辑')[0]);
+  await click('用户画像');
+  fireEvent.click(screen.getAllByRole('button', { name: '编辑' })[0]);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '新内容' } });
   await click('保存');
   await action('edit');
   expect(invoke).toHaveBeenCalledWith('memory_profiles', {
@@ -503,8 +509,9 @@ it('uses inline team headings and profile copies', async () => {
   render(<MemoryCenter />);
   await click('Alpha');
   expect(document.querySelector('.mem-team-heading')).toBeTruthy();
-  await click('我');
-  expect(document.querySelector('.mem-copy')).toHaveTextContent('03-USER.md');
+  await click('用户画像');
+  expect(document.querySelector('.mem-copy')).toHaveTextContent('Alpha');
+  expect(document.body).not.toHaveTextContent('03-USER.md');
 });
 it('renders connected mailbox account cards as honest read-only cards without fake filter toggle', async () => {
   render(<MemoryCenter />);

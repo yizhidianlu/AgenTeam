@@ -1,3 +1,5 @@
+import { display, Reading, parseDisplay, visible } from './memoryDisplay';
+import { Me, TeamReading } from './MemoryProfile';
 import { memoryCurator } from './memoryCurator';
 import { useConfigDataOptional } from '@/config/useConfigData';
 import { isProjectActiveForUser } from '../../../shared/config-types';
@@ -45,7 +47,6 @@ import {
   EditEntry,
   FeedHeader,
   Grants,
-  Me,
   SearchResults,
 } from './MemoryViews';
 import { CollectedMailDetailDrawerBody } from './MemoryMailView';
@@ -79,7 +80,7 @@ function evidenceBadgeMeta(
 export default function MemoryWorkspace({ isActive = true }: { isActive?: boolean }) {
   const { t } = useTranslation('launcher');
   const [tab, setTab] = useState(0);
-  const [owner, select] = useState('pending');
+  const [owner, select] = useState('all');
   const [source, choose] = useState('all');
   const [filter, setFilter] = useState('all');
   const [category, setCategory] = useState('all');
@@ -125,6 +126,25 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   activeRef.current = isActive;
   const root = useRef<HTMLDivElement>(null);
   const targets = useRef(new Map<string, HTMLElement>());
+  const [copyProfile, setCopyProfile] = useState<Profile>();
+  const [limit, setLimit] = useState(24);
+  const [writing, setWriting] = useState(false);
+  const dirty = useRef(false);
+  const markDirty = useCallback((v: boolean) => {
+    dirty.current = v;
+  }, []);
+  const [discard, setDiscard] = useState<() => void>();
+  const guard = useCallback((next: () => void) => {
+    if (!dirty.current) {
+      next();
+      return;
+    }
+    setDiscard(() => () => {
+      dirty.current = false;
+      setDiscard(undefined);
+      next();
+    });
+  }, []);
   const query = queries[tab];
   const more = useRef<HTMLDivElement>(null);
 
@@ -155,6 +175,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     show(name);
   }
   function inspect(r: Row) {
+    setWriting(false);
     focus(r);
     side('detail');
   }
@@ -163,6 +184,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     dialog('merge');
   }
   function reset() {
+    dirty.current = false;
+    setWriting(false);
+    setDiscard(undefined);
+    setCopyProfile(undefined);
     focus(undefined);
     setArchiveDetail(null);
     setCollectedMailDetail(null);
@@ -220,31 +245,36 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         inFlight.current = false;
         trailing.current = false;
         clearMemoryCache();
-        set((prev) =>
-          prev ? { ...prev, privacy: { ...prev.privacy, locked: true } } : undefined,
-        );
+        set((prev) => (prev ? { ...prev, privacy: { ...prev.privacy, locked: true } } : undefined));
       }
     };
     window.addEventListener('memory-vault-changed', onVaultChanged);
     return () => window.removeEventListener('memory-vault-changed', onVaultChanged);
   }, []);
 
+  const activated = useRef(false);
   useEffect(() => {
     if (!isActive) {
+      activated.current = false;
       trailing.current = false;
       return;
     }
     function jump() {
       const id = takeTarget();
-      if (id) {
+      guard(() => {
         reset();
-        select('team:' + id);
+        select(id ? 'team:' + id : 'all');
+        setCategory('all');
+        setFilter('all');
+        setLimit(24);
         setTab(0);
         search(['', '', '']);
-      }
+      });
     }
     const token = generation;
-    jump();
+    // Strict Mode replays effects after the one-shot target has already been consumed.
+    if (!activated.current) jump();
+    activated.current = true;
     void refresh();
     window.addEventListener('open-team-memory', jump);
     return () => {
@@ -253,7 +283,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       trailing.current = false;
       window.removeEventListener('open-team-memory', jump);
     };
-  }, [refresh, isActive]);
+  }, [refresh, isActive, guard]);
 
   useEffect(() => {
     if (tab !== 2 || mailLoadedRef.current) return;
@@ -308,7 +338,8 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     try {
       const currentModal = modal;
       await task();
-      if (currentModal) restore('modal');
+      if (writing) restore('drawer');
+      else if (currentModal) restore('modal');
       else if (editing) restore('editing');
       else if (drawer) restore('drawer');
       if (currentModal === 'import') {
@@ -335,6 +366,37 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   }
 
   function escape() {
+    if (discard) {
+      setDiscard(undefined);
+      requestAnimationFrame(() =>
+        root.current
+          ?.querySelector<HTMLTextAreaElement>(
+            'textarea[autofocus], .entry-editor textarea, .prof-card.editing textarea',
+          )
+          ?.focus(),
+      );
+      return;
+    }
+    if (widenScopeRetry) {
+      setWidenScopeRetry(null);
+      return;
+    }
+    const options = root.current?.querySelector<HTMLDetailsElement>('.d-ft details[open]');
+    if (!modal && options) {
+      options.open = false;
+      options.querySelector('summary')?.focus();
+      return;
+    }
+    guard(() => {
+      if (writing && !modal) {
+        setWriting(false);
+        restore('editing');
+        return;
+      }
+      closeLayer();
+    });
+  }
+  function closeLayer() {
     if (menu) {
       toggle(false);
       restore('menu');
@@ -363,10 +425,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     ).values(),
   );
   const effectiveMemoryRows = allActiveRows.filter((r) => r.category !== 'journal');
-  const rows =
-    owner === 'all'
-      ? allActiveRows
-      : allActiveRows.filter((r) => r.owner === owner);
+  const rows = owner === 'all' ? allActiveRows : allActiveRows.filter((r) => r.owner === owner);
+  function categoryKey(r: Row) {
+    return r.category === 'long_term' ? 'long' : r.category === 'topic' ? 'topics' : 'conclusions';
+  }
+  const filtered = rows.filter(
+    (r) =>
+      r.category !== 'journal' && (category === 'all' || owner === 'user' || categoryKey(r) === category),
+  );
   const journals = rows.filter((r) => r.category === 'journal');
   const meta = data?.catalog.find((c) => c.id === detail?.id);
 
@@ -414,20 +480,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
   function feedCard(r: Row) {
     const isSelected = drawer === 'detail' && detail?.id === r.id;
     const sourceText =
-      r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
+      (r.path && visible(parseDisplay(r.path, t))) ||
+      (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
     return (
-      <article
-        className={`mcard interactive item-card${isSelected ? ' is-selected' : ''}`}
-        key={r.id}
-      >
+      <article className={`mcard interactive item-card${isSelected ? ' is-selected' : ''}`} key={r.id}>
         <div className="item-card-hd">
           <span className="chip-tag">{categoryLabel(r)}</span>
-          <button
-            type="button"
-            className="item-card-title stretch ell"
-            onClick={() => inspect(r)}
-          >
-            {r.title}
+          <button type="button" className="item-card-title stretch ell" onClick={() => inspect(r)}>
+            {display(r, t).title}
           </button>
           {r.locked && (
             <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
@@ -435,7 +495,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             </span>
           )}
         </div>
-        <p className="mem-card-desc clamp2">{r.text}</p>
+        <p className="mem-card-desc clamp2">{display(r, t).summary}</p>
         <div className="item-card-ft">
           <span className="mem-card-src">{sourceText}</span>
         </div>
@@ -462,62 +522,53 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
     const isSelected = drawer === 'detail' && detail?.id === r.id;
     const rowMeta = data?.catalog.find((c) => c.id === r.id);
     const isReadonlyRow =
-      r.category === 'journal' ||
-      r.origin === 'profile' ||
-      r.state === 'pending' ||
-      r.state === 'conflict';
+      r.category === 'journal' || r.origin === 'profile' || r.state === 'pending' || r.state === 'conflict';
     const canEdit = !isReadonlyRow && !isFeed(r) && (r.origin === 'team_file' || !!rowMeta?.editable);
     const canRemove = !isReadonlyRow && (r.origin === 'team_file' || !!rowMeta?.removable);
     const ownerLabel =
-      r.teamName ||
-      data?.teams.find((x) => x.value === r.owner)?.label ||
-      (r.owner === 'user' ? t('memory.ui.me') : undefined);
-    const sourceText =
-      r.path || (r.feed && sources[r.feed] ? t('memory.ui.' + sources[r.feed]) : t('memory.ui.catalog'));
+      data?.teams.find((x) => x.value === r.owner)?.label ??
+      (r.owner === 'user' ? t('memory.ui.me') : r.teamName);
     const lockLabel = r.locked ? t('memory.ui.unlock') : t('memory.ui.lock');
     const evBadge = evidenceBadgeMeta(r.evidenceStatus, t);
+    const { title, summary } = display(r, t);
     return (
-      <article
-        className={`mcard interactive mem-card${isSelected ? ' is-selected' : ''}`}
-        key={r.id}
-      >
-        <div className="mem-card-top">
-          <span className="chip-tag">{categoryLabel(r)}</span>
-          {ownerLabel && <span className="team-pill">{ownerLabel}</span>}
-          {evBadge && <span className={evBadge.className}>{evBadge.label}</span>}
-          <div className="sp" />
+      <article className={'mcard interactive mem-card' + (isSelected ? ' is-selected' : '')} key={r.id}>
+        <div className="x-top">
+          <button
+            type="button"
+            className="mem-card-title-btn"
+            onClick={(e) => {
+              e.currentTarget.focus();
+              inspect(r);
+            }}
+          >
+            <span className="clamp2">{title}</span>
+          </button>
+          {r.teamName && r.teamName !== ownerLabel && (
+            <span className="chip-tag ell">{t('memory.ui.rowFrom', { name: r.teamName })}</span>
+          )}
           {r.locked && (
-            <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
-              <LockIcon className="h-3 w-3" />
+            <span role="img" className="x-lock" aria-label={t('memory.ui.locked')}>
+              <LockIcon className="h-3.5 w-3.5" />
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="mem-card-title-btn"
-          onClick={() => inspect(r)}
-        >
-          {r.title}
-        </button>
-        <p className="mem-card-desc clamp2">{r.text}</p>
-        {r.evidenceRefs && r.evidenceRefs.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {r.evidenceRefs.slice(0, 2).map((ref) => (
-              <code className="chip-tag ro mem-card-src" key={ref}>
-                {ref}
-              </code>
-            ))}
-          </div>
-        )}
+        <p className="mem-card-desc x-sum">{summary}</p>
+        {evBadge && <span className={evBadge.className}>{evBadge.label}</span>}
         <div className="mem-card-foot">
-          <span className="mem-card-src">{sourceText}</span>
-          <div className="card-hover-acts">
+          <span className="x-team">
+            <Avatar id={r.owner?.slice(5)} size={16} />
+            <span className="ell">{ownerLabel ?? t('memory.ui.library')}</span>
+          </span>
+          <span className="x-dot">{categoryLabel(r)}</span>
+          {!!rowMeta?.at && <time className="x-dot">{new Date(rowMeta.at).toLocaleDateString()}</time>}
+          <div className="card-hover-acts x-acts">
             {canEdit && (
               <>
                 <button
                   type="button"
                   className="ib xs"
-                  aria-label={`${t('memory.ui.edit')} ${r.title}`}
+                  aria-label={`${t('memory.ui.edit')} ${title}`}
                   title={t('memory.ui.edit')}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -530,7 +581,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 <button
                   type="button"
                   className="ib xs"
-                  aria-label={`${lockLabel} ${r.title}`}
+                  aria-label={`${lockLabel} ${title}`}
                   title={lockLabel}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -543,18 +594,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     );
                   }}
                 >
-                  {r.locked ? (
-                    <LockOpenIcon className="h-3.5 w-3.5" />
-                  ) : (
-                    <LockIcon className="h-3.5 w-3.5" />
-                  )}
+                  {r.locked ? <LockOpenIcon className="h-3.5 w-3.5" /> : <LockIcon className="h-3.5 w-3.5" />}
                 </button>
               </>
             )}
             <button
               type="button"
               className="ib xs"
-              aria-label={`${t('memory.ui.copyContent')} ${r.title}`}
+              aria-label={`${t('memory.ui.copyContent')} ${title}`}
               title={t('memory.ui.copyContent')}
               onClick={(e) => {
                 e.stopPropagation();
@@ -568,7 +615,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 type="button"
                 className="ib xs dan"
                 data-id={r.id}
-                aria-label={`${t('memory.ui.forget')} ${r.title}`}
+                aria-label={`${t('memory.ui.forget')} ${title}`}
                 title={t('memory.ui.forget')}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -591,8 +638,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
       aria-pressed={(tab === 0 ? owner : source) === id}
       onClick={() => {
         reset();
-        if (tab === 0) select(id);
-        else choose(id);
+        if (tab === 0) {
+          select(id);
+          setLimit(24);
+          setCategory('all');
+        } else choose(id);
       }}
     >
       {id.startsWith('team:') && <Avatar id={id.slice(5)} />}
@@ -614,8 +664,8 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
 
   const detailOwnerLabel =
     detail &&
-    (detail.teamName ||
-      data?.teams.find((x) => x.value === detail.owner)?.label ||
+    (data?.teams.find((x) => x.value === detail.owner)?.label ||
+      detail.teamName ||
       (detail.owner === 'user' ? t('memory.ui.me') : t('memory.ui.library')));
 
   return (
@@ -630,10 +680,25 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         }
       }}
       onClickCapture={(e) => {
+        const target = (e.target as Element).closest<HTMLElement>('button,summary');
+        if (
+          dirty.current &&
+          target &&
+          !target.closest('.discard-dialog,[data-save],.prof-card.editing,.entry-editor')
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          guard(() => {
+            setWriting(false);
+            edit('');
+            target.click();
+          });
+          return;
+        }
         if (menu && !(e.target as Element).closest('.mem-more')) toggle(false);
       }}
     >
-      <header className="mem-head" inert={!!modal || busy}>
+      <header className="mem-head" inert={!!modal || busy || !!discard}>
         <button
           type="button"
           className="ib sm mem-menu-btn"
@@ -690,8 +755,11 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             placeholder={t('memory.ui.search')}
             value={query}
             onChange={(e) => {
-              reset();
-              update(e.target.value);
+              const value = e.target.value;
+              guard(() => {
+                reset();
+                update(value);
+              });
             }}
           />
         </div>
@@ -727,7 +795,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
         </div>
       </header>
       {!modal && alert}
-      <div className="mem-cols" inert={!!modal || busy}>
+      <div className="mem-cols" inert={!!modal || busy || !!discard}>
         {tab === 1 && !query ? (
           <KnowledgeHome
             isActive={isActive}
@@ -748,11 +816,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     {rail('user', t('memory.ui.me'))}
                     <div className="sub-sep" />
                     {data.teams.map((x) =>
-                      rail(
-                        x.value,
-                        x.label,
-                        effectiveMemoryRows.filter((r) => r.owner === x.value).length,
-                      ),
+                      rail(x.value, x.label, effectiveMemoryRows.filter((r) => r.owner === x.value).length),
                     )}
                     <div className="sub-sep" />
                     {rail('archive', t('memory.ui.others'), data.archiveSummary.totalConversations)}
@@ -834,12 +898,21 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     <>
                       {owner === 'user' ? (
                         <Me
+                          dirty={markDirty}
+                          retry={refresh}
+                          merge={merge}
+                          inspect={(p) => {
+                            setCopyProfile(p);
+                            side('profile');
+                          }}
                           data={data}
                           run={run}
                           editing={editing}
                           edit={(key) => {
-                            remember('editing');
-                            edit(key);
+                            guard(() => {
+                              remember('editing');
+                              edit(key);
+                            });
                           }}
                         />
                       ) : owner === 'archive' ? (
@@ -869,7 +942,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                 className="pill"
                                 key={c}
                                 aria-pressed={category === c}
-                                onClick={() => setCategory(c)}
+                                onClick={() => {
+                                  setCategory(c);
+                                  setLimit(24);
+                                }}
                               >
                                 {t('memory.ui.' + c)}
                               </button>
@@ -895,7 +971,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                 className="pill"
                                 key={c}
                                 aria-pressed={category === c}
-                                onClick={() => setCategory(c)}
+                                onClick={() => {
+                                  setCategory(c);
+                                  setLimit(24);
+                                }}
                               >
                                 {t('memory.ui.' + c)}
                               </button>
@@ -925,15 +1004,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       )}
                       {owner !== 'archive' &&
                         ['long', 'topics', 'conclusions'].map((c) => {
-                          const items = rows.filter(
-                            (r) =>
-                              r.category !== 'journal' &&
-                              (r.category === 'long_term'
-                                ? 'long'
-                                : r.category === 'topic'
-                                  ? 'topics'
-                                  : 'conclusions') === c,
-                          );
+                          const items = filtered.filter((r) => categoryKey(r) === c);
                           return (
                             items.length > 0 &&
                             (owner === 'user' || category === 'all' || category === c) && (
@@ -943,12 +1014,39 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                     {c === 'long' ? t('memory.ui.longTitle') : t('memory.ui.' + c)}{' '}
                                     <span className="cnt">{items.length}</span>
                                   </h3>
+                                  <div className="flex-1" />
+                                  {category === 'all' && owner !== 'user' && items.length > 6 && (
+                                    <button
+                                      className="x-link"
+                                      onClick={() => {
+                                        setCategory(c);
+                                        setLimit(24);
+                                      }}
+                                    >
+                                      {t('memory.ui.showCategory')}
+                                    </button>
+                                  )}
                                 </div>
-                                <div className="mem-card-grid">{items.map(memoryCard)}</div>
+                                <div className="mem-card-grid">
+                                  {items
+                                    .slice(
+                                      0,
+                                      owner === 'user' ? items.length : category === 'all' ? 6 : limit,
+                                    )
+                                    .map(memoryCard)}
+                                </div>
                               </section>
                             )
                           );
                         })}
+                      {owner !== 'archive' &&
+                        owner !== 'user' &&
+                        category !== 'all' &&
+                        filtered.length > limit && (
+                          <button className="btn" onClick={() => setLimit(limit + 24)}>
+                            {t('memory.ui.moreRows')}
+                          </button>
+                        )}
                       {!!journals.length && (
                         <details className="sec-block">
                           <summary className="fold-btn">
@@ -965,7 +1063,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             {drawer && (
               <>
                 <button aria-label={t('memory.ui.scrim')} className="scrim" onClick={escape} />
-                <div className="drawer in">
+                <div className="drawer in" role="region" aria-label={t('memory.ui.contentCard')}>
                   <div className="d-hd">
                     <div className="d-top">
                       {drawer === 'detail' && detail && (
@@ -976,11 +1074,15 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       )}
                       <div className="flex-1" />
                       <button
+                        autoFocus
                         className="ib sm"
                         aria-label={t('memory.ui.close')}
                         onClick={() => {
-                          show('');
-                          restore('drawer');
+                          guard(() => {
+                            setWriting(false);
+                            show('');
+                            restore('drawer');
+                          });
                         }}
                       >
                         <CloseIcon className="h-4 w-4" aria-hidden="true" />
@@ -997,12 +1099,29 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                               ? archiveDetail?.title
                               : drawer === 'collectedMail'
                                 ? collectedMailDetail?.subject
-                                : detail?.title}
+                                : drawer === 'profile'
+                                  ? copyProfile?.teamName
+                                  : detail
+                                    ? display(detail, t).title
+                                    : null}
                     </h3>
                   </div>
 
-                  <div className="d-bd">
-                    {drawer === 'ai' ? (
+                  <div className={writing ? 'entry-editor drawer-editor' : 'd-bd'}>
+                    {drawer === 'profile' && copyProfile ? (
+                      <TeamReading item={copyProfile} />
+                    ) : writing && detail ? (
+                      <EditEntry
+                        key={detail.id}
+                        drawer
+                        dirty={markDirty}
+                        cancel={escape}
+                        canChangeScope={!!meta?.editable}
+                        item={detail}
+                        teams={data.teams}
+                        run={run}
+                      />
+                    ) : drawer === 'ai' ? (
                       <AiView id={owner.slice(5)} />
                     ) : drawer === 'settings' ? (
                       <>
@@ -1015,7 +1134,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       </>
                     ) : drawer === 'excerpt' ? (
                       <div className="d-card">
-                        <p className="d-prose">{excerpt}</p>
+                        <Reading tree={parseDisplay(excerpt, t)} />
                       </div>
                     ) : drawer === 'archive' && archiveDetail ? (
                       <ExternalArchiveDetailDrawerBody
@@ -1047,7 +1166,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                                 return badge ? <span className={badge.className}>{badge.label}</span> : null;
                               })()}
                             </div>
-                            <p className="d-prose">{detail.text}</p>
+                            <Reading tree={display(detail, t).tree} />
                             {meta?.kb && meta.revision && !data.privacy.locked && (
                               <Original
                                 key={meta.id + meta.revision}
@@ -1114,16 +1233,14 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                             <dl className="d-kv">
                               <dt>{t('memory.ui.owner')}</dt>
                               <dd>{detailOwnerLabel}</dd>
-                              {detail.path && (
-                                <>
-                                  <dt>{t('memory.ui.sourceLabel')}</dt>
-                                  <dd className="mem-card-src">{detail.path}</dd>
-                                </>
-                              )}
+                              <dt>{t('memory.ui.sourceLabel')}</dt>
+                              <dd>{detail.teamName || detailOwnerLabel}</dd>
+                              <dt>{t('memory.ui.rowType')}</dt>
+                              <dd>{categoryLabel(detail)}</dd>
+                              <dt>{t('memory.ui.rowUpdate')}</dt>
+                              <dd>{meta?.at ? new Date(meta.at).toLocaleString() : '—'}</dd>
                               <dt>{t('memory.ui.lockStatus')}</dt>
-                              <dd>
-                                {detail.locked ? t('memory.ui.retain') : t('memory.ui.unlockedStatus')}
-                              </dd>
+                              <dd>{detail.locked ? t('memory.ui.retain') : t('memory.ui.unlockedStatus')}</dd>
                             </dl>
                           </div>
 
@@ -1164,7 +1281,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     )}
                   </div>
 
-                  {drawer === 'detail' && detail && (
+                  {!writing && drawer === 'detail' && detail && (
                     <div className="d-ft">
                       {detail.state === 'conflict' ? (
                         <button className="btn pri" onClick={() => merge(detail)}>
@@ -1177,15 +1294,17 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                       ) : (
                         <>
                           {isFeed(detail) ? (
-                            <FeedActions
-                              row={detail}
-                              run={run}
-                              onWidenScope={requestWidenScope}
-                            />
+                            <FeedActions row={detail} run={run} onWidenScope={requestWidenScope} />
                           ) : (
                             (detail.origin === 'team_file' || meta?.editable) && (
                               <>
-                                <button className="btn pri" onClick={() => dialog('edit')}>
+                                <button
+                                  className="btn pri"
+                                  onClick={() => {
+                                    remember('editing');
+                                    setWriting(true);
+                                  }}
+                                >
                                   {t('memory.ui.edit')}
                                 </button>
                                 <button
@@ -1288,10 +1407,30 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
           </>
         ) : null}
       </div>
+      {discard && (
+        <div className="mem-overlay discard-dialog" role="alertdialog" aria-modal="true">
+          <div className="mem-dialog">
+            <h2>{t('memory.ui.unsavedEdit')}</h2>
+            <div className="flex justify-end gap-2">
+              <button autoFocus className="btn" onClick={escape}>
+                {t('memory.ui.cancel')}
+              </button>
+              <button className="btn pri" onClick={discard}>
+                {t('memory.ui.discardEdit')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {modal && (
-        <div className="mem-overlay">
+        <div className="mem-overlay" inert={!!discard}>
           <div role="dialog" aria-modal="true" className="mem-dialog">
-            <button autoFocus className="ib sm float-right" aria-label={t('memory.ui.close')} onClick={escape}>
+            <button
+              autoFocus
+              className="ib sm float-right"
+              aria-label={t('memory.ui.close')}
+              onClick={escape}
+            >
               ×
             </button>
             {alert}
@@ -1309,6 +1448,8 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                 <Merge item={conflict} run={run} />
               ) : modal === 'edit' && detail ? (
                 <EditEntry
+                  dirty={markDirty}
+                  cancel={escape}
                   canChangeScope={!!meta?.editable}
                   item={{ ...detail, revision: meta?.revision ?? detail.revision }}
                   run={run}
@@ -1345,7 +1486,10 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
                     data?.catalog
                       .filter((c) => c.state === 'archived' && c.restorable)
                       .map((c) => (
-                        <article className="mcard compact mb-2 flex items-center justify-between gap-2" key={c.id}>
+                        <article
+                          className="mcard compact mb-2 flex items-center justify-between gap-2"
+                          key={c.id}
+                        >
                           <span>{c.title}</span>
                           <button
                             className="btn sm"
@@ -1384,11 +1528,7 @@ export default function MemoryWorkspace({ isActive = true }: { isActive?: boolea
             <h2>{t('memory.ui.widenScopeTitle')}</h2>
             <p className="d-prose mb-4">{t('memory.ui.widenScopeDesc')}</p>
             <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => setWidenScopeRetry(null)}
-              >
+              <button type="button" className="btn sm" onClick={() => setWidenScopeRetry(null)}>
                 {t('memory.ui.cancel')}
               </button>
               <button
