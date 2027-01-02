@@ -996,11 +996,6 @@ pub fn run() {
             literature_host::login_window::cmd_literature_close_login_window,
             literature_host::login_window::cmd_literature_login_session_status,
             literature_host::login_window::cmd_literature_clear_login_session,
-            literature_host::download_claim::cmd_literature_claim_status,
-            literature_host::download_claim::cmd_literature_claim_set_consent,
-            literature_host::download_claim::cmd_literature_claim_start_wait,
-            literature_host::download_claim::cmd_literature_claim_stop_wait,
-            literature_host::download_claim::cmd_literature_claim_poll_once,
             // File utility commands
             commands::cmd_read_workspace_file,
             commands::cmd_write_workspace_file,

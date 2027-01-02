@@ -46,6 +46,62 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
     await i18n.changeLanguage('zh-CN');
   });
 
+  it('retries only the selected paper in a rate-limited waiting batch', () => {
+    const job = makeBaseJob(['one', 'two'].map(itemId => ({
+      itemId, rawQuery: itemId, status: 'rate_limited', updatedAt: '',
+    })), 'waiting_user');
+    const resume = vi.fn();
+    render(<LiteratureBatchProgressCard job={job} onResumeRateLimited={resume} />);
+    expect(resume).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('literature-resume-rate-limited-two'));
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume).toHaveBeenCalledWith(job.items[1]);
+  });
+
+  it.each([
+    ['zh-CN', '工作区不可用', '暂未获取全文'],
+    ['en-US', 'Workspace unavailable', 'Full text unavailable'],
+  ])('localizes legacy failures in %s without replaying stored text', async (lang, reason, fallback) => {
+    await i18n.changeLanguage(lang);
+    const job = makeBaseJob([{
+      itemId: 'ws', rawQuery: 'paper', status: 'failed', updatedAt: '',
+      failureCode: 'workspace_unavailable', failureMessage: '稍后自动继续',
+    }, {
+      itemId: 'old', rawQuery: 'legacy', status: 'failed', updatedAt: '',
+      failureMessage: '登录后自动继续',
+    }]);
+    const { container } = render(<LiteratureBatchProgressCard job={job} />);
+    expect(container).toHaveTextContent(reason);
+    expect(container).toHaveTextContent(fallback);
+    expect(container).not.toHaveTextContent(/workspace_unavailable|自动继续/);
+  });
+
+  it('handles unknown failure codes from older jobs', () => {
+    const job = makeBaseJob([{
+      itemId: 'old', rawQuery: 'legacy', status: 'failed', updatedAt: '',
+      failureCode: 'obsolete_code' as LiteratureJobRecord['items'][number]['failureCode'],
+    }]);
+    const { container } = render(<LiteratureBatchProgressCard job={job} />);
+    expect(container).toHaveTextContent('暂未获取全文');
+    expect(container).not.toHaveTextContent('obsolete_code');
+  });
+
+  it('claims a single local file while waiting for institution login', () => {
+    const job = makeBaseJob([{
+      itemId: 'auth', rawQuery: 'paper', status: 'login_needed', updatedAt: '',
+      accessState: 'AUTH_REQUIRED',
+    }], 'waiting_user');
+    const claim = vi.fn();
+    render(<LiteratureBatchProgressCard job={job} onClaimLocalFile={claim} />);
+    fireEvent.click(screen.getByText('展开篇目'));
+    fireEvent.click(screen.getByRole('button', { name: '认领本地文件' }));
+    fireEvent.change(screen.getByTestId('literature-claim-path-input-auth'), {
+      target: { value: 'C:/papers/one.pdf' },
+    });
+    fireEvent.click(screen.getByTestId('literature-claim-submit-auth'));
+    expect(claim).toHaveBeenCalledWith(job.items[0], 'C:/papers/one.pdf');
+  });
+
   it('renders all 9 access states with user-friendly Chinese copy and zero forbidden/non-compliant terms', () => {
     const states: LiteratureAccessState[] = [
       'AUTH_REQUIRED',
@@ -72,6 +128,7 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
                 ? 'rate_limited'
                 : 'failed',
         accessState,
+        failureMessage: accessState === 'RATE_LIMITED' ? '稍后自动继续' : undefined,
         quarantinePath:
           accessState === 'NEEDS_REVIEW' ? 'C:/ws/papers/_quarantine/scan-uncertain.pdf' : undefined,
         landingUrl: `https://publisher.example/paper-${idx}`,
@@ -97,6 +154,7 @@ describe('Literature v3 Stage C — 8+1 Access States & Handoff Card', () => {
     expect(screen.getByTestId('literature-access-state-CHALLENGE_REQUIRED')).toHaveTextContent('遇到站点人机验证');
     expect(screen.getByTestId('literature-access-state-POLICY_RESTRICTED')).toHaveTextContent('受平台批量下载政策限制');
     expect(screen.getByTestId('literature-access-state-RATE_LIMITED')).toHaveTextContent('触发限流');
+    expect(container).not.toHaveTextContent('自动继续');
     expect(screen.getByTestId('literature-access-state-NEEDS_REVIEW')).toHaveTextContent('文件校验证据不足');
 
     // NEEDS_REVIEW quarantine basename shown without leaking "_quarantine"

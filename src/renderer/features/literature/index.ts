@@ -16,7 +16,6 @@ export {
 export {
   LiteratureBatchProgressCard,
   type LiteratureBatchProgressCardProps,
-  type LiteratureBrowserClaimPhase,
 } from './LiteratureBatchProgressCard';
 export {
   LiteratureFloatingPill,

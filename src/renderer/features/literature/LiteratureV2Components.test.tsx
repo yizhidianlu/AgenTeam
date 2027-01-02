@@ -1,3 +1,6 @@
+import { getLiteratureFailureDisplay } from '../../../shared/literatureV2';
+import en from '../../i18n/locales/en-US/chat.json';
+import zh from '../../i18n/locales/zh-CN/chat.json';
 import { i18n } from '@/i18n';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
@@ -107,11 +110,10 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     expectZeroForbiddenTerms(container);
   });
 
-  it('Slices 2C/3A/3B: runs direct items in parallel with disambiguation and merged school login + browser auto-claim consent', () => {
+  it('Slices 2C/3A/3B: runs direct items in parallel with disambiguation and merged school login + manual browser access', () => {
     const onResolveDisambiguation = vi.fn();
     const onOpenSchoolLogin = vi.fn();
     const onOpenInUserBrowser = vi.fn();
-    const onConfirmDownloadsClaim = vi.fn();
     const onSkipLoginItems = vi.fn();
 
     const runningJob: LiteratureJobRecord = {
@@ -157,13 +159,9 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     const { container, rerender } = render(
       <LiteratureBatchProgressCard
         job={runningJob}
-        hasDownloadsClaimConsent={false}
-        claimedCount={1}
-        lastClaimedFileName="McMurray_2024.pdf"
         onResolveDisambiguation={onResolveDisambiguation}
         onOpenSchoolLogin={onOpenSchoolLogin}
         onOpenInUserBrowser={onOpenInUserBrowser}
-        onConfirmDownloadsClaim={onConfirmDownloadsClaim}
         onSkipLoginItems={onSkipLoginItems}
       />,
     );
@@ -186,11 +184,8 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     expect(screen.getByText(/School Paper 1/)).toBeVisible();
     rerender(<LiteratureBatchProgressCard
       job={{ ...runningJob, status: 'waiting_user' }}
-      claimedCount={1}
-      lastClaimedFileName="McMurray_2024.pdf"
       onOpenSchoolLogin={onOpenSchoolLogin}
       onOpenInUserBrowser={onOpenInUserBrowser}
-      onConfirmDownloadsClaim={onConfirmDownloadsClaim}
       onSkipLoginItems={onSkipLoginItems}
     />);
     // Overflow menu contains Skip & Recheck, never "我已完成，继续"
@@ -206,18 +201,19 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     fireEvent.click(screen.getByRole('button', { name: '登录学校' }));
     expect(onOpenSchoolLogin).toHaveBeenCalledTimes(1);
 
-    // "用我的浏览器打开" -> triggers first-time Downloads folder auto-claim consent
+    // The browser action must never arm a directory watcher.
     fireEvent.click(screen.getByRole('button', { name: '用我的浏览器打开' }));
     expect(onOpenInUserBrowser).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId('literature-downloads-consent')).toHaveTextContent(
-      '自动认领下载文件夹里的新论文？',
-    );
-    fireEvent.click(screen.getByRole('button', { name: '允许' }));
-    expect(onConfirmDownloadsClaim).toHaveBeenCalledWith(true);
-    expect(screen.getByTestId('literature-downloads-watching')).toHaveTextContent(
-      '正在等待下载（已自动认领 1 / 2 篇）',
-    );
+    expect(screen.queryByTestId('literature-downloads-consent')).toBeNull();
     expectZeroForbiddenTerms(container);
+  });
+
+  it.each([undefined, '2030-01-01T00:00:00Z'])('requires manual retry after a publisher limit (%s)', retryAfterIso => {
+    expect(getLiteratureFailureDisplay('publisher_rate_limited', { retryAfterIso }).message).toContain('手动重试');
+  });
+
+  it.each([zh, en])('does not promise automatic collection or resumption', ({ literatureCards }) => {
+    expect(JSON.stringify(literatureCards)).not.toMatch(/自动继续|自动认领|resume downloads|will resume|automatic retry|collect new papers/i);
   });
 
   it('Slice 3D: renders completed state with "N 篇已入库", primary "基于这些论文写综述", and itemized failure reasons', () => {
@@ -246,6 +242,7 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
           title: 'Wrong File Paper',
           status: 'failed',
           failureCode: 'content_mismatch',
+          failureMessage: '稍后自动继续',
           updatedAt: '',
         },
         {
@@ -254,6 +251,7 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
           title: 'Unsubscribed Paper',
           status: 'failed',
           failureCode: 'institution_not_subscribed',
+          failureMessage: '登录后自动继续',
           updatedAt: '',
         },
       ],
@@ -285,6 +283,7 @@ describe('Literature v2.0 UI components (Slices 2, 3, 4)', () => {
     fireEvent.click(screen.getByRole('button', { name: '打开文献库' }));
     expect(onOpenLibrary).toHaveBeenCalledTimes(1);
 
+    expect(container).not.toHaveTextContent('自动继续');
     expect(screen.getByText('2 篇需要处理')).toBeInTheDocument();
     expect(screen.getByText('下到的不是这一篇')).toBeInTheDocument();
     expect(screen.getByText('学校没有订阅这篇')).toBeInTheDocument();
