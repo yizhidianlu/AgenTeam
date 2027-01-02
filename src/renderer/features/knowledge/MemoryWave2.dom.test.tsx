@@ -221,6 +221,7 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
     });
 
     render(<MemoryCenter />);
+    fireEvent.click(await screen.findByText('待确认'));
     await screen.findByText('外部待确认内容');
     // Single bootstrap IPC on initial load (#129 invariant)
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
@@ -379,6 +380,7 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
     });
 
     render(<MemoryCenter />);
+    fireEvent.click(await screen.findByText('待确认'));
     await screen.findByText('外部待确认内容');
     await clickText('⋯');
     await clickText('导出');
@@ -425,6 +427,7 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
     });
 
     render(<MemoryCenter />);
+    fireEvent.click(await screen.findByText('待确认'));
     await screen.findByText('外部待确认内容');
     await clickText('全部');
     await screen.findByText('架构决策');
@@ -512,6 +515,7 @@ describe('#116-W2B Memory Management Wave 2 Frontend', () => {
     });
 
     render(<MemoryCenter />);
+    fireEvent.click(await screen.findByText('待确认'));
     await screen.findByText('外部待确认内容');
     await clickText('⋯');
     await clickText('最近变更');

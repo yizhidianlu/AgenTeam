@@ -1,3 +1,4 @@
+import { display } from './memoryDisplay';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { getMailSettings, type MailSettingsState } from '@/config/services/mailAccountService';
@@ -5,18 +6,10 @@ import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { useConfigDataOptional } from '@/config/useConfigData';
 import { useEffect, useState } from 'react';
 import CustomSelect from '@/components/CustomSelect';
-import {
-  LockIcon,
-  MailIcon,
-  MicIcon,
-  NotebookIcon,
-  SettingsIcon,
-} from '@/components/icons';
+import { MailIcon, MicIcon, NotebookIcon, SettingsIcon } from '@/components/icons';
 import {
   center,
   isFeed,
-  profile,
-  sections,
   sources,
   type AI,
   type Data,
@@ -61,115 +54,14 @@ function sourceStatusLabel(status: SourceEffectiveStatus, t: (k: string) => stri
 
 export { MailView } from './MemoryMailView';
 
-export function Avatar({ id }: { id?: string }) {
+export function Avatar({ id, size = 22 }: { id?: string; size?: number }) {
   const config = useConfigDataOptional();
   return (
     <WorkspaceIcon
       icon={config?.projects.find((p) => p.id === id)?.icon}
-      size={22}
+      size={size}
       className="mr-1.5 shrink-0"
     />
-  );
-}
-
-export function Me({
-  data,
-  edit,
-  editing,
-  run,
-}: {
-  data: Data;
-  edit: (k: string) => void;
-  editing: string;
-  run: Run;
-}) {
-  const { t } = useTranslation('launcher');
-  const p = data.profiles.find((x) => x.global);
-  const copies = data.profiles.filter((x) => !x.global);
-
-  return (
-    <div className="sec-block">
-      <div className="mcard toolbar-card">
-        <h2>{t('memory.ui.me')}</h2>
-      </div>
-      {p && (
-        <div className="prof-card-grid">
-          {Object.entries(sections).map(([k, title]) => {
-            const locked = p.lockedSections?.includes(k) ?? false;
-            const isEditing = editing === k;
-            return (
-              <article className={`mcard prof-card group${isEditing ? ' editing' : ''}`} key={k}>
-                <div className="prof-hd">
-                  <h4>{t('memory.ui.' + title)}</h4>
-                  {locked && (
-                    <span className="chip-tag ro" aria-label={t('memory.ui.locked')}>
-                      <LockIcon className="h-3 w-3" />
-                      {t('memory.ui.locked')}
-                    </span>
-                  )}
-                  {!p.conflict && !p.rolledBack && (
-                    <div className="prof-act">
-                      <button
-                        className="btn sm gho"
-                        onClick={() => void run(() => profile(p, 'lock', { section: k, locked: !locked }))}
-                      >
-                        {locked ? t('memory.ui.unlock') : t('memory.ui.lock')}
-                      </button>
-                      <button className="btn sm gho" onClick={() => edit(k)}>
-                        {t('memory.ui.edit')}
-                      </button>
-                    </div>
-                  )}
-                </div>
-                {isEditing ? (
-                  <form
-                    className="flex flex-col gap-2"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const text = new FormData(e.currentTarget).get('text');
-                      void run(() => profile(p, 'edit', { section: k, text, locked }));
-                    }}
-                  >
-                    <textarea className="inp" autoFocus name="text" defaultValue={p.sections[k]} />
-                    <div className="flex justify-end gap-2">
-                      <button className="btn sm" type="button" onClick={() => edit('')}>
-                        {t('memory.ui.cancel')}
-                      </button>
-                      <button className="btn sm pri">{t('memory.ui.save')}</button>
-                    </div>
-                  </form>
-                ) : (
-                  <p className="prof-body">{p.sections[k] || '—'}</p>
-                )}
-              </article>
-            );
-          })}
-        </div>
-      )}
-      {copies.length > 0 && (
-        <section className="sec-block">
-          <div className="sec-hd">
-            <h3>
-              {t('memory.ui.copies')} <span className="cnt">{copies.length}</span>
-            </h3>
-          </div>
-          <div className="card-stack">
-            {copies.map((x) => (
-              <details className="mcard compact" key={x.identity}>
-                <summary className="mem-copy">
-                  <span aria-hidden="true">▸</span>
-                  <Avatar id={x.workspaceIds?.[0]} />
-                  <span className="truncate font-semibold">{x.teamName}</span>
-                  <code className="chip-tag ro">03-USER.md</code>
-                  <span className="mut text-xs">{t('memory.ui.copy')}</span>
-                </summary>
-                <p className="d-prose mt-2">{x.body || '—'}</p>
-              </details>
-            ))}
-          </div>
-        </section>
-      )}
-    </div>
   );
 }
 
@@ -265,11 +157,15 @@ export function AiView({ id }: { id: string }) {
 }
 
 export function EditEntry({
+  dirty,
+  cancel,
   item,
   run,
   teams,
   canChangeScope,
 }: {
+  dirty: (v: boolean) => void;
+  cancel: () => void;
   item: Row;
   run: Run;
   teams: Team[];
@@ -280,9 +176,12 @@ export function EditEntry({
   const [locked, lock] = useState(true);
   const [scope, change] = useState('');
   const [target, copy] = useState('');
+  useEffect(() => {
+    dirty(text !== item.text || !!scope || !locked);
+  }, [text, item.text, scope, locked, dirty]);
   const file = item.origin === 'team_file';
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3 entry-editor">
       <h2>{t('memory.ui.edit')}</h2>
       <p className="mut text-xs">
         {t('memory.ui.owner')} ·{' '}
@@ -329,15 +228,19 @@ export function EditEntry({
           />
         )
       )}
-      <textarea className="inp" value={text} onChange={(e) => set(e.target.value)} />
+      <textarea autoFocus rows={12} className="inp" value={text} onChange={(e) => set(e.target.value)} />
       <div className="flex items-center justify-between gap-3">
         <label className="inline-flex items-center gap-2 text-sm">
           <input type="checkbox" checked={locked} onChange={(e) => lock(e.target.checked)} />
           {t('memory.ui.lock')}
         </label>
+        <button className="btn" onClick={cancel}>
+          {t('memory.ui.cancel')}
+        </button>
         <button
           className="btn pri mem-primary"
-          disabled={!text.trim()}
+          data-save
+          disabled={!text.trim() || (text === item.text && !scope && locked)}
           onClick={() =>
             void run(async () => {
               await center('edit', {
@@ -394,8 +297,7 @@ export function FeedHeader({
 
   if (source === 'mail') return null;
 
-  const findSetting = (id: string): SourceSetting | undefined =>
-    data.sourceSettings.find((s) => s.id === id);
+  const findSetting = (id: string): SourceSetting | undefined => data.sourceSettings.find((s) => s.id === id);
 
   if (source === 'all') {
     const plaudFeed = data.feeds.find((x) => x.id === 'plaud');
@@ -408,7 +310,8 @@ export function FeedHeader({
     const plaudStatus: SourceEffectiveStatus =
       plaudSetting?.effectiveStatus ?? (plaudFeed?.enabled ? 'flowing' : 'paused');
     const recordStatus: SourceEffectiveStatus =
-      recordSetting?.effectiveStatus ?? (recordFeed ? (recordFeed.enabled ? 'flowing' : 'paused') : 'flowing');
+      recordSetting?.effectiveStatus ??
+      (recordFeed ? (recordFeed.enabled ? 'flowing' : 'paused') : 'flowing');
     const mailStatus: SourceEffectiveStatus =
       mailSetting?.effectiveStatus ?? ((mailCount ?? 0) > 0 ? 'connected' : 'disconnected');
     const cards = [
@@ -756,7 +659,7 @@ export function SearchResults({
     };
   }, [query]);
   const matches = data.rows.filter((r) =>
-    (r.title + ' ' + r.text).toLowerCase().includes(query.toLowerCase()),
+    (display(r, t).title + ' ' + display(r, t).text).toLowerCase().includes(query.toLowerCase()),
   );
   const groups = [
     matches.filter((r) => !['plaud', 'record'].includes(r.feed ?? '')),
@@ -797,7 +700,7 @@ export function SearchResults({
                       </>
                     ) : (
                       <button className="item-card-title stretch" onClick={() => inspect(r)}>
-                        {r.title}
+                        {display(r, t).title}
                       </button>
                     )}
                   </article>

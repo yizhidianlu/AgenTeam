@@ -1,4 +1,4 @@
-import { stripComments } from './memoryProfileDiff';
+import { parseDisplay, visible } from './memoryDisplay';
 import { MemoryDiff } from './MemoryDiff';
 import { useTranslation } from 'react-i18next';
 import { useState } from 'react';
@@ -458,7 +458,7 @@ export function Review({
                 <input
                   className="cand-chk"
                   type="checkbox"
-                  aria-label={t('memory.ui.select') + ' ' + stripComments(i.text)}
+                  aria-label={t('memory.ui.select') + ' ' + visible(parseDisplay(i.text, t))}
                   checked={selected.includes(i.id)}
                   onChange={(e) =>
                     select(e.target.checked ? [...selected, i.id] : selected.filter((id) => id !== i.id))
@@ -470,7 +470,7 @@ export function Review({
                   {'section' in i &&
                     typeof i.section === 'string' &&
                     t('memory.ui.' + sections[i.section]) + ' · '}
-                  {stripComments(i.text)}
+                  {visible(parseDisplay(i.text, t))}
                 </p>
               </div>
             </div>
