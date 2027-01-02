@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { selectedReviewIds, usePeerReviewPreferences } from './peerReviewConfig';
+import { usableSeat, selectedReviewIds, usePeerReviewPreferences } from './peerReviewConfig';
 import { moveMenuFocus } from './ReviewSelect';
 import './review.css';
 import { useTranslation } from 'react-i18next';
@@ -21,7 +21,7 @@ function SeatIcons({ candidate }: { candidate: PeerReviewComposerState['linkedCa
         const employee = candidate.employees.find((e) => e.id === id);
         return { seatId: id, modelId: employee?.defaultTarget?.model, displayName: employee?.name ?? '' };
       })
-    : candidate.snapshot.seats;
+    : candidate.snapshot.seats.filter(usableSeat);
   const seats = active.filter((seat) => {
     const vendor = resolveModelVendor(seat.modelId ?? '', seat.displayName);
     if (seen.has(vendor)) return false;
@@ -146,7 +146,7 @@ export function PeerReviewToggle({
         className="peer-review-trigger flex h-[30px] shrink-0 items-center gap-1.5 rounded-[8px] px-2 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:opacity-60"
       >
         <ScaleIcon className="h-4 w-4 shrink-0" />
-        <span className="toolbar-label whitespace-nowrap">{t('peerReview.name')}</span>
+        <span className="toolbar-label whitespace-nowrap">{state === 'oneshot' ? label : t('peerReview.name')}</span>
         {selected && <SeatIcons candidate={linkedCandidate} />}
       </button>
       {open && drawerOpen ? (

@@ -233,6 +233,7 @@ describe('#142 advisory team lead independent model & reasoningEffort', () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole('radio',{name:'新建顾问团队'}));
     const card = screen.getByTestId('peer-review-setup-card');
     const leadRow = screen.getByText('顾问团队负责人').closest('.sr') as HTMLElement;
     expect(leadRow).toBeTruthy();

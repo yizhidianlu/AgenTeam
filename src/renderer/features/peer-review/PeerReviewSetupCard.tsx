@@ -4,7 +4,8 @@ import { isRuntimeBackedProvider } from '../../../shared/providerExecution';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { isProjectActiveForUser } from '../../../shared/config-types';
+import { TeamSelector, TeamSearch, EmptyTeams } from './ReviewTeams';
+import { type Project } from '../../../shared/config-types';
 import { ADVISORY_TEAM_TEMPLATE_ID } from '../../../shared/advisoryTeamPolicy';
 import {
   SYSTEM_CODEX_PROVIDER_ID,
@@ -14,10 +15,16 @@ import {
 import { CC_MODELS } from '../../../shared/types/runtime';
 import type { PeerReviewRoundMode } from '../../../shared/types/peer-review';
 
-import { CloseIcon, UserIcon, PlusIcon, ChevronRightIcon } from '@/components/icons';
+import { LockIcon, WarningIcon, CloseIcon, UserIcon, PlusIcon, ChevronRightIcon } from '@/components/icons';
 import { ModelVendorIcon } from '@/components/ModelVendorIcon';
 import { isProviderAvailable } from '@/config/configService';
-import { selectedReviewIds } from './peerReviewConfig';
+import {
+  resolveAdvisoryTeamCandidates,
+  usableReviewIds,
+  otherReviewTeams,
+  usableSeat,
+  selectedReviewIds,
+} from './peerReviewConfig';
 import { saveReviewSeats, type SeatEditState } from './saveReviewSeats';
 import { formatReasoningEffortLabel } from '@/components/chat-input/ChatModelPickerPopover';
 import { reasoningEffortChoices } from '../../../shared/reasoningEffort';
@@ -41,26 +48,76 @@ import { peerReviewErrorMessage } from './peerReviewClient';
 import { estimatePeerReviewCalls, type AdvisoryTeamCandidate } from './peerReviewConfig';
 
 export interface PeerReviewSetupCardProps {
+  employees?: readonly AdvisoryTeamCandidate['employees'][number][];
+  onConfigure?: (id: string) => void;
   team?: AdvisoryTeamCandidate;
   configure: boolean;
   onTeam: (id: string) => void;
   candidates: readonly AdvisoryTeamCandidate[];
   initialRoundMode: PeerReviewRoundMode;
-  onLinked: (teamId: string, roundMode: PeerReviewRoundMode, ids?: string[]) => void;
+  onLinked: (teamId: string, roundMode: PeerReviewRoundMode, ids?: string[]) => boolean;
   onPickerOpen?: (open: boolean) => void;
   onClose: () => void;
 }
 
-export function PeerReviewSetupCard({
-  candidates,
-  team,
-  configure,
-  onTeam,
-  initialRoundMode,
-  onLinked,
-  onPickerOpen,
-  onClose,
-}: PeerReviewSetupCardProps) {
+export function PeerReviewSetupCard(props: PeerReviewSetupCardProps) {
+  const { projects, config } = useConfig();
+  // undefined is the main view, null is search without an implicit selection.
+  const [picked, pick] = useState<Project | null>();
+  const [creating, setCreating] = useState(false);
+  const others = otherReviewTeams(projects);
+  const preview = useMemo(
+    () =>
+      picked
+        ? resolveAdvisoryTeamCandidates({
+            projects: [{ ...picked, peerReviewReadOnlyAdapted: true }],
+            agents: config?.agents ?? [],
+            employees: props.employees ?? [],
+          })[0]
+        : undefined,
+    [picked, config?.agents, props.employees],
+  );
+  const team = picked === undefined ? props.team : preview;
+  return (
+    <SetupForm
+      key={creating ? 'create' : (team?.teamId ?? 'empty')}
+      {...props}
+      team={team}
+      others={others}
+      picked={picked}
+      pick={pick}
+      creating={creating}
+      changeMode={(next) => {
+        pick(undefined);
+        setCreating(next);
+      }}
+    />
+  );
+}
+
+function SetupForm(
+  props: PeerReviewSetupCardProps & {
+    others: Project[];
+    picked?: Project | null;
+    pick: (project?: Project | null) => void;
+    creating: boolean;
+    changeMode: (next: boolean) => void;
+  },
+) {
+  const {
+    others: otherTeams,
+    picked,
+    pick,
+    creating,
+    changeMode,
+    onConfigure,
+    team,
+    configure,
+    initialRoundMode,
+    onLinked,
+    onPickerOpen,
+    onClose,
+  } = props;
   const { t, i18n } = useTranslation('chat');
   const {
     projects,
@@ -72,35 +129,31 @@ export function PeerReviewSetupCard({
     refreshConfig,
   } = useConfig();
 
-  const [mode, setMode] = useState<'create' | 'link'>(candidates.length > 0 ? 'link' : 'create');
   const [roundMode, setRoundMode] = useState<PeerReviewRoundMode>(initialRoundMode);
   const dialog = useRef<HTMLElement>(null);
   useEffect(() => {
-    dialog.current?.querySelector<HTMLButtonElement>('header button')?.focus({ preventScroll: true });
+    dialog.current
+      ?.querySelector<HTMLButtonElement>('header button[aria-checked=true],header .pr-close')
+      ?.focus({ preventScroll: true });
   }, []);
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const legacyTeams = (Array.isArray(projects) ? projects : []).filter(
-    p => isProjectActiveForUser(p) && p.templateId === 'atmer',
-  );
-  const [legacyId, setLegacyId] = useState('');
-  const legacy = legacyTeams.find(p => p.id === legacyId);
-  const markLegacy = async () => {
-    if (busy || !legacy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await patchProject(legacy.id, { templateId: ADVISORY_TEAM_TEMPLATE_ID });
-      setLegacyId('');
-    } catch {
-      setError(t('peerReview.failed'));
-    } finally {
-      setBusy(false);
+  const [partial, setPartial] = useState(false);
+  const adapting = picked !== undefined && !partial;
+  const adapt = otherTeams.length && !partial ? () => pick(null) : undefined;
+  const [pending, setPending] = useState<{ id: string; ids?: string[] }>();
+  const busy = saving || !!pending;
+  const link = (id: string, ids?: string[]) => {
+    if (onLinked(id, roundMode, ids)) return;
+    if (adapting) {
+      setPartial(true);
+      return;
     }
+    if (configure || creating) setPending({ id, ids });
+    setError(t('peerReview.setup.storage'));
   };
-
-  const catalogs = useTemplateModelCatalogs(configure || mode === 'create');
+  const catalogs = useTemplateModelCatalogs(configure || creating);
   const availableProviders = useMemo(
     () =>
       catalogs.visibleProviders.filter(
@@ -191,9 +244,8 @@ export function PeerReviewSetupCard({
         removeProject,
         refreshConfig,
       });
-      onLinked(
+      link(
         result.teamAgentId,
-        roundMode,
         result.employees?.slice(1).map((e) => e.id),
       );
     } catch (err) {
@@ -203,7 +255,6 @@ export function PeerReviewSetupCard({
     }
   };
 
-  const creating = mode === 'create';
   const [expanded, setExpanded] = useState(false);
   const [checked, setChecked] = useState(() => new Set(team ? selectedReviewIds(team) : []));
   const [leadSeat, setLeadSeat] = useState<SeatEditState | null>(() => {
@@ -231,7 +282,12 @@ export function PeerReviewSetupCard({
   });
   const [seats, setSeats] = useState<SeatEditState[]>(() =>
     (team?.employees ?? [])
-      .filter((e) => e.id !== team?.moderatorEmployee?.id)
+      .filter(
+        (e) =>
+          (team?.snapshot.seats.some((s) => s.employeeId === e.id) ||
+            team?.snapshot.excludedModeratorIds.includes(e.id)) &&
+          e.id !== team?.moderatorEmployee?.id,
+      )
       .map((e) => ({
         employeeId: e.id,
         dirty: false,
@@ -244,8 +300,12 @@ export function PeerReviewSetupCard({
           name: e.name,
           roleTitle: e.roleTitle ?? '',
           runtime: e.defaultTarget?.runtime ?? 'builtin',
-          providerId: e.defaultTarget?.providerId ?? '',
-          model: e.defaultTarget?.model ?? '',
+          providerId:
+            e.defaultTarget?.providerId ??
+            team?.snapshot.seats.find((s) => s.employeeId === e.id)?.providerId ??
+            '',
+          model:
+            e.defaultTarget?.model ?? team?.snapshot.seats.find((s) => s.employeeId === e.id)?.modelId ?? '',
           reasoningEffort: e.defaultTarget?.reasoningEffort ?? 'medium',
           permissionMode: 'plan',
           identityPrompt: '',
@@ -295,8 +355,8 @@ export function PeerReviewSetupCard({
                   draft: {
                     ...seat.draft,
                     runtime: target.runtime ?? seat.draft.runtime,
-                    providerId: target.providerId ?? '',
-                    model: target.model ?? '',
+                    providerId: target.providerId ?? seat.draft.providerId,
+                    model: target.model ?? seat.draft.model,
                     reasoningEffort: target.reasoningEffort ?? 'medium',
                   },
                 }
@@ -310,19 +370,26 @@ export function PeerReviewSetupCard({
     };
   }, [team, creating]);
   const others = seats.filter((s) => team?.snapshot.excludedModeratorIds.includes(s.employeeId));
-  const count = creating ? selected.size : checked.size;
+  const usable = team ? usableReviewIds(team) : [];
+
+  const available = (m: TemplateMemberDraft) =>
+    creating || usableSeat({ runtime: m.runtime, providerId: m.providerId, modelId: m.model });
+  const usableCount = seats.filter((s) => usable.includes(s.employeeId) && available(s.draft)).length;
+  const shortage = !configure && !creating && usableCount < 2;
+  const active = seats.filter((s) => checked.has(s.employeeId) && available(s.draft));
+  const count = creating ? selected.size : active.length;
   const rounds = roundMode === 'two_round' ? 2 : 1;
   const save = async () => {
-    if (busy || count < 2) return;
+    if (saving || count < 2 || shortage) return;
+    setError(null);
+    if (pending) return link(pending.id, pending.ids);
     if (creating) return handleCreate();
     if (!team) return;
     setBusy(true);
     try {
-      const active = seats.filter((s) => checked.has(s.employeeId));
-      const ids = configure
-        ? await saveReviewSeats(team, active, leadSeat)
-        : active.map((s) => s.employeeId);
-      onLinked(team.teamId, roundMode, ids);
+      if (adapting && picked) await patchProject(picked.id, { peerReviewReadOnlyAdapted: true });
+      const ids = configure ? await saveReviewSeats(team, active, leadSeat) : active.map((s) => s.employeeId);
+      link(team.teamId, ids);
     } catch (err) {
       setError(peerReviewErrorMessage(err, t('peerReview.failed')));
     } finally {
@@ -338,13 +405,9 @@ export function PeerReviewSetupCard({
   };
   const editLead = (patch: Partial<TemplateMemberDraft>) => {
     if (creating) {
-      setDraftMembers((prev) =>
-        prev.map((m, idx) => (idx === 0 ? { ...m, ...patch } : m)),
-      );
+      setDraftMembers((prev) => prev.map((m, idx) => (idx === 0 ? { ...m, ...patch } : m)));
     } else {
-      setLeadSeat((prev) =>
-        prev ? { ...prev, dirty: true, draft: { ...prev.draft, ...patch } } : prev,
-      );
+      setLeadSeat((prev) => (prev ? { ...prev, dirty: true, draft: { ...prev.draft, ...patch } } : prev));
     }
   };
   const effortLabel = (level: string) =>
@@ -355,6 +418,7 @@ export function PeerReviewSetupCard({
     m: TemplateMemberDraft,
     onEdit: (patch: Partial<TemplateMemberDraft>) => void,
     ariaName = m.name,
+    disabled = busy,
   ) => {
     const effort = m.reasoningEffort || 'default';
     const choices = reasoningEffortChoices(
@@ -372,7 +436,7 @@ export function PeerReviewSetupCard({
           runtimeDetections={catalogs.runtimeDetections}
           antigravityCatalog={catalogs.antigravityCatalog}
           codexCliCatalog={catalogs.codexCliCatalog}
-          disabled={busy}
+          disabled={disabled}
           onSelect={(sel) =>
             onEdit({
               runtime: sel.runtime,
@@ -386,7 +450,7 @@ export function PeerReviewSetupCard({
         <ReviewSelect
           ariaLabel={ariaName + ' ' + t('peerReview.setup.thinking')}
           value={effort}
-          disabled={busy}
+          disabled={disabled}
           options={Array.from(new Set(['default', ...(choices ?? []), effort])).map((value) => ({
             value,
             label: effortLabel(value),
@@ -437,19 +501,19 @@ export function PeerReviewSetupCard({
         <div className="pr-lead-label min-w-0">
           <UserIcon className="ic size-4 shrink-0" />
           <b className="truncate">{leadName}</b>
+          <span className="pr-lead-tag">{t('peerReview.setup.leadBadge')}</span>
         </div>
         <span className="sp" />
         <small className="truncate">
-          {leadModel
-            ? `${t('peerReview.setup.leadBadge')} · ${leadModel} · ${effortLabel(leadEffort)}`
-            : t('peerReview.setup.leadHint')}
+          {leadModel ? `${leadModel} · ${effortLabel(leadEffort)}` : t('peerReview.setup.leadHint')}
         </small>
       </div>
     );
   };
   const row = (m: TemplateMemberDraft) => {
     const id = m.localId;
-    const enabled = (creating ? selected : checked).has(id);
+    const unavailable = !available(m) && !configure;
+    const enabled = !unavailable && (creating ? selected : checked).has(id);
     const effort = m.reasoningEffort || 'default';
     return (
       <div className="sr" key={id}>
@@ -458,7 +522,7 @@ export function PeerReviewSetupCard({
             type="checkbox"
             aria-label={m.name}
             checked={enabled}
-            disabled={busy}
+            disabled={busy || unavailable}
             onChange={() => {
               const next = new Set(creating ? selected : checked);
               if (enabled) next.delete(id);
@@ -470,21 +534,21 @@ export function PeerReviewSetupCard({
           <b className="truncate">{m.name}</b>
         </label>
         <span className="sp" />
-        {!enabled ? (
+        {unavailable ? (
+          <small className="bad-tag">{t('peerReview.setup.bad')}</small>
+        ) : !enabled && !configure ? (
           <small>{t('peerReview.setup.skip')}</small>
         ) : !configure && !creating ? (
           <small className="truncate">
             {m.model} · {effortLabel(effort)}
           </small>
         ) : (
-          renderPickers(m, (patch) => edit(id, patch))
+          renderPickers(m, (patch) => edit(id, patch), m.name, busy || !enabled)
         )}
       </div>
     );
   };
-  const title = t(
-    configure ? 'peerReview.drawer.title' : creating ? 'peerReview.setup.title' : 'peerReview.name',
-  );
+  const title = t(configure ? 'peerReview.drawer.title' : 'peerReview.name');
   return (
     <section
       ref={dialog}
@@ -496,178 +560,227 @@ export function PeerReviewSetupCard({
     >
       <header className="hd">
         <b>{title}</b>
-        {!creating && team && (
-          <ReviewSelect
-            className="pr-team"
-            ariaLabel={t('peerReview.setup.team')}
-            value={team.teamId}
-            options={candidates.map((c) => ({
-              value: c.teamId,
-              label: c.name,
-            }))}
-            disabled={busy}
-            onChange={onTeam}
-          />
-        )}
+
+        {configure && <span className="pr-lead-tag">{team?.name}</span>}
         <span className="sp" />
-        {!configure && candidates.length > 0 && (
-          <button
-            type="button"
-            className="tx-b"
-            disabled={busy}
-            onClick={() => {
-              setMode(creating ? 'link' : 'create');
-              setError(null);
-            }}
+        {!configure && (
+          <div
+            className="sg"
+            role="radiogroup"
+            aria-label={t('peerReview.setup.source')}
+            data-r={creating ? 2 : 1}
           >
-            {t(creating ? 'peerReview.setup.linkExisting' : 'peerReview.setup.title')}
-          </button>
+            {[false, true].map((next) => (
+              <button
+                type="button"
+                role="radio"
+                key={String(next)}
+                aria-checked={creating === next}
+                tabIndex={creating === next ? 0 : -1}
+                disabled={busy || partial}
+                onClick={() => changeMode(next)}
+                onKeyDown={(e) => {
+                  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+                  e.preventDefault();
+                  changeMode(!creating);
+                }}
+              >
+                {t(next ? 'peerReview.setup.newTeam' : 'peerReview.setup.linkExisting')}
+              </button>
+            ))}
+          </div>
         )}
-        <button type="button" className="tx-b" onClick={onClose} aria-label={t('peerReview.toggle.off')}>
+        <button
+          type="button"
+          className="tx-b pr-close"
+          onClick={onClose}
+          aria-label={t('peerReview.toggle.off')}
+        >
           <CloseIcon className="size-4" />
         </button>
       </header>
-      <div className="sl">
-        {renderLeadRow()}
-        {creating
-          ? draftMembers.slice(1).map(row)
-          : seats.filter((s) => !others.includes(s)).map((s) => row(s.draft))}
-        {!creating && others.length > 0 && (
-          <>
-            <button
-              type="button"
-              className="oth"
-              aria-expanded={expanded}
-              onClick={() => setExpanded(!expanded)}
-            >
-              <ChevronRightIcon className="ic size-3" />
-              <span className="truncate">
-                {t('peerReview.setup.other', {
-                  names: others.map((s) => s.draft.name).join('、'),
-                })}
-              </span>
-            </button>
-            {expanded && others.map((s) => row(s.draft))}
-          </>
-        )}
-      </div>
-      {configure && (
-        <ReviewSelect
-          className="pr-add"
-          triggerIcon={<PlusIcon className="size-3.5" />}
-          value=""
-          placeholder={t('peerReview.drawer.add')}
-          disabled={busy || seats.some((s) => s.isNew)}
-          options={['GPT', 'Gemini', 'Claude', 'DeepSeek'].map((value) => ({
-            value,
-            label: value,
-          }))}
-          onChange={(vendor) => {
-            const draft = createExtraDraftMember(
-              template,
-              seats.map((s) => s.draft),
-              catalogs.defaultModelSelection,
-              i18n.language,
-            );
-            const preset = draftMembers.find((m) => m.name.includes(vendor));
-            const provider = availableProviders.find((p) =>
-              p.models.some((m) => m.model.toLowerCase().includes(vendor.toLowerCase())),
-            );
-            const model = provider?.models.find((m) => m.model.toLowerCase().includes(vendor.toLowerCase()));
-            const target =
-              provider && model
-                ? {
-                    providerId: provider.id,
-                    model: model.model,
-                    runtime: isRuntimeBackedProvider(provider) ? 'codex' : 'builtin',
-                  }
-                : preset
-                  ? {
-                      runtime: preset.runtime,
-                      providerId: preset.providerId,
-                      model: preset.model,
-                    }
-                  : {};
-            setSeats([
-              ...seats,
-              {
-                employeeId: draft.localId,
-                dirty: true,
-                isNew: true,
-                draft: {
-                  ...draft,
-                  ...target,
-                  name: t('peerReview.toggle.advisor', { vendor }),
-                },
-              },
-            ]);
-            setChecked(new Set([...checked, draft.localId]));
-          }}
-        />
-      )}
-      <div className="rw">
-        {t('peerReview.setup.rounds')}
-        <div className="sg" role="radiogroup" aria-label={t('peerReview.setup.rounds')} data-r={rounds}>
-          {(['one_round', 'two_round'] as const).map((r) => (
-            <button
-              key={r}
-              role="radio"
-              type="button"
-              aria-checked={roundMode === r}
-              tabIndex={roundMode === r ? 0 : -1}
-              disabled={busy}
-              onClick={() => setRoundMode(r)}
-              onKeyDown={(e) => {
-                if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
-                e.preventDefault();
-                setRoundMode(r === 'one_round' ? 'two_round' : 'one_round');
-                e.currentTarget.parentElement?.querySelector<HTMLButtonElement>('[tabindex="-1"]')?.focus();
-              }}
-            >
-              {t('peerReview.rounds.' + r)}
-            </button>
-          ))}
-        </div>
-      </div>
-      <footer className="ftr">
-        <span aria-live="polite" className={count < 2 ? 'warn' : ''}>
-          {count < 2
-            ? t('peerReview.setup.minimum')
-            : t(configure ? 'peerReview.drawer.builtin' : 'peerReview.setup.calls', {
-                total: estimatePeerReviewCalls(count, roundMode),
-                seats: count,
-                rounds,
-              })}
-        </span>
-        <button
-          type="button"
-          className="pr-submit rounded-[8px]"
-          disabled={busy || count < 2}
-          onClick={() => void save()}
-        >
-          {t(
-            configure
-              ? 'peerReview.drawer.save'
-              : creating
-                ? 'peerReview.setup.create'
-                : 'peerReview.setup.link',
-          )}
-        </button>
-      </footer>
-      {!configure && (!creating || !candidates.length) && legacyTeams.length > 0 && (
-        <details className="max-h-32 overflow-y-auto px-3 py-1 text-xs">
-          <summary className="cursor-pointer">{t('peerReview.setup.markLegacy')}</summary>
-          {legacyTeams.map(p => (
-            <label key={p.id} className="flex items-center gap-2 py-1">
-              <input type="radio" checked={legacyId === p.id} disabled={busy}
-                onChange={e => setLegacyId(e.target.checked ? p.id : '')} />
-              {p.displayName || p.name}
-            </label>
-          ))}
-          <button type="button" disabled={busy || !legacy} onClick={markLegacy}>
-            {t('peerReview.setup.confirmMark')}
+      {!creating &&
+        !configure &&
+        (adapting ? (
+          <TeamSearch
+            projects={otherTeams}
+            picked={picked ?? null}
+            pick={pick}
+            busy={busy}
+            employees={props.employees}
+          />
+        ) : team ? (
+          <TeamSelector {...props} team={team} disabled={busy || partial} adapt={adapt} />
+        ) : (
+          <EmptyTeams adapt={adapt} create={() => changeMode(true)} />
+        ))}
+      {adapting && !picked && (
+        <footer className="ftr">
+          <span>{t('peerReview.setup.choose')}</span>
+          <button type="button" className="pr-submit" disabled>
+            {t('peerReview.setup.enable')}
           </button>
-        </details>
+        </footer>
+      )}
+      {(creating || team) && (
+        <>
+          <div className="sl">
+            {renderLeadRow()}
+            {creating
+              ? draftMembers.slice(1).map(row)
+              : seats.filter((s) => !others.includes(s)).map((s) => row(s.draft))}
+            {!creating && others.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="oth"
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded(!expanded)}
+                >
+                  <ChevronRightIcon className="ic size-3" />
+                  <span className="truncate">
+                    {t('peerReview.setup.other', {
+                      names: others.map((s) => s.draft.name).join('、'),
+                    })}
+                  </span>
+                </button>
+                {expanded && others.map((s) => row(s.draft))}
+              </>
+            )}
+          </div>
+          {configure && (
+            <ReviewSelect
+              className="pr-add"
+              triggerIcon={<PlusIcon className="size-3.5" />}
+              value=""
+              placeholder={t('peerReview.drawer.add')}
+              disabled={busy || seats.some((s) => s.isNew)}
+              options={['GPT', 'Gemini', 'Claude', 'DeepSeek'].map((value) => ({
+                value,
+                label: value,
+              }))}
+              onChange={(vendor) => {
+                const draft = createExtraDraftMember(
+                  template,
+                  seats.map((s) => s.draft),
+                  catalogs.defaultModelSelection,
+                  i18n.language,
+                );
+                const preset = draftMembers.find((m) => m.name.includes(vendor));
+                const provider = availableProviders.find((p) =>
+                  p.models.some((m) => m.model.toLowerCase().includes(vendor.toLowerCase())),
+                );
+                const model = provider?.models.find((m) =>
+                  m.model.toLowerCase().includes(vendor.toLowerCase()),
+                );
+                const target =
+                  provider && model
+                    ? {
+                        providerId: provider.id,
+                        model: model.model,
+                        runtime: isRuntimeBackedProvider(provider) ? 'codex' : 'builtin',
+                      }
+                    : preset
+                      ? {
+                          runtime: preset.runtime,
+                          providerId: preset.providerId,
+                          model: preset.model,
+                        }
+                      : {};
+                setSeats([
+                  ...seats,
+                  {
+                    employeeId: draft.localId,
+                    dirty: true,
+                    isNew: true,
+                    draft: {
+                      ...draft,
+                      ...target,
+                      name: t('peerReview.toggle.advisor', { vendor }),
+                    },
+                  },
+                ]);
+                setChecked(new Set([...checked, draft.localId]));
+              }}
+            />
+          )}
+          {adapting && (
+            <div className="pr-readonly-hint">
+              <LockIcon className="size-3.5" />
+              {t('peerReview.setup.hint')}
+            </div>
+          )}
+          {partial && (
+            <div className="pr-notice partial" role="alert">
+              <WarningIcon className="size-4" />
+              <span>{t('peerReview.setup.partial')}</span>
+            </div>
+          )}
+          {shortage && !adapting && team && (
+            <div className="pr-notice warn" role="status">
+              <WarningIcon className="size-4" />
+              <span>{t('peerReview.setup.shortage', { count: usableCount })}</span>
+              <button type="button" className="pr-sec-btn" onClick={() => onConfigure?.(team.teamId)}>
+                {t('peerReview.drawer.title')}
+              </button>
+            </div>
+          )}
+          <div className="rw">
+            {t('peerReview.setup.rounds')}
+            <div className="sg" role="radiogroup" aria-label={t('peerReview.setup.rounds')} data-r={rounds}>
+              {(['one_round', 'two_round'] as const).map((r) => (
+                <button
+                  key={r}
+                  role="radio"
+                  type="button"
+                  aria-checked={roundMode === r}
+                  tabIndex={roundMode === r ? 0 : -1}
+                  disabled={busy}
+                  onClick={() => setRoundMode(r)}
+                  onKeyDown={(e) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+                    e.preventDefault();
+                    setRoundMode(r === 'one_round' ? 'two_round' : 'one_round');
+                    e.currentTarget.parentElement
+                      ?.querySelector<HTMLButtonElement>('[tabindex="-1"]')
+                      ?.focus();
+                  }}
+                >
+                  {t('peerReview.rounds.' + r)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <footer className="ftr">
+            <span aria-live="polite" className={count < 2 ? 'warn-txt' : ''}>
+              {count < 2
+                ? t('peerReview.setup.minimum')
+                : t(configure ? 'peerReview.drawer.builtin' : 'peerReview.setup.calls', {
+                    total: estimatePeerReviewCalls(count, roundMode),
+                    seats: count,
+                    rounds,
+                  })}
+            </span>
+            <button
+              type="button"
+              className="pr-submit rounded-[8px]"
+              disabled={saving || count < 2 || shortage}
+              onClick={() => void save()}
+            >
+              {t(
+                partial || pending
+                  ? 'peerReview.setup.retry'
+                  : adapting
+                    ? 'peerReview.setup.enable'
+                    : configure
+                      ? 'peerReview.drawer.save'
+                      : creating
+                        ? 'peerReview.setup.create'
+                        : 'peerReview.setup.link',
+              )}
+            </button>
+          </footer>
+        </>
       )}
       {error && <p role="alert">{error}</p>}
     </section>

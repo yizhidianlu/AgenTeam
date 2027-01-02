@@ -2,6 +2,8 @@ import { renderHook, act, cleanup, fireEvent, render, screen, waitFor } from '@t
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { provisionTeamFromTemplate } from '../team-templates/templateProvisioner';
 import { i18n } from '@/i18n';
+import * as seatService from './saveReviewSeats';
+import { otherReviewTeams, persistPeerReviewPreferences, usableSeat } from './peerReviewConfig';
 import { snapshotReviewTeam } from './reviewTeam';
 import { attempt, reviewRun, seat } from './peerReviewTestData';
 import { PeerReviewToggle } from './PeerReviewToggle';
@@ -10,6 +12,10 @@ import { PeerReviewProgressBar } from './PeerReviewProgressBar';
 import { getPeerReviewPreferences, updatePeerReviewPreferences, resolveAdvisoryTeamCandidates, resetPeerReviewPreferencesForTest, evaluatePeerReviewSend, resolvePeerReviewStopAction } from './peerReviewConfig';
 import { peerReviewRunStore } from './peerReviewRunStore';
 
+const old = {id:'old',name:'智囊Alpha',displayName:'顾问团队B',path:'/old',templateId:'atmer'};
+const main = {templateId:'advisory-team',id:'team',path:'/team',name:'Advisory',displayName:'顾问团队'};
+let projects: (typeof old & {peerReviewReadOnlyAdapted?:boolean})[] = [];
+let short = false;
 let loadFailure = '';
 const patchProject = vi.fn();
 const send = vi.fn();
@@ -17,19 +23,20 @@ const start = vi.fn();
 const stop = vi.fn();
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
   isLoading:false, error:loadFailure==='projects'?'offline':null,
-  patchProject, projects: loadFailure==='projects'?[]: [{id:'old', name:'Legacy', path:'/old', templateId:'atmer'}, { templateId:'advisory-team', id: 'team', path: '/team', name: 'Advisory', displayName: '顾问团队' }], config: { agents: [] },
+  patchProject, projects: loadFailure==='projects'?[]:projects, config: { agents: [] },
 }) }));
 vi.mock('@/config/services/employeeService', () => ({
   subscribeEmployees: () => () => undefined,
-  listEmployees: async () => loadFailure==='employees'?Promise.reject(new Error('offline')):['主持人','Advisor','Gemini','圆桌主持专员'].map((name,i) => ({
-    name, roleTitle: i === 3 ? '主持' : '', id: String(i), teamAgentId: 'team', activeSessionId: String(i),
+  listEmployees: async () => loadFailure==='employees'?Promise.reject(new Error('offline')):['team','old'].flatMap(teamAgentId=>['主持人','Advisor','Gemini','圆桌主持专员'].map((name,i) => ({
+    name, roleTitle: i === 3 ? '主持' : '', id: teamAgentId==='team'?String(i):'old'+i, teamAgentId, activeSessionId: String(i),
     coordinatorGuardrails: { forbidDirectCodeWrites: false },
-    defaultTarget: { runtime: 'builtin', providerId: 'p', model: 'm' },
-  })),
+    defaultTarget: { runtime: 'builtin', providerId: 'p', model: short && i===2?'':'m' },
+  }))),
 }));
 vi.mock('@/api/sessionClient', () => ({ getSessions: async () => [{ id: '1', runtime: 'builtin', model: 'live', providerId: 'p' }] }));
 vi.mock('../team-templates/useTemplateModelCatalogs', () => ({ useTemplateModelCatalogs: () => ({visibleProviders: [], defaultModelSelection:{}}) }));
-vi.mock('../team-templates/TemplateConfigView', () => ({ MemberModelPicker: () => <span>model</span> }));
+vi.mock('../team-templates/TemplateConfigView', () => ({ MemberModelPicker: ({disabled, onSelect}: {disabled:boolean; onSelect:(target:object)=>void}) =>
+  <button disabled={disabled} onClick={()=>onSelect({runtime:'builtin',providerId:'p',model:'fixed'})}>model</button> }));
 vi.mock('../team-templates/templateProvisioner', () => ({ provisionTeamFromTemplate: vi.fn() }));
 function Harness() {
   const review = useReviewComposer({sessionId: 'test', workspacePath: '/work', messages: [], tabApi: { apiGet: vi.fn(), apiPost: start }}, send);
@@ -40,6 +47,7 @@ function Harness() {
   </>;
 }
 beforeEach(async () => {
+  projects=[old,main]; short=false;
   await i18n.changeLanguage('zh-CN');
   resetPeerReviewPreferencesForTest();
   start.mockResolvedValue({ run: reviewRun() });
@@ -93,7 +101,7 @@ it('creates a persistent team with two reviewers without rendering their prompts
   render(<Harness />);
   fireEvent.click(screen.getByRole('button', { name: '多模型评审', pressed: false }));
   await screen.findByTestId('peer-review-setup-card', {}, { timeout: 5000 });
-  fireEvent.click(screen.getByText('创建顾问团队'));
+  fireEvent.click(screen.getByRole('radio',{name:'新建顾问团队'}));
   expect(screen.getByTestId('peer-review-setup-card').closest('[data-floating-ui-portal]')).toBeTruthy();
   expect(screen.getByText('Claude 顾问').closest('.overflow-y-auto')).toBeTruthy();
   expect(screen.getByText('2 轮交叉互挑')).toBeVisible();
@@ -164,7 +172,7 @@ it('keeps vendor icons outside the narrow label and counts distinct overflow ven
   const review = result.current.review;
   const team = review.linkedCandidate!;
   const seats = ['gpt-4o','gpt-5','gemini','claude','deepseek'].map(modelId =>
-    ({ ...seat(modelId, modelId).spec, modelId }));
+    ({ ...seat(modelId, modelId).spec, modelId, providerId:"p" }));
   const linkedCandidate = { ...team, snapshot: { ...team.snapshot, seats } };
   const { rerender } = render(<PeerReviewToggle review={{ ...review, linkedCandidate }} />);
   const trigger = screen.getByRole('button', { name: '多模型评审 · 常驻' });
@@ -233,14 +241,14 @@ it('selects additional moderators explicitly and sends only checked legacy revie
   box.focus();
   fireEvent.click(box);
   expect(box).toHaveFocus();
-  expect(screen.getByText('至少选择 2 个席位')).toBeVisible();
+  expect(screen.getByText('至少选择 2 个可用席位')).toBeVisible();
   expect(screen.getByText('关联并开启')).toBeDisabled();
   fireEvent.click(screen.getByText(/其他成员/));
   const other = screen.getByLabelText('圆桌主持专员');
   expect(other).not.toBeChecked();
   fireEvent.click(other);
-  fireEvent.keyDown(screen.getByRole('radio',{checked:true}),{key:'ArrowLeft'});
-  expect(screen.getByRole('radio',{checked:true})).toHaveTextContent('1 轮');
+  fireEvent.keyDown(screen.getAllByRole('radio',{checked:true})[1],{key:'ArrowLeft'});
+  expect(screen.getAllByRole('radio',{checked:true})[1]).toHaveTextContent('1 轮');
   expect(screen.getByText(/每次提问 3 次/)).toBeVisible();
   fireEvent.click(screen.getByText('关联并开启'));
   fireEvent.click(screen.getByText('send'));
@@ -315,16 +323,160 @@ it('filters by active project template even with misleading team names', () => {
   expect(resolveAdvisoryTeamCandidates({projects, employees, agents:[]} as never).map(c=>c.projectId)).toEqual(['0']);
 });
 
-it('requires confirmation and patches only legacy template metadata', async () => {
+
+async function setupCard() {
   render(<Harness />);
-  fireEvent.click(screen.getByRole('button', {name:'多模型评审'}));
-  await screen.findByTestId('peer-review-setup-card');
-  fireEvent.click(screen.getByText('标记已有旧顾问团队'));
-  fireEvent.click(screen.getByLabelText('Legacy'));
+  fireEvent.click(screen.getByRole('button',{name:'多模型评审'}));
+  return screen.findByTestId('peer-review-setup-card');
+}
+it('never exposes ordinary teams or native legacy controls',async()=>{
+  projects=['AgenTeam','KY','管家团队','EENT'].map(name=>({...old,id:name,name,displayName:name}));
+  const card=await setupCard();
+  expect(card.querySelector('details,input[type=radio]')).toBeNull();
+  expect(card).not.toHaveTextContent(/AgenTeam|KY|管家团队|EENT/);
+  fireEvent.click(screen.getByRole('radio',{name:'新建顾问团队'}));
+  expect(card.querySelector('details,input[type=radio]')).toBeNull();
+});
+it('distinguishes template and adapted candidates even without employees',()=>{
+  const candidates=resolveAdvisoryTeamCandidates({projects:[main,{...old,peerReviewReadOnlyAdapted:true}],employees:[],agents:[]} as never);
+  expect(candidates.map(c=>[c.teamId,c.isAdvisoryTemplate])).toEqual([['team',true],['old',false]]);
+});
+it('shows only eligible teams with their actual qualification',async()=>{
+  projects=[main,{...old,peerReviewReadOnlyAdapted:true},{...old,id:'other',displayName:'KY'}];
+  const card=await setupCard();
+  fireEvent.click(screen.getByLabelText('团队'));
+  expect(screen.getAllByRole('menuitem').map(el=>el.textContent)).toEqual(['顾问团队顾问团队模板','顾问团队B只读评审已启用']);
+  expect(card).not.toHaveTextContent('KY');
+  const items = screen.getAllByRole('menuitem');
+  expect(items[0].querySelector('span.ck > svg')).toHaveClass('size-3.5');
+  expect(items[1].querySelector('.ck')).toBeNull();
+  fireEvent.click(items[1]);
+  fireEvent.click(screen.getByLabelText('团队'));
+  const switched = screen.getAllByRole('menuitem');
+  expect(switched[0].querySelector('.ck')).toBeNull();
+  expect(switched[1].querySelector('span.ck > svg')).toHaveClass('size-3.5');
+});
+it('offers creation when no teams exist',async()=>{
+  projects=[];
+  const card=await setupCard();
+  expect(screen.getByRole('radio',{name:'关联已有顾问团队',checked:true})).toBeVisible();
+  expect(card).toHaveTextContent('暂无可关联的团队');
+  expect(card).not.toHaveTextContent('从其他团队');
+  fireEvent.click(screen.getByRole('button',{name:'新建顾问团队'}));
+  expect(screen.getByText('创建顾问团队并开启')).toBeVisible();
+});
+it('keeps a shortage visible and opens independent configuration',async()=>{
+  short=true;
+  const card=await setupCard();
+  expect(await screen.findByText('模型不可用')).toBeVisible();
+  expect(card).toHaveTextContent('至少需 2 席方可开启评审');
+  expect(screen.getByLabelText('Gemini')).toBeDisabled();
+  expect(card).toHaveTextContent('至少选择 2 个可用席位');
+  expect(screen.getByText('关联并开启')).toBeDisabled();
+  fireEvent.click(screen.getByText('配置顾问团队'));
+  const drawer=await screen.findByTestId('peer-review-config-drawer');
+  expect(drawer.querySelector('header .sg,.pr-team-btn')).toBeNull();
+  expect(drawer.querySelector('header .pr-lead-tag')).toHaveTextContent('顾问团队');
+});
+it('shows disabled pickers on unchecked seats and counts only usable selections', async () => {
+  short = true;
+  await setupCard();
+  fireEvent.click(screen.getByText('配置顾问团队'));
+  const drawer = await screen.findByTestId('peer-review-config-drawer');
+  const box = screen.getByLabelText('Gemini');
+  const model = box.closest('.sr')?.querySelector<HTMLButtonElement>('.pr-pickers button');
+  expect(box).not.toBeChecked();
+  expect(model).toBeDisabled();
+  expect(screen.getByLabelText('Gemini 思考')).toBeDisabled();
+  fireEvent.click(box);
+  expect(model).toBeEnabled();
+  expect(drawer).toHaveTextContent('至少选择 2 个可用席位');
+  expect(screen.getByText('保存')).toBeDisabled();
+  fireEvent.click(model!);
+  expect(drawer).not.toHaveTextContent('至少选择 2 个可用席位');
+  expect(screen.getByText('保存')).toBeEnabled();
+});
+
+it('does not arm or launch a pinned shortage',async()=>{
+  short=true;
+  updatePeerReviewPreferences({linkedTeamId:'team',pinned:true});
+  const {result}=renderHook(()=>useReviewComposer({sessionId:'test',workspacePath:'/work',messages:[],tabApi:{apiGet:vi.fn(),apiPost:start}},send));
+  await waitFor(()=>expect(result.current.review.candidates[0]?.employees.length).toBe(4));
+  expect(result.current.review.armed).toBe(false);
+  await act(async()=>{await result.current.startReviewForPrompt('q',{launch:{teamId:'team',roundMode:'one_round'}})});
+  expect(start).not.toHaveBeenCalled();
+});
+it('does not publish a failed link',async()=>{
+  const card=await setupCard();
+  vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw Error('quota')});
+  fireEvent.click(await screen.findByText('关联并开启'));
+  expect(await screen.findByRole('alert')).toBeVisible();
+  expect(card).toBeVisible();
+  expect(getPeerReviewPreferences().linkedTeamId).toBeNull();
+});
+it.each([false,true])('adapts only by explicit choice and retries storage alone (failure %s)',async fail=>{
+  projects=[old];
+  patchProject.mockImplementationOnce(async()=>{projects=[{...old,peerReviewReadOnlyAdapted:true}]});
+  const card=await setupCard();
+  expect(card).toHaveTextContent('暂无已启用的顾问团队');
+  fireEvent.click(screen.getByText('从其他团队启用只读评审'));
+  expect(screen.queryByRole('option',{selected:true})).toBeNull();
+  for(const value of ['智囊','顾问',' ALPHA ']){
+    fireEvent.change(screen.getByRole('textbox'),{target:{value}});
+    expect(screen.getByRole('option')).toHaveTextContent('顾问团队B');
+  }
+  fireEvent.click(screen.getByRole('option'));
   expect(patchProject).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText('确认标记'));
-  expect(patchProject.mock.calls).toEqual([['old', {templateId:'advisory-team'}]]);
-  expect(provisionTeamFromTemplate).not.toHaveBeenCalled();
+  expect(screen.getByText('仅启用只读评审，保留原团队配置')).toBeVisible();
+  const quota=()=>{throw Error('quota')};
+  if(fail) vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(quota).mockImplementationOnce(quota);
+  fireEvent.click(screen.getByText('启用只读评审并关联'));
+  if(fail){
+    expect(await screen.findByText('已启用只读评审，关联未完成，请重试关联')).toBeVisible();
+    expect(screen.getByText('只读评审已启用')).toBeVisible();
+    fireEvent.click(screen.getByText('重试关联'));
+    await waitFor(()=>expect(screen.getByText('重试关联')).toBeEnabled());
+    fireEvent.click(screen.getByText('重试关联'));
+  }
+  await waitFor(()=>expect(screen.queryByRole('dialog')).toBeNull());
+  expect(screen.getByRole('button',{pressed:true})).toBeVisible();
+  expect(patchProject.mock.calls).toEqual([['old',{peerReviewReadOnlyAdapted:true}]]);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('only searches active ordinary teams, with both aliases and no sorting',()=>{
+ const rows=[old,main,{...old,id:'hidden',hidden:true},{...old,id:'adapted',peerReviewReadOnlyAdapted:true}];
+ expect(otherReviewTeams(rows as never,' alpha ')).toEqual([old]);
+ expect(otherReviewTeams(rows as never,'顾问')).toEqual([old]);
+});
+it('requires resolved builtin model and provider and reports failed persistence',()=>{
+ expect(usableSeat({runtime:'builtin',providerId:null,modelId:'m'})).toBe(false);
+ expect(usableSeat({runtime:'builtin',providerId:'p',modelId:' '})).toBe(false);
+ expect(usableSeat({runtime:'codex',providerId:null,modelId:null})).toBe(true);
+ vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw Error('quota')});
+ expect(persistPeerReviewPreferences({linkedTeamId:'old'})).toBe(false);
+ expect(getPeerReviewPreferences().linkedTeamId).toBeNull();
+});
+it.each(['create','configure'])('does not repeat %s when retrying a failed preference write',async mode=>{
+ const saveSeats=vi.spyOn(seatService,'saveReviewSeats').mockResolvedValue(['1','2']);
+ vi.mocked(provisionTeamFromTemplate).mockResolvedValue({teamAgentId:'team'} as never);
+ await setupCard();
+ if(mode==='create'){
+   fireEvent.keyDown(screen.getByRole('radio',{name:'关联已有顾问团队'}),{key:'ArrowRight'});
+   expect(screen.getByRole('radio',{name:'新建顾问团队',checked:true})).toHaveFocus();
+ }else{
+   fireEvent.click(screen.getByText('关联并开启'));
+   fireEvent.click(screen.getByRole('button',{pressed:true}));
+   fireEvent.click(screen.getByText('配置顾问团队'));
+   await screen.findByTestId('peer-review-config-drawer');
+ }
+ vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw Error('quota')});
+ fireEvent.click(screen.getByText(mode==='create'?'创建顾问团队并开启':'保存'));
+ expect(await screen.findByRole('alert')).toHaveTextContent('关联保存失败');
+ fireEvent.click(screen.getByText('重试关联'));
+ await waitFor(()=>expect(screen.queryByRole('dialog')).toBeNull());
+ expect(mode==='create'?provisionTeamFromTemplate:saveSeats).toHaveBeenCalledOnce();
+ expect(start).not.toHaveBeenCalled();
 });
 
 async function armedHook() {

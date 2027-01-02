@@ -9,11 +9,15 @@ export default function ReviewSetup({
   review: PeerReviewComposerState;
   onPickerOpen: (open: boolean) => void;
 }) {
-  const [teamId, setTeamId] = useState(review.linkedCandidate?.teamId);
+  const [teamId, setTeamId] = useState(
+    (review.drawerOpen && review.drawerTeamId) || review.linkedCandidate?.teamId,
+  );
   const team = review.candidates.find((c) => c.teamId === teamId) ?? review.candidates[0];
+  if (!review.ready) return null;
   return (
     <PeerReviewSetupCard
-      key={team?.teamId}
+      employees={review.employees}
+      onConfigure={review.openDrawer}
       team={team}
       configure={review.drawerOpen}
       onTeam={setTeamId}

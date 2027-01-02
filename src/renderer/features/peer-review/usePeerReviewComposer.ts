@@ -30,6 +30,7 @@ import {
   buildPeerReviewContextPacket,
   buildSynthesizerSeat,
   evaluatePeerReviewSend,
+  persistPeerReviewPreferences, selectedReviewIds, usableReviewIds,
   resolveAdvisoryTeamCandidates,
   getPeerReviewPreferences,
   updatePeerReviewPreferences,
@@ -72,6 +73,8 @@ export interface PeerReviewComposerState {
   setupOpen: boolean;
   drawerOpen: boolean;
   linkedCandidate: AdvisoryTeamCandidate | null;
+  employees: readonly EmployeeRecord[];
+  drawerTeamId?: string;
   candidates: AdvisoryTeamCandidate[];
   sessionRuns: readonly PeerReviewRun[];
   activeExecutingRun: PeerReviewRun | null;
@@ -84,9 +87,9 @@ export interface PeerReviewComposerState {
   setRoundMode: (next: PeerReviewRoundMode) => void;
   openSetup: () => void;
   closeSetup: () => void;
-  openDrawer: () => void;
+  openDrawer: (id?: string) => void;
   closeDrawer: () => void;
-  linkTeam: (teamId: string, roundMode?: PeerReviewRoundMode, ids?: string[]) => void;
+  linkTeam: (teamId: string, roundMode?: PeerReviewRoundMode, ids?: string[]) => boolean;
   startReviewForPrompt: (
     text: string,
     opts?: { launch?: InitialMessage['peerReview']; hasAttachments?: boolean; images?: ImageAttachment[]; isDecisionTurn?: boolean },
@@ -134,6 +137,7 @@ export function usePeerReviewComposer(
   const [employees, setEmployees] = useState<readonly EmployeeRecord[]>([]);
   const [armedState, setArmedState] = useState<boolean>(prefs.pinned);
   const [setupOpen, setSetupOpen] = useState(false);
+  const [drawerTeamId,setDrawerTeamId]=useState<string>();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [resumingRunId, setResumingRunId] = useState<string | null>(null);
@@ -179,10 +183,10 @@ export function usePeerReviewComposer(
     if (!prefs.linkedTeamId) return null;
     return (
       candidates.find(
-        (item) => item.teamId === prefs.linkedTeamId || item.projectId === prefs.linkedTeamId,
+        (item) => (item.teamId === prefs.linkedTeamId || item.projectId === prefs.linkedTeamId) && usableReviewIds(item).length >= 2 && selectedReviewIds(item).length >= 2,
       ) ?? null
     );
-  }, [candidates, prefs.linkedTeamId]);
+  }, [candidates, prefs]);
 
   // Keep the persisted link for transient failures and newly provisioned teams
   // until both stores have caught up. An invalid binding cannot arm the UI.
@@ -277,16 +281,17 @@ export function usePeerReviewComposer(
   }, []);
 
   const linkTeam = useCallback((teamId: string, roundMode?: PeerReviewRoundMode, ids?: string[]) => {
-    updatePeerReviewPreferences({
+    if (!persistPeerReviewPreferences({
       linkedTeamId: teamId,
       ...(ids && { seatsByTeam: { ...getPeerReviewPreferences().seatsByTeam, [teamId]: ids } }),
       ...(pinAfterSetup ? { pinned: true } : {}),
       ...(roundMode ? { roundMode } : {}),
-    });
+    })) return false;
     setPinAfterSetup(false);
     setDrawerOpen(false);
     setSetupOpen(false);
     setArmedState(true);
+    return true;
   }, [pinAfterSetup]);
 
   const startReviewForPrompt = useCallback(
@@ -499,7 +504,8 @@ export function usePeerReviewComposer(
     setRoundMode,
     openSetup: () => setSetupOpen(true),
     closeSetup: () => { setPinAfterSetup(false); setSetupOpen(false); },
-    openDrawer: () => setDrawerOpen(true),
+    employees, drawerTeamId,
+    openDrawer: (id) => {setSetupOpen(false); setDrawerTeamId(id);setDrawerOpen(true);},
     closeDrawer: () => setDrawerOpen(false),
     linkTeam,
     startReviewForPrompt,
