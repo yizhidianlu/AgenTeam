@@ -39,16 +39,26 @@ pub(crate) fn vault_status() -> (bool, bool, u64) {
 // Bare alphabetic words are never keys without a declaration. Require a
 // high-diversity value and mixed character classes for whitespace syntax.
 static DECLARED: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-    r"(?i)(?:\b(?:secret|token|password|passwd|api[_-]?key|access[_-]?token)\b|密码|密钥|凭据)(?:\s+(?:(?:is|was)\s+)?|\s*(?:为|是|[:：=])\s*)((?-i:[A-Za-z0-9_+/-]{16,}))"
+    r#"(?i)(?:\b(?:secret|token|password|passwd|api[_-]?key|access[_-]?token)\b|密码|密钥|凭据)(?:\s+(?:(?:is|was)\s+)?|\s*(?:为|是|[:：=])\s*)("[^"\r\n]{16,}"|'[^'\r\n]{16,}'|[^\s,;，；。]{16,})"#
 ).unwrap());
 
-fn declared_key(value: &str) -> bool {
+fn declared_key(token: &str) -> bool {
+    // Score the original key prefix too: punctuation or a low-diversity tail
+    // must not downgrade a detected key. Always redact the entire match.
+    let value = token.trim_matches(['"', '\'']);
+    let prefix = value.split(|c: char| !c.is_ascii_alphanumeric()
+        && !matches!(c, '_' | '+' | '/' | '-')).next().unwrap_or_default();
+    high_diversity(value) || (prefix != value && high_diversity(prefix))
+}
+
+fn high_diversity(value: &str) -> bool {
+    if value.len() < 16 { return false; }
     let upper = value.bytes().filter(u8::is_ascii_uppercase).count();
     let lower = value.bytes().filter(u8::is_ascii_lowercase).count();
     let mixed = (upper > 0 && lower > 0)
         || (upper + lower > 0 && value.bytes().any(|b| b.is_ascii_digit()));
     if !mixed { return false; }
-    let mut counts = [0u32; 128];
+    let mut counts = [0u32; 256];
     for b in value.bytes() { counts[b as usize] += 1; }
     let len = value.len() as f64;
     counts.iter().filter(|&&n| n > 0).count() as f64 / len >= 0.70 && entropy(&counts, len) >= 3.5
@@ -57,15 +67,15 @@ fn declared_key(value: &str) -> bool {
 pub(crate) fn hard(input: &str) -> String {
     use std::sync::atomic::Ordering;
 
-    let declared = DECLARED.replace_all(input, |c: &regex::Captures<'_>| {
+    let explicit = HARD.replace_all(input, |_: &regex::Captures<'_>| {
+        CREDENTIAL_HITS.fetch_add(1,Ordering::Relaxed);
+        "[凭据]"
+    });
+    let clean = DECLARED.replace_all(&explicit, |c: &regex::Captures<'_>| {
         if declared_key(&c[1]) {
             CREDENTIAL_HITS.fetch_add(1, Ordering::Relaxed);
             "[凭据]".to_owned()
         } else { c[0].to_owned() }
-    });
-    let clean = HARD.replace_all(&declared, |_: &regex::Captures<'_>| {
-        CREDENTIAL_HITS.fetch_add(1,Ordering::Relaxed);
-        "[凭据]"
     });
     NUMBERS.replace_all(&clean, |c: &regex::Captures<'_>| {
         if valid_number(&c[0]) {
@@ -293,13 +303,28 @@ pub(crate) fn project(text: &str) -> String {
 
 pub(crate) fn safe_bytes(bytes: &[u8]) -> bool {
     use std::io::{Cursor, Read};
+    fn has_credentials(text: &str) -> bool {
+        HARD.is_match(text) || DECLARED.captures_iter(text).any(|c| declared_key(&c[1]))
+    }
     fn clean(bytes: &[u8]) -> bool {
         let raw = String::from_utf8_lossy(bytes);
-        let text = if bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
+        let big_endian = bytes.starts_with(&[0xfe, 0xff]);
+        let text = if big_endian || bytes.starts_with(&[0xff, 0xfe])
+            || bytes.windows(4).any(|v| v[1]==0 && v[3]==0 && v[0].is_ascii_alphanumeric() && v[2].is_ascii_alphanumeric()) {
+            // Removing NULs alone loses Chinese declaration keywords in UTF-16.
+            // Retain the compact scan for unaligned or mixed binary content.
+            if !bytes.is_ascii() {
+                let units = bytes.chunks_exact(2).map(|b| {
+                    if big_endian { u16::from_be_bytes([b[0], b[1]]) }
+                    else { u16::from_le_bytes([b[0], b[1]]) }
+                });
+                let decoded: String = char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+                if has_credentials(&decoded) { return false; }
+            }
             std::borrow::Cow::Owned(raw.replace('\0',""))
         } else { raw };
-        if DECLARED.captures_iter(&text).any(|c| declared_key(&c[1]))
-            || HARD.is_match(&text) || FIELDS.is_match(&text)
+        if has_credentials(&text) || FIELDS.is_match(&text)
             || NUMBERS.find_iter(&text).any(|m| valid_number(m.as_str())) { return false; }
         let mut start = 0;
         for m in URL.find_iter(&text) {
@@ -703,5 +728,64 @@ mod projection_tests {
         assert!(!safe_bytes(b"https://example.org/report?token=private"));
         assert!(safe_bytes(b"https://example.org/reports/a1b2c3d4e5f6g7h8"));
         assert!(safe_bytes(b"<system-reminder>hello</system-reminder>"));
+    }
+
+    fn check_declarations(inputs: &[&str], sensitive: bool) {
+        use std::io::{Cursor, Write};
+        let mut failures = Vec::new();
+        for &input in inputs {
+            for (path, output) in [
+                ("hard", hard(input)),
+                ("project", project(input)),
+                ("matter", sanitize_matter_text(input)),
+                ("locator", locator(input)),
+            ] {
+                let ok = if sensitive {
+                    matches!(output.as_str(), "[凭据]" | "[凭据]。" | "[凭据]，")
+                } else {
+                    output == input
+                };
+                if !ok {
+                    failures.push(format!("{path}: {input} -> {output}"));
+                }
+            }
+            let utf16: Vec<_> = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut office = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            office.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            office.write_all(&utf16).unwrap();
+            let doc = office.finish().unwrap().into_inner();
+            for (kind, bytes) in [("utf8", input.as_bytes()), ("utf16", &utf16[..]), ("office", &doc[..])] {
+                if safe_bytes(bytes) == sensitive {
+                    failures.push(format!("{kind}: {input}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn w1r4_complete_credentials() {
+        check_declarations(&[
+            "password=AbCdEfGhIjKlMnOp!TailSecret",
+            "password AbCdEfGhIjKlMnOp!TailSecret",
+            "token: AbCdEfGhIjKlMnOp!TailSecret",
+            r#"secret is "AbCdEfGhIjKlMnOp!TailSecret""#,
+            "secret is 'AbCdEfGhIjKlMnOp!TailSecret'",
+            "密码=AbCdEfGhIjKlMnOp!TailSecret",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret。",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret，",
+            "密钥为 AbCdEfGhIjKlMnOp!TailSecret中文",
+            "token is AbCdEfGhIjKlMnOp!@#$%^&*.~?TailSecret",
+        ], true);
+    }
+
+    #[test]
+    fn w1r4_business_text() {
+        check_declarations(&[
+            "Password Policy Overview", "Token Bucket Algorithm", "Quarterly Report 2026",
+            "iPhone15ProMaxLaunchEvent", "QuarterlyReport2026FinalVersion",
+            "Q4RevenueProjectionsForEnterpriseCustomers", "report2026finalversion",
+        ], false);
     }
 }
