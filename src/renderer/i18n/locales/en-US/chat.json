@@ -498,6 +498,7 @@
     "browserKernelUnavailable": "No usable browser engine found. Install Chrome or Edge, or switch to the managed engine in plugin settings."
   },
   "literatureHost": {
+    "closeView": "Back to workspace",
     "login": "Sign in for {{count}} papers",
     "confirm": "Confirm papers",
     "retry": "Literature request failed. Retry",
@@ -570,8 +571,6 @@
     },
     "directory": {
       "tabs": {
-        "files": "Files",
-        "library": "Library",
         "label": "Project panel",
         "workspace": "Workspace",
         "team": "Team Board"

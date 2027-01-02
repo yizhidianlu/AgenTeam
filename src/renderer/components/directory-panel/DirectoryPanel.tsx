@@ -356,15 +356,23 @@ const DirectoryPanel = memo(
     const [isCollapsed, setIsCollapsed] = useState(true); // Default collapsed in narrow mode
     const panelRef = useRef<HTMLDivElement>(null);
     const [panelTab, setPanelTab] = useState<DirectoryPanelTab>('workspace');
-    // A file drag needs the tree as its drop target, so it uncovers the workspace.
     const literature = useLiterature();
-    const request = literature?.view;
+    const hasView = !!literature?.view;
+    const clearView = literature?.clearView;
+    const handleTabChange = useCallback((tab: DirectoryPanelTab) => {
+      if (hasView) clearView?.();
+      setPanelTab(tab);
+    }, [hasView, clearView]);
+
+    // A paper opened from the board also returns to the workspace on close.
     useEffect(() => {
-      if (request) setPanelTab('library');
-    }, [request]);
-    const showLibrary = panelTab === 'library' && !!literature?.available && !isTauriDragActive;
-    const showTeamBoard = panelTab === 'team' && !isTauriDragActive;
-    const searchVisible = isSearchMode && !showTeamBoard && !showLibrary;
+      if (!hasView) return;
+      setPanelTab('workspace');
+      if (isTauriDragActive) clearView?.();
+    }, [hasView, isTauriDragActive, clearView]);
+    const showLiterature = hasView && !isTauriDragActive;
+    const showTeamBoard = panelTab === 'team' && !showLiterature && !isTauriDragActive;
+    const searchVisible = isSearchMode && !showTeamBoard && !showLiterature;
 
     // Detect narrow mode (when panel becomes full width, i.e. stacked layout)
     useEffect(() => {
@@ -784,13 +792,13 @@ const DirectoryPanel = memo(
         return;
       }
       lastExternalRevealIdRef.current = externalRevealRequest.id;
-      setPanelTab('workspace');
+      handleTabChange('workspace');
       // Kick off the reveal (captures the path), then tell the host to clear the
       // request so a later panel reopen (which remounts this panel + resets the
       // dedup ref) doesn't replay this stale reveal.
       void handleRevealSearchResultInTree(externalRevealRequest.path);
       onExternalRevealHandled?.(externalRevealRequest.id);
-    }, [externalRevealRequest, onExternalRevealHandled, handleRevealSearchResultInTree]);
+    }, [externalRevealRequest, onExternalRevealHandled, handleTabChange, handleRevealSearchResultInTree]);
     // Bridge: `rawRefresh` (declared above `useWorkspaceTreeModel`) reads
     // expansion state through this ref. Mirror via useEffect so we don't
     // write a ref during render — matches the project's other ref-mirror
@@ -1247,7 +1255,7 @@ const DirectoryPanel = memo(
         refresh,
         openView: (view) => {
           setIsCollapsed(false);
-          setPanelTab('workspace');
+          handleTabChange('workspace');
           setIsSearchMode(view === 'search');
           if (view === 'search') {
             setTimeout(() => searchInputRef.current?.focus(), 50);
@@ -1256,7 +1264,7 @@ const DirectoryPanel = memo(
           }
         },
       }),
-      [selectedNodes, handleTauriFileDrop, refresh, nodeMetaByPath, setIsSearchMode, setSearchQuery, searchInputRef],
+      [selectedNodes, handleTauriFileDrop, handleTabChange, refresh, nodeMetaByPath, setIsSearchMode, setSearchQuery, searchInputRef],
     );
 
     // Check if a drag event contains external files
@@ -1561,7 +1569,7 @@ const DirectoryPanel = memo(
     useEffect(() => {
       const handlePaste = async (e: ClipboardEvent) => {
         // Never write into a folder the board is covering.
-        if (showTeamBoard || showLibrary) return;
+        if (showTeamBoard || showLiterature) return;
         // Check if DirectoryPanel is focused or its children
         if (
           !panelRef.current?.contains(document.activeElement) &&
@@ -1665,7 +1673,7 @@ const DirectoryPanel = memo(
 
       document.addEventListener("paste", handlePaste);
       return () => document.removeEventListener("paste", handlePaste);
-    }, [selectedNodes, handleExternalFileDrop, toast, copyShortcut, showTeamBoard, showLibrary]);
+    }, [selectedNodes, handleExternalFileDrop, toast, copyShortcut, showTeamBoard, showLiterature]);
 
     const handleOpenInFinder = async (path: string) => {
       try {
@@ -2997,7 +3005,7 @@ const DirectoryPanel = memo(
                   type="button"
                   onClick={(e) => {
                       e.stopPropagation();
-                      setPanelTab('workspace');
+                      handleTabChange('workspace');
                       setIsSearchMode(!searchVisible);
                       if (!searchVisible) {
                           setTimeout(() => searchInputRef.current?.focus(), 50);
@@ -3138,12 +3146,12 @@ const DirectoryPanel = memo(
             {/* Inset divider: header → folder info */}
             <div className="shrink-0 border-b border-[var(--line-subtle)]" />
 
-            <DirectoryPanelTabs value={showTeamBoard ? 'team' : showLibrary ? 'library' : 'workspace'} onChange={setPanelTab} />
+            <DirectoryPanelTabs value={showTeamBoard ? 'team' : 'workspace'} onChange={handleTabChange} />
 
             {/* The workspace stays laid out behind the board so tree expansion,
                 selection and scroll position survive switching tabs. */}
             <div className="relative flex min-h-0 flex-1 flex-col">
-            {showLibrary && <LiteraturePane />}
+            {showLiterature && <LiteraturePane />}
             {showTeamBoard && (
               <div className="absolute inset-0">
                 <TeamBoard
@@ -3155,8 +3163,8 @@ const DirectoryPanel = memo(
               </div>
             )}
             <div
-              inert={showTeamBoard || showLibrary}
-              className={`flex min-h-0 flex-1 flex-col ${showTeamBoard || showLibrary ? "invisible" : ""}`}
+              inert={showTeamBoard || showLiterature}
+              className={`flex min-h-0 flex-1 flex-col ${showTeamBoard || showLiterature ? "invisible" : ""}`}
             >
             {/* Folder header OR Search Input */}
             {isSearchMode ? (
