@@ -150,7 +150,7 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
     vi.useRealTimers();
   });
 
-  it('loads cold persisted history via Global Sidecar with 0 Session Sidecar calls and materializes lazily on first send', async () => {
+  it.each([true, false])('anchors first send to paged cold V2 history and adopts only the snapshot (anchor survives: %s)', async (survives) => {
     tauriMocks.globalSidecarFetch.mockImplementation(async (path: string) => {
       if (path.includes('before=m2')) {
         return jsonRes({
@@ -185,11 +185,23 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
       });
     });
 
-    tauriMocks.sessionSidecarFetch.mockImplementation(async (_sid, _owner, path) => {
+    let clientRequestId: string | undefined;
+    tauriMocks.sessionSidecarFetch.mockImplementation(async (_sid, _owner, path, options) => {
       if (path === '/chat/send') {
+        clientRequestId = JSON.parse(String(options?.body)).clientRequestId;
         return jsonRes({ success: true });
       }
-      return jsonRes({ success: true, session: { id: 'cold-session-1', messages: [] } });
+      return jsonRes({
+        success: true,
+        session: {
+          id: 'cold-session-1',
+          transcriptFormat: 2,
+          snapshotRevision: 6,
+          messages: (survives ? ['m1', 'm3', 'm4'] : ['m4']).map(id => ({
+            id, role: 'user', content: id, metadata: id === 'm4' ? { clientRequestId } : undefined, timestamp: '2026-12-12T00:02:00.000Z',
+          })),
+        },
+      });
     });
 
     const onEnsureSessionSidecar = vi.fn(async () => true);
@@ -208,7 +220,7 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
         sendMessage: (text: string) => Promise<boolean>;
       }) => void;
     }) {
-      const { loadOlderMessages, sendMessage, isSessionLoading, historyMessages, hasMoreBefore } = useTabCoreState();
+      const { loadOlderMessages, sendMessage, isSessionLoading, historyMessages, hasMoreBefore, firstItemIndex } = useTabCoreState();
       useEffect(() => {
         onActions({
           loadOlderMessages,
@@ -218,26 +230,28 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
       return (
         <div>
           <span data-testid="loading">{String(isSessionLoading)}</span>
+          <span data-testid="index">{firstItemIndex}</span>
           <span data-testid="ids">{historyMessages.map((m) => m.id).join(',')}</span>
           <span data-testid="has-more">{String(hasMoreBefore)}</span>
         </div>
       );
     }
 
-    render(
+    const tab = (cold: boolean) => (
       <TabProvider
         tabId="tab-cold-1"
         agentDir="/tmp/workspace"
         sessionId="cold-session-1"
         sidecarConfigDisposition="pending"
-        coldReadOnly={true}
+        coldReadOnly={cold}
         isActive={true}
         onEnsureSessionSidecar={onEnsureSessionSidecar}
         claimSessionOpeningTransition={() => () => {}}
       >
         <Probe onActions={(actions) => { actionBox.current = actions; }} />
-      </TabProvider>,
+      </TabProvider>
     );
+    const view = render(tab(true));
 
     await waitFor(() => {
       expect(screen.getByTestId('loading').textContent).toBe('false');
@@ -250,6 +264,7 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
     expect(sseHarness.connection.connect).toHaveBeenCalledTimes(0);
     expect(onEnsureSessionSidecar).toHaveBeenCalledTimes(0);
 
+    const initialIndex = screen.getByTestId('index').textContent;
     // Paging older history in cold read-only mode also uses Global Sidecar
     await act(async () => {
       await actionBox.current!.loadOlderMessages();
@@ -262,9 +277,20 @@ describe('TabProvider ISS-016 P1-1 (A1) & P1-2 integration', () => {
     expect(tauriMocks.globalSidecarFetch).toHaveBeenCalledTimes(2);
     expect(tauriMocks.sessionSidecarFetch).toHaveBeenCalledTimes(0);
 
+    const pagedIndex = screen.getByTestId('index').textContent;
+    expect(pagedIndex).not.toBe(initialIndex);
+
     // First user send lazily triggers Session Sidecar materialization and then posts /chat/send
     await act(async () => {
       await actionBox.current!.sendMessage('Wake up session');
+    });
+
+    view.rerender(tab(false));
+    await waitFor(() => {
+      const path = tauriMocks.sessionSidecarFetch.mock.calls.find(([, , url]) => url.startsWith('/sessions/'))?.[2];
+      expect(path).toContain('from=m1');
+      expect(screen.getByTestId('ids').textContent).toBe(survives ? 'm1,m3,m4' : 'm4');
+      expect(screen.getByTestId('index').textContent).toBe(survives ? pagedIndex : initialIndex);
     });
 
     expect(onEnsureSessionSidecar).toHaveBeenCalledTimes(1);

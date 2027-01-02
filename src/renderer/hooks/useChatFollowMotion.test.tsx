@@ -269,6 +269,36 @@ describe('chat follow motion', () => {
     expect(frames.size).toBe(0);
   });
 
+  it.each(['settled', 'reading', 'hidden', 'fenced', 'session', 'generation', 'unmount'])(
+    'rechecks the final height once after oscillation only while still following (%s)', (state) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const f = fixture();
+        f.props.followEnabledRef.current = 'force';
+        for (const height of [2600, 1800, 2600, 1800, 2600, 1800, 3100]) {
+          f.geometry.height = height;
+          act(() => f.result.current());
+          advance();
+        }
+        expect(f.scroller.scrollTop).toBe(2100);
+        if (state === 'reading') f.props.followEnabledRef.current = false;
+        if (state === 'unmount') f.unmount();
+        if (state === 'hidden') f.rerender({ ...f.props, admitted: false });
+        if (state === 'fenced') f.rerender({ ...f.props, recoveryFenced: true });
+        if (state === 'session') f.rerender({ ...f.props, sessionId: 'two' });
+        if (state === 'generation') f.rerender({ ...f.props, presentationGeneration: 1 });
+        if (state !== 'reading' && state !== 'settled') expect(vi.getTimerCount()).toBe(0);
+        f.scrollTo.mockClear();
+        advance(610);
+        act(() => vi.advanceTimersByTime(610));
+        if (state === 'settled') expect(f.scroller.scrollTop).toBe(2600);
+        else expect(f.scrollTo).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
   it('converges instead of oscillating forever when virtualizer height ping-pongs after jumping to a session', () => {
     const f = fixture();
     // Simulate a notification jump: force follow while virtualizer alternates

@@ -7901,7 +7901,10 @@ export default function TabProvider({
 
       try {
         const retainedAnchor =
-          restoreMode === 'live-recovery' &&
+          // First SSE attach can still be an initial restore after a cold
+          // preview. Ask for the entire retained V2 range, including edits.
+          (restoreMode === 'live-recovery' ||
+            coldReadOnlyPreviewSessionIdRef.current === targetSessionId) &&
           transcriptSessionIdRef.current === targetSessionId
             ? historyMessagesRef.current[0]?.id
             : undefined;
@@ -8031,7 +8034,13 @@ export default function TabProvider({
           resetBirthPendingRef.current = false;
           resetBirthSessionIdRef.current = null;
           clearSessionActive();
-          setFirstItemIndex(PAGINATION_START_INDEX);
+          // Keep the visible-row pagination offset only for a confirmed anchor.
+          // A rewind or missing anchor starts a fresh authoritative window.
+          if (!retainedAnchor || response.session.transcriptFormat !== 2 ||
+              loadedMessages[0]?.id !== retainedAnchor ||
+              historyMessagesRef.current[0]?.id !== retainedAnchor) {
+            setFirstItemIndex(PAGINATION_START_INDEX);
+          }
           const hasMoreBefore = response.session.hasMoreBefore ?? false;
           setHasMoreBefore(hasMoreBefore);
           hasMoreOlderMessagesRef.current = hasMoreBefore;
